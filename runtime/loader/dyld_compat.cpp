@@ -71,6 +71,20 @@ void DyldRuntime::set_executable_dir(const std::string& dir) {
     executable_dir_ = dir;
 }
 
+void DyldRuntime::add_host_provided_dylib(const std::string& basename) {
+    std::lock_guard lock(mtx_);
+    host_provided_.push_back(basename);
+}
+
+bool DyldRuntime::is_host_provided_dylib(const std::string& path_or_name) const {
+    std::lock_guard lock(mtx_);
+    const std::string base = dylib_basename(path_or_name);
+    for (const auto& h : host_provided_) {
+        if (h == base) return true;
+    }
+    return false;
+}
+
 void DyldRuntime::set_before_initializers_hook(std::function<void()> hook) {
     std::lock_guard lock(mtx_);
     before_initializers_ = std::move(hook);
@@ -142,6 +156,10 @@ LoadedImage* DyldRuntime::load_image_locked(const std::string& path, std::string
     // Recursively load bundled non-system dylib dependencies first
     for (const auto& dep : parsed.dylibs) {
         if (is_apple_system_path(dep.name)) {
+            continue;
+        }
+        if (is_host_provided_dylib(dep.name)) {
+            MLR_LOGI(kTag, "Bundled dylib %s is provided by the runtime (host shim), not mapped", dep.name.c_str());
             continue;
         }
         std::string dep_path = resolve_dylib_path(dep.name, parsed);

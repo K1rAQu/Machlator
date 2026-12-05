@@ -27,6 +27,10 @@ public:
     // Called before the initializers of newly loaded images run (load_image with run_inits, run_all_initializers),
     // with the lock held: the runner makes the trampoline stubs bound into those images executable here.
     void set_before_initializers_hook(std::function<void()> hook);
+    // A bundled dylib (by file name, e.g. "libsteam_api.dylib") whose exports the runtime provides itself: it is
+    // never mapped, and its imports bind to the host symbols registered under its install name.
+    void add_host_provided_dylib(const std::string& basename);
+    bool is_host_provided_dylib(const std::string& path_or_name) const;
 
     // Loads an image and recursively resolves its bundled @executable_path / @rpath dylibs.
     // Apple system frameworks/libs are satisfied by SymbolResolver host shims.
@@ -71,6 +75,7 @@ private:
     uint64_t next_image_id_ = 1;
     mutable std::string last_error_;
     std::function<void()> before_initializers_;
+    std::vector<std::string> host_provided_;  // basenames, see add_host_provided_dylib
     // Written under mtx_ (entry first, then the count with release), read without a lock.
     ImageRange ranges_[kMaxImageRanges];
     std::atomic<uint32_t> range_count_{0};

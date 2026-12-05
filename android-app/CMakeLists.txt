@@ -37,6 +37,7 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/darwin/darwin_sysctl_env.cpp"
     "${RUNTIME_DIR}/darwin/darwin_signals.cpp"
     "${RUNTIME_DIR}/darwin/darwin_crt.cpp"
+    "${RUNTIME_DIR}/darwin/darwin_mach_host.cpp"
     "${RUNTIME_DIR}/darwin/libcxx_bridge.cpp"
     "${RUNTIME_DIR}/objc/objc_runtime.cpp"
     "${RUNTIME_DIR}/frameworks/frameworks_core.cpp"
@@ -71,8 +72,10 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/game/cpu_compat.cpp"
 )
 
-# Game profiles.
+# Engine modules (runtime/engines/<id>/) and game profiles.
 target_sources(machlator PRIVATE
+    "${RUNTIME_DIR}/engines/ue4/ue4_module.cpp"
+    "${RUNTIME_DIR}/engines/ue4/ue4_shims.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/cp2077_profile.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/cp2077_cvars.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/cp2077_memory_budget.cpp"

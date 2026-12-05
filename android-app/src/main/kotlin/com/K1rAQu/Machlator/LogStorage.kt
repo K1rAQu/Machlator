@@ -5,6 +5,7 @@ import android.os.Environment
 import java.io.File
 
 object LogStorage {
+    /** The launcher's own preferences (interface language, the game opened last). A game's settings: [gamePrefs]. */
     const val PREFS_NAME = "machlator_prefs"
     const val KEY_GAME_ROOT = "game_root"
     const val KEY_LOG_DIR = "log_dir"                 // until 0.1.252: the log folder setting; removed from prefs on save
@@ -35,18 +36,21 @@ object LogStorage {
     /** Logs live in the game folder's "logs" subfolder (0.1.253): one path to choose on the SYSTEM tab. */
     const val LOG_SUBDIR = "logs"
 
-    fun gameRoot(ctx: Context): String =
-        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_GAME_ROOT, null)?.trim()
-            ?.takeIf { it.isNotEmpty() } ?: DEFAULT_GAME_ROOT
+    /** Settings of the game the screen works on ([GameLibrary.current]); the launcher's own when there is none. */
+    fun gamePrefs(ctx: Context): android.content.SharedPreferences =
+        ctx.getSharedPreferences(GameLibrary.current?.let { GameLibrary.prefsName(it.id) } ?: PREFS_NAME, Context.MODE_PRIVATE)
+
+    /** The folder that holds the current game's .app; [DEFAULT_GAME_ROOT] when no game is selected. */
+    fun gameRoot(ctx: Context): String = GameLibrary.current?.dataRoot?.takeIf { it.isNotEmpty() } ?: DEFAULT_GAME_ROOT
 
     /**
-     * <game folder>/logs. Before 0.1.253 the folder was a setting of its own (KEY_LOG_DIR, default /sdcard/machlator);
-     * that value is no longer read, and logs written there stay where they are. Without all-files access, or while
-     * the folder holds no Cyberpunk2077.app (a wrong path must not get a logs folder), logs go to the app's own folder.
+     * <game folder>/logs, the game folder being the one that holds the current game's .app. Without all-files access,
+     * or while the .app is not there (a missing folder must not get a logs folder), logs go to the app's own folder.
      */
     fun getLogsDir(ctx: Context): File {
+        val game = GameLibrary.current
         val root = File(gameRoot(ctx))
-        if (Environment.isExternalStorageManager() && File(root, "Cyberpunk2077.app").isDirectory) {
+        if (game != null && Environment.isExternalStorageManager() && File(game.appDir).isDirectory) {
             val chosen = File(root, LOG_SUBDIR)
             chosen.mkdirs()
             if (chosen.isDirectory) return chosen

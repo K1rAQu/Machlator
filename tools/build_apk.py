@@ -352,7 +352,7 @@ def install_variants(variants: list[tuple[str, str, str | None, Path]], base_pac
     target = ("ludashi" if "ludashi" in tags else "main") if launch == "auto" else launch
     if target in tags:
         # The activity class keeps its original package under a renamed application id.
-        run([ADB, "-s", serial, "shell", "am", "start", "-n", f"{tags[target]}/{base_package}.MainActivity"])
+        run([ADB, "-s", serial, "shell", "am", "start", "-n", f"{tags[target]}/{base_package}.LibraryActivity"])
 
 
 def main() -> int:
@@ -443,7 +443,7 @@ def main() -> int:
             "-fno-semantic-interposition",
         ],
         # The version string changes with every build: only the file that prints it sees it, the rest stays cached.
-        {"game_runner.cpp": [f"-DCYP_BUILD_VERSION_RAW={version_name}"]},
+        {"game_runner.cpp": [f"-DMLR_BUILD_VERSION_RAW={version_name}"]},
         "machlator",
     )
     link_and_strip(

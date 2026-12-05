@@ -44,16 +44,16 @@ import java.util.Locale
 class MainActivity : Activity() {
     companion object {
         private const val REQ_MANAGE_STORAGE = 1001
-        private const val REQ_PICK_TREE = 1002
         private const val REQ_EXPORT_LOG = 1003
-        private const val REQ_PICK_DRIVER = 1004
-        private const val REQ_PICK_LSFG = 1005
         // "_v2": the tab order changed in 0.1.98 (an old index would open another page).
         private const val KEY_UI_TAB = "ui_tab_v2"
 
-        private val TABS: List<Pair<String, String>>
-            get() = listOf("▶" to tr("GAME", "ИГРА"), "◈" to tr("GRAPHICS", "ГРАФИКА"), "⚙" to tr("SYSTEM", "СИСТЕМА"),
-                "⚒" to tr("DEBUG", "ОТЛАДКА"), "≡" to tr("LOGS", "ЛОГИ"))
+        /** GameLibrary id of the game this screen is for; without it the game opened last. */
+        const val EXTRA_GAME_ID = "game_id"
+
+        private val TABS: List<Pair<Icon, String>>
+            get() = listOf(Icon.PLAY to tr("Game", "Игра"), Icon.DISPLAY to tr("Graphics", "Графика"),
+                Icon.CHIP to tr("System", "Система"), Icon.BUG to tr("Debug", "Отладка"), Icon.LOG to tr("Logs", "Логи"))
         private const val TAB_PLAY = 0
         private const val TAB_GFX = 1
         private const val TAB_SYSTEM = 2
@@ -78,10 +78,15 @@ class MainActivity : Activity() {
         private val GAME_RAM_OPTIONS_MB: List<Int>
             get() = listOf(0) + listOf(8192, 6144, 4096).filter { DEVICE_RAM_MB == 0 || it < DEVICE_RAM_MB }
         private val GAME_RAM_LABELS: List<String>
-            get() = GAME_RAM_OPTIONS_MB.map { if (it == 0) tr("AUTO", "АВТО") else tr("${it / 1024} GB", "${it / 1024} ГБ") }
+            get() = GAME_RAM_OPTIONS_MB.map { if (it == 0) tr("Auto", "Авто") else tr("${it / 1024} GB", "${it / 1024} ГБ") }
     }
 
-    private lateinit var ui: CyberFactory
+    private lateinit var ui: UiKit
+    /** The game this screen is for (set first thing in onCreate; the activity finishes when there is none). */
+    private lateinit var game: GameEntry
+    /** Cyberpunk 2077's file list check (GameFiles) applies only to its profile. */
+    private val checksFiles: Boolean get() = game.profileId == MachlatorJni.PROFILE_CP2077
+    private fun gameExe(): File = File(game.exePath)
 
     // Persistent state (SharedPreferences: only the launcher writes these)
     private var renderHeight = GameActivity.DEFAULT_RENDER_HEIGHT
@@ -108,7 +113,7 @@ class MainActivity : Activity() {
 
     // Views
     private val pages = mutableListOf<View>()
-    private val navItems = mutableListOf<LinearLayout>()
+    private var markTab: (Int) -> Unit = {}
     private lateinit var playStatusBox: LinearLayout
     private lateinit var resolutionBtn: Button
     private lateinit var tuAutotuneBtn: Button
@@ -140,20 +145,29 @@ class MainActivity : Activity() {
     private var selectedLogFile: File? = null
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
-    private fun prefs() = getSharedPreferences(LogStorage.PREFS_NAME, MODE_PRIVATE)
-    private fun dataDir(): File = File(filesDir, "cp2077_data")
+    private fun prefs() = LogStorage.gamePrefs(this)
+    private fun dataDir(): File = GameLibrary.dataDir(this, game.id)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         L10n.load(this)
-        ui = CyberFactory(this)
-        window.statusBarColor = Cyber.BG
-        window.navigationBarColor = Cyber.BLACK
+        val entry = GameLibrary.select(this, intent.getStringExtra(EXTRA_GAME_ID) ?: GameLibrary.lastGameId(this))
+        if (entry == null) {
+            // No such game (removed meanwhile, or the screen was opened without one): back to the library.
+            startActivity(Intent(this, LibraryActivity::class.java))
+            finish()
+            return
+        }
+        game = entry
+        GameLibrary.clearUpdated(this, entry.id)
+        ui = UiKit(this)
+        window.statusBarColor = Ui.BG
+        window.navigationBarColor = Ui.BG_DEEP
         loadPrefs()
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Cyber.BG)
+            setBackgroundColor(Ui.BG)
         }
         root.addView(buildTopBar())
 
@@ -175,7 +189,7 @@ class MainActivity : Activity() {
         root.setOnApplyWindowInsetsListener { v, insets ->
             val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
             v.setPadding(bars.left, bars.top, bars.right, 0)
-            nav.setPadding(dp(6), 0, dp(6), dp(6) + bars.bottom)
+            nav.setPadding(dp(4), 0, dp(4), bars.bottom)
             insets
         }
         setContentView(root)
@@ -184,6 +198,9 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (!::game.isInitialized) return
+        // Another screen of this process may have selected another game meanwhile.
+        GameLibrary.select(this, game.id)
         // The in-game panel may have changed these while the launcher was in the background.
         live = LiveSettings.load(this)
         liveSync.forEach { it() }
@@ -197,6 +214,7 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        if (!::game.isInitialized) return
         savePrefs()
     }
 
@@ -248,7 +266,6 @@ class MainActivity : Activity() {
     private fun savePrefs() {
         if (!::pathEdit.isInitialized || !::tuDebugExtra.isInitialized) return
         prefs().edit()
-            .putString(LogStorage.KEY_GAME_ROOT, pathEdit.text.toString().trim())
             .remove(LogStorage.KEY_LOG_DIR)
             .putInt(LogStorage.KEY_ALARM_SEC, alarmSec)
             .putBoolean(LogStorage.KEY_DEBUG_MODE, debugMode)
@@ -309,117 +326,64 @@ class MainActivity : Activity() {
 
     // ---------------------------------------------------------------- chrome
 
+    /** Back to the library, the game's icon, its name and what it is. */
     private fun buildTopBar(): View = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        setPadding(dp(18), dp(18), dp(18), dp(10))
-        val brand = LinearLayout(this@MainActivity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.BOTTOM
-            addView(TextView(this@MainActivity).apply {
-                text = "MACHLATOR"
-                setTextColor(Cyber.YELLOW)
-                textSize = 26f
-                typeface = Cyber.SANS_COND
-                letterSpacing = 0.06f
-                // Chromatic offset: a cyan ghost of the logo slightly to the left.
-                setShadowLayer(0.01f, -dp(2).toFloat(), 0f, Cyber.CYAN)
-            })
-            addView(TextView(this@MainActivity).apply {
-                text = "  // CP2077"
-                setTextColor(Cyber.RED)
-                textSize = 14f
-                typeface = Cyber.MONO_BOLD
-                setPadding(0, 0, 0, dp(4))
-            })
-            // Interface language: the active one is lit; tapping the other saves the settings and rebuilds the
-            // activity in that language (the game process reads the choice at its next start).
-            addView(View(this@MainActivity), LinearLayout.LayoutParams(0, 1, 1f))
-            listOf(false to "EN", true to "RU").forEach { (ru, code) ->
-                addView(TextView(this@MainActivity).apply {
-                    text = code
-                    textSize = 12f
-                    typeface = Cyber.MONO_BOLD
-                    letterSpacing = 0.06f
-                    setTextColor(if (L10n.russian == ru) Cyber.YELLOW else Cyber.MUTED)
-                    setPadding(dp(8), dp(6), dp(8), dp(6))
-                    contentDescription = if (ru) "Русский" else "English"
-                    setOnClickListener {
-                        if (L10n.russian != ru) {
-                            savePrefs()
-                            L10n.setRussian(this@MainActivity, ru)
-                            recreate()
-                        }
-                    }
-                })
-            }
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(12), dp(10), dp(20), dp(10))
+        addView(ui.iconButton(Icon.BACK, Ui.TEXT, filled = false) { backToLibrary() }.apply {
+            contentDescription = tr("Library", "Библиотека")
+        })
+        val icon = GameLibrary.iconFile(this@MainActivity, game.id)
+        val bmp = if (icon.isFile) runCatching { android.graphics.BitmapFactory.decodeFile(icon.absolutePath) }.getOrNull() else null
+        if (bmp != null) {
+            addView(android.widget.ImageView(this@MainActivity).apply { setImageBitmap(bmp) },
+                LinearLayout.LayoutParams(dp(40), dp(40)).apply { leftMargin = dp(4) })
         }
-        addView(brand)
-        addView(TextView(this@MainActivity).apply {
-            text = "${Build.MANUFACTURER} ${Build.MODEL} · ${SocNames.brand()} · ANDROID ${Build.VERSION.RELEASE} · v${appVersion()}".uppercase()
-            setTextColor(Cyber.MUTED)
-            textSize = 10f
-            typeface = Cyber.MONO
-            letterSpacing = 0.05f
-            setPadding(0, dp(2), 0, dp(10))
-        })
-        // Neon rule with a "glitch" segment.
         addView(LinearLayout(this@MainActivity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            addView(View(this@MainActivity).apply { setBackgroundColor(Cyber.YELLOW) },
-                LinearLayout.LayoutParams(dp(56), dp(3)))
-            addView(View(this@MainActivity).apply { setBackgroundColor(Cyber.CYAN) },
-                LinearLayout.LayoutParams(dp(14), dp(3)).apply { leftMargin = dp(4) })
-            addView(View(this@MainActivity).apply { setBackgroundColor(Cyber.LINE) },
-                LinearLayout.LayoutParams(0, dp(1), 1f).apply { leftMargin = dp(4); topMargin = dp(1) })
-        })
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), 0, 0, 0)
+            addView(TextView(this@MainActivity).apply {
+                text = game.name
+                setTextColor(Ui.TEXT)
+                textSize = 18f
+                typeface = Ui.BOLD
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = listOf(game.version, game.engine, game.store).filter { it.isNotEmpty() }.joinToString(" · ")
+                setTextColor(Ui.MUTED)
+                textSize = 12.5f
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            })
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
     }
 
-    private fun buildNavBar(): View = LinearLayout(this).apply {
-        orientation = LinearLayout.HORIZONTAL
-        setBackgroundColor(Cyber.BLACK)
-        setPadding(dp(6), 0, dp(6), dp(6))
-        TABS.forEachIndexed { i, (glyph, label) ->
-            val item = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER_HORIZONTAL
-                setPadding(0, 0, 0, dp(6))
-                addView(View(this@MainActivity), LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(2)))
-                addView(TextView(this@MainActivity).apply {
-                    text = glyph
-                    textSize = 17f
-                    gravity = Gravity.CENTER
-                    setPadding(0, dp(7), 0, 0)
-                })
-                addView(TextView(this@MainActivity).apply {
-                    text = label
-                    textSize = 9f
-                    typeface = Cyber.MONO_BOLD
-                    letterSpacing = 0.06f
-                    gravity = Gravity.CENTER
-                    maxLines = 1
-                })
-                setOnClickListener { selectTab(i) }
-            }
-            navItems += item
-            addView(item, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        }
+    private fun backToLibrary(tab: Int = LibraryActivity.TAB_GAMES) {
+        startActivity(Intent(this, LibraryActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            .putExtra(LibraryActivity.EXTRA_TAB, tab))
+        finish()
+    }
+
+    private fun buildNavBar(): View {
+        val (bar, mark) = ui.bottomNav(TABS) { selectTab(it) }
+        markTab = mark
+        return bar
     }
 
     private fun selectTab(index: Int) {
         pages.forEachIndexed { i, v -> v.visibility = if (i == index) View.VISIBLE else View.GONE }
-        navItems.forEachIndexed { i, item ->
-            val on = i == index
-            item.getChildAt(0).setBackgroundColor(if (on) Cyber.YELLOW else 0)
-            (item.getChildAt(1) as TextView).setTextColor(if (on) Cyber.YELLOW else Cyber.DIM)
-            (item.getChildAt(2) as TextView).setTextColor(if (on) Cyber.YELLOW else Cyber.MUTED)
-        }
+        markTab(index)
         prefs().edit().putInt(KEY_UI_TAB, index).apply()
         if (index == TAB_LOGS) loadLatestOrSelectedLog(forceLatest = false)
     }
 
     private fun pageColumn(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(14), dp(12), dp(14), dp(20))
+        setPadding(dp(16), dp(8), dp(16), dp(24))
     }
 
     // ---------------------------------------------------------------- page: play
@@ -427,16 +391,8 @@ class MainActivity : Activity() {
     private fun buildPlayPage(): View {
         val col = pageColumn()
 
-        val hero = ui.panel(Cyber.YELLOW)
-        hero.addView(ui.header("01", tr("Launch", "Запуск"), "NC-2077 // MACOS ARM64"))
-        hero.addView(TextView(this).apply {
-            text = "CYBERPUNK 2077"
-            setTextColor(Cyber.TEXT)
-            textSize = 28f
-            typeface = Cyber.SANS_COND
-            letterSpacing = 0.04f
-            setShadowLayer(0.01f, dp(2).toFloat(), 0f, 0x88FF003C.toInt())
-        })
+        val hero = ui.panel(Ui.ACCENT)
+        hero.addView(ui.header("01", tr("Start", "Запуск"), "macOS · arm64"))
         playStatusBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, dp(8), 0, dp(4))
@@ -444,8 +400,8 @@ class MainActivity : Activity() {
         hero.addView(playStatusBox)
         startBlockBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = CutCornerDrawable(0x33FF003C, Cyber.RED, dp(1).toFloat(), dp(10).toFloat())
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = RoundDrawable(Ui.DANGER_SOFT, 0, 0f, dp(16).toFloat())
+            setPadding(dp(14), dp(12), dp(14), dp(12))
             visibility = View.GONE
         }
         hero.addView(startBlockBox, ui.full(View(this), 10))
@@ -453,10 +409,10 @@ class MainActivity : Activity() {
         hero.addView(startButton, ui.full(View(this), 12))
         col.addView(hero, ui.panelLp())
 
-        val pic = ui.panel(Cyber.CYAN)
+        val pic = ui.panel(Ui.ACCENT2)
         pic.addView(ui.header("02", tr("Picture", "Картинка"), "RENDER"))
         pic.addView(ui.label(tr("Render resolution", "Разрешение рендера"), top = 0))
-        resolutionBtn = ui.ghost(resolutionLabel(), Cyber.YELLOW) { chooseResolutionDialog() }
+        resolutionBtn = ui.ghost(resolutionLabel(), Ui.ACCENT) { chooseResolutionDialog() }
         pic.addView(resolutionBtn, ui.full(View(this), 0))
         val (wideRow, wideSw) = ui.toggle(
             tr("Widescreen", "Широкий экран"),
@@ -488,14 +444,14 @@ class MainActivity : Activity() {
         pic.addView(ui.body(tr("An even game frame pace. With frame generation (GRAPHICS tab), set the limit slightly below what " +
             "the game holds steadily.",
             "Ровный темп кадров игры. С генерацией кадров (вкладка «Графика») ставьте лимит чуть ниже " +
-            "того, что игра держит стабильно."), Cyber.DIM, 11f))
+            "того, что игра держит стабильно."), Ui.DIM, 11f))
         liveSync += {
             syncBar(fpsBar, ui.sliderProgress(LiveSettings.fpsToSlider(live.fpsLimit), LiveSettings.FPS_SLIDER_OFF,
                 LiveSettings.FPS_LIMIT_MAX, LiveSettings.FPS_STEP))
         }
         col.addView(pic, ui.panelLp())
 
-        val pso = ui.panel(Cyber.YELLOW)
+        val pso = ui.panel(Ui.ACCENT)
         pso.addView(ui.header("03", tr("Shaders", "Шейдеры"), "PSO"))
         pso.addView(ui.toggle(
             tr("PSO warm-up at start", "Прогрев PSO при запуске"),
@@ -505,7 +461,7 @@ class MainActivity : Activity() {
         ) { psoWarmup = it; savePrefs() }.first)
         pso.addView(ui.row(
             ui.ghost(tr("Compile now", "Скомпилировать сейчас")) { launchGame(psoWarmupOnly = true) },
-            ui.ghost(tr("Clear cache", "Очистить кэш"), Cyber.RED) { clearCacheDialog() },
+            ui.ghost(tr("Clear cache", "Очистить кэш"), Ui.DANGER) { clearCacheDialog() },
         ))
         col.addView(pso, ui.panelLp())
         return col
@@ -545,24 +501,26 @@ class MainActivity : Activity() {
     private fun buildGraphicsPage(): View {
         val col = pageColumn()
 
-        val drv = ui.panel(Cyber.CYAN)
+        val drv = ui.panel(Ui.ACCENT2)
         drv.addView(ui.header("01", tr("Vulkan driver", "Драйвер Vulkan"), "ADRENOTOOLS"))
         driversBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         drv.addView(driversBox)
-        drv.addView(ui.primary(tr("+ Install from .zip", "+ Установить из .zip"), Cyber.CYAN) { pickDriverZip() }, ui.full(View(this), 12))
+        drv.addView(ui.ghost(tr("Install or remove drivers: Components", "Установить или удалить драйверы — «Компоненты»")) {
+            backToLibrary(LibraryActivity.TAB_COMPONENTS)
+        }, ui.full(View(this), 12))
         drv.addView(ui.body(
-            tr("adrenotools packages (.zip with meta.json): Mesa Turnip, Qualcomm. If the driver fails to load, " +
-                "the game starts on the system driver and the log says why.",
-                "Пакеты adrenotools (.zip с meta.json): Mesa Turnip, Qualcomm. Если драйвер не загрузится, игра " +
-                "запустится на системном — причина будет в логе."),
-            Cyber.DIM, 11f,
+            tr("The driver this game runs on. If it fails to load, the game starts on the system driver and the " +
+                "log says why.",
+                "Драйвер, на котором запускается эта игра. Если он не загрузится, игра запустится на системном — " +
+                "причина будет в логе."),
+            Ui.DIM, 12f,
         ))
         col.addView(drv, ui.panelLp())
 
-        val turbo = ui.panel(Cyber.RED)
+        val turbo = ui.panel(Ui.DANGER)
         turbo.addView(ui.header("02", "GPU Turbo", "KGSL"))
         val adreno = File("/dev/kgsl-3d0").exists()
-        val (turboSeg, sel) = ui.segmented(LiveSettings.TURBO_LABELS, live.gpuTurbo, Cyber.RED) { i ->
+        val (turboSeg, sel) = ui.segmented(LiveSettings.TURBO_LABELS, live.gpuTurbo, Ui.DANGER) { i ->
             // Not an Adreno phone: there is no KGSL device to ask (the runtime's request would only log a failure).
             live.gpuTurbo = if (adreno) i else LiveSettings.TURBO_OFF
             if (!adreno) turboSelect(LiveSettings.TURBO_OFF)
@@ -583,11 +541,11 @@ class MainActivity : Activity() {
                 "сам, когда игра останавливается. НЕ СПАТЬ: GPU не выключается, управление его частотой отключено " +
                 "(GPU Turbo прежних версий). Оба режима греют сильнее, и горячий телефон раньше сбросит частоты; " +
                 "сравнивайте с ВЫКЛ. Переключается и в игре."),
-            Cyber.DIM, 11f,
+            Ui.DIM, 11f,
         ))
         if (!adreno) {
             turbo.addView(ui.body(tr("Not available: this phone's GPU is not an Adreno.",
-                "Недоступно: GPU этого телефона — не Adreno."), Cyber.DIM, 11f))
+                "Недоступно: GPU этого телефона — не Adreno."), Ui.DIM, 11f))
         }
         col.addView(turbo, ui.panelLp())
 
@@ -596,7 +554,7 @@ class MainActivity : Activity() {
         // The engine's graphics switches moved into the game itself (gear -> "ГРАФИКА ИГРЫ": presets per group,
         // applied while the game runs). The user.ini editor and the Potato preset of earlier builds are gone; a
         // user.ini they left behind is still applied at every start, so it is shown here until it is removed.
-        val gfx = ui.panel(Cyber.CYAN)
+        val gfx = ui.panel(Ui.ACCENT2)
         gfx.addView(ui.header("04", tr("Game graphics", "Графика игры"), tr("IN GAME", "В ИГРЕ")))
         gfx.addView(ui.body(
             tr("Shadows, fog, reflections, lighting, anti-aliasing and effects are switched right in the game: " +
@@ -604,11 +562,11 @@ class MainActivity : Activity() {
                 "is remembered.",
                 "Тени, туман, отражения, освещение, сглаживание и эффекты переключаются прямо в игре: шестерёнка → " +
                 "«ГРАФИКА ИГРЫ». У каждой группы пресеты от ВЫКЛ до УЛЬТРА, меняются на лету, выбор запоминается."),
-            Cyber.MUTED, 11.5f,
+            Ui.MUTED, 11.5f,
         ))
         // The game's MetalFX upscaler: which implementation runs it (0.1.237); also in the in-game panel.
         gfx.addView(ui.label(tr("MetalFX upscaler (game)", "Апскейлер MetalFX (игры)"), top = 8))
-        val (mfxSeg, setMfx) = ui.segmented(LiveSettings.MTLFX_LABELS, live.mtlfxUpscaler, Cyber.CYAN) { i ->
+        val (mfxSeg, setMfx) = ui.segmented(LiveSettings.MTLFX_LABELS, live.mtlfxUpscaler, Ui.ACCENT2) { i ->
             live.mtlfxUpscaler = i
             live.save(this)
         }
@@ -621,20 +579,20 @@ class MainActivity : Activity() {
                 "Когда в графическом меню игры выбран апскейлер MetalFX. НАШ — временной апскейлер порта с резкостью. " +
                 "SGSR 2 — Snapdragon Game Super Resolution 2 (Qualcomm), сделан для GPU телефонов, без резкости. " +
                 "Переключается и в игре."),
-            Cyber.DIM, 11f,
+            Ui.DIM, 11f,
         ))
         val oldIni = File(dataDir(), "config_overrides/user.ini")
         if (oldIni.exists()) {
             val note = ui.body(tr("A user.ini from an old version was found: it is applied at every start and may conflict with the " +
                 "presets.",
                 "Найден user.ini от старой версии: он применяется при каждом запуске и может " +
-                "спорить с пресетами."), Cyber.RED, 11.5f)
+                "спорить с пресетами."), Ui.DANGER, 11.5f)
             gfx.addView(note)
             var del: View? = null
-            del = ui.ghost(tr("Delete the old user.ini", "Удалить старый user.ini"), Cyber.RED) {
+            del = ui.ghost(tr("Delete the old user.ini", "Удалить старый user.ini"), Ui.DANGER) {
                 oldIni.delete()
                 note.text = tr("The old user.ini was deleted.", "Старый user.ini удалён.")
-                note.setTextColor(Cyber.MUTED)
+                note.setTextColor(Ui.MUTED)
                 del?.visibility = View.GONE
             }
             gfx.addView(del, ui.full(View(this), 8))
@@ -644,7 +602,7 @@ class MainActivity : Activity() {
 
         // Low latency and ADPF: launcher settings since 0.1.198 (the markers machlator_no_low_latency / machlator_adpf
         // are gone), also in the in-game panel, applied while the game runs.
-        val pace = ui.panel(Cyber.YELLOW)
+        val pace = ui.panel(Ui.ACCENT)
         pace.addView(ui.header("05", tr("Latency and power", "Задержка и энергия"), "LATENCY / ADPF"))
         val (latRow, latSw) = ui.toggle(
             tr("Low latency", "Низкая задержка (Low latency)"),
@@ -657,7 +615,7 @@ class MainActivity : Activity() {
         liveSync += { if (latSw.isChecked != live.lowLatency) latSw.isChecked = live.lowLatency }
         pace.addView(latRow)
         pace.addView(ui.label(tr("ADPF (Android performance hints)", "ADPF (подсказки нагрузки Android)"), top = 6))
-        val (adpfSeg, setAdpf) = ui.segmented(LiveSettings.ADPF_LABELS, live.adpf, Cyber.CYAN) { i ->
+        val (adpfSeg, setAdpf) = ui.segmented(LiveSettings.ADPF_LABELS, live.adpf, Ui.ACCENT2) { i ->
             live.adpf = i
             live.save(this)
         }
@@ -670,7 +628,7 @@ class MainActivity : Activity() {
                 "Android узнаёт, сколько времени кадра нужно CPU, и может снижать частоты ядер, пока CPU успевает за " +
                 "GPU: меньше нагрев. «Эконом» — ещё и просьба беречь энергию (Android 15+). По умолчанию включено. " +
                 "Переключается и в игре."),
-            Cyber.DIM, 11f,
+            Ui.DIM, 11f,
         ))
         col.addView(pace, ui.panelLp())
         return col
@@ -712,17 +670,17 @@ class MainActivity : Activity() {
                 tr("A reset brings them back; if a shader really crashes the GPU, it is disabled again after two " +
                     "faults.\n$list",
                     "Сброс вернёт их; если шейдер действительно роняет GPU, после двух сбоев он отключится снова.\n$list"),
-            if (stubs > 0) Cyber.RED else Cyber.MUTED, 11.5f,
+            if (stubs > 0) Ui.DANGER else Ui.MUTED, 11.5f,
         )
         panel.addView(note)
         var del: View? = null
-        del = ui.ghost(tr("Reset the GPU fault list", "Сбросить список сбоев GPU"), Cyber.RED) {
+        del = ui.ghost(tr("Reset the GPU fault list", "Сбросить список сбоев GPU"), Ui.DANGER) {
             val ok = files.all { !it.exists() || it.delete() }
             note.text = if (ok) tr("GPU fault list reset: all shaders run for real from the next start.",
                 "Список сбоев GPU сброшен: все шейдеры работают по-настоящему со следующего запуска.")
             else tr("Could not delete the GPU fault list (is the game running?).",
                 "Не удалось удалить список сбоев GPU (игра запущена?).")
-            note.setTextColor(Cyber.MUTED)
+            note.setTextColor(Ui.MUTED)
             if (ok) del?.visibility = View.GONE
         }
         panel.addView(del, ui.full(View(this), 8))
@@ -730,11 +688,10 @@ class MainActivity : Activity() {
 
     // ---- frame generation (LSFG) ----
 
-    /** The player's own Lossless.dll, copied into the app's data (never part of the APK). */
-    private fun lsfgDll(): File = File(dataDir(), "lsfg/Lossless.dll")
+    private fun lsfgDll(): File = Components.lsfgDll(this)
 
     private fun buildFrameGenPanel(): View {
-        val fg = ui.panel(Cyber.YELLOW)
+        val fg = ui.panel(Ui.ACCENT)
         fg.addView(ui.header("03", tr("Frame generation", "Генерация кадров"), "LSFG"))
         fg.addView(ui.body(
             tr("Frames inserted between the game's frames by LSFG (Lossless Scaling 3.1). Its shaders come from your " +
@@ -743,27 +700,17 @@ class MainActivity : Activity() {
                 "Вставные кадры между кадрами игры — LSFG (Lossless Scaling 3.1). Шейдеры берутся из вашего файла " +
                 "Lossless.dll (папка установленной в Steam программы Lossless Scaling), в приложение он не входит: " +
                 "без него генерации кадров нет."),
-            Cyber.MUTED, 11.5f,
+            Ui.MUTED, 11.5f,
         ))
         lsfgStatusText = TextView(this).apply {
-            textSize = 11f
-            typeface = Cyber.MONO
-            setPadding(0, dp(8), 0, 0)
+            textSize = 13f
+            typeface = Ui.MEDIUM
+            setPadding(0, dp(10), 0, 0)
         }
         fg.addView(lsfgStatusText)
-        fg.addView(ui.row(
-            ui.ghost(tr("Choose Lossless.dll", "Выбрать Lossless.dll"), Cyber.CYAN) {
-                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE)
-                    type = "*/*"
-                }, REQ_PICK_LSFG)
-            },
-            ui.ghost(tr("Delete", "Удалить"), Cyber.RED) {
-                File(dataDir(), "lsfg").deleteRecursively()
-                refreshLsfg()
-                refreshStatus()
-            },
-        ))
+        fg.addView(ui.ghost(tr("Lossless.dll is installed in Components", "Lossless.dll устанавливается в «Компонентах»")) {
+            backToLibrary(LibraryActivity.TAB_COMPONENTS)
+        }, ui.full(View(this), 10))
         fg.addView(ui.label(tr("Frame multiplier", "Множитель кадров")))
         val (mult, setMult) = ui.segmented(LiveSettings.FRAME_GEN_LABELS,
             LiveSettings.FRAME_GEN_VALUES.indexOf(live.frameGen).coerceAtLeast(0)) { i ->
@@ -780,7 +727,7 @@ class MainActivity : Activity() {
         }
         fg.addView(flow)
         fg.addView(ui.label(tr("Mode", "Режим")))
-        val (perf, setPerf) = ui.segmented(listOf("PERFORMANCE", "QUALITY"), if (live.fgPerformance) 0 else 1) { i ->
+        val (perf, setPerf) = ui.segmented(listOf(tr("Performance", "Производительность"), tr("Quality", "Качество")), if (live.fgPerformance) 0 else 1) { i ->
             live.fgPerformance = i == 0
             savePrefs()
         }
@@ -796,12 +743,12 @@ class MainActivity : Activity() {
             "Плавнее картинка, но отклик позже на кадр игры и генерация занимает время GPU. Первый запуск " +
             "LSFG с новым DLL транслирует шейдеры (несколько секунд, в фоне). Режим: сеть LSFG производительность / " +
             "качество. Всё это переключается и в игре."),
-            Cyber.DIM, 11f))
+            Ui.DIM, 11f))
 
         // The game's own frame generation (its "MetalFX" setting): which generator makes the frame (0.1.201).
         fg.addView(ui.label(tr("Game frame generation (MetalFX): generator", "Генерация кадров игры (MetalFX): генератор"), top = 10))
         val (gfgSeg, setGfg) = ui.segmented(LiveSettings.GAME_FG_LABELS, LiveSettings.gameFgIndex(live.gameFgEngine),
-            Cyber.CYAN) { i ->
+            Ui.ACCENT2) { i ->
             live.gameFgEngine = LiveSettings.GAME_FG_CHOICES[i]
             live.save(this)
         }
@@ -818,7 +765,7 @@ class MainActivity : Activity() {
             "поверх сама. METALFX: как задумано в игре — по векторам движения игры (при апскейлере MetalFX) и " +
             "глубине, без них по камере. КАМЕРА: только по движению камеры (движущиеся объекты стоят). LSFG: на " +
             "кадре без интерфейса (нужен Lossless.dll); множитель выше можно оставить выключенным. Переключается и в " +
-            "игре."), Cyber.DIM, 11f))
+            "игре."), Ui.DIM, 11f))
 
         // The game's FSR 3 frame generation: always in the game's Frame Generation menu since 0.1.243 (0.1.238-0.1.242
         // behind a launcher test switch). It needs AMD FSR 3 in Resolution Scaling (the game's own upscaler, which
@@ -831,7 +778,7 @@ class MainActivity : Activity() {
             "В игре: Графика → Масштабирование = AMD FSR 3, затем Генерация кадров = FSR 3. С MetalFX или FSR 2 " +
             "у генератора нет размера кадра, и добавленные кадры будут копиями. Кадры по времени расставляет сама " +
             "игра. Пока работает любая генерация кадров, у экрана запрашивается максимальная частота, если система " +
-            "её разрешает."), Cyber.DIM, 11f))
+            "её разрешает."), Ui.DIM, 11f))
         return fg
     }
 
@@ -840,48 +787,12 @@ class MainActivity : Activity() {
         val f = lsfgDll()
         if (f.exists()) {
             lsfgStatusText.text = tr("Lossless.dll: ${f.length() / 1024} KiB, installed", "Lossless.dll: ${f.length() / 1024} KiB, установлен")
-            lsfgStatusText.setTextColor(Cyber.GREEN)
+            lsfgStatusText.setTextColor(Ui.OK)
         } else {
             lsfgStatusText.text = tr("Lossless.dll not chosen: frame generation (LSFG) is unavailable",
                 "Lossless.dll не выбран — генерация кадров (LSFG) недоступна")
-            lsfgStatusText.setTextColor(Cyber.YELLOW)
+            lsfgStatusText.setTextColor(Ui.WARN)
         }
-    }
-
-    /** Copies the picked file into the app's data after checking that it is a Windows DLL. */
-    private fun installLsfgDll(uri: Uri) {
-        val name = displayName(uri)
-        Thread {
-            val result = runCatching {
-                val dir = File(dataDir(), "lsfg").apply { mkdirs() }
-                val tmp = File(dir, "Lossless.dll.tmp")
-                contentResolver.openInputStream(uri)?.use { input -> tmp.outputStream().use { input.copyTo(it) } }
-                    ?: error(tr("the file cannot be opened", "файл не открывается"))
-                val head = ByteArray(2)
-                tmp.inputStream().use { it.read(head) }
-                if (tmp.length() < 64 * 1024 || head[0] != 'M'.code.toByte() || head[1] != 'Z'.code.toByte()) {
-                    tmp.delete()
-                    error(tr("this is not Lossless.dll (no MZ header, or the file is too small)",
-                        "это не Lossless.dll (нет заголовка MZ или файл слишком мал)"))
-                }
-                val target = lsfgDll()
-                target.delete()
-                // The translated shaders belong to the previous file.
-                File(dir, "shaders.cache").delete()
-                if (!tmp.renameTo(target)) error(tr("could not save the file", "не удалось сохранить файл"))
-                target.length()
-            }
-            runOnUiThread {
-                result.onSuccess { size ->
-                    Toast.makeText(this, tr("$name installed (${size / 1024} KiB)", "$name установлен (${size / 1024} KiB)"), Toast.LENGTH_LONG).show()
-                }.onFailure { e ->
-                    AlertDialog.Builder(this).setTitle("Lossless.dll").setMessage("$name: ${e.message}")
-                        .setPositiveButton("OK", null).show()
-                }
-                refreshLsfg()
-                refreshStatus()
-            }
-        }.start()
     }
 
     // ---- drivers ----
@@ -904,67 +815,40 @@ class MainActivity : Activity() {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = CutCornerDrawable(
-                if (on) 0x1AFCEE0A else 0x00000000,
-                if (on) Cyber.YELLOW else Cyber.LINE,
-                dp(1).toFloat(), dp(10).toFloat(),
-            )
-            setPadding(dp(12), dp(10), dp(8), dp(10))
+            background = RoundDrawable(if (on) Ui.ACCENT_SOFT else Ui.SURFACE_HI, if (on) Ui.ACCENT else 0,
+                if (on) dp(1).toFloat() else 0f, dp(16).toFloat())
+            setPadding(dp(14), dp(12), dp(14), dp(12))
             setOnClickListener { chooseDriver(d) }
         }
-        row.addView(TextView(this).apply {
-            text = if (on) "◉" else "○"
-            setTextColor(if (on) Cyber.YELLOW else Cyber.DIM)
-            textSize = 18f
-            setPadding(0, 0, dp(10), 0)
-        })
         val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         texts.addView(TextView(this).apply {
             text = d?.name ?: tr("System driver", "Системный драйвер")
-            setTextColor(if (on) Cyber.YELLOW else Cyber.TEXT)
-            textSize = 14f
-            typeface = Cyber.SANS_MED
+            setTextColor(Ui.TEXT)
+            textSize = 15f
+            typeface = Ui.MEDIUM
         })
         val meta = if (d == null) {
-            "VENDOR HAL · /vendor/lib64/hw"
+            tr("Built into the phone", "Встроен в телефон")
         } else {
-            listOf(d.vendor, d.driverVersion, "${d.sizeBytes / (1024 * 1024)} MiB", d.libraryName)
-                .filter { it.isNotBlank() }.joinToString(" · ")
+            listOf(d.vendor, d.driverVersion, "${d.sizeBytes / (1024 * 1024)} MiB").filter { it.isNotBlank() }.joinToString(" · ")
         }
         texts.addView(TextView(this).apply {
-            text = meta.uppercase()
-            setTextColor(Cyber.MUTED)
-            textSize = 9.5f
-            typeface = Cyber.MONO
+            text = meta
+            setTextColor(Ui.MUTED)
+            textSize = 12.5f
             setPadding(0, dp(2), 0, 0)
         })
-        if (d != null && d.description.isNotBlank() && d.description != d.name) {
-            texts.addView(TextView(this).apply {
-                text = d.description
-                setTextColor(Cyber.DIM)
-                textSize = 11f
-                maxLines = 2
-                setPadding(0, dp(3), 0, 0)
-            })
-        }
         if (d != null && d.minApi > Build.VERSION.SDK_INT) {
             texts.addView(TextView(this).apply {
-                text = tr("NEEDS ANDROID API ${d.minApi}+", "ТРЕБУЕТ ANDROID API ${d.minApi}+")
-                setTextColor(Cyber.RED)
-                textSize = 9.5f
-                typeface = Cyber.MONO_BOLD
+                text = tr("Needs Android API ${d.minApi}+", "Требует Android API ${d.minApi}+")
+                setTextColor(Ui.WARN)
+                textSize = 12.5f
             })
         }
         row.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        if (d != null) {
-            row.addView(TextView(this).apply {
-                text = "✕"
-                setTextColor(Cyber.RED)
-                textSize = 16f
-                gravity = Gravity.CENTER
-                setPadding(dp(12), dp(6), dp(6), dp(6))
-                setOnClickListener { confirmDeleteDriver(d) }
-            })
+        if (on) {
+            row.addView(android.widget.ImageView(this).apply { setImageDrawable(IconDrawable(Icon.CHECK, Ui.ACCENT)) },
+                LinearLayout.LayoutParams(dp(22), dp(22)))
         }
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -983,75 +867,17 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun confirmDeleteDriver(d: DriverStore.Driver) {
-        AlertDialog.Builder(this)
-            .setTitle(tr("Delete the driver?", "Удалить драйвер?"))
-            .setMessage(tr("${d.name}\n${d.dir.absolutePath}\n\nThe driver's files will be deleted from the app's storage.",
-                "${d.name}\n${d.dir.absolutePath}\n\nФайлы драйвера будут удалены из памяти приложения."))
-            .setPositiveButton(tr("Delete", "Удалить")) { _, _ ->
-                if (!DriverStore.delete(this, d.id)) Toast.makeText(this, tr("Could not delete", "Не удалось удалить"), Toast.LENGTH_SHORT).show()
-                if (driverId == d.id) driverId = DriverStore.SYSTEM_ID
-                savePrefs()
-                refreshDrivers()
-            }
-            .setNegativeButton(tr("Cancel", "Отмена"), null)
-            .show()
-    }
-
-    private fun pickDriverZip() {
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "*/*"
-            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"))
-        }
-        startActivityForResult(intent, REQ_PICK_DRIVER)
-    }
-
-    private fun displayName(uri: Uri): String {
-        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-            if (c.moveToFirst()) c.getString(0)?.let { return it }
-        }
-        return uri.lastPathSegment?.substringAfterLast('/') ?: "file"
-    }
-
-    private fun installDriver(uri: Uri) {
-        val name = displayName(uri)
-        val progress = AlertDialog.Builder(this)
-            .setTitle(tr("Installing the driver", "Установка драйвера"))
-            .setMessage(tr("Unpacking $name…", "Распаковка $name…"))
-            .setCancelable(false)
-            .show()
-        Thread {
-            val result = runCatching { DriverStore.install(this, uri, name) }
-            runOnUiThread {
-                progress.dismiss()
-                result.onSuccess { d ->
-                    driverId = d.id
-                    savePrefs()
-                    refreshDrivers()
-                    Toast.makeText(this, tr("Installed and selected: ${d.name}", "Установлен и выбран: ${d.name}"), Toast.LENGTH_LONG).show()
-                }.onFailure { e ->
-                    AlertDialog.Builder(this)
-                        .setTitle(tr("Could not install", "Не удалось установить"))
-                        .setMessage("$name\n\n${e.message ?: e.javaClass.simpleName}")
-                        .setPositiveButton("OK", null)
-                        .show()
-                }
-            }
-        }.start()
-    }
-
     // ---------------------------------------------------------------- page: system
 
     private fun buildSystemPage(): View {
         val col = pageColumn()
         val p = prefs()
 
-        val access = ui.panel(Cyber.RED)
+        val access = ui.panel(Ui.DANGER)
         access.addView(ui.header("01", tr("File access", "Доступ к файлам"), "STORAGE"))
-        permStatusText = ui.body("", Cyber.TEXT, 12.5f)
+        permStatusText = ui.body("", Ui.TEXT, 12.5f)
         access.addView(permStatusText)
-        permButton = ui.ghost(tr("Grant all-files access", "Выдать доступ ко всем файлам"), Cyber.YELLOW) {
+        permButton = ui.ghost(tr("Grant all-files access", "Выдать доступ ко всем файлам"), Ui.DANGER) {
             startActivityForResult(
                 Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")),
                 REQ_MANAGE_STORAGE,
@@ -1060,31 +886,34 @@ class MainActivity : Activity() {
         access.addView(permButton, ui.full(View(this), 10))
         col.addView(access, ui.panelLp())
 
-        val game = ui.panel(Cyber.YELLOW)
+        val game = ui.panel(Ui.ACCENT)
         game.addView(ui.header("02", tr("Files", "Файлы"), "PATHS"))
-        game.addView(ui.label(tr("Game folder (contains Cyberpunk2077.app)", "Папка игры (содержит Cyberpunk2077.app)"), top = 0))
-        pathEdit = ui.input(p.getString(LogStorage.KEY_GAME_ROOT, LogStorage.DEFAULT_GAME_ROOT) ?: "")
+        val appName = File(this.game.appDir).name
+        game.addView(ui.label(tr("Game folder (contains $appName)", "Папка игры (содержит $appName)"), top = 0))
+        // The folder comes from the library entry: another folder = add the game again in the library.
+        pathEdit = ui.input(this.game.dataRoot).apply {
+            isEnabled = false
+            isFocusable = false
+        }
         game.addView(pathEdit)
-        game.addView(ui.row(
-            ui.ghost(tr("Choose folder", "Выбрать папку")) { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_PICK_TREE) },
-            ui.ghost(tr("Check", "Проверить"), Cyber.YELLOW) {
+        if (checksFiles) {
+            game.addView(ui.ghost(tr("Check", "Проверить"), Ui.ACCENT) {
                 // Every game file, with the list of what is missing.
-                savePrefs()
                 refreshStatus()
                 checkGameFiles(force = true) { showFilesReport(it) }
-            },
-        ))
+            }, ui.full(View(this), 8))
+        }
         gameStatusText = TextView(this).apply {
             textSize = 11f
-            typeface = Cyber.MONO
+            typeface = Ui.REGULAR
             setPadding(0, dp(10), 0, 0)
         }
         game.addView(gameStatusText)
         game.addView(ui.body(tr("Logs are written to the game folder, subfolder logs.",
-            "Логи пишутся в папку игры, подпапка logs."), Cyber.MUTED, 11f))
+            "Логи пишутся в папку игры, подпапка logs."), Ui.MUTED, 11f))
         col.addView(game, ui.panelLp())
 
-        val ingame = ui.panel(Cyber.CYAN)
+        val ingame = ui.panel(Ui.ACCENT2)
         ingame.addView(ui.header("03", tr("In game", "В игре"), "HUD / PAD"))
         ingame.addView(ui.label(tr("HUD over the game", "HUD поверх игры"), top = 0))
         val (hud, setHud) = ui.segmented(LiveSettings.HUD_LABELS, live.hudMode) { i ->
@@ -1096,7 +925,7 @@ class MainActivity : Activity() {
                 "+ LOG: the last lines of the log.",
                 "FPS (по умолчанию) — одна строка; Полный — ещё температуры (цвет по нагреву) и нагрузка CPU / GPU / " +
                 "ОЗУ; + Лог — последние строки лога."),
-            Cyber.DIM, 11f))
+            Ui.DIM, 11f))
         ingame.addView(ui.divider())
         val (padRow, padSw) = ui.toggle(tr("Touch controls", "Сенсорное управление"),
             tr("On-screen gamepad. A USB / Bluetooth controller is picked up automatically and hides the " +
@@ -1117,7 +946,7 @@ class MainActivity : Activity() {
             "ГЕЙМПАД — виртуальный контроллер Xbox. КАСАНИЯ — касания работают как мышь и клавиатура игры (стик = WASD, " +
             "свободный свайп = обзор, кнопки = клавиши; в меню касание = щелчок, два пальца = прокрутка). Кнопки " +
             "соответствуют стандартным клавишам ПК-версии. Положение и размер кнопок обеих схем меняются в игре: " +
-            "шестерёнка → «Изменить раскладку»."), Cyber.DIM, 11f))
+            "шестерёнка → «Изменить раскладку»."), Ui.DIM, 11f))
         val (sens, sensBar) = ui.slider(tr("Look sensitivity (touch)", "Чувствительность обзора (касания)"),
             LiveSettings.LOOK_SENS_MIN, LiveSettings.LOOK_SENS_MAX, live.lookSens, { "$it %" },
             onChange = { live.lookSens = it },
@@ -1126,10 +955,10 @@ class MainActivity : Activity() {
         )
         ingame.addView(sens)
         ingame.addView(ui.row(
-            ui.ghost(tr("Reset gamepad layout", "Сбросить раскладку геймпада"), Cyber.RED) {
+            ui.ghost(tr("Reset gamepad layout", "Сбросить раскладку геймпада"), Ui.DANGER) {
                 resetControlLayout(ControlLayout.SCHEME_PAD)
             },
-            ui.ghost(tr("Reset touch layout", "Сбросить раскладку касаний"), Cyber.RED) {
+            ui.ghost(tr("Reset touch layout", "Сбросить раскладку касаний"), Ui.DANGER) {
                 resetControlLayout(ControlLayout.SCHEME_TOUCH)
             },
         ))
@@ -1149,7 +978,7 @@ class MainActivity : Activity() {
         ingame.addView(ui.body(tr("Hidden buttons keep working: the first touch both presses them and brings them back. The gear at " +
             "the bottom centre opens the settings right in the game.",
             "Скрытые кнопки продолжают работать: первое касание и нажимает, и возвращает их на экран. " +
-            "Шестерёнка внизу по центру открывает настройки прямо в игре."), Cyber.DIM, 11f))
+            "Шестерёнка внизу по центру открывает настройки прямо в игре."), Ui.DIM, 11f))
         liveSync += {
             setHud(live.hudMode)
             if (padSw.isChecked != live.padEnabled) padSw.isChecked = live.padEnabled
@@ -1160,7 +989,7 @@ class MainActivity : Activity() {
         }
         col.addView(ingame, ui.panelLp())
 
-        val ram = ui.panel(Cyber.RED)
+        val ram = ui.panel(Ui.DANGER)
         ram.addView(ui.header("04", tr("Memory for the game", "Память для игры"), "RAM"))
         val (ramSeg, _) = ui.segmented(GAME_RAM_LABELS, GAME_RAM_OPTIONS_MB.indexOf(gameRamMb).coerceAtLeast(0)) { i ->
             gameRamMb = GAME_RAM_OPTIONS_MB[i]
@@ -1183,13 +1012,13 @@ class MainActivity : Activity() {
                 "по-прежнему показывает ваш выбор), а кэш BLAS трассировки лучей получает 700 / 525 / 350 МиБ. " +
                 "Рендер-таргеты, геометрия и память игры на CPU от настройки не зависят. АВТО — память телефона " +
                 "(меньше 10 ГБ — ограничения ближайшего значения). Применяется при запуске игры."),
-            Cyber.DIM, 11f,
+            Ui.DIM, 11f,
         ))
         col.addView(ram, ui.panelLp())
 
-        val cpu = ui.panel(Cyber.YELLOW)
+        val cpu = ui.panel(Ui.ACCENT)
         cpu.addView(ui.header("05", tr("CPU cores", "Ядра CPU"), "AFFINITY"))
-        val cpuStatus = ui.body("", Cyber.TEXT, 12f)
+        val cpuStatus = ui.body("", Ui.TEXT, 12f)
         fun cpuText() { cpuStatus.text = tr("Cores available to the game: ${live.cpuSummary()}", "Игре доступны ядра: ${live.cpuSummary()}") }
         cpuText()
         cpu.addView(cpuStatus)
@@ -1198,7 +1027,7 @@ class MainActivity : Activity() {
             else Toast.makeText(this, tr("At least one core must stay on", "Должно остаться хотя бы одно ядро"), Toast.LENGTH_SHORT).show()
         }
         cpu.addView(grid, ui.full(View(this), 8))
-        cpu.addView(ui.ghost(tr("All cores", "Все ядра"), Cyber.CYAN) {
+        cpu.addView(ui.ghost(tr("All cores", "Все ядра"), Ui.ACCENT2) {
             live.cpuMask = 0L
             live.save(this)
             cpuText()
@@ -1207,20 +1036,20 @@ class MainActivity : Activity() {
         cpu.addView(ui.body(tr("All by default. The game does not use disabled cores (none of its threads). The clock shown is " +
             "the core's maximum. Also changeable in the game.",
             "По умолчанию — все. Отключённые ядра игра не использует (все её потоки). Частота — " +
-            "максимум ядра. Меняется и в игре."), Cyber.DIM, 11f))
+            "максимум ядра. Меняется и в игре."), Ui.DIM, 11f))
         liveSync += { cpuText(); repaintCores() }
         col.addView(cpu, ui.panelLp())
 
-        val about = ui.panel(Cyber.DIM)
+        val about = ui.panel(Ui.DIM)
         about.addView(ui.header("06", tr("About", "О программе"), "BUILD"))
-        about.addView(ui.stat(tr("Version", "Версия"), appVersion(), Cyber.TEXT))
-        about.addView(ui.stat(tr("Package", "Пакет"), packageName, Cyber.TEXT))
-        about.addView(ui.stat(tr("Device", "Устройство"), "${Build.MANUFACTURER} ${Build.MODEL}", Cyber.TEXT))
-        about.addView(ui.stat("Android", "${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})", Cyber.TEXT))
-        about.addView(ui.stat("SoC", SocNames.display(), Cyber.TEXT))
-        about.addView(ui.stat("CPU", LiveSettings.coreClassesText(), Cyber.TEXT))
+        about.addView(ui.stat(tr("Version", "Версия"), appVersion(), Ui.TEXT))
+        about.addView(ui.stat(tr("Package", "Пакет"), packageName, Ui.TEXT))
+        about.addView(ui.stat(tr("Device", "Устройство"), "${Build.MANUFACTURER} ${Build.MODEL}", Ui.TEXT))
+        about.addView(ui.stat("Android", "${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})", Ui.TEXT))
+        about.addView(ui.stat("SoC", SocNames.display(), Ui.TEXT))
+        about.addView(ui.stat("CPU", LiveSettings.coreClassesText(), Ui.TEXT))
         if (DEVICE_RAM_MB > 0) {
-            about.addView(ui.stat("RAM", String.format(Locale.US, tr("%.1f GB", "%.1f ГБ"), DEVICE_RAM_MB / 1024.0), Cyber.TEXT))
+            about.addView(ui.stat("RAM", String.format(Locale.US, tr("%.1f GB", "%.1f ГБ"), DEVICE_RAM_MB / 1024.0), Ui.TEXT))
         }
         col.addView(about, ui.panelLp())
         return col
@@ -1235,7 +1064,7 @@ class MainActivity : Activity() {
     private fun buildDebugPage(): View {
         val col = pageColumn()
 
-        val master = ui.panel(Cyber.RED)
+        val master = ui.panel(Ui.DANGER)
         master.addView(ui.header("01", tr("Debug mode", "Режим отладки"), "DEBUG"))
         master.addView(ui.toggle(
             tr("Apply debug settings", "Применять отладочные параметры"),
@@ -1258,20 +1087,20 @@ class MainActivity : Activity() {
         }
         col.addView(debugBody)
 
-        val run = ui.panel(Cyber.YELLOW)
+        val run = ui.panel(Ui.ACCENT)
         run.addView(ui.header("02", tr("Diagnostic run", "Диагностический прогон"), "SIGALRM"))
         val limits = listOf(0, 15, 30)
-        val (seg, _) = ui.segmented(listOf(tr("NO LIMIT", "БЕЗ ЛИМИТА"), tr("15 SEC", "15 СЕК"), tr("30 SEC", "30 СЕК")), limits.indexOf(alarmSec).coerceAtLeast(0)) { i ->
+        val (seg, _) = ui.segmented(listOf(tr("No limit", "Без лимита"), tr("15 s", "15 с"), tr("30 s", "30 с")), limits.indexOf(alarmSec).coerceAtLeast(0)) { i ->
             alarmSec = limits[i]
             savePrefs()
             refreshStatus()
         }
         run.addView(seg)
         run.addView(ui.body(tr("15 / 30 sec: the game quits by itself on the timer and writes a report to the log.",
-            "15 / 30 сек — игра сама завершается по таймеру и пишет отчёт в лог."), Cyber.DIM, 11f))
+            "15 / 30 сек — игра сама завершается по таймеру и пишет отчёт в лог."), Ui.DIM, 11f))
         debugBody.addView(run, ui.panelLp())
 
-        val diag = ui.panel(Cyber.CYAN)
+        val diag = ui.panel(Ui.ACCENT2)
         diag.addView(ui.header("03", tr("Logs and diagnostics", "Логи и диагностика"), "DIAG"))
         diag.addView(ui.toggle(tr("Performance diagnostics", "Диагностика производительности"),
             tr("Frame GPU profile (GPU top), driver shader statistics and ir3 dumps in the log. Needed to " +
@@ -1297,29 +1126,29 @@ class MainActivity : Activity() {
         }.first)
         debugBody.addView(diag, ui.panelLp())
 
-        val tu = ui.panel(Cyber.YELLOW)
+        val tu = ui.panel(Ui.ACCENT)
         tu.addView(ui.header("04", "Turnip / ir3", "MESA"))
         tu.addView(ui.body(tr("Environment variables of the Mesa Turnip driver. Proprietary Qualcomm drivers ignore them; old " +
             "Turnip builds skip flags they do not know.",
             "Переменные окружения драйвера Mesa Turnip. Проприетарные драйверы Qualcomm их игнорируют; " +
-            "старые сборки Turnip незнакомые флаги пропускают."), Cyber.MUTED, 11.5f))
+            "старые сборки Turnip незнакомые флаги пропускают."), Ui.MUTED, 11.5f))
         tuDebugValue = TextView(this).apply {
-            setTextColor(Cyber.CYAN)
+            setTextColor(Ui.ACCENT2)
             textSize = 11.5f
-            typeface = Cyber.MONO_BOLD
-            background = CutCornerDrawable(0xFF0A0B10.toInt(), Cyber.LINE, dp(1).toFloat(), dp(8).toFloat())
+            typeface = Ui.MEDIUM
+            background = RoundDrawable(Ui.BG_DEEP, Ui.LINE, dp(1).toFloat(), dp(12).toFloat())
             setPadding(dp(12), dp(10), dp(12), dp(10))
         }
         tu.addView(tuDebugValue, ui.full(View(this), 10))
         tu.addView(ui.row(
-            ui.ghost(tr("Bannerlator preset", "Пресет Bannerlator"), Cyber.YELLOW) {
+            ui.ghost(tr("Bannerlator preset", "Пресет Bannerlator"), Ui.ACCENT) {
                 tuFlags.clear()
                 tuFlags += TuDebugFlags.BANNERLATOR_PRESET
                 tuChecks.forEach { (name, cb) -> cb.isChecked = name in tuFlags }
                 refreshTuDebug()
                 savePrefs()
             },
-            ui.ghost(tr("Reset", "Сбросить"), Cyber.RED) {
+            ui.ghost(tr("Reset", "Сбросить"), Ui.DANGER) {
                 tuFlags.clear()
                 tuChecks.values.forEach { it.isChecked = false }
                 tuDebugExtra.setText("")
@@ -1327,23 +1156,23 @@ class MainActivity : Activity() {
                 savePrefs()
             },
         ))
-        tu.addView(ui.body(tr("Bannerlator preset = noconform,sysmem.", "Пресет Bannerlator = noconform,sysmem."), Cyber.DIM, 11f))
-        tu.addView(ui.label(tr("TU_AUTOTUNE_ALGO: sysmem / GMEM per render pass", "TU_AUTOTUNE_ALGO — sysmem / GMEM по рендер-пассам"), Cyber.YELLOW, 11f, top = 14))
-        tuAutotuneBtn = ui.ghost(autotuneButtonLabel(), Cyber.YELLOW) { chooseAutotuneDialog() }
+        tu.addView(ui.body(tr("Bannerlator preset = noconform,sysmem.", "Пресет Bannerlator = noconform,sysmem."), Ui.DIM, 11f))
+        tu.addView(ui.label(tr("TU_AUTOTUNE_ALGO: sysmem / GMEM per render pass", "TU_AUTOTUNE_ALGO — sysmem / GMEM по рендер-пассам"), Ui.ACCENT, 11f, top = 14))
+        tuAutotuneBtn = ui.ghost(autotuneButtonLabel(), Ui.ACCENT) { chooseAutotuneDialog() }
         tu.addView(tuAutotuneBtn, ui.full(View(this), 0))
         tu.addView(ui.body(tr("profiled times every pass on the GPU in both modes and keeps the faster one. The sysmem / gmem " +
             "flags below override this choice.",
             "profiled меряет время GPU каждого пасса в обоих режимах и оставляет быстрый. Флаги " +
-            "sysmem / gmem ниже перекрывают этот выбор."), Cyber.DIM, 11f))
-        tu.addView(ui.label(tr("IR3_SHADER_DEBUG: the ir3 shader compiler", "IR3_SHADER_DEBUG — компилятор шейдеров ir3"), Cyber.YELLOW, 11f, top = 14))
-        ir3DebugBtn = ui.ghost(ir3DebugButtonLabel(), Cyber.YELLOW) { chooseIr3DebugDialog() }
+            "sysmem / gmem ниже перекрывают этот выбор."), Ui.DIM, 11f))
+        tu.addView(ui.label(tr("IR3_SHADER_DEBUG: the ir3 shader compiler", "IR3_SHADER_DEBUG — компилятор шейдеров ir3"), Ui.ACCENT, 11f, top = 14))
+        ir3DebugBtn = ui.ghost(ir3DebugButtonLabel(), Ui.ACCENT) { chooseIr3DebugDialog() }
         tu.addView(ir3DebugBtn, ui.full(View(this), 0))
         tu.addView(ui.body(tr("With a value set, a separate pipeline cache file is used: the first start compiles the shaders " +
             "again.",
             "Со значением используется свой файл кэша пайплайнов: первый запуск компилирует шейдеры " +
-            "заново."), Cyber.DIM, 11f))
+            "заново."), Ui.DIM, 11f))
         for (group in TuDebugFlags.GROUPS) {
-            tu.addView(ui.label(group.title, Cyber.YELLOW, 11f, top = 14))
+            tu.addView(ui.label(group.title, Ui.ACCENT, 11f, top = 14))
             for (flag in group.flags) {
                 val cb = ui.check(flag.name, flag.hint, flag.name in tuFlags) { on ->
                     if (on) tuFlags += flag.name else tuFlags -= flag.name
@@ -1368,12 +1197,12 @@ class MainActivity : Activity() {
 
         // A/B of the runtime audit (docs/runtime-audit.md, phase 2): each switch brings back the old code path of
         // one change, to compare two runs of the same scene. Read when the game starts.
-        val ab = ui.panel(Cyber.CYAN)
+        val ab = ui.panel(Ui.ACCENT2)
         ab.addView(ui.header("05", tr("Runtime A/B", "A/B рантайма"), "AUDIT"))
         ab.addView(ui.body(tr("Old code paths, to compare a run with and without a runtime change on the same scene. " +
             "Leave them off for normal play. Applied at the next game start.",
             "Старые пути кода, чтобы сравнить прогон с изменением рантайма и без него на одной сцене. Для обычной " +
-            "игры оставьте выключенными. Применяются при следующем запуске игры."), Cyber.MUTED, 11.5f))
+            "игры оставьте выключенными. Применяются при следующем запуске игры."), Ui.MUTED, 11.5f))
         fun abToggle(bit: Int, title: String, text: String) {
             ab.addView(ui.toggle(title, text, abFlags and bit != 0) { on ->
                 abFlags = if (on) abFlags or bit else abFlags and bit.inv()
@@ -1463,7 +1292,7 @@ class MainActivity : Activity() {
         val cpuValues = listOf(0) + (0..2).map { cpuTop - it }.filter { it >= 1 }
         val cpuNow = (abFlags and MachlatorJni.EXP_CPU_COUNT_MASK) ushr MachlatorJni.EXP_CPU_COUNT_SHIFT
         val (cpuSeg, _) = ui.segmented(listOf(tr("System", "Система")) + cpuValues.drop(1).map { it.toString() },
-            cpuValues.indexOf(cpuNow).coerceAtLeast(0), Cyber.CYAN) { i ->
+            cpuValues.indexOf(cpuNow).coerceAtLeast(0), Ui.ACCENT2) { i ->
             abFlags = (abFlags and MachlatorJni.EXP_CPU_COUNT_MASK.inv()) or
                 (cpuValues[i] shl MachlatorJni.EXP_CPU_COUNT_SHIFT)
             savePrefs(); refreshStatus()
@@ -1500,17 +1329,17 @@ class MainActivity : Activity() {
 
     private fun buildLogsPage(): View {
         val col = pageColumn()
-        val panel = ui.panel(Cyber.CYAN)
+        val panel = ui.panel(Ui.ACCENT2)
         panel.addView(ui.header("01", tr("Run log", "Журнал запуска"), "LOG"))
         logMetaText = TextView(this).apply {
-            setTextColor(Cyber.MUTED)
-            textSize = 10.5f
-            typeface = Cyber.MONO
+            setTextColor(Ui.MUTED)
+            textSize = 12f
+            typeface = Ui.REGULAR
             setPadding(0, 0, 0, dp(6))
         }
         panel.addView(logMetaText)
         panel.addView(ui.row(
-            ui.ghost(tr("Share", "Поделиться"), Cyber.YELLOW) { shareCurrentLog() },
+            ui.ghost(tr("Share", "Поделиться"), Ui.ACCENT) { shareCurrentLog() },
             ui.ghost(tr("To Downloads", "В Загрузки")) { exportCurrentLog() },
         ))
         panel.addView(ui.row(
@@ -1520,11 +1349,11 @@ class MainActivity : Activity() {
             gap = 6,
         ))
         logPreviewText = TextView(this).apply {
-            setTextColor(0xFFC9F7FF.toInt())
-            textSize = 10f
-            typeface = Cyber.MONO
-            background = CutCornerDrawable(0xFF050608.toInt(), Cyber.LINE, dp(1).toFloat(), dp(10).toFloat())
-            setPadding(dp(10), dp(10), dp(10), dp(10))
+            setTextColor(Ui.MUTED)
+            textSize = 9.5f
+            typeface = Ui.MONO
+            background = RoundDrawable(Ui.BG_DEEP, Ui.LINE, dp(1).toFloat(), dp(16).toFloat())
+            setPadding(dp(12), dp(12), dp(12), dp(12))
             setTextIsSelectable(true)
         }
         panel.addView(logPreviewText, ui.full(View(this), 10))
@@ -1540,16 +1369,16 @@ class MainActivity : Activity() {
         permStatusText.text = if (hasAllFiles) tr("All-files access: granted", "Доступ ко всем файлам: выдан") else
             tr("All-files access is not granted: it is needed to read the game and write logs.",
                 "Доступ ко всем файлам не выдан — он нужен для чтения игры и записи логов.")
-        permStatusText.setTextColor(if (hasAllFiles) Cyber.GREEN else Cyber.RED)
+        permStatusText.setTextColor(if (hasAllFiles) Ui.OK else Ui.DANGER)
         permButton.visibility = if (hasAllFiles) View.GONE else View.VISIBLE
 
         val rootPath = pathEdit.text.toString().trim()
         val root = File(rootPath)
-        val exe = File(root, GameFiles.EXE)
+        val exe = gameExe()
         val exeOk = exe.isFile && exe.canRead()
         // The file check of this folder: started here when there is none yet (onResume and Check redo it).
         val files = filesCheck?.takeIf { filesCheckRoot == rootPath }
-        if (hasAllFiles && exeOk && files == null && !filesCheckRunning) checkGameFiles()
+        if (checksFiles && hasAllFiles && exeOk && files == null && !filesCheckRunning) checkGameFiles()
         val exeStatus = when {
             !root.exists() -> tr("Folder not found: ${root.absolutePath}", "Папка не найдена: ${root.absolutePath}")
             !exe.exists() -> tr("Binary not found: ${exe.absolutePath}", "Бинарник не найден: ${exe.absolutePath}")
@@ -1557,7 +1386,7 @@ class MainActivity : Activity() {
             else -> tr("Binary OK: ${exe.length() / (1024 * 1024)} MiB", "Бинарник OK: ${exe.length() / (1024 * 1024)} MiB")
         }
         val filesStatus = when {
-            !exeOk -> null
+            !exeOk || !checksFiles -> null
             files == null -> tr("Game files: checking…", "Файлы игры: проверка…")
             files.ok -> tr("Game files: OK (${files.checkedFiles})", "Файлы игры: OK (${files.checkedFiles})")
             else -> tr("Game files: ${filesSummary(files)} — CHECK shows the list",
@@ -1565,7 +1394,7 @@ class MainActivity : Activity() {
         }
         gameStatusText.text = listOfNotNull(exeStatus, filesStatus,
             tr("Log folder: ${logsDir().absolutePath}", "Папка логов: ${logsDir().absolutePath}")).joinToString("\n")
-        gameStatusText.setTextColor(if (!exeOk || (files != null && !files.ok)) Cyber.YELLOW else Cyber.GREEN)
+        gameStatusText.setTextColor(if (!exeOk || (files != null && !files.ok)) Ui.WARN else Ui.OK)
 
         // Above the start button: why the game cannot start; the button stays tappable and says the same.
         val blocker = startBlocker(rootPath, files)
@@ -1573,45 +1402,48 @@ class MainActivity : Activity() {
         startBlockBox.visibility = if (blocker != null) View.VISIBLE else View.GONE
         startButton.alpha = if (blocker != null) 0.4f else 1f
         if (blocker != null) {
-            startBlockBox.addView(ui.body(tr("CANNOT START: ", "ЗАПУСК НЕВОЗМОЖЕН: ") + blocker.title, Cyber.RED, 12.5f).apply {
-                typeface = Cyber.MONO_BOLD
+            startBlockBox.addView(ui.body(tr("Cannot start: ", "Запуск невозможен: ") + blocker.title, Ui.DANGER, 14f).apply {
+                typeface = Ui.BOLD
                 setPadding(0, 0, 0, 0)
             })
-            startBlockBox.addView(ui.body(blocker.detail, Cyber.TEXT, 11.5f))
-            startBlockBox.addView(ui.body(blocker.hint, Cyber.YELLOW, 11f).apply { typeface = Cyber.MONO })
+            startBlockBox.addView(ui.body(blocker.detail, Ui.TEXT, 13f))
+            startBlockBox.addView(ui.body(blocker.hint, Ui.MUTED, 12.5f))
             startBlockBox.setOnClickListener { blocker.action() }
         }
 
         // The start panel: what the next launch will use.
         val driver = DriverStore.find(this, driverId)
         playStatusBox.removeAllViews()
-        if (blocker == null && exeOk) {
+        playStatusBox.addView(
+            if (game.profileId.isNotEmpty()) ui.stat(tr("Game profile", "Профиль игры"), tr("Yes", "Есть"), Ui.OK)
+            else ui.stat(tr("Game profile", "Профиль игры"), tr("None: experimental", "Нет: экспериментально"), Ui.WARN))
+        if (blocker == null && exeOk && checksFiles) {
             val filesStat = when {
-                files == null -> ui.stat(tr("Game files", "Файлы игры"), tr("checking…", "проверка…"), Cyber.MUTED)
-                !files.ep1Installed -> ui.stat(tr("Game files", "Файлы игры"), tr("OK · no Phantom Liberty", "OK · без Phantom Liberty"), Cyber.YELLOW)
-                else -> ui.stat(tr("Game files", "Файлы игры"), "OK", Cyber.GREEN)
+                files == null -> ui.stat(tr("Game files", "Файлы игры"), tr("checking…", "проверка…"), Ui.MUTED)
+                !files.ep1Installed -> ui.stat(tr("Game files", "Файлы игры"), tr("OK · no Phantom Liberty", "OK · без Phantom Liberty"), Ui.WARN)
+                else -> ui.stat(tr("Game files", "Файлы игры"), "OK", Ui.OK)
             }
             if (files != null) filesStat.setOnClickListener { showFilesReport(files) }
             playStatusBox.addView(filesStat)
         }
-        playStatusBox.addView(ui.stat(tr("Render", "Рендер"), resolutionLabel(), Cyber.TEXT))
-        playStatusBox.addView(ui.stat(tr("Driver", "Драйвер"), driver?.name ?: tr("System", "Системный"), if (driver != null) Cyber.CYAN else Cyber.TEXT))
+        playStatusBox.addView(ui.stat(tr("Render", "Рендер"), resolutionLabel(), Ui.TEXT))
+        playStatusBox.addView(ui.stat(tr("Driver", "Драйвер"), driver?.name ?: tr("System", "Системный"), if (driver != null) Ui.ACCENT2 else Ui.TEXT))
         if (live.frameGen != 0) {
             // LSFG needs the player's Lossless.dll.
             val ok = lsfgDll().exists()
             playStatusBox.addView(ui.stat(tr("Frame generation", "Генерация кадров"),
                 if (ok) "LSFG x${live.frameGen}" else tr("no Lossless.dll", "нет Lossless.dll"),
-                if (ok) Cyber.CYAN else Cyber.YELLOW))
+                if (ok) Ui.ACCENT2 else Ui.WARN))
         }
-        if (live.fpsLimit != 0) playStatusBox.addView(ui.stat(tr("FPS limit", "Лимит FPS"), "${live.fpsLimit}", Cyber.CYAN))
-        if (gameRamMb != 0) playStatusBox.addView(ui.stat(tr("Memory for the game", "Память для игры"), tr("${gameRamMb / 1024} GB", "${gameRamMb / 1024} ГБ"), Cyber.YELLOW))
-        if (live.cpuMask != 0L) playStatusBox.addView(ui.stat(tr("CPU cores", "Ядра CPU"), live.cpuSummary(), Cyber.YELLOW))
+        if (live.fpsLimit != 0) playStatusBox.addView(ui.stat(tr("FPS limit", "Лимит FPS"), "${live.fpsLimit}", Ui.ACCENT2))
+        if (gameRamMb != 0) playStatusBox.addView(ui.stat(tr("Memory for the game", "Память для игры"), tr("${gameRamMb / 1024} GB", "${gameRamMb / 1024} ГБ"), Ui.WARN))
+        if (live.cpuMask != 0L) playStatusBox.addView(ui.stat(tr("CPU cores", "Ядра CPU"), live.cpuSummary(), Ui.WARN))
         if (live.gpuTurbo != LiveSettings.TURBO_OFF) {
-            playStatusBox.addView(ui.stat("GPU Turbo", LiveSettings.turboLabel(live.gpuTurbo), Cyber.YELLOW))
+            playStatusBox.addView(ui.stat("GPU Turbo", LiveSettings.turboLabel(live.gpuTurbo), Ui.WARN))
         }
         val dbg = debugSummary(driver)
         if (dbg.isNotEmpty()) {
-            playStatusBox.addView(ui.body(tr("DEBUG: $dbg", "ОТЛАДКА: $dbg"), Cyber.YELLOW, 10.5f).apply { typeface = Cyber.MONO })
+            playStatusBox.addView(ui.body(tr("DEBUG: $dbg", "ОТЛАДКА: $dbg"), Ui.WARN, 10.5f).apply { typeface = Ui.REGULAR })
         }
     }
 
@@ -1623,20 +1455,23 @@ class MainActivity : Activity() {
     /** The first reason a normal start cannot work, or null. [files] = the file check of [rootPath], if done. */
     private fun startBlocker(rootPath: String, files: GameFiles.Result?): Blocker? {
         val root = File(rootPath)
-        val exe = File(root, GameFiles.EXE)
+        val exe = gameExe()
+        val appName = File(game.appDir).name
         val toSystem = tr("Tap: SYSTEM tab", "Нажмите — вкладка «Система»")
         return when {
+            game.problem.isNotEmpty() -> Blocker(tr("this game cannot run", "эта игра не запустится"), game.problem,
+                toSystem) { selectTab(TAB_SYSTEM) }
             !Environment.isExternalStorageManager() -> Blocker(tr("no file access", "нет доступа к файлам"),
                 tr("All-files access is needed to read the game and write logs.",
                     "Доступ ко всем файлам нужен, чтобы читать игру и писать логи."),
                 toSystem) { selectTab(TAB_SYSTEM) }
             !root.isDirectory -> Blocker(tr("game folder not found", "папка игры не найдена"),
-                tr("$rootPath does not exist. Choose the folder that holds Cyberpunk2077.app.",
-                    "$rootPath не существует. Выберите папку, в которой лежит Cyberpunk2077.app."),
+                tr("$rootPath does not exist. If the game was moved, add it again in the library.",
+                    "$rootPath не существует. Если игру перенесли, добавьте её заново в библиотеке."),
                 toSystem) { selectTab(TAB_SYSTEM) }
             !exe.isFile -> Blocker(tr("no game in this folder", "в этой папке нет игры"),
-                tr("$rootPath has no ${GameFiles.EXE}. Choose the folder that holds Cyberpunk2077.app.",
-                    "В $rootPath нет ${GameFiles.EXE}. Выберите папку, в которой лежит Cyberpunk2077.app."),
+                tr("${exe.absolutePath} is missing. If $appName was moved, add it again in the library.",
+                    "Нет файла ${exe.absolutePath}. Если $appName перенесли, добавьте игру заново в библиотеке."),
                 toSystem) { selectTab(TAB_SYSTEM) }
             !exe.canRead() -> Blocker(tr("the game cannot be read", "игру нельзя прочитать"),
                 tr("No read permission: ${exe.absolutePath}", "Нет прав чтения: ${exe.absolutePath}"),
@@ -1661,7 +1496,7 @@ class MainActivity : Activity() {
      * on the UI thread. Without [force], a result for the same folder is reused. A newer check drops an older one.
      */
     private fun checkGameFiles(force: Boolean = false, then: ((GameFiles.Result) -> Unit)? = null) {
-        if (!::pathEdit.isInitialized) return
+        if (!::pathEdit.isInitialized || !checksFiles) return
         val rootPath = pathEdit.text.toString().trim()
         val cached = filesCheck
         if (!force && cached != null && filesCheckRoot == rootPath) { then?.invoke(cached); return }
@@ -1687,7 +1522,7 @@ class MainActivity : Activity() {
         val body = TextView(this).apply {
             this.text = text
             textSize = 11.5f  // the dialog theme's text colour (the other launcher dialogs use it too)
-            typeface = Cyber.MONO
+            typeface = Ui.REGULAR
             setTextIsSelectable(true)
             setPadding(dp(20), dp(10), dp(20), dp(10))
         }
@@ -1712,8 +1547,17 @@ class MainActivity : Activity() {
     private fun launchGame(psoWarmupOnly: Boolean = false, freshCheck: Boolean = false) {
         savePrefs()
         val gameRoot = pathEdit.text.toString().trim()
-        val exe = File(gameRoot, GameFiles.EXE)
-        if (!psoWarmupOnly) {
+        val exe = gameExe()
+        if (!psoWarmupOnly && !checksFiles) {
+            // A game without a file list: only what the library found out about the bundle.
+            val blocker = startBlocker(gameRoot, null)
+            if (blocker != null) {
+                Toast.makeText(this, tr("Cannot start: ", "Запуск невозможен: ") + blocker.title, Toast.LENGTH_LONG).show()
+                blocker.action()
+                return
+            }
+        }
+        if (!psoWarmupOnly && checksFiles) {
             // A game with missing or cut-short files stops itself within a second; say what is wrong instead. The
             // files are checked again right before every start (about 90 stat calls): a result from before files were
             // moved in a file manager must not let a start through (the re-check on return runs in the background
@@ -1759,7 +1603,10 @@ class MainActivity : Activity() {
 
         val intent = Intent(this, GameActivity::class.java).apply {
             putExtra(GameActivity.EXTRA_GAME_ROOT, gameRoot)
-            putExtra(GameActivity.EXTRA_PROFILE_ID, MachlatorJni.PROFILE_CP2077)
+            putExtra(GameActivity.EXTRA_GAME_ID, game.id)
+            putExtra(GameActivity.EXTRA_PROFILE_ID, game.profileId)
+            putExtra(GameActivity.EXTRA_APP_BUNDLE, game.appDir)
+            putExtra(GameActivity.EXTRA_EXE_PATH, game.exePath)
             putExtra(GameActivity.EXTRA_DATA_DIR, dataDir.absolutePath)
             putExtra(GameActivity.EXTRA_LOG_PATH, logFile.absolutePath)
             putExtra(GameActivity.EXTRA_ALARM_SEC, if (dbg) alarmSec else 0)
@@ -1844,16 +1691,6 @@ class MainActivity : Activity() {
         val uri = data?.data
         if (resultCode != RESULT_OK || uri == null) return
         when (requestCode) {
-            REQ_PICK_TREE -> {
-                val resolved = treeUriToFilesystemPath(uri)
-                if (resolved != null) {
-                    pathEdit.setText(resolved)
-                    savePrefs()
-                    refreshStatus()
-                } else {
-                    Toast.makeText(this, tr("Could not convert the URI; enter the path by hand", "Не удалось преобразовать URI, введите путь вручную"), Toast.LENGTH_LONG).show()
-                }
-            }
             REQ_EXPORT_LOG -> {
                 val src = selectedLogFile
                 if (src != null && src.exists()) {
@@ -1861,8 +1698,6 @@ class MainActivity : Activity() {
                     Toast.makeText(this, tr("Log saved: ${src.name}", "Лог сохранён: ${src.name}"), Toast.LENGTH_SHORT).show()
                 }
             }
-            REQ_PICK_DRIVER -> installDriver(uri)
-            REQ_PICK_LSFG -> installLsfgDll(uri)
         }
     }
 
@@ -1946,15 +1781,6 @@ class MainActivity : Activity() {
         val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText("Machlator Log", logPreviewText.text))
         Toast.makeText(this, tr("Log tail copied", "Хвост лога скопирован"), Toast.LENGTH_SHORT).show()
-    }
-
-    private fun treeUriToFilesystemPath(uri: Uri): String? {
-        val docId = DocumentsContract.getTreeDocumentId(uri) ?: return null
-        return when {
-            docId.startsWith("primary:") -> "/storage/emulated/0/" + docId.removePrefix("primary:")
-            docId.startsWith("raw:") -> docId.removePrefix("raw:")
-            else -> null
-        }
     }
 
     private fun appVersion(): String =

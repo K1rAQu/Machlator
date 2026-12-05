@@ -52,10 +52,17 @@ object MachlatorJni {
         // Game profile of the runtime (runtime/game/game_profile.hpp): its id or the game's CFBundleIdentifier;
         // empty = no profile, the game runs on the core alone.
         profileId: String,
+        // The game's .app folder and its executable (Contents/MacOS/<CFBundleExecutable>), as the library found them.
+        appBundleDir: String,
+        exePath: String,
     ): Int
 
-    /** The profile of Cyberpunk 2077 (runtime/profiles/cp2077), the one game this launcher starts so far. */
+    /** The profile of Cyberpunk 2077 (runtime/profiles/cp2077): the launcher's game file check belongs to it. */
     const val PROFILE_CP2077 = "cp2077"
+
+    /** The runtime's profile id for a bundle id (CFBundleIdentifier); "" when no profile is built in. */
+    @JvmStatic
+    external fun nativeProfileForBundle(bundleId: String): String
 
     /**
      * Bits of nativeRunGame's abFlags; must match RunnerConfig::kAb* / kExp* (runtime/game/game_runner.hpp).

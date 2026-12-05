@@ -61,11 +61,15 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeRunGame(
     jfloat display_hz,
     jint ab_flags,
     jboolean gpu_breadcrumbs,
-    jstring profile_id) {
+    jstring profile_id,
+    jstring app_bundle_dir,
+    jstring exe_path) {
     ANativeWindow* window = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;
 
     machlator::game::RunnerConfig cfg;
     cfg.profile_id = jstring_to_std(env, profile_id);
+    cfg.app_bundle_dir = jstring_to_std(env, app_bundle_dir);
+    cfg.exe_path = jstring_to_std(env, exe_path);
     cfg.game_root = jstring_to_std(env, game_root);
     cfg.data_dir = jstring_to_std(env, data_dir);
     cfg.log_file_path = jstring_to_std(env, log_path);
@@ -102,6 +106,14 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeRunGame(
         ANativeWindow_release(window);
     }
     return static_cast<jint>(ret);
+}
+
+// The game library's question "is there a profile for this bundle?": the profile's id for a CFBundleIdentifier, ""
+// when none is built in. Callable in the launcher process (nothing of the runtime is started).
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeProfileForBundle(JNIEnv* env, jclass /*clazz*/, jstring bundle_id) {
+    machlator::game::GameProfile* profile = machlator::game::find_profile(jstring_to_std(env, bundle_id));
+    return env->NewStringUTF(profile ? profile->id() : "");
 }
 
 extern "C" JNIEXPORT void JNICALL

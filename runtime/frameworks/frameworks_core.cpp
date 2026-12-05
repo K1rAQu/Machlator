@@ -138,11 +138,14 @@ int64_t now_steady_ms() {
 void pump_virtual_gamepad();
 void deliver_pending_window_events();
 
+void (*g_main_loop_extra_tick)() = nullptr;  // set_main_run_loop_extra_tick: e.g. CFRunLoop sources of the main thread
+
 // One main run loop iteration: main-queue blocks, controller handlers, due NSTimers. AppKit drains an autorelease
 // pool around every run loop iteration; what the callbacks autorelease dies here.
 void tick_run_loop_timers() {
     objc::AutoreleasePoolScope pool;
     darwin_dispatch_drain_main_queue();
+    if (g_main_loop_extra_tick) g_main_loop_extra_tick();
     pump_virtual_gamepad();
     deliver_pending_window_events();
     std::vector<NSTimerObj*> due;
@@ -1082,9 +1085,13 @@ AppleCFConstantString g_gc_ctrl_disc = {nullptr, 0x7c8, "GCControllerDidDisconne
 alignas(16) uint8_t g_empty_nsarray_storage[64] = {};
 void* g_empty_nsarray_ptr = g_empty_nsarray_storage;
 
+std::atomic<void (*)(const std::string&)> g_nslog_observer{nullptr};
+
 void darwin_nslog(void* fmt, ...) {
     std::string s = extract_cfstring(fmt);
     MLR_LOGI(kTag, "[NSLog] %s", s.c_str());
+    // The format string as written (its arguments are not expanded here).
+    if (auto* fn = g_nslog_observer.load(std::memory_order_acquire)) fn(s);
 }
 
 void* foundation_temp_dir() { return make_nsstring(g_docs_dir + "/tmp/"); }
@@ -2964,6 +2971,15 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         return make_nsstring("com.cdprojektred.Cyberpunk2077");
     }));
     reg_cls("NSBundle");
+}
+
+// --- Main run loop access for other shims (engine modules: CFRunLoop sources, NSRunLoop of the main thread) ---
+void set_main_run_loop_extra_tick(void (*fn)()) { g_main_loop_extra_tick = fn; }
+void set_nslog_observer(void (*fn)(const std::string&)) { g_nslog_observer.store(fn, std::memory_order_release); }
+void wake_main_run_loop_now() { wake_main_run_loop(); }
+void main_run_loop_tick() { tick_run_loop_timers(); }
+void main_run_loop_wait(int64_t wait_ms) {
+    if (wait_ms > 0) wait_main_run_loop(wait_ms);
 }
 
 }  // namespace machlator::frameworks

@@ -202,6 +202,25 @@ extern "C" int darwin_sysctlbyname(
     if (k == "hw.optional.arm64" || k == "hw.optional.neon" || k == "hw.optional.AdvSIMD") {
         return write_sysctl_val<int32_t>(oldp, oldlenp, 1);
     }
+    if (k == "vm.swapusage") {
+        // struct xsw_usage { u64 xsu_total, xsu_avail, xsu_used; u32 xsu_pagesize; boolean_t xsu_encrypted; }.
+        // UE4's FMacPlatformMemory adds xsu_total / xsu_avail to the virtual memory figures (Lies of P asks at every
+        // memory-stats call). The device's swap (zram), from sysinfo(). From the Lies of P port.
+        struct XswUsage {
+            uint64_t total, avail, used;
+            uint32_t pagesize;
+            int32_t encrypted;
+        } u{};
+        struct sysinfo si{};
+        if (sysinfo(&si) == 0) {
+            u.total = static_cast<uint64_t>(si.totalswap) * si.mem_unit;
+            u.avail = static_cast<uint64_t>(si.freeswap) * si.mem_unit;
+            u.used = u.total - u.avail;
+        }
+        u.pagesize = static_cast<uint32_t>(getpagesize());
+        u.encrypted = 1;
+        return write_sysctl_val<XswUsage>(oldp, oldlenp, u);
+    }
 
     MLR_LOGW(kTag, "Unhandled sysctlbyname key: %s", name);
     *darwin_errno_ptr() = kDarwinENOENT;

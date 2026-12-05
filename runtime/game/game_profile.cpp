@@ -1,4 +1,5 @@
 #include "game_profile.hpp"
+#include "engine_module.hpp"
 
 #include <atomic>
 
@@ -35,6 +36,26 @@ std::string registered_profile_ids() {
         out += p->id();
     }
     return out;
+}
+
+// --- engine modules (engine_module.hpp) ---------------------------------------------------------------------------
+
+namespace {
+std::vector<EngineModule*>& engines() {
+    static std::vector<EngineModule*> list;
+    return list;
+}
+}  // namespace
+
+void register_engine(EngineModule* engine) {
+    if (engine) engines().push_back(engine);
+}
+
+EngineModule* find_engine_for(const std::string& app_bundle_dir) {
+    for (EngineModule* e : engines()) {
+        if (e->matches(app_bundle_dir)) return e;
+    }
+    return nullptr;
 }
 
 GameProfile* active_profile() { return g_active.load(std::memory_order_acquire); }

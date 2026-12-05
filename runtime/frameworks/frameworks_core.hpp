@@ -99,6 +99,19 @@ bool cf_number_value(const void* obj, CfNumberValue* out);  // false: not a numb
 // shim handed an object it does not handle. `what` must be a string literal (it is part of the key).
 void cf_log_once_per_class(const char* what, const void* obj, const void* caller);
 
+// --- The main thread's run loop, for other shims (engine modules) ---------------------------------------------------
+// fn runs on the main thread at every turn of the main run loop (-[NSApplication run], nextEventMatchingMask:, ...),
+// after the main dispatch queue: the CFRunLoop sources of the main thread are performed there.
+void set_main_run_loop_extra_tick(void (*fn)());
+// fn sees every NSLog line the game writes (the format string, arguments not expanded), on the calling thread.
+void set_nslog_observer(void (*fn)(const std::string& text));
+// Wakes the main run loop out of its wait (any thread).
+void wake_main_run_loop_now();
+// CFRunLoopRunInMode on the main thread: one turn of the main run loop (timers, dispatch queue, input, the extra
+// tick), and a wait of up to wait_ms for a wake-up (or the next NSTimer).
+void main_run_loop_tick();
+void main_run_loop_wait(int64_t wait_ms);
+
 // Registers CoreFoundation, Foundation, AppKit, CoreGraphics, IOKit,
 // QuartzCore, GameController, CoreHaptics, Audio stubs/shims strictly
 // covering symbols imported by Cyberpunk 2077.

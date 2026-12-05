@@ -37,7 +37,7 @@ class GameSettingsPanel(
     private val onExit: () -> Unit,
     private val onClosed: () -> Unit,
 ) {
-    private val ui = CyberFactory(activity)
+    private val ui = UiKit(activity)
     private val handler = Handler(Looper.getMainLooper())
 
     // The game's graphics groups page. Declared before `init`: the page is built there, and a property initialised
@@ -70,39 +70,38 @@ class GameSettingsPanel(
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         addView(TextView(activity).apply {
-            text = tr("SETTINGS", "НАСТРОЙКИ")
-            setTextColor(Cyber.YELLOW)
-            textSize = 18f
-            typeface = Cyber.SANS_COND
-            letterSpacing = 0.08f
-        })
-        addView(TextView(activity).apply {
-            text = tr("// IN GAME", "  // В ИГРЕ")
-            setTextColor(Cyber.RED)
-            textSize = 11f
-            typeface = Cyber.MONO_BOLD
+            text = tr("Settings", "Настройки")
+            setTextColor(Ui.TEXT)
+            textSize = 22f
+            typeface = Ui.BOLD
         }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         addView(TextView(activity).apply {
             text = "✕"
-            setTextColor(Cyber.TEXT)
-            textSize = 20f
+            setTextColor(Ui.MUTED)
+            textSize = 18f
             gravity = Gravity.CENTER
-            setPadding(dp(14), dp(4), dp(4), dp(4))
+            background = RoundDrawable(Ui.SURFACE_HI, 0, 0f, dp(18).toFloat())
             setOnClickListener { hide() }
-        })
+        }, LinearLayout.LayoutParams(dp(36), dp(36)))
     }
 
     private fun section(parent: LinearLayout, title: String) {
         parent.addView(ui.divider())
-        parent.addView(ui.label(title, Cyber.CYAN, 11f, top = 4))
+        parent.addView(TextView(activity).apply {
+            text = title
+            setTextColor(Ui.TEXT)
+            textSize = 16f
+            typeface = Ui.BOLD
+            setPadding(0, dp(6), 0, dp(4))
+        })
     }
 
     /** The game's own MetalFX upscaler: which implementation runs it (0.1.237). */
     private fun buildMtlfxUpscaler(parent: LinearLayout) {
         section(parent, tr("MetalFX upscaler (game)", "Апскейлер MetalFX (игры)"))
-        mtlfxStatus = ui.body("", Cyber.MUTED, 11f)
+        mtlfxStatus = ui.body("", Ui.MUTED, 11f)
         parent.addView(mtlfxStatus)
-        val (seg, _) = ui.segmented(LiveSettings.MTLFX_LABELS, live.mtlfxUpscaler, Cyber.CYAN) { i ->
+        val (seg, _) = ui.segmented(LiveSettings.MTLFX_LABELS, live.mtlfxUpscaler, Ui.ACCENT2) { i ->
             live.mtlfxUpscaler = i
             MachlatorJni.nativeSetMtlfxUpscaler(i)
             live.save(activity)
@@ -116,7 +115,7 @@ class GameSettingsPanel(
             "Работает, когда в графическом меню игры выбран апскейлер MetalFX. НАШ — временной апскейлер " +
             "порта с резкостью. SGSR 2 — Snapdragon Game Super Resolution 2 (Qualcomm), сделан для GPU телефонов, " +
             "без резкости. Переключается сразу; картинка устаканивается за несколько кадров. Сравнить цену — строки " +
-            "«MetalFX temporal upscale» в GPU-профиле лога."), Cyber.DIM, 10.5f))
+            "«MetalFX temporal upscale» в GPU-профиле лога."), Ui.DIM, 10.5f))
     }
 
     private fun buildWidescreen(parent: LinearLayout) {
@@ -154,12 +153,12 @@ class GameSettingsPanel(
         parent.addView(ui.body(tr("An even frame pace: less heat and stutter. With frame generation, set the limit slightly below " +
             "what the game holds steadily: the generated frames double or triple exactly that.",
             "Ровный темп кадров: меньше нагрев и рывки. С генерацией кадров ставьте лимит чуть " +
-            "ниже того, что игра держит стабильно, — вставные кадры удвоят или утроят именно его."), Cyber.DIM, 10.5f))
+            "ниже того, что игра держит стабильно, — вставные кадры удвоят или утроят именно его."), Ui.DIM, 10.5f))
     }
 
     private fun buildFrameGen(parent: LinearLayout) {
         section(parent, tr("Frame generation", "Генерация кадров"))
-        fgStatus = ui.body("", Cyber.MUTED, 11f)
+        fgStatus = ui.body("", Ui.MUTED, 11f)
         parent.addView(fgStatus)
         if (!frameGenLaunched) {
             fgStatus.text = tr("Unavailable in this run: LSFG needs a Lossless.dll chosen in the launcher before the " +
@@ -174,7 +173,7 @@ class GameSettingsPanel(
         }
         parent.addView(ui.label(tr("Frame multiplier", "Множитель кадров"), top = 4))
         val (mult, _) = ui.segmented(LiveSettings.FRAME_GEN_LABELS,
-            LiveSettings.FRAME_GEN_VALUES.indexOf(live.frameGen).coerceAtLeast(0), Cyber.CYAN) { i ->
+            LiveSettings.FRAME_GEN_VALUES.indexOf(live.frameGen).coerceAtLeast(0), Ui.ACCENT2) { i ->
             live.frameGen = LiveSettings.FRAME_GEN_VALUES[i]
             apply()
         }
@@ -196,16 +195,16 @@ class GameSettingsPanel(
             "game frame later, and the generation itself takes GPU time. Mode: LSFG's performance or quality chain.",
             "Вставные кадры строятся между двумя настоящими: картинка плавнее, но отклик " +
             "позже на один кадр игры, а сама генерация занимает время GPU. Режим: цепочка производительности или " +
-            "качества LSFG."), Cyber.DIM, 10.5f))
+            "качества LSFG."), Ui.DIM, 10.5f))
     }
 
     /** The game's own frame generation (its "Frame Generation: MetalFX" setting): the generator. */
     private fun buildGameFg(parent: LinearLayout) {
         section(parent, tr("Game frame generation (MetalFX)", "Генерация кадров игры (MetalFX)"))
-        gameFgStatus = ui.body("", Cyber.MUTED, 11f)
+        gameFgStatus = ui.body("", Ui.MUTED, 11f)
         parent.addView(gameFgStatus)
         val (seg, _) = ui.segmented(LiveSettings.GAME_FG_LABELS, LiveSettings.gameFgIndex(live.gameFgEngine),
-            Cyber.CYAN) { i ->
+            Ui.ACCENT2) { i ->
             live.gameFgEngine = LiveSettings.GAME_FG_CHOICES[i]
             MachlatorJni.nativeSetGameFg(live.gameFgEngine)
             live.save(activity)
@@ -222,13 +221,13 @@ class GameSettingsPanel(
             "строится здесь — между двумя настоящими, показывается перед новым (как в MetalFX); интерфейс игра " +
             "рисует сама. METALFX — как задумано в игре: по векторам движения игры (когда включён апскейлер MetalFX) " +
             "и глубине, без них по камере. КАМЕРА — только по движению камеры (движущиеся объекты стоят на месте). " +
-            "LSFG — на кадре без интерфейса (нужен Lossless.dll, выбранный в лаунчере). Меняется сразу."), Cyber.DIM, 10.5f))
+            "LSFG — на кадре без интерфейса (нужен Lossless.dll, выбранный в лаунчере). Меняется сразу."), Ui.DIM, 10.5f))
     }
 
     private fun buildGpu(parent: LinearLayout) {
         section(parent, "GPU Turbo (Adreno)")
         lateinit var select: (Int) -> Unit
-        val (seg, sel) = ui.segmented(LiveSettings.TURBO_LABELS, live.gpuTurbo, Cyber.RED) { i ->
+        val (seg, sel) = ui.segmented(LiveSettings.TURBO_LABELS, live.gpuTurbo, Ui.DANGER) { i ->
             if (MachlatorJni.nativeSetGpuTurbo(i)) {
                 live.gpuTurbo = i
                 live.save(activity)
@@ -250,7 +249,7 @@ class GameSettingsPanel(
             "(the old GPU Turbo; slower in some tests). Both add heat. Takes effect at once.",
             "МАКС. ЧАСТОТА: пока идут кадры, GPU держит самую высокую частоту, какую ещё позволяют нагрев и батарея; " +
             "частота памяти подстраивается как обычно. НЕ СПАТЬ: GPU не выключается, управление частотой отключено " +
-            "(старый GPU Turbo; в части тестов медленнее). Оба режима греют сильнее. Работает сразу."), Cyber.DIM, 10.5f))
+            "(старый GPU Turbo; в части тестов медленнее). Оба режима греют сильнее. Работает сразу."), Ui.DIM, 10.5f))
     }
 
     private fun buildLowLatency(parent: LinearLayout) {
@@ -283,7 +282,7 @@ class GameSettingsPanel(
 
     private fun buildAdpf(parent: LinearLayout) {
         section(parent, tr("ADPF (Android performance hints)", "ADPF (подсказки Android)"))
-        val (seg, _) = ui.segmented(LiveSettings.ADPF_LABELS, live.adpf, Cyber.CYAN) { i ->
+        val (seg, _) = ui.segmented(LiveSettings.ADPF_LABELS, live.adpf, Ui.ACCENT2) { i ->
             live.adpf = i
             MachlatorJni.nativeSetAdpf(i)
             live.save(activity)
@@ -294,12 +293,12 @@ class GameSettingsPanel(
             "effect at once; see the \"ADPF\" lines in the log.",
             "Android узнаёт, сколько времени кадра нужно CPU, и может снижать частоты ядер, пока " +
             "CPU успевает за GPU: меньше нагрев. «Эконом» — ещё и просьба беречь энергию (Android 15+). " +
-            "Работает сразу; в логе строки «ADPF»."), Cyber.DIM, 10.5f))
+            "Работает сразу; в логе строки «ADPF»."), Ui.DIM, 10.5f))
     }
 
     private fun buildCpu(parent: LinearLayout) {
         section(parent, tr("CPU cores for the game", "Ядра CPU для игры"))
-        val status = ui.body("", Cyber.MUTED, 11f)
+        val status = ui.body("", Ui.MUTED, 11f)
         fun apply() {
             val refused = MachlatorJni.nativeSetCpuAffinity(live.effectiveCpuMask())
             live.save(activity)
@@ -308,7 +307,7 @@ class GameSettingsPanel(
                     "Ядра: ${live.cpuSummary()} — система отклонила часть запросов ($refused потоков, см. лог)")
                 else -> tr("Cores available to the game: ${live.cpuSummary()}", "Игре доступны ядра: ${live.cpuSummary()}")
             }
-            status.setTextColor(if (refused > 0) Cyber.YELLOW else Cyber.MUTED)
+            status.setTextColor(if (refused > 0) Ui.WARN else Ui.MUTED)
         }
         status.text = tr("Cores available to the game: ${live.cpuSummary()}", "Игре доступны ядра: ${live.cpuSummary()}")
         parent.addView(status)
@@ -319,7 +318,7 @@ class GameSettingsPanel(
         }
         repaint = paint
         parent.addView(grid, ui.full(grid, 8))
-        parent.addView(ui.ghost(tr("All cores", "Все ядра"), Cyber.CYAN) {
+        parent.addView(ui.ghost(tr("All cores", "Все ядра"), Ui.ACCENT2) {
             live.cpuMask = 0L
             apply()
             repaint()
@@ -327,13 +326,13 @@ class GameSettingsPanel(
         parent.addView(ui.body(tr("The clock shown is the core's maximum (big cores are faster and hotter). Applies to all game " +
             "threads at once.",
             "Частота — максимум ядра (большие ядра быстрее и горячее). Действует сразу на все " +
-            "потоки игры."), Cyber.DIM, 10.5f))
+            "потоки игры."), Ui.DIM, 10.5f))
     }
 
     private fun buildPad(parent: LinearLayout) {
         section(parent, tr("Touch controls", "Сенсорное управление"))
         parent.addView(ui.label(tr("Scheme", "Схема"), top = 4))
-        val schemeHint = ui.body("", Cyber.MUTED, 11f)
+        val schemeHint = ui.body("", Ui.MUTED, 11f)
         fun hint() {
             schemeHint.text = if (live.controlScheme == LiveSettings.SCHEME_TOUCH)
                 tr("Touches act as mouse and keyboard: stick = WASD, swipe = look, in menus a tap clicks.",
@@ -358,7 +357,7 @@ class GameSettingsPanel(
             onDone = { live.save(activity) },
             step = 10,
         ).first)
-        parent.addView(ui.ghost(tr("Edit layout", "Изменить раскладку"), Cyber.YELLOW) { onEditLayout() },
+        parent.addView(ui.ghost(tr("Edit layout", "Изменить раскладку"), Ui.ACCENT) { onEditLayout() },
             ui.full(View(activity), top = 8))
         parent.addView(ui.toggle(tr("Show", "Показывать"), tr("Off: only the gear button stays on screen.", "Выкл — на экране остаётся только шестерёнка."), live.padEnabled) { on ->
             live.padEnabled = on
@@ -396,15 +395,15 @@ class GameSettingsPanel(
     // ---------------------------------------------------------------- the game's graphics groups
 
     private fun buildGraphics(parent: LinearLayout) {
-        gfxStatus = ui.body("", Cyber.MUTED, 11f)
+        gfxStatus = ui.body("", Ui.MUTED, 11f)
         parent.addView(gfxStatus)
         parent.addView(ui.body(tr("The game engine's own switches; they change on the fly and are remembered.",
             "Переключатели самого движка игры, меняются на лету и запоминаются."),
-            Cyber.DIM, 10.5f))
+            Ui.DIM, 10.5f))
         for (g in GameGraphics.groups) {
             section(parent, g.title)
-            val hint = ui.body("", Cyber.MUTED, 10.5f)
-            val (seg, select) = ui.segmented(g.levels.map { it.label }, live.gfxLevel(g), Cyber.CYAN) { i ->
+            val hint = ui.body("", Ui.MUTED, 10.5f)
+            val (seg, select) = ui.segmented(g.levels.map { it.label }, live.gfxLevel(g), Ui.ACCENT2) { i ->
                 live.setGfxLevel(g, i)
                 live.save(activity)
                 applyGroup(g)
@@ -428,7 +427,7 @@ class GameSettingsPanel(
             "cars that spawn anew, not those already there.",
             "0 % — прохожих и машин нет; 100 % — как задала игра. Между ними уменьшается доля " +
             "припаркованных машин и лимит появления; насколько лимит заметен, не проверено. Действует на тех, кто " +
-            "появляется заново, а не на уже стоящих."), Cyber.DIM, 10.5f))
+            "появляется заново, а не на уже стоящих."), Ui.DIM, 10.5f))
     }
 
     private fun applyGroup(g: GameGraphics.Group) {
@@ -442,7 +441,7 @@ class GameSettingsPanel(
                     "${lv.hint} — $missing перем. игра не дала изменить (см. лог)")
                 else -> lv.hint
             }
-            setTextColor(if (missing > 0) Cyber.RED else Cyber.MUTED)
+            setTextColor(if (missing > 0) Ui.DANGER else Ui.MUTED)
         }
     }
 
@@ -451,7 +450,7 @@ class GameSettingsPanel(
         gfxStatus.text = if (ready) tr("Game ready: changes apply at once", "Игра доступна: изменения применяются сразу")
         else tr("The game has not created its settings yet: the choice applies after loading",
             "Игра ещё не создала свои настройки — выбор применится после загрузки")
-        gfxStatus.setTextColor(if (ready) Cyber.GREEN else Cyber.MUTED)
+        gfxStatus.setTextColor(if (ready) Ui.OK else Ui.MUTED)
         for (g in GameGraphics.groups) {
             gfxSelectors[g.id]?.invoke(live.gfxLevel(g))
             gfxHints[g.id]?.text = g.levels[live.gfxLevel(g)].hint
@@ -460,7 +459,7 @@ class GameSettingsPanel(
 
     private fun buildActions(parent: LinearLayout) {
         parent.addView(ui.divider())
-        exitBtn = ui.ghost(tr("Quit to launcher", "Выйти в лаунчер"), Cyber.RED) {
+        exitBtn = ui.ghost(tr("Quit to launcher", "Выйти в лаунчер"), Ui.DANGER) {
             // Two taps within 3 s: the game is not saved by this.
             val now = SystemClock.elapsedRealtime()
             if (now - exitArmedMs < 3000L) {
@@ -468,14 +467,14 @@ class GameSettingsPanel(
             } else {
                 exitArmedMs = now
                 exitBtn.text = tr("PRESS AGAIN — THE GAME WILL CLOSE", "НАЖМИТЕ ЕЩЁ РАЗ — ИГРА ЗАКРОЕТСЯ")
-                handler.postDelayed({ exitBtn.text = tr("QUIT TO LAUNCHER", "ВЫЙТИ В ЛАУНЧЕР") }, 3000L)
+                handler.postDelayed({ exitBtn.text = tr("Quit to launcher", "Выйти в лаунчер") }, 3000L)
             }
         }
-        parent.addView(ui.row(ui.ghost(tr("Continue", "Продолжить"), Cyber.CYAN) { hide() }, exitBtn))
+        parent.addView(ui.row(ui.ghost(tr("Continue", "Продолжить"), Ui.ACCENT2) { hide() }, exitBtn))
         parent.addView(ui.body(tr("Quitting saves the shader cache and the log. The game saves your progress itself: save in its " +
             "menu first.",
             "Выход сохраняет кэш шейдеров и лог. Прогресс игры сохраняет сама игра — " +
-            "сначала сохранитесь в её меню."), Cyber.DIM, 10.5f))
+            "сначала сохранитесь в её меню."), Ui.DIM, 10.5f))
     }
 
     // ---------------------------------------------------------------- state
@@ -500,21 +499,21 @@ class GameSettingsPanel(
             else -> tr("Now: $implName, $mw×$mh → $mow×$moh", "Сейчас: $implName, $mw×$mh → $mow×$moh")
         }
         mtlfxStatus.setTextColor(when {
-            mActive == 0 -> Cyber.MUTED
-            mImpl != live.mtlfxUpscaler -> Cyber.YELLOW
-            else -> Cyber.GREEN
+            mActive == 0 -> Ui.MUTED
+            mImpl != live.mtlfxUpscaler -> Ui.WARN
+            else -> Ui.OK
         })
         if (frameGenLaunched) {
             val st = MachlatorJni.nativeGetFrameGenStatus()
             fgStatus.text = st
-            fgStatus.setTextColor(if (st.startsWith("!")) Cyber.RED else Cyber.MUTED)
+            fgStatus.setTextColor(if (st.startsWith("!")) Ui.DANGER else Ui.MUTED)
         }
         val gst = MachlatorJni.nativeGetGameFgStatus()
         gameFgStatus.text = gst.ifEmpty { tr("Not active in this run (off in the game, or MetalFX not chosen there)",
             "Не работала в этом запуске (в игре выключена или не выбрана MetalFX)") }
         // ". <engine>: <why>" = the chosen engine made no frame (game_fg_status_text, metal_runtime_mtlfx.inl).
         val fgWhy = gst.contains("LSFG:")
-        gameFgStatus.setTextColor(if (gst.isEmpty()) Cyber.MUTED else if (fgWhy) Cyber.YELLOW else Cyber.GREEN)
+        gameFgStatus.setTextColor(if (gst.isEmpty()) Ui.MUTED else if (fgWhy) Ui.WARN else Ui.OK)
     }
 
     fun show() {
@@ -545,7 +544,7 @@ class GameSettingsPanel(
         // Two pages: the port's own settings and the game's graphics groups.
         val portPage = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         val gfxPage = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
-        val (tabs, _) = ui.segmented(listOf(tr("PORT", "ПОРТ"), tr("GRAPHICS", "ГРАФИКА")), 0, Cyber.YELLOW) { i ->
+        val (tabs, _) = ui.segmented(listOf(tr("Machlator", "Machlator"), tr("Game graphics", "Графика игры")), 0, Ui.ACCENT) { i ->
             portPage.visibility = if (i == 0) View.VISIBLE else View.GONE
             gfxPage.visibility = if (i == 1) View.VISIBLE else View.GONE
             if (i == 1) refreshGraphics()
@@ -570,15 +569,15 @@ class GameSettingsPanel(
         val scroll = ScrollView(activity).apply {
             isFillViewport = true
             isVerticalScrollBarEnabled = false
-            setBackgroundColor(0xF00B0E14.toInt())
+            setBackgroundColor(Ui.alpha(Ui.BG, 0xF2))
             // Swallow touches on the panel's own empty areas (they must not close it through the scrim).
             isClickable = true
             addView(content)
         }
         val screenW = activity.resources.displayMetrics.widthPixels
         val width = minOf(dp(400), (screenW * 0.48f).toInt()).coerceAtLeast(dp(260))
-        root.addView(View(activity).apply { setBackgroundColor(Cyber.YELLOW) },
-            FrameLayout.LayoutParams(dp(2), FrameLayout.LayoutParams.MATCH_PARENT, Gravity.END).apply {
+        root.addView(View(activity).apply { setBackgroundColor(Ui.LINE) },
+            FrameLayout.LayoutParams(dp(1), FrameLayout.LayoutParams.MATCH_PARENT, Gravity.END).apply {
                 rightMargin = width
             })
         root.addView(scroll, FrameLayout.LayoutParams(width, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.END))

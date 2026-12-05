@@ -623,6 +623,10 @@ extern "C" void darwin_large_malloc_stats(uint64_t* count, uint64_t* bytes) {
     if (bytes) *bytes = g_large_malloc_bytes.load(std::memory_order_relaxed);
 }
 
+extern "C" uint32_t darwin_mach_host_self();                                               // darwin_mach_host.cpp
+extern "C" int darwin_host_statistics(uint32_t host, int flavor, uint32_t* info, uint32_t* count);
+extern "C" int darwin_task_info(uint32_t task, int flavor, uint32_t* info, uint32_t* count);
+
 void register_darwin_symbols(
     loader::SymbolResolver& resolver,
     loader::DyldRuntime* dyld,
@@ -657,6 +661,10 @@ void register_darwin_symbols(
     reg("__DefaultRuneLocale", &g_default_rune_locale);
     reg("__FE_DFL_ENV", &g_fe_dfl_env);
     reg("_mach_task_self_", &g_mach_task_self);
+    // Host and task statistics (darwin_mach_host.cpp): Unreal Engine's memory figures.
+    reg("_mach_host_self", &darwin_mach_host_self);
+    reg("_host_statistics", &darwin_host_statistics);
+    reg("_task_info", &darwin_task_info);
     reg("__NSConcreteGlobalBlock", darwin_NSConcreteGlobalBlock);
     reg("__NSConcreteStackBlock", darwin_NSConcreteStackBlock);
     reg("__NSConcreteMallocBlock", darwin_NSConcreteMallocBlock);

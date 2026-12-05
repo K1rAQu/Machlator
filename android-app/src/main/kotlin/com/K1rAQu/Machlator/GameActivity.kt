@@ -48,6 +48,9 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
         const val EXTRA_GAME_ROOT = "game_root"
         const val EXTRA_PROFILE_ID = "profile_id"
+        const val EXTRA_GAME_ID = "game_id"                   // GameLibrary id: whose settings and data this run uses
+        const val EXTRA_APP_BUNDLE = "app_bundle"
+        const val EXTRA_EXE_PATH = "exe_path"
         const val EXTRA_DATA_DIR = "data_dir"
         const val EXTRA_LOG_PATH = "log_path"
         const val EXTRA_ALARM_SEC = "alarm_sec"
@@ -651,6 +654,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         L10n.load(this)  // the ":game" process: the language the launcher had when the game was started
+        // Which game: before any setting is read (live settings and the control layout are filed per game).
+        GameLibrary.select(this, intent.getStringExtra(EXTRA_GAME_ID))
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         perfDiag = intent.getBooleanExtra(EXTRA_PERF_DIAG, true)
         abFlags = intent.getIntExtra(EXTRA_AB_FLAGS, 0)
@@ -701,7 +706,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             isSingleLine = true
             ellipsize = TextUtils.TruncateAt.END
         }
-        overlayText = makeRow(0xFF00F0FF.toInt(), 12f).apply { text = "FPS: 0.0 | Machlator // CP2077" }
+        overlayText = makeRow(0xFF00F0FF.toInt(), 12f).apply { text = "FPS: 0.0 | Machlator // ${GameLibrary.current?.name ?: ""}" }
         overlay.addView(overlayText)
         stubText = makeRow(0xFFFF4A5A.toInt(), 11f).apply { visibility = android.view.View.GONE }
         overlay.addView(stubText)
@@ -996,7 +1001,10 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
         val gameRoot = intent.getStringExtra(EXTRA_GAME_ROOT) ?: "/sdcard/cyport-android/game"
         val profileId = intent.getStringExtra(EXTRA_PROFILE_ID) ?: ""
-        val dataDir = intent.getStringExtra(EXTRA_DATA_DIR) ?: File(filesDir, "cp2077_data").absolutePath
+        val appBundle = intent.getStringExtra(EXTRA_APP_BUNDLE) ?: ""
+        val exePath = intent.getStringExtra(EXTRA_EXE_PATH) ?: ""
+        val dataDir = intent.getStringExtra(EXTRA_DATA_DIR)
+            ?: GameLibrary.dataDir(this, GameLibrary.current?.id ?: "unknown").absolutePath
         val logPath = intent.getStringExtra(EXTRA_LOG_PATH) ?: ""
         val alarmSec = intent.getIntExtra(EXTRA_ALARM_SEC, 15)
         val debugLog = intent.getBooleanExtra(EXTRA_DEBUG_LOG, false)
@@ -1058,6 +1066,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 abFlags,
                 gpuBreadcrumbs,
                 profileId,
+                appBundle,
+                exePath,
             )
             // The runtime is gone once nativeRunGame returned (it saved the pipeline cache and flushed the log
             // itself): nothing native may be called from here on.

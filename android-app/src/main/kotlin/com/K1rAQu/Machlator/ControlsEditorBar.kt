@@ -14,22 +14,21 @@ import kotlin.math.roundToInt
  * view itself (EditableControlsView).
  */
 class ControlsEditorBar(private val activity: Activity, private val onDone: () -> Unit) {
-    private val ui = CyberFactory(activity)
+    private val ui = UiKit(activity)
     private var target: EditableControlsView? = null
     private var atTop = true
 
     private fun dp(v: Int): Int = (v * activity.resources.displayMetrics.density).toInt()
 
     private val title = TextView(activity).apply {
-        setTextColor(Cyber.YELLOW)
+        setTextColor(Ui.ACCENT)
         textSize = 13f
-        typeface = Cyber.SANS_COND
-        letterSpacing = 0.06f
+        typeface = Ui.BOLD
     }
     private val info = TextView(activity).apply {
-        setTextColor(Cyber.TEXT)
+        setTextColor(Ui.TEXT)
         textSize = 11.5f
-        typeface = Cyber.MONO
+        typeface = Ui.REGULAR
     }
 
     val root: LinearLayout = LinearLayout(activity).apply {
@@ -41,12 +40,12 @@ class ControlsEditorBar(private val activity: Activity, private val onDone: () -
         addView(title)
         addView(info)
         addView(ui.row(
-            ui.ghost("−", Cyber.CYAN) { target?.scaleSelected(1f / 1.1f) },
-            ui.ghost("+", Cyber.CYAN) { target?.scaleSelected(1.1f) },
-            ui.ghost(tr("Reset button", "Сброс кнопки"), Cyber.CYAN) { target?.resetSelected() },
-            ui.ghost(tr("Reset all", "Сбросить всё"), Cyber.RED) { target?.resetAll() },
-            ui.ghost("⇅", Cyber.MUTED) { flip() },
-            ui.ghost(tr("Done", "Готово"), Cyber.YELLOW) { onDone() },
+            ui.ghost("−", Ui.ACCENT2) { target?.scaleSelected(1f / 1.1f) },
+            ui.ghost("+", Ui.ACCENT2) { target?.scaleSelected(1.1f) },
+            ui.ghost(tr("Reset button", "Сброс кнопки"), Ui.ACCENT2) { target?.resetSelected() },
+            ui.ghost(tr("Reset all", "Сбросить всё"), Ui.DANGER) { target?.resetAll() },
+            ui.ghost("⇅", Ui.MUTED) { flip() },
+            ui.ghost(tr("Done", "Готово"), Ui.ACCENT) { onDone() },
             gap = 6,
         ))
     }

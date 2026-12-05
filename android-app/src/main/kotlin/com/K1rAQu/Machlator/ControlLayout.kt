@@ -55,7 +55,7 @@ class ControlLayout private constructor(private val entries: HashMap<String, Pla
         const val MIN_SCALE = 0.4f
         const val MAX_SCALE = 2.5f
 
-        private fun file(ctx: Context): File = File(ctx.filesDir, "controls_layout.properties")
+        private fun file(ctx: Context): File = File(GameLibrary.currentDir(ctx), "controls_layout.properties")
 
         fun load(ctx: Context): ControlLayout {
             val map = HashMap<String, Placement>()

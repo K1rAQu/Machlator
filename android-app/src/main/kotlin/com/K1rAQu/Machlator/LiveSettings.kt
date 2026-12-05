@@ -146,32 +146,32 @@ class LiveSettings {
         const val HUD_FULL = 2
         const val HUD_FULL_LOG = 3
         // Label lists are getters: they follow the interface language (L10n).
-        val HUD_LABELS get() = listOf(tr("OFF", "ВЫКЛ"), "FPS", tr("FULL", "ПОЛНЫЙ"), tr("+ LOG", "+ ЛОГ"))
+        val HUD_LABELS get() = listOf(tr("Off", "Выкл"), "FPS", tr("Full", "Полный"), tr("+ Log", "+ Лог"))
         const val SCHEME_PAD = 0
         const val SCHEME_TOUCH = 1
-        val SCHEME_LABELS get() = listOf(tr("GAMEPAD", "ГЕЙМПАД"), tr("TOUCH", "КАСАНИЯ"))
+        val SCHEME_LABELS get() = listOf(tr("Gamepad", "Геймпад"), tr("Touch", "Касания"))
         const val LOOK_SENS_MIN = 20
         const val LOOK_SENS_MAX = 300
         val AUTO_HIDE_SECONDS = listOf(0, 3, 5, 10)
-        val AUTO_HIDE_LABELS get() = listOf(tr("NEVER", "НЕТ"), tr("3 S", "3 С"), tr("5 S", "5 С"), tr("10 S", "10 С"))
+        val AUTO_HIDE_LABELS get() = listOf(tr("Never", "Нет"), tr("3 s", "3 с"), tr("5 s", "5 с"), tr("10 s", "10 с"))
         val FRAME_GEN_VALUES = listOf(0, 2, 3)
-        val FRAME_GEN_LABELS get() = listOf(tr("OFF", "ВЫКЛ"), "X2", "X3")
+        val FRAME_GEN_LABELS get() = listOf(tr("Off", "Выкл"), "×2", "×3")
         val FG_FLOW_VALUES = listOf(25, 50, 75, 100)
         const val ADPF_OFF = 0
         const val ADPF_ON = 1
         const val ADPF_EFFICIENT = 2
-        val ADPF_LABELS get() = listOf(tr("OFF", "ВЫКЛ"), tr("ON", "ВКЛ"), tr("ECO", "ЭКОНОМ"))
+        val ADPF_LABELS get() = listOf(tr("Off", "Выкл"), tr("On", "Вкл"), tr("Eco", "Эконом"))
         const val MTLFX_OURS = 0
         const val MTLFX_SGSR2 = 1
-        val MTLFX_LABELS get() = listOf(tr("OURS", "НАШ"), "SGSR 2")
+        val MTLFX_LABELS get() = listOf(tr("Ours", "Наш"), "SGSR 2")
         const val TURBO_OFF = 0
         const val TURBO_MAX_CLOCK = 1
         const val TURBO_KEEP_AWAKE = 2
-        val TURBO_LABELS get() = listOf(tr("OFF", "ВЫКЛ"), tr("MAX CLOCK", "МАКС. ЧАСТОТА"), tr("AWAKE", "НЕ СПАТЬ"))
+        val TURBO_LABELS get() = listOf(tr("Off", "Выкл"), tr("Max clock", "Макс. частота"), tr("Awake", "Не спать"))
         /** What the launcher's status box and the HUD say for a GPU Turbo mode ("" = off). */
         fun turboLabel(mode: Int): String = when (mode) {
-            TURBO_MAX_CLOCK -> tr("MAX CLOCK", "МАКС. ЧАСТОТА")
-            TURBO_KEEP_AWAKE -> tr("AWAKE", "НЕ СПАТЬ")
+            TURBO_MAX_CLOCK -> tr("Max clock", "Макс. частота")
+            TURBO_KEEP_AWAKE -> tr("Awake", "Не спать")
             else -> ""
         }
         const val GAME_FG_AUTO = 0
@@ -185,7 +185,7 @@ class LiveSettings {
          */
         val GAME_FG_CHOICES = listOf(GAME_FG_AUTO, GAME_FG_CAMERA, GAME_FG_LSFG)
         /** The third generator is LSFG ("FG ENGINE" 0.1.209-0.1.234, while WFG / Win-FG could take its place). */
-        val GAME_FG_LABELS get() = listOf("METALFX", tr("CAMERA", "КАМЕРА"), "LSFG")
+        val GAME_FG_LABELS get() = listOf("MetalFX", tr("Camera", "Камера"), "LSFG")
         fun gameFgIndex(engine: Int): Int = GAME_FG_CHOICES.indexOf(engine).coerceAtLeast(0)
 
         private const val K_MTLFX_UPSCALER = "mtlfx_upscaler"
@@ -264,7 +264,7 @@ class LiveSettings {
             0
         }
 
-        private fun file(ctx: Context): File = File(ctx.filesDir, "live_settings.properties")
+        private fun file(ctx: Context): File = File(GameLibrary.currentDir(ctx), "live_settings.properties")
 
         /**
          * Reads the file; values it does not hold yet come from the launcher's old SharedPreferences keys (builds up

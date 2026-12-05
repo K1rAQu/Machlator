@@ -1,5 +1,6 @@
 #include "game_runner.hpp"
 #include "cpu_compat.hpp"
+#include "engine_module.hpp"
 #include "game_profile.hpp"
 #include "runner_markers.hpp"
 #include "verified_patch.hpp"
@@ -1453,6 +1454,14 @@ int run_game(const RunnerConfig& cfg) {
     // Stubs bound into an image become executable before its initializers run (TrampolinePool::seal).
     dyld.set_before_initializers_hook([&trampolines] { trampolines.seal(); });
     register_host_symbols(resolver, dyld, paths.exe_path, vk_ctx);
+    // The engine module of this game, if its bundle is recognised: after the core's shims, it fills only the names
+    // nobody else provides.
+    if (EngineModule* engine = find_engine_for(paths.bundle_dir)) {
+        MLR_LOGI(kTag, "Engine module: %s (%s)", engine->id(), engine->display_name());
+        engine->register_host_symbols(resolver, dyld);
+    } else {
+        MLR_LOGI(kTag, "Engine module: none for this bundle");
+    }
     if (warm_up_pso_library(cfg)) return 0;
     if (!markers.no_shader_pretranslate) {
         // After the warm-up (which needs the cores) and in parallel with the game's start: every shader of the shader
