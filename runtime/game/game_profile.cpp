@@ -1,0 +1,44 @@
+#include "game_profile.hpp"
+
+#include <atomic>
+
+namespace machlator::game {
+namespace {
+
+// Filled by static initializers of the profiles' source files: a function-local static, so it exists whichever
+// file's initializers run first.
+std::vector<GameProfile*>& registry() {
+    static std::vector<GameProfile*> profiles;
+    return profiles;
+}
+
+std::atomic<GameProfile*> g_active{nullptr};
+
+}  // namespace
+
+void register_profile(GameProfile* profile) {
+    if (profile) registry().push_back(profile);
+}
+
+GameProfile* find_profile(const std::string& id_or_bundle_id) {
+    if (id_or_bundle_id.empty()) return nullptr;
+    for (GameProfile* p : registry()) {
+        if (id_or_bundle_id == p->id() || id_or_bundle_id == p->bundle_id()) return p;
+    }
+    return nullptr;
+}
+
+std::string registered_profile_ids() {
+    std::string out;
+    for (GameProfile* p : registry()) {
+        if (!out.empty()) out += ", ";
+        out += p->id();
+    }
+    return out;
+}
+
+GameProfile* active_profile() { return g_active.load(std::memory_order_acquire); }
+
+void set_active_profile(GameProfile* profile) { g_active.store(profile, std::memory_order_release); }
+
+}  // namespace machlator::game

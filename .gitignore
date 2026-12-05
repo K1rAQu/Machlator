@@ -1,0 +1,58 @@
+# Game files and local copies extracted from them. Never commit anything from a game.
+# Anchored: runtime/game/ is the runtime's own source code, not game files.
+/game/
+work/
+extracted/
+
+# Toolchain downloaded by tools/toolchain.py (JDK, Kotlin, Android SDK / NDK, embeddable Python)
+.deps/
+
+# Signing keys (the debug key lives in work/debug.keystore)
+*.keystore
+*.jks
+
+# Local agent / editor settings
+.claude/settings.local.json
+.vscode/
+
+# Agent instructions, the working plan and the session brief: kept on the developer's machine only, never published
+/AGENTS.md
+/PLAN.md
+/.agents/
+/START_BRIEF.md
+# Design notes, analysis reports and the workaround log (docs/): also kept on the developer's machine only
+/docs/
+
+# Build outputs
+build/
+out/
+*.apk
+*.aab
+*.so
+*.o
+*.obj
+*.a
+*.d
+*.exe
+*.pdb
+
+# Android / Gradle / IDE
+.gradle/
+.idea/
+*.iml
+local.properties
+android-app/**/build/
+android-app/.cxx/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Temporary reports & dumps
+*.log
+*.tmp
+*.bin
+*.metallib
+*.spv

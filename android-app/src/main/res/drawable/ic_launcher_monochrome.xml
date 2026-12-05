@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Themed-icon layer (Android 13+): Cyberpunk V-visor and octagon frame in one colour; the launcher tints it. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Cybernetic octagon frame -->
+    <path
+        android:pathData="M39,26H69L82,39V69L69,82H39L26,69V39Z"
+        android:strokeWidth="2.8"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineJoin="round" />
+
+    <!-- V-shaped cyber-collar and visor silhouette -->
+    <path
+        android:pathData="M34,37L40,37L46,45H62L68,37L74,37L77,46L54,77L31,46Z"
+        android:strokeWidth="3.2"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineJoin="round" />
+
+    <!-- Glowing optic slit -->
+    <path
+        android:pathData="M39,47L54,54L69,47"
+        android:strokeWidth="3.5"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>
