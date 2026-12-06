@@ -30,6 +30,10 @@ void write_raw_log(const char* data, size_t len);
 // each already truncated to a short single-line form) into `out`.
 // Returns the number of bytes written (excluding the terminating NUL).
 size_t get_recent_log_lines(char* out, size_t cap, int max_lines);
+// True the first time `key` is passed in this run (thread-safe; keys are kept as 64-bit hashes, at most 65536). For
+// Info lines of calls the game repeats with the same arguments all game long: each distinct one is logged once. Up to
+// 0.1.57 supportsFamily:, sysctlbyname and pak opens wrote ~110 lines per second of gameplay (log 162639).
+bool log_first_time(const char* key);
 void log_msg(LogLevel level, const char* tag, const char* fmt, ...)
 #if defined(__GNUC__) || defined(__clang__)
     __attribute__((format(printf, 3, 4)))

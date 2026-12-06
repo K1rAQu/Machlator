@@ -698,6 +698,9 @@ class Cp2077Profile final : public GameProfile {
 public:
     const char* id() const override { return "cp2077"; }
     const char* bundle_id() const override { return "com.cdprojektred.cyberpunk.gog"; }
+    // The runtime has always told this game "com.cdprojektred.Cyberpunk2077": its cache folder under
+    // ~/Library/Caches carries that name.
+    const char* reported_bundle_id() const override { return "com.cdprojektred.Cyberpunk2077"; }
     const char* display_name() const override { return "Cyberpunk 2077"; }
     const char* bundle_name() const override { return "Cyberpunk2077.app"; }
     const char* executable_name() const override { return "Cyberpunk2077"; }

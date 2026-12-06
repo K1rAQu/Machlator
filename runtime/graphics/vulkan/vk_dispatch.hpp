@@ -59,6 +59,8 @@
     X(vkUnmapMemory)                              \
     X(vkCreateBuffer)                             \
     X(vkDestroyBuffer)                            \
+    X(vkCreateBufferView)                         \
+    X(vkDestroyBufferView)                        \
     X(vkBindBufferMemory)                         \
     X(vkGetBufferMemoryRequirements)              \
     X(vkGetBufferDeviceAddress)                   \
@@ -113,6 +115,8 @@
     X(vkGetQueryPoolResults)                      \
     X(vkCmdBeginRenderPass)                       \
     X(vkCmdEndRenderPass)                         \
+    X(vkCmdBeginQuery)                            \
+    X(vkCmdEndQuery)                              \
     X(vkCmdExecuteCommands)                       \
     X(vkCmdBindDescriptorSets)                    \
     X(vkCmdBindIndexBuffer)                       \
@@ -133,6 +137,7 @@
     X(vkCmdDrawIndexedIndirect)                   \
     X(vkCmdDrawIndirect)                          \
     X(vkCmdFillBuffer)                            \
+    X(vkCmdUpdateBuffer)                          \
     X(vkCmdPipelineBarrier)                       \
     X(vkCmdPushConstants)                         \
     X(vkCmdResetQueryPool)                        \

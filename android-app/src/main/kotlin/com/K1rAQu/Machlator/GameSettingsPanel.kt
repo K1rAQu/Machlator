@@ -15,7 +15,7 @@ import android.widget.TextView
 import android.widget.Toast
 
 /**
- * In-game settings panel (opened by the gear of VirtualGamepadView): the values that can change while the game runs.
+ * In-game settings panel (opened by the gear of ControlsView): the values that can change while the game runs.
  * It sits inside GameActivity's own view tree (no Dialog: the window keeps its immersive mode and focus), on the right
  * side of the screen, so the picture stays visible on the left while settings are tried out.
  *
@@ -30,8 +30,10 @@ class GameSettingsPanel(
     /** Frame generation (LSFG) can run in this run: the launcher passed a Lossless.dll and this is not the shader
      *  warm-up run. */
     private val frameGenLaunched: Boolean,
+    /** The game's control layouts (GameActivity holds and saves them). */
+    private val controls: () -> ControlProfiles,
     private val onPadChanged: () -> Unit,
-    /** Opens the on-screen layout editor of the scheme in use (the panel closes). */
+    /** Opens the editor of the layout on screen (the panel closes). */
     private val onEditLayout: () -> Unit,
     private val onHudChanged: () -> Unit,
     private val onExit: () -> Unit,
@@ -51,6 +53,7 @@ class GameSettingsPanel(
     private lateinit var fgStatus: TextView
     private lateinit var gameFgStatus: TextView
     private lateinit var exitBtn: Button
+    private lateinit var padBlock: ControlProfilesBlock
     private var exitArmedMs = 0L
 
     val root: FrameLayout = FrameLayout(activity).apply {
@@ -331,24 +334,9 @@ class GameSettingsPanel(
 
     private fun buildPad(parent: LinearLayout) {
         section(parent, tr("Touch controls", "Сенсорное управление"))
-        parent.addView(ui.label(tr("Scheme", "Схема"), top = 4))
-        val schemeHint = ui.body("", Ui.MUTED, 11f)
-        fun hint() {
-            schemeHint.text = if (live.controlScheme == LiveSettings.SCHEME_TOUCH)
-                tr("Touches act as mouse and keyboard: stick = WASD, swipe = look, in menus a tap clicks.",
-                    "Касания работают как мышь и клавиатура: стик = WASD, свайп = обзор, в меню касание = щелчок.")
-            else tr("A virtual Xbox controller.", "Виртуальный геймпад Xbox.")
-        }
-        hint()
-        val (scheme, _) = ui.segmented(LiveSettings.SCHEME_LABELS, live.controlScheme) { i ->
-            live.controlScheme = i
-            live.save(activity)
-            hint()
-            onPadChanged()
-        }
-        parent.addView(scheme)
-        parent.addView(schemeHint)
-        parent.addView(ui.slider(tr("Look sensitivity (touch)", "Чувствительность обзора (касания)"),
+        padBlock = ControlProfilesBlock(activity, ui, controls, onChanged = { onPadChanged() }, onEdit = { onEditLayout() })
+        parent.addView(padBlock.root)
+        parent.addView(ui.slider(tr("Look sensitivity (swipe, mouse stick)", "Чувствительность обзора (свайп, стик мыши)"),
             LiveSettings.LOOK_SENS_MIN, LiveSettings.LOOK_SENS_MAX, live.lookSens, { "$it %" },
             onChange = { v ->
                 live.lookSens = v
@@ -357,8 +345,7 @@ class GameSettingsPanel(
             onDone = { live.save(activity) },
             step = 10,
         ).first)
-        parent.addView(ui.ghost(tr("Edit layout", "Изменить раскладку"), Ui.ACCENT) { onEditLayout() },
-            ui.full(View(activity), top = 8))
+
         parent.addView(ui.toggle(tr("Show", "Показывать"), tr("Off: only the gear button stays on screen.", "Выкл — на экране остаётся только шестерёнка."), live.padEnabled) { on ->
             live.padEnabled = on
             live.save(activity)
@@ -520,6 +507,7 @@ class GameSettingsPanel(
         if (isShown) return
         root.visibility = View.VISIBLE
         root.bringToFront()
+        padBlock.refresh()  // the editor may have changed the layouts since the panel was last open
         refreshStatus()
         handler.postDelayed(statusUpdater, 500L)
     }

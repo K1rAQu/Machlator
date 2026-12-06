@@ -382,6 +382,88 @@ class UiKit(private val ctx: Context) {
     }
 
     /**
+     * One-of-N choice as a drop-down: a field with the chosen option; a tap unfolds the list under it (inside the
+     * layout, not a window of its own: the game screen keeps its focus and full-screen mode). Returns the view and a
+     * function that replaces the options and the selection without calling [onSelect].
+     */
+    fun select(options: List<String>, selected: Int, onSelect: (Int) -> Unit): Pair<LinearLayout, (List<String>, Int) -> Unit> {
+        val value = TextView(ctx).apply {
+            setTextColor(Ui.TEXT)
+            textSize = 14f
+            typeface = Ui.MEDIUM
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        val chevron = TextView(ctx).apply {
+            text = "▾"
+            setTextColor(Ui.MUTED)
+            textSize = 15f
+        }
+        val list = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            background = RoundDrawable(Ui.SURFACE_HI, Ui.LINE, dpf(1f), dpf(12f))
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            visibility = View.GONE
+        }
+        fun fold(open: Boolean) {
+            list.visibility = if (open) View.VISIBLE else View.GONE
+            chevron.text = if (open) "▴" else "▾"
+        }
+        val field = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = RoundDrawable(Ui.BG_DEEP, Ui.LINE, dpf(1f), dpf(12f))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            addView(value, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(chevron)
+            setOnClickListener { fold(list.visibility != View.VISIBLE) }
+        }
+        fun fill(opts: List<String>, sel: Int) {
+            value.text = opts.getOrNull(sel) ?: ""
+            list.removeAllViews()
+            opts.forEachIndexed { i, label ->
+                list.addView(TextView(ctx).apply {
+                    text = label
+                    textSize = 14f
+                    typeface = if (i == sel) Ui.MEDIUM else Ui.REGULAR
+                    setTextColor(if (i == sel) Ui.ACCENT else Ui.TEXT)
+                    if (i == sel) background = RoundDrawable(Ui.ACCENT_SOFT, 0, 0f, dpf(9f))
+                    setPadding(dp(12), dp(11), dp(12), dp(11))
+                    setOnClickListener {
+                        fill(opts, i)
+                        fold(false)
+                        onSelect(i)
+                    }
+                })
+            }
+        }
+        fill(options, selected)
+        val box = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(field)
+            addView(list, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4) })
+        }
+        return box to { opts: List<String>, sel: Int -> fill(opts, sel); fold(false) }
+    }
+
+    /** A row of colour dots, one of them ringed as chosen. Returns the row and a function that moves the ring. */
+    fun swatches(colors: List<Int>, selected: Int, onSelect: (Int) -> Unit): Pair<LinearLayout, (Int) -> Unit> {
+        val cells = ArrayList<View>()
+        fun paint(sel: Int) = cells.forEachIndexed { i, c ->
+            c.background = RoundDrawable(colors[i], if (i == sel) Ui.TEXT else 0, if (i == sel) dpf(2.5f) else 0f, dpf(20f))
+        }
+        val row = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+        colors.forEachIndexed { i, _ ->
+            val cell = View(ctx).apply { setOnClickListener { paint(i); onSelect(i) } }
+            cells += cell
+            row.addView(cell, LinearLayout.LayoutParams(dp(30), dp(30)).apply { if (i > 0) leftMargin = dp(8) })
+        }
+        paint(selected)
+        return row to { sel: Int -> paint(sel) }
+    }
+
+    /**
      * A caption with the value on the right, over a seek bar. [format] turns the value into its text; [onChange] gets
      * every value while the thumb moves (fromUser only), [onDone] the final one when it is released. The thumb moves
      * in [step]s: values are min, min + step, ... (a stored value in between shows as the step below it). The bar's

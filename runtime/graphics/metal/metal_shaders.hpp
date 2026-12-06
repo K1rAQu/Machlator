@@ -103,6 +103,36 @@ bool ubo_cbuffers();
 // Must be set before the first shader is translated.
 void set_clip_distance_emulated(bool on);
 bool clip_distance_emulated();
+// Native texel-buffer views (default on): a texture buffer whose format the device can read as a uniform texel buffer
+// gets a VkBufferView in bindless binding kTexelBufferBinding at its slot, and its table entry carries kTexBufViewFlag;
+// reads of such buffers are OpImageFetch (air_lower_textures.cpp tb_fetch_fn). Off when the device lacks update-after-
+// bind / dynamic indexing for uniform texel buffers: a cache variant of its own (_q64). Set before the first shader.
+constexpr uint32_t kTexelBufferBinding = 8;
+constexpr uint32_t kTexBufViewFlag = 0x10000u;  // TexBufEntry meta bit: the slot has a native view
+void set_texel_buffer_views(bool on);
+bool texel_buffer_views();
+// Read-only buffers through the texture cache (0.1.58, marker machlator_rbuf_views; needs texel_buffer_views()): every
+// MTLBuffer bound to a render stage gets an RGBA32_UINT uniform texel buffer view of its whole VkBuffer, in bindless
+// binding kRbufBinding at a slot of its own. The encoder passes a view word per [[buffer(n)]]: slot | (byte offset / 16)
+// << 16, 0 = no view (setBytes, offset not 16-aligned or >= 1 MiB). Push-constant members kPcFirstInlineView.. hold
+// those of buffers 0..7 (vertex, then fragment), StageArgs + kStageArgsViewOffset all 32. A vertex or fragment shader
+// that writes no device memory reads the dynamically indexed words of its buffer parameters through the view
+// (OpImageFetch: the texture cache instead of global loads) when the words sit in one 16-byte element, and through the
+// device address otherwise. A cache variant of its own (_q128). Set before the first shader.
+constexpr uint32_t kRbufBinding = 9;
+constexpr uint32_t kMaxRbufViews = 65536;  // slot 0 = no view
+void set_rbuf_views(bool on);
+bool rbuf_views();
+// Translations since start that read buffers through views: shaders eligible (vertex / fragment without device
+// writes), shaders with at least one such load, and the loads.
+void note_rbuf_translation(uint32_t loads);
+void rbuf_translation_stats(uint64_t& eligible, uint64_t& shaders, uint64_t& loads);
+// The translation variant of this run as a file-name suffix ("_q<mask>_e<mask>", empty for the plain one), final once
+// the bindless setup has run: the disk cache name of every shader carries it, and so do the pipeline cache file and
+// its PSO warm-up list (key_pipeline_cache_by_driver). Until 0.1.59 both were shared: with machlator_rbuf_views the
+// warm-up found every pipeline "already in the cache" (it was, for the plain shaders), and the game compiled the _q128
+// ones in the background all session, ~200-400 ms each, ~45 ms of CPU per frame (log 165212).
+std::string shader_variant_suffix();
 // The kUboSet bindings a module declares (bit b = binding b).
 uint32_t spirv_ubo_binding_mask(const std::vector<uint32_t>& words);
 
@@ -246,13 +276,53 @@ bool translate_air_to_spirv(
 //        instructions; Qualcomm: -1 % / -5.7 %).
 //      * S14: a merge construct whose body ends in one Switch, or is one loop left to the merge, is lowered without
 //        the single-iteration loop around it, like the plain if/else join since v35 (PlanItem::sel).
-constexpr uint32_t kShaderCacheVersion = 46;
+// v47: Lies of P (natively compiled UE4 MSL): precise air.* math next to fast_*, llvm.* math (llvm.fmuladd),
+//      air.convert.s/u (and integer sources of air.convert.f), air.any / air.all, a plain air.discard_fragment;
+//      the shaders that fell back on them before now translate (cached fallbacks of v46 are not reused).
+// v48: bool (i1) sources of air.convert.* lower to OpSelect: v47 emitted OpConvertUToF on an i1, which failed NIR
+//      validation and crashed Turnip's compiler (0.1.27, "u2f32 ... invalid src bit size: 1").
+// v49: texture calls whose AIR result is a plain vector (not the converter's struct) give it the AIR element type
+//      (int texels bitcast, half converted): v48 left a float vec4 that integer uses then read (invalid SPIR-V).
+// v50: zext / sext / uitofp / sitofp of <N x i1> vectors select lane-wise constants (were OpUConvert on a bool
+//      vector: "u2u8 ... invalid src bit size: 1" in Turnip, 0.1.29).
+// v51: min_lod_clamp of a sample is ignored (logged) instead of failing the shader (148 Lies of P fragment shaders);
+//      llvm.memset zero-initialises a whole local variable (or a tiling prefix of a local array).
+// v52: <4 x T> loads from / stores into a 3-lane vector local (float3 / int3 take 16 bytes in AIR) go through the
+//      3 lanes (154 Lies of P vertex shaders failed with "Mismatched local load type").
+// v53: UE4 varyings [[user(locnN)]] get Location N in both stages (were numbered per stage in declaration order,
+//      so vertex outputs and fragment inputs did not match).
+// v54: air.gather_texture_2d (non-array), air.sample_compare_depth_cube / air.sample_depth_cube (shadow cube maps),
+//      llvm.memcpy between local variables; sample_texture_3d_grad no longer reads dPdy as the offset.
+// v55: texture-buffer kinds 10..18 (RGBA8Snorm, RG32/RGBA32 raw, RG/RGBA16 Float/Snorm/Unorm): UE4 vertex
+//      factories fetch tangents / UVs through them; they read 0 before (flat, unlit 3D geometry).
+// v56: texture-buffer kinds 19..22 (RGBA16 / RG16 Uint / Sint); [[base_vertex]] / [[base_instance]] read BuiltIn
+//      BaseVertex / BaseInstance (DrawParameters) instead of 0.
+// v57: air.base_vertex / air.base_instance were decoded as unknown semantics (v56 never materialized them);
+//      [[render_target_array_index]] / [[viewport_array_index]] -> BuiltIn Layer / ViewportIndex (vertex output,
+//      fragment input) for layered render passes.
+// v58: block-order CFG checks selection nesting (an inner header merging past the outer merge goes to the
+//      structurizer); the 24 Chunk2 / 4 Chunk0 fragment shaders with `a && b` short-circuits now validate.
+// v59: llvm.memcpy device -> device, air.read_texture_1d, air.read_texture_2d_ms (sample = the texel: textures are
+//      single-sampled), air.get_num_samples_texture_2d_ms (1), air.is_function_constant_defined (false).
+// v60: texture-buffer reads / writes call tb_read_fn / tb_write_fn: R32 kinds branch past the all-format decode
+//      (and write with one store instead of two atomics). Niagara cs:8422 177k -> see corpus.
+// v61: texture-buffer reads with a native view (TexBufEntry flag kTexBufViewFlag) are OpImageFetch on the bindless
+//      uniform texel buffer table (set 0, binding kTexelBufferBinding): texture cache and hardware format decode
+//      instead of a device-address load and the decode switch (UE4 vertex factories: tangents / UVs per vertex).
+// v62: the fallback element address of a native-view read (base + coord * bpp, 64-bit) is computed inside
+//      tb_fetch_fn's device-address branch: the Turnip compiler kept it in the native path (vs:bd2ef819df8c).
+constexpr uint32_t kShaderCacheVersion = 62;
 
 // Push-constant layout shared by the translator and metal_runtime's PushConstantsData: 5 u64 members (StageArgs
 // table addresses of VS / FS / CS, null buffer, texture-buffer table), then kPcInlineBufs u64 buffer addresses of
 // the vertex or compute stage (member kPcFirstInlineBuf..) and kPcInlineBufs of the fragment stage.
 constexpr uint32_t kPcFirstInlineBuf = 5;
 constexpr uint32_t kPcInlineBufs = 8;
+// rbuf_views(): then 2 * kPcInlineBufs u32 view words (member kPcFirstInlineView.., byte offset kPcInlineViewOffset),
+// vertex / compute stage first. The StageArgs table holds all 32 view words of a stage at kStageArgsViewOffset.
+constexpr uint32_t kPcFirstInlineView = kPcFirstInlineBuf + 2 * kPcInlineBufs;
+constexpr uint32_t kPcInlineViewOffset = kPcFirstInlineView * 8;
+constexpr uint64_t kStageArgsViewOffset = 592;
 // GPU-fault deny lists are carried over from cache versions >= this one. Raise it to kShaderCacheVersion when a
 // translator fix may cure shaders on the list, so they are retried once (v9 retried v8's: 85e8 hung on
 // simdgroup barriers; v10 retries 704 / 7249, whose wild pointer reads the wild-address guard now catches;
@@ -413,6 +483,9 @@ public:
     uint32_t type_vector(uint32_t comp_type, uint32_t count);
     // Total bit width of an existing int/float scalar or vector type (0 = not one); creates nothing.
     uint32_t numeric_type_bits(uint32_t type_id) const;
+    // The type / constant declaration of `id` (opcode and the words after the result id); false when `id` is not
+    // declared in the types-and-constants section. Linear scan: for rare paths only.
+    bool find_decl(uint32_t id, uint32_t& opcode, std::vector<uint32_t>& operands) const;
     uint32_t type_array(uint32_t elem_type, uint32_t len_const_id);
     uint32_t type_runtime_array(uint32_t elem_type);
     uint32_t type_struct(const std::vector<uint32_t>& members);

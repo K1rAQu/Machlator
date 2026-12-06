@@ -1,10 +1,16 @@
 #include "frameworks_core.hpp"
 
 #include <pthread.h>
+#include <strings.h>
 #include <unistd.h>
+
+#include <cctype>
+#include <ctime>
+#include <memory>
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -12,6 +18,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -23,6 +31,7 @@
 #include "../audio/audio_shim.hpp"
 #include "../core/device_info.hpp"
 #include "../core/logger.hpp"
+#include "../darwin/darwin_abi.hpp"
 #include "../darwin/thread_policy.hpp"
 #include "../objc/objc_runtime.hpp"
 
@@ -37,7 +46,9 @@ namespace {
 constexpr const char* kTag = "MLR_FW";
 
 DisplayConfig g_display{};
-std::string g_bundle_dir = "/Applications/Cyberpunk 2077/Cyberpunk2077.app";
+std::string g_bundle_dir;       // set_app_paths: the game's .app folder
+std::string g_bundle_id;        // set_app_identity: what -[NSBundle bundleIdentifier] answers
+std::string g_executable_name;  // set_app_identity: the file in Contents/MacOS/
 std::string g_docs_dir = "/tmp";
 
 struct NSRect {
@@ -292,6 +303,8 @@ struct NSEventObj : objc::ObjcObject {
     uint16_t key_code;
     int64_t button;   // buttonNumber
     double timestamp;
+    void* chars;      // -characters (Shift applied), NSString
+    void* chars_raw;  // -charactersIgnoringModifiers
 };
 
 struct PendingInputEvent {
@@ -415,8 +428,67 @@ const char* event_selector(uint64_t type) {
     }
 }
 
+// The text of a key on a US ANSI keyboard (Carbon kVK_* code -> UTF-16), 0 = none. UE4 (Lies of P) finds letter,
+// digit and punctuation keys by -charactersIgnoringModifiers, not by keyCode (FInputKeyManager: virtual-key map for
+// special keys, character map for the rest): with empty -characters A / D / SPACE prompts never reacted.
+uint16_t key_char(uint16_t key, bool shift) {
+    static constexpr char kAnsi[0x33] = {
+        'a', 's', 'd', 'f', 'h', 'g', 'z', 'x', 'c', 'v', 0,   'b', 'q', 'w', 'e', 'r', 'y', 't', '1', '2',
+        '3', '4', '6', '5', '=', '9', '7', '-', '8', '0', ']', 'o', 'u', '[', 'i', 'p', '\r', 'l', 'j', '\'',
+        'k', ';', '\\', ',', '/', 'n', 'm', '.', '\t', ' ', '`'};
+    static constexpr char kShifted[] = "~!@#$%^&*()_+{}|:\"<>?";
+    static constexpr char kPlain[] = "`1234567890-=[]\\;',./";
+    if (key < sizeof(kAnsi)) {
+        char c = kAnsi[key];
+        if (!c) return 0;
+        if (shift) {
+            if (c >= 'a' && c <= 'z') return static_cast<uint16_t>(c - 'a' + 'A');
+            for (size_t i = 0; kPlain[i]; ++i) {
+                if (kPlain[i] == c) return static_cast<uint8_t>(kShifted[i]);
+            }
+        }
+        return static_cast<uint8_t>(c);
+    }
+    switch (key) {
+        case 0x33: return 0x7F;     // Delete (backspace)
+        case 0x35: return 0x1B;     // Escape
+        case 0x4C: return 0x03;     // keypad Enter
+        case 0x75: return 0xF728;   // NSDeleteFunctionKey (forward delete)
+        case 0x7B: return 0xF702;   // NSLeftArrowFunctionKey
+        case 0x7C: return 0xF703;   // NSRightArrowFunctionKey
+        case 0x7D: return 0xF701;   // NSDownArrowFunctionKey
+        case 0x7E: return 0xF700;   // NSUpArrowFunctionKey
+        default: return 0;
+    }
+}
+
+// NSString of one UTF-16 unit (empty for 0), made once per character and kept.
+void* key_string(uint16_t ch) {
+    static std::mutex mtx;
+    static std::unordered_map<uint16_t, void*> cache;
+    std::lock_guard lock(mtx);
+    auto it = cache.find(ch);
+    if (it != cache.end()) return it->second;
+    char utf8[4] = {};
+    if (ch == 0) {
+    } else if (ch < 0x80) {
+        utf8[0] = static_cast<char>(ch);
+    } else if (ch < 0x800) {
+        utf8[0] = static_cast<char>(0xC0 | (ch >> 6));
+        utf8[1] = static_cast<char>(0x80 | (ch & 0x3F));
+    } else {
+        utf8[0] = static_cast<char>(0xE0 | (ch >> 12));
+        utf8[1] = static_cast<char>(0x80 | ((ch >> 6) & 0x3F));
+        utf8[2] = static_cast<char>(0x80 | (ch & 0x3F));
+    }
+    void* s = make_nsstring(utf8);
+    cache.emplace(ch, s);
+    return s;
+}
+
 // Next queued event as an NSEvent, nullptr when none matches `mask`. Objects come from a ring that is never freed:
-// the game handles each event inside -sendEvent: and keeps none, so a slot is free again long before it comes round.
+// the game handles each event inside -sendEvent: (UE4: copies it into its deferred-event queue from the local monitor
+// and reads it again on the game thread within a frame), so a slot is free again long before it comes round.
 void* input_next_event(uint64_t mask, bool dequeue) {
     if (!g_cls_nsevent) return nullptr;
     PendingInputEvent e;
@@ -427,9 +499,9 @@ void* input_next_event(uint64_t mask, bool dequeue) {
         if (e.type < 64 && !(mask & (1ull << e.type))) return nullptr;
         if (dequeue) ++g_input_head;
     }
-    constexpr size_t kRing = 128;
+    constexpr size_t kRing = 512;
     static NSEventObj* s_ring[kRing] = {};
-    static size_t s_next = 0;  // main thread only (the game's event pump)
+    static size_t s_next = 0;  // main thread only (the event pump)
     NSEventObj*& slot = s_ring[s_next++ % kRing];
     if (!slot) slot = static_cast<NSEventObj*>(objc::alloc_object(g_cls_nsevent, sizeof(NSEventObj)));
     slot->type = e.type;
@@ -443,7 +515,73 @@ void* input_next_event(uint64_t mask, bool dequeue) {
     slot->key_code = e.key_code;
     slot->button = e.button;
     slot->timestamp = event_timestamp();
+    const bool key = e.type == kEvKeyDown || e.type == kEvKeyUp;
+    slot->chars_raw = key_string(key ? key_char(e.key_code, false) : 0);
+    slot->chars = key_string(key ? key_char(e.key_code, (e.flags & (1ull << 17)) != 0) : 0);
     return slot;
+}
+
+// --- Local event monitors (+[NSEvent addLocalMonitorForEventsMatchingMask:handler:]) ---
+// AppKit hands every event it dequeues to the application's local monitors first, in the order they were added; a
+// handler returns the event to dispatch (possibly another one) or nil to swallow it. UE4's FMacApplication installs
+// one for NSEventMaskAny (HandleNSEvent: copies the event into its deferred queue, swallows key events) and reads
+// no other input path: up to 0.1.35 the handler was dropped and touch / keyboard input never reached Lies of P.
+struct LocalEventMonitor {
+    uint64_t mask;
+    void* block;   // Block_copy'd NSEvent* (^)(NSEvent*)
+    void* handle;  // the opaque object returned to the caller (for -removeMonitor:)
+};
+std::mutex g_monitor_mtx;
+std::vector<LocalEventMonitor> g_local_monitors;
+
+void* add_local_event_monitor(uint64_t mask, void* handler) {
+    if (!handler) return nullptr;
+    static objc::ObjcClass* const s_cls = objc::lookup_class("NSObject");
+    LocalEventMonitor m{mask, darwin_Block_copy(handler), objc::alloc_object(s_cls, sizeof(objc::ObjcObject))};
+    {
+        std::lock_guard lock(g_monitor_mtx);
+        g_local_monitors.push_back(m);
+    }
+    MLR_LOGI(kTag, "NSEvent local monitor added: mask 0x%llx handler %p -> %p", static_cast<unsigned long long>(mask),
+             handler, m.handle);
+    return m.handle;
+}
+
+void remove_event_monitor(void* handle) {
+    void* blk = nullptr;
+    {
+        std::lock_guard lock(g_monitor_mtx);
+        for (auto it = g_local_monitors.begin(); it != g_local_monitors.end(); ++it) {
+            if (it->handle == handle) {
+                blk = it->block;
+                g_local_monitors.erase(it);
+                break;
+            }
+        }
+    }
+    if (blk) darwin_Block_release(blk);
+    MLR_LOGI(kTag, "NSEvent monitor %p removed%s", handle, blk ? "" : " (not a local monitor)");
+}
+
+// Runs the local monitors over `ev`; nullptr when one swallowed it. Main thread (the event pump).
+void* apply_local_monitors(void* ev) {
+    std::vector<LocalEventMonitor> mons;
+    {
+        std::lock_guard lock(g_monitor_mtx);
+        if (g_local_monitors.empty()) return ev;
+        mons = g_local_monitors;
+    }
+    for (const LocalEventMonitor& m : mons) {
+        if (!ev) return nullptr;
+        if (static_cast<objc::ObjcObject*>(ev)->isa == g_cls_nsevent) {
+            const uint64_t type = static_cast<NSEventObj*>(ev)->type;
+            if (type < 64 && !(m.mask & (1ull << type))) continue;
+        }
+        auto fn = reinterpret_cast<void* (*)(void*, void*)>(
+            *reinterpret_cast<void**>(static_cast<uint8_t*>(m.block) + 0x10));
+        if (fn) ev = fn(m.block, ev);
+    }
+    return ev;
 }
 
 // -[NSApplication sendEvent:]: what AppKit's window would do with it. Mouse events go to the content view (the
@@ -938,6 +1076,14 @@ void nsapp_run(objc::ObjcObject* self, objc::SEL sel) {
     uint64_t ticks = 0;
     while (!g_should_quit.load(std::memory_order_relaxed)) {
         tick_run_loop_timers();
+        // -[NSApplication run] dequeues the events itself (UE4 never calls nextEventMatchingMask:): local monitors
+        // first, then -sendEvent: for what they let through.
+        for (int n = 0; n < 256; ++n) {
+            void* ev = input_next_event(~0ull, true);
+            if (!ev) break;
+            ev = apply_local_monitors(ev);
+            if (ev) nsapp_sendEvent(self, nullptr, ev);
+        }
         ++ticks;
         const int64_t now = now_steady_ms();
         int64_t cap = kRunLoopMaxWaitMs;
@@ -972,6 +1118,15 @@ void* nsapp_nextEventMatchingMask(objc::ObjcObject*, objc::SEL, uint64_t mask, v
     static bool s_mid_pump = false;  // main thread only
     if (!s_mid_pump) tick_run_loop_timers();
     void* ev = input_next_event(mask, dequeue);
+    // Local monitors see a dequeued event before the caller does; a swallowed one is skipped.
+    while (ev && dequeue) {
+        void* kept = apply_local_monitors(ev);
+        if (kept) {
+            ev = kept;
+            break;
+        }
+        ev = input_next_event(mask, dequeue);
+    }
     s_mid_pump = ev != nullptr;
     return ev;
 }
@@ -1126,6 +1281,8 @@ struct GCGamepadObj : objc::ObjcObject {
     GCElementObj* pads[3];                // dpad, leftThumbstick, rightThumbstick
     void* value_handler;
     void* controller;
+    bool is_snap;              // a -capture snapshot: elements read `snap`, not the live values
+    float snap[kSlotCount];
 };
 struct GCControllerObj : objc::ObjcObject {
     GCGamepadObj* gamepad;
@@ -1139,12 +1296,26 @@ std::atomic<uint32_t> g_gp_seq{0};
 uint32_t g_gp_seen_seq = 0;
 std::atomic<float> g_gp_values[kSlotCount];  // state last delivered to the game (what -value reports)
 GCControllerObj* g_vctrl = nullptr;
+std::atomic<bool> g_gc_handlers_set{false};  // the game installed a value / pressed-changed handler
 
 constexpr float kAnalogPressedThreshold = 0.25f;
 
 float gp_slot_value(int slot) {
     return (slot >= 0 && slot < kSlotCount) ? g_gp_values[slot].load(std::memory_order_relaxed) : 0.0f;
 }
+
+// What an element reports: its snapshot's frozen value, or the live published one.
+float elem_value(const GCElementObj* e) {
+    if (!e || e->slot < 0 || e->slot >= kSlotCount) return 0.0f;
+    const auto* gp = static_cast<const GCGamepadObj*>(e->gamepad);
+    return (gp && gp->is_snap) ? gp->snap[e->slot] : gp_slot_value(e->slot);
+}
+
+// -[GCController capture] snapshots (UE4 keeps the previous one to find presses: it compares two captures, so they
+// must be distinct objects). A ring, reused round-robin: the caller holds at most the last two.
+constexpr size_t kGcSnapshots = 8;
+GCControllerObj* g_gc_snapshots[kGcSnapshots] = {};
+std::atomic<uint32_t> g_gc_snapshot_next{0};
 
 void gp_compute(const VirtualGamepadState& s, float out[kSlotCount]) {
     auto bit = [&](uint32_t b) { return ((s.buttons >> b) & 1u) ? 1.0f : 0.0f; };
@@ -1184,6 +1355,7 @@ using GcPadFn = void (*)(void*, void*, float, float);
 using GcGamepadFn = void (*)(void*, void*, void*);
 
 void gc_set_handler(void** slot, void* block, const char* what, const char* elem) {
+    if (block) g_gc_handlers_set.store(true, std::memory_order_release);
     void* copy = block ? darwin_Block_copy(block) : nullptr;
     void* old = __atomic_exchange_n(slot, copy, __ATOMIC_ACQ_REL);
     if (old) darwin_Block_release(old);
@@ -1216,7 +1388,9 @@ void pump_virtual_gamepad() {
     // (0x101903a4c: cmp x1,#4; b.hs abort). -assignControllerToPlayers sets it once the input system is up
     // (main-queue block from the 0x100030aa0 waiter). Until then the state stays pending, not dropped.
     const int64_t player = g_vctrl->player_index;
-    if (player < 0 || player >= 4) {
+    // Only value-changed handlers need the player index (Cyberpunk). A game that installs none and polls -value
+    // (UE4 / Lies of P never sets -playerIndex) gets the state at once.
+    if ((player < 0 || player >= 4) && g_gc_handlers_set.load(std::memory_order_acquire)) {
         static std::atomic<bool> s_logged{false};
         if (!s_logged.exchange(true)) {
             MLR_LOGW(kTag, "Virtual gamepad: input held, game has not assigned a player index yet (playerIndex=%lld)",
@@ -1290,7 +1464,10 @@ void register_virtual_game_controller() {
         e->gamepad = gp;
         return e;
     };
+    // One object graph per controller: the live one (g_vctrl) and kGcSnapshots frozen copies for -capture.
+    auto build_controller = [&](bool snapshot) -> GCControllerObj* {
     auto* gp = static_cast<GCGamepadObj*>(objc::alloc_object(cls_gp, sizeof(GCGamepadObj)));
+    gp->is_snap = snapshot;
     static const char* kButtonNames[kSlotPadBase] = {
         "buttonA", "buttonB", "buttonX", "buttonY", "leftShoulder", "rightShoulder",
         "leftThumbstickButton", "rightThumbstickButton", "buttonMenu", "buttonOptions", "buttonHome",
@@ -1314,7 +1491,12 @@ void register_virtual_game_controller() {
     ctrl->gamepad = gp;
     ctrl->player_index = -1;  // GCControllerPlayerIndexUnset
     gp->controller = ctrl;
+    return ctrl;
+    };
+    GCControllerObj* ctrl = build_controller(false);
+    GCGamepadObj* gp = ctrl->gamepad;
     g_vctrl = ctrl;
+    for (auto& s : g_gc_snapshots) s = build_controller(true);
 
     using objc::IMP;
     // GCControllerElement / ButtonInput / AxisInput
@@ -1333,13 +1515,13 @@ void register_virtual_game_controller() {
         return e->kind == kGcAxis ? e->slot >= kSlotPadBase + 6 : e->slot > 0;
     }));
     objc::register_method(cls_btn, "value", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL) -> float {
-        return e ? gp_slot_value(e->slot) : 0.0f;
+        return elem_value(e);
     }));
     objc::register_method(cls_btn, "isPressed", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL) -> bool {
-        return e && gp_slot_value(e->slot) > kAnalogPressedThreshold;
+        return elem_value(e) > kAnalogPressedThreshold;
     }));
     objc::register_method(cls_btn, "isTouched", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL) -> bool {
-        return e && gp_slot_value(e->slot) > 0.0f;
+        return elem_value(e) > 0.0f;
     }));
     objc::register_method(cls_btn, "setValueChangedHandler:", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL, void* blk) {
         if (e) gc_set_handler(&e->value_handler, blk, "valueChangedHandler", e->name);
@@ -1354,7 +1536,7 @@ void register_virtual_game_controller() {
         return e ? __atomic_load_n(&e->pressed_handler, __ATOMIC_ACQUIRE) : nullptr;
     }));
     objc::register_method(cls_axis, "value", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL) -> float {
-        return e ? gp_slot_value(e->slot) : 0.0f;
+        return elem_value(e);
     }));
     objc::register_method(cls_axis, "setValueChangedHandler:", reinterpret_cast<IMP>(+[](GCElementObj* e, objc::SEL, void* blk) {
         if (e) gc_set_handler(&e->value_handler, blk, "valueChangedHandler", e->name);
@@ -1435,7 +1617,35 @@ void register_virtual_game_controller() {
         MLR_LOGI(kTag, "GameController: setPlayerIndex:%lld", static_cast<long long>(idx));
     }));
     objc::register_method(cls_ctrl, "isAttachedToDevice", reinterpret_cast<IMP>(+[](GCControllerObj*, objc::SEL) -> bool { return true; }));
-    objc::register_method(cls_ctrl, "isSnapshot", reinterpret_cast<IMP>(+[](GCControllerObj*, objc::SEL) -> bool { return false; }));
+    objc::register_method(cls_ctrl, "isSnapshot", reinterpret_cast<IMP>(+[](GCControllerObj* c, objc::SEL) -> bool {
+        return c && c->gamepad && c->gamepad->is_snap;
+    }));
+    // UE4 (Lies of P, FAppleControllerInterface) polls every frame: [[controller capture] extendedGamepad], reads the
+    // elements' -value / -isPressed and compares them with the previous capture it kept: a press is a difference
+    // between two snapshots. Unimplemented up to 0.1.35 (nil: no input); 0.1.36 returned the live controller, so the
+    // previous and the current capture were one object and never differed. Now: a frozen copy from a ring.
+    objc::register_method(cls_ctrl, "capture", reinterpret_cast<IMP>(+[](GCControllerObj* c, objc::SEL) -> void* {
+        if (!c || !c->gamepad) return nullptr;
+        if (c->gamepad->is_snap) return c;  // a snapshot's capture is itself (frozen anyway)
+        GCControllerObj* s = g_gc_snapshots[g_gc_snapshot_next.fetch_add(1, std::memory_order_relaxed) % kGcSnapshots];
+        if (!s) return c;
+        for (int i = 0; i < kSlotCount; ++i) s->gamepad->snap[i] = gp_slot_value(i);
+        s->player_index = c->player_index;
+        static std::atomic<uint32_t> s_polls{0};
+        const uint32_t n = s_polls.fetch_add(1, std::memory_order_relaxed);
+        if (n == 0) MLR_LOGI(kTag, "GameController: -capture polled (snapshot ring of %zu)", kGcSnapshots);
+        static std::atomic<uint32_t> s_input_logs{0};
+        bool any = false;
+        for (int i = 0; i < kSlotCount && !any; ++i) any = s->gamepad->snap[i] != 0.0f;
+        if (any && s_input_logs.fetch_add(1, std::memory_order_relaxed) < 12) {
+            const float* v = s->gamepad->snap;
+            MLR_LOGI(kTag, "GameController: capture #%u with input: A=%.0f B=%.0f X=%.0f Y=%.0f LB=%.0f RB=%.0f LT=%.2f RT=%.2f "
+                     "dpad=(%.0f,%.0f) L=(%.2f,%.2f) R=(%.2f,%.2f)", n, v[kSlotA], v[kSlotB], v[kSlotX], v[kSlotY], v[kSlotLB],
+                     v[kSlotRB], v[kSlotLT], v[kSlotRT], v[kSlotPadBase + 4], v[kSlotPadBase + 5], v[kSlotPadBase + 10],
+                     v[kSlotPadBase + 11], v[kSlotPadBase + 16], v[kSlotPadBase + 17]);
+        }
+        return s;
+    }));
     objc::register_method(cls_ctrl, "handlerQueue", reinterpret_cast<IMP>(+[](GCControllerObj* c, objc::SEL) -> void* { return c ? c->handler_queue : nullptr; }));
     objc::register_method(cls_ctrl, "setHandlerQueue:", reinterpret_cast<IMP>(+[](GCControllerObj* c, objc::SEL, void* q) {
         if (c) c->handler_queue = q;
@@ -1780,11 +1990,18 @@ void set_app_paths(const std::string& bundle_dir, const std::string& docs_dir) {
     g_bundle_dir = bundle_dir;
     g_docs_dir = docs_dir;
 }
+void set_app_identity(const std::string& bundle_id, const std::string& executable_name) {
+    g_bundle_id = bundle_id;
+    g_executable_name = executable_name;
+}
+const std::string& app_executable_name() { return g_executable_name; }
 void set_run_loop_max_ms(uint64_t max_ms) { g_run_loop_max_ms.store(max_ms, std::memory_order_relaxed); }
 void request_app_quit() {
     g_should_quit.store(true, std::memory_order_relaxed);
     wake_main_run_loop();
 }
+
+#include "frameworks_core_extra.inl"
 
 void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::ObjcClass* nsobj = objc::lookup_class("NSObject");
@@ -2692,14 +2909,12 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         objc::register_method(cls_ev, "window", reinterpret_cast<objc::IMP>(+[](NSEventObj*, objc::SEL) -> void* {
             return g_key_window.load(std::memory_order_acquire);
         }));
-        // Text is not typed through these events (no IME): -characters is an empty string.
-        objc::register_method(cls_ev, "characters", reinterpret_cast<objc::IMP>(+[](NSEventObj*, objc::SEL) -> void* {
-            static void* const s_empty = make_nsstring("");
-            return s_empty;
+        // Key text from the key code on a US layout (key_char; no IME), empty for other events.
+        objc::register_method(cls_ev, "characters", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> void* {
+            return e && e->chars ? e->chars : key_string(0);
         }));
-        objc::register_method(cls_ev, "charactersIgnoringModifiers", reinterpret_cast<objc::IMP>(+[](NSEventObj*, objc::SEL) -> void* {
-            static void* const s_empty = make_nsstring("");
-            return s_empty;
+        objc::register_method(cls_ev, "charactersIgnoringModifiers", reinterpret_cast<objc::IMP>(+[](NSEventObj* e, objc::SEL) -> void* {
+            return e && e->chars_raw ? e->chars_raw : key_string(0);
         }));
     }
     // NSCursor: the game sets its own cursor images (initWithImage:hotSpot: + -set); there is no system cursor on
@@ -2778,11 +2993,11 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
 
     if (auto* cls_ev = objc::lookup_class("NSEvent")) {
         objc::register_class_method(cls_ev, "addLocalMonitorForEventsMatchingMask:handler:",
-            reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, uint64_t, void*) -> void* {
-                return reinterpret_cast<void*>(1);
+            reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, uint64_t mask, void* handler) -> void* {
+                return add_local_event_monitor(mask, handler);
             }));
         objc::register_class_method(cls_ev, "removeMonitor:",
-            reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, void*) {}));
+            reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, void* handle) { remove_event_monitor(handle); }));
     }
 
     if (auto* cls_timer = objc::lookup_class("NSTimer")) {
@@ -2965,10 +3180,10 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         return make_nsstring(g_bundle_dir + "/Contents/Resources");
     }));
     objc::register_method(cls_bundle, "executablePath", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* {
-        return make_nsstring(g_bundle_dir + "/Contents/MacOS/Cyberpunk2077");
+        return make_nsstring(g_bundle_dir + "/Contents/MacOS/" + g_executable_name);
     }));
     objc::register_method(cls_bundle, "bundleIdentifier", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* {
-        return make_nsstring("com.cdprojektred.Cyberpunk2077");
+        return make_nsstring(g_bundle_id);
     }));
     reg_cls("NSBundle");
 }

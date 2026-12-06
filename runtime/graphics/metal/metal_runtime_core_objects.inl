@@ -36,7 +36,10 @@ struct MlrMTLBuffer : objc::ObjcObject {
     MlrMTLDevice* device = nullptr;
     vk::VkAllocatedBuffer vk_buf{};
     uint64_t options = 0;
+    // Read-only view slot (rbuf_views(), rbuf_slot_of): 0 = not made yet, kRbufNone = the buffer has none.
+    std::atomic<uint32_t> rview{0};
 };
+inline constexpr uint32_t kRbufNone = UINT32_MAX;
 
 struct MlrMTLTexture : objc::ObjcObject {
     MlrMTLDevice* device = nullptr;
@@ -54,6 +57,9 @@ struct MlrMTLTexture : objc::ObjcObject {
     uint64_t usage = 0;
     uint64_t gpu_id = 0x10000001ULL;
     bool is_swapchain_image = false;
+    bool rt_slices_3d = false;  // 3D image created 2D_ARRAY_COMPATIBLE: its depth slices can be attachments
+    bool img_3d = false;        // VK_IMAGE_TYPE_3D (also at depth 1: vk_img.depth > 1 alone does not say it)
+    bool cube_traced = false;   // cube image larger than 1x1 (cube_trace, diagnostic); views inherit it
     uint32_t swapchain_index = 0;
     // Swapchain only: acquire semaphore not yet waited on by any submitted command buffer
     // (guarded by g_vk_cmd_mtx).
@@ -200,6 +206,10 @@ struct MlrMTLRenderPassDescriptor : objc::ObjcObject {
     uint64_t tile_height = 0;
     uint64_t rt_width = 0;   // renderTargetWidth/Height: render area of attachment-less passes
     uint64_t rt_height = 0;
+    void* visibility_buffer = nullptr;  // visibilityResultBuffer (occlusion queries: enc_set_visibility_result_mode)
+    // renderTargetArrayLength: layered rendering ([[render_target_array_index]] picks the layer / 3D slice per
+    // primitive). 0 / 1 = one layer.
+    uint64_t rt_array_length = 0;
 };
 
 // Attachment format signature of a render pass or PSO. A Vulkan pipeline is compatible with every render pass
@@ -388,6 +398,8 @@ struct MlrCAMetalLayer : objc::ObjcObject {
 
 struct MlrMTLCommandQueue : objc::ObjcObject {};
 
+struct VisQueryPool;  // occlusion queries (metal_runtime_rec_encoder_types.inl)
+
 struct MlrMTLCommandBuffer : objc::ObjcObject {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkSemaphore acquire_sem = VK_NULL_HANDLE;
@@ -443,6 +455,21 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     // GPU completion tracking (see "GPU completion tracking"): submission sequence number (0 = never
     // submitted), MTLCommandBufferStatus and CLOCK_MONOTONIC submit / completion times.
     uint64_t submit_seq = 0;
+    std::atomic<bool> cube_traced{false};  // cube_trace logged work of this command buffer: its commit is logged too
+    // staging_check (diagnostic, metal_runtime_mem_resources.inl): buffer -> texture uploads of this command buffer
+    // whose source bytes are hashed again at commit and once the GPU has finished. Appended while recording (under
+    // the recording lock), read by the commit and then by the completion thread only.
+    struct StagingCheck {
+        const uint8_t* bytes = nullptr;
+        uint64_t len = 0;
+        uint64_t hash_encode = 0, hash_commit = 0;
+        const void* buf = nullptr;  // the MlrMTLBuffer (an address only: it may be gone by completion)
+        VkBuffer vk_buf = VK_NULL_HANDLE;
+        uint64_t tex_id = 0;
+        VkImage img = VK_NULL_HANDLE;
+        uint32_t level = 0, layer = 0, w = 0, h = 0;
+    };
+    std::vector<StagingCheck> staging_checks;
     std::atomic<uint32_t> status{0};
     int64_t submit_ns = 0;
     // When the last vkQueueSubmit of this command buffer returned (0 = not submitted): the earliest the GPU can have
@@ -499,6 +526,11 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     static constexpr uint32_t kKeepInline = 24;
     std::atomic<uint32_t> keep_n{0};
     objc::ObjcObject* keep_inline[kKeepInline]{};
+    // Occlusion queries (vis_pool_begin_locked): this command buffer's query pool (owned by the render encoder that
+    // took it, which gives it back once the command buffer completed) and its next unreserved query. Guarded by this
+    // command buffer's recording lock (render passes begin under it). Zero (calloc) = none.
+    VisQueryPool* vis_pool = nullptr;
+    uint32_t vis_pool_next = 0;
 };
 
 // Layout shared with air_lower.hpp (kStageArgsGridOffset == offsetof(grid_size)).
@@ -507,8 +539,12 @@ struct StageArgs {
     uint32_t textures[64]{};
     uint32_t samplers[16]{};
     uint32_t grid_size[4]{};  // compute dispatchThreads: threads outside the grid exit (0 = no clip)
+    // Read-only buffer view words of buffers[] (rbuf_views(): render stages only; 0 = no view). Uploaded only when
+    // the feature is on (stage_args_bytes).
+    uint32_t buf_views[32]{};
 };
-static_assert(offsetof(StageArgs, grid_size) == 576, "StageArgs layout must match the AIR->SPIR-V translator");
+static_assert(offsetof(StageArgs, grid_size) == 576 && offsetof(StageArgs, buf_views) == kStageArgsViewOffset,
+              "StageArgs layout must match the AIR->SPIR-V translator");
 // Since shader cache v38 the shaders take buffers[0 .. kPcInlineBufs) from the push constants (PushConstantsData
 // bufs_a / bufs_b, copied from the encoder's StageArgs at every draw / dispatch) and never read those slots from the
 // table. Only a change of what they do read from it -- the other buffer slots, textures, samplers, the grid size --

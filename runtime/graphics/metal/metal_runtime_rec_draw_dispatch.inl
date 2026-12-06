@@ -192,6 +192,173 @@ void enc_draw_indexed_impl(
                  enc->is_swapchain_pass ? 1 : 0);
     }
 }
+// Occlusion queries. Metal: draws after setVisibilityResultMode:(Boolean 1 | Counting 2) offset: accumulate into the
+// 8-byte slot at `offset` of the pass's visibilityResultBuffer; UE4 (FMetalQueryBuffer) reads it on the CPU after the
+// command buffer completes and culls what it finds occluded. 0.1.38 had no setter: every slot stayed 0 (everything
+// culled, missing geometry); 0.1.39..0.1.42 wrote every slot "visible", which turned UE4's occlusion culling off
+// (the whole frustum drawn: ~19M vertices in the G-buffer pass of log 093817). Since 0.1.43 each enable begins a
+// VK_QUERY_TYPE_OCCLUSION query in the pass's pool (vis_pool_begin_locked) and the results are copied into the
+// slots after the pass. A slot that cannot get its own query -- enabled more than once in the pass (Metal sums the
+// draws of all of them), the pool's reset range exhausted, no pool -- is still written "visible" (Boolean 1,
+// Counting 65536 samples): it only costs culling, never a missing object.
+MlrMTLRenderCommandEncoder* vis_owner(MlrMTLRenderCommandEncoder* enc) {
+    return enc->parallel_child && enc->parallel_root ? enc->parallel_root : enc;
+}
+
+// Ends the query active in enc->rec->cmd (inside the pass), under enc->rec's recording lock.
+void vis_end_active_locked(MlrMTLRenderCommandEncoder* enc) {
+    if (!enc->vis_active) return;
+    MlrMTLRenderCommandEncoder* owner = vis_owner(enc);
+    if (enc->rec && enc->rec->cmd != VK_NULL_HANDLE && owner->vis_pool) {
+        vkCmdEndQuery(enc->rec->cmd, owner->vis_pool->pool, enc->vis_active - 1);
+    }
+    enc->vis_active = 0;
+}
+
+void enc_set_visibility_result_mode(MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t mode, uint64_t offset) {
+    if (!enc) return;
+    MlrMTLRenderCommandEncoder* owner = vis_owner(enc);
+    if (mode == 0 /* Disabled */) {
+        if (enc->vis_active && enc->rec) {
+            RecGuard rg(enc->rec);
+            vis_end_active_locked(enc);
+        }
+        return;
+    }
+    if (!owner->vis_buf) {
+        static std::atomic<uint32_t> s_warn{0};
+        if (s_warn.fetch_add(1, std::memory_order_relaxed) < 4) {
+            MLR_LOGW(kTag, "setVisibilityResultMode:%llu offset:%llu without a visibilityResultBuffer: ignored",
+                     static_cast<unsigned long long>(mode), static_cast<unsigned long long>(offset));
+        }
+        return;
+    }
+    if (mode > 2) {
+        static std::atomic<uint32_t> s_warn{0};
+        if (s_warn.fetch_add(1, std::memory_order_relaxed) < 4) {
+            MLR_LOGW(kTag, "setVisibilityResultMode:%llu (unknown mode) offset:%llu: treated as Counting",
+                     static_cast<unsigned long long>(mode), static_cast<unsigned long long>(offset));
+        }
+        mode = 2;
+    }
+    if (enc->vis_active && enc->vis_active_off == offset && enc->vis_active_mode == mode) return;  // unchanged
+    if (!enc->in_render_pass || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE) return;  // the pass records nothing
+    RecGuard rg(enc->rec);
+    vis_end_active_locked(enc);
+    uint32_t q = kVisNoQuery;
+    {
+        // Counted even without a reservation: the next pass with these attachments reserves this many.
+        const uint32_t i = owner->vis_next.fetch_add(1, std::memory_order_relaxed);
+        if (owner->vis_pool && i < owner->vis_reset) q = owner->vis_base + i;
+    }
+    if (q != kVisNoQuery) {
+        const VkQueryControlFlags fl =
+            mode == 2 /* Counting */ && g_vk->occlusion_precise_enabled() ? VK_QUERY_CONTROL_PRECISE_BIT : 0;
+        vkCmdBeginQuery(enc->rec->cmd, owner->vis_pool->pool, q, fl);
+        enc->vis_active = q + 1;
+        enc->vis_active_off = offset;
+        enc->vis_active_mode = static_cast<uint32_t>(mode);
+    }
+    std::lock_guard lock(g_vis_mtx);
+    if (!owner->vis_slots) owner->vis_slots = new std::vector<VisQuery>();
+    owner->vis_slots->push_back({offset, static_cast<uint32_t>(mode), q});
+}
+
+std::atomic<uint64_t> g_vis_stat_passes{0}, g_vis_stat_copied{0}, g_vis_stat_visible{0};
+
+// After the pass of a root / plain encoder ended (its recording lock held): the query results into the slots.
+void resolve_visibility_results_locked(MlrMTLRenderCommandEncoder* enc) {
+    std::vector<VisQuery>* slots = nullptr;
+    {
+        std::lock_guard lock(g_vis_mtx);
+        std::swap(slots, enc->vis_slots);
+    }
+    if (!slots) return;
+    MlrMTLBuffer* b = enc->vis_buf;
+    VisQueryPool* p = enc->vis_pool;
+    const VkCommandBuffer cmd = enc->cmd_buf->cmd;
+    uint32_t copied = 0, visible = 0, shared = 0, copies = 0;
+    if (b && b->vk_buf.buffer != VK_NULL_HANDLE) {
+        auto& s = *slots;
+        std::sort(s.begin(), s.end(), [](const VisQuery& x, const VisQuery& y) {
+            return x.offset != y.offset ? x.offset < y.offset : x.query < y.query;
+        });
+        {
+            // The game may have written the buffer (cleared it) earlier in this command buffer.
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb,
+                                 0, nullptr, 0, nullptr);
+        }
+        std::vector<VisQuery> single;
+        single.reserve(s.size());
+        for (size_t i = 0; i < s.size();) {
+            size_t j = i + 1;
+            while (j < s.size() && s[j].offset == s[i].offset) ++j;
+            const uint64_t off = s[i].offset;
+            if (off + 8 <= b->vk_buf.size && (off & 3) == 0) {
+                if (j - i == 1 && p && s[i].query != kVisNoQuery && (off & 7) == 0) {
+                    single.push_back(s[i]);
+                } else {
+                    const uint64_t v = s[j - 1].mode == 2 /* Counting */ ? 65536ull : 1ull;
+                    vkCmdUpdateBuffer(cmd, b->vk_buf.buffer, off, sizeof(v), &v);
+                    ++visible;
+                    shared += j - i > 1;
+                }
+            }
+            i = j;
+        }
+        // Runs of consecutive queries into consecutive slots (UE4 hands out slots in order) take one copy each.
+        std::sort(single.begin(), single.end(), [](const VisQuery& x, const VisQuery& y) { return x.query < y.query; });
+        for (size_t i = 0; i < single.size();) {
+            size_t j = i + 1;
+            while (j < single.size() && single[j].query == single[j - 1].query + 1 &&
+                   single[j].offset == single[j - 1].offset + 8) {
+                ++j;
+            }
+            vkCmdCopyQueryPoolResults(cmd, p->pool, single[i].query, static_cast<uint32_t>(j - i), b->vk_buf.buffer,
+                                      single[i].offset, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            copied += static_cast<uint32_t>(j - i);
+            ++copies;
+            i = j;
+        }
+        if (copied || visible) {
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr,
+                                 0, nullptr);
+        }
+    }
+    const uint32_t used = enc->vis_next.load(std::memory_order_relaxed);
+    if (used) {
+        std::lock_guard lock(g_vis_mtx);
+        if (g_vis_pass_need.size() > 4096) g_vis_pass_need.clear();  // attachments of passes long gone
+        uint32_t& need = g_vis_pass_need[enc->att_hash];
+        if (used > enc->vis_reset) {
+            static std::atomic<uint32_t> s_logs{0};
+            const uint32_t n = s_logs.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 16 || (n & (n - 1)) == 0) {
+                MLR_LOGI(kTag, "Occlusion queries: pass 0x%llx began %u queries, %u reserved: reserving more from "
+                         "now on", static_cast<unsigned long long>(enc->att_hash), used, enc->vis_reset);
+            }
+        }
+        need = std::max(used, need - need / 8);  // passes with these attachments vary: follow the peak, decay slowly
+    }
+    const uint64_t np = g_vis_stat_passes.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint64_t tc = g_vis_stat_copied.fetch_add(copied, std::memory_order_relaxed) + copied;
+    const uint64_t tv = g_vis_stat_visible.fetch_add(visible, std::memory_order_relaxed) + visible;
+    if (np <= 6 || (np & (np - 1)) == 0) {
+        MLR_LOGI(kTag, "Occlusion queries: pass #%llu: %zu enables, %u slots from GPU queries (%u copies), %u written "
+                 "visible (%u shared by several enables) | total %llu queried, %llu visible",
+                 static_cast<unsigned long long>(np), slots->size(), copied, copies, visible, shared,
+                 static_cast<unsigned long long>(tc), static_cast<unsigned long long>(tv));
+    }
+    delete slots;
+}
+
 void enc_end_encoding(MlrMTLRenderCommandEncoder* enc, objc::SEL) {
     if (enc && enc->cmd_buf && enc->in_render_pass) {
         std::string pass_desc;
@@ -210,6 +377,7 @@ void enc_end_encoding(MlrMTLRenderCommandEncoder* enc, objc::SEL) {
             if (enc->rec && enc->rec != enc->cmd_buf) {
                 RecGuard rg(enc->rec);
                 if (enc->rec->cmd != VK_NULL_HANDLE && !enc->rec->committed) {
+                    vis_end_active_locked(enc);  // a query must end in the secondary that began it
                     vkEndCommandBuffer(enc->rec->cmd);
                     enc->rec->committed = true;  // "recording ended"
                 }
@@ -224,8 +392,10 @@ void enc_end_encoding(MlrMTLRenderCommandEncoder* enc, objc::SEL) {
         // A frame-probe pass records into the probe's shared readback state (exclusive mode); any other pass only
         // touches its own command buffer and ends in recording mode.
         auto end_pass = [&]() {
+            vis_end_active_locked(enc);  // inside the pass that began it
             vkCmdEndRenderPass(enc->cmd_buf->cmd);
             sync_test::full_barrier(enc->cmd_buf->cmd, sync_test::kRpEnd);
+            resolve_visibility_results_locked(enc);
             enc->cmd_buf->enc_since_rp = 0;
             enc->cmd_buf->last_rp_att_hash = enc->att_hash;
             if (bc_wanted(enc->cmd_buf)) {
@@ -394,7 +564,9 @@ bool cenc_dispatch_prologue_locked(MlrMTLComputeCommandEncoder* enc, VkPipeline 
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
         enc->bound_pipeline = pipe;
     }
-    vkCmdPushConstants(cmd, g_shared_pipeline_layout, VK_SHADER_STAGE_ALL, 0, sizeof(pc), &pc);
+    // Compute shaders never read the read-only view words (render stages only): those bytes are not pushed.
+    vkCmdPushConstants(cmd, g_shared_pipeline_layout, VK_SHADER_STAGE_ALL, 0,
+                       static_cast<uint32_t>(offsetof(PushConstantsData, views_a)), &pc);
     // EXP kExpQcomUboCbuffers: the constant buffers this kernel reads as UBOs (ray tracing kernels never do).
     if (ubo_cbuffers() && !enc->active_pso->rt_linked && enc->active_pso->fn) {
         push_ubo_descriptors_locked(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, enc->active_pso->fn->ubo_mask & 0xFFu,

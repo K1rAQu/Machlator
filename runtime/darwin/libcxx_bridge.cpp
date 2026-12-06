@@ -1080,6 +1080,8 @@ extern void* ndk_zti_uint[] __asm__("_ZTIj");
 extern void* ndk_zti_ushort[] __asm__("_ZTIt");
 extern void* ndk_zti_void[] __asm__("_ZTIv");
 extern void* ndk_zti_ullong[] __asm__("_ZTIy");
+extern void* ndk_zti_int[] __asm__("_ZTIi");
+void* _ZNSt6__ndk113basic_ostreamIcNS_11char_traitsIcEEElsEl(void*, long);
 }
 
 void d_runtime_error_ctor_dstr(std::runtime_error* self, const DarwinString* s) {
@@ -1098,6 +1100,27 @@ int dstr_compare_pos_cstr_n(const DarwinString* self, size_t pos, size_t n1, con
 char* dstr_at(DarwinString* self, size_t i) {
     if (i >= self->size()) std::__throw_out_of_range("basic_string");
     return self->mutable_data() + i;
+}
+// Lies of P: the reserving and the fill constructors' helper (string + string, std::string(n, c)).
+void dstr_init_reserve(DarwinString* self, const char* s, size_t n, size_t /*reserve*/) {
+    self->init_empty();
+    self->assign_bytes(s, n);
+}
+void dstr_init_fill(DarwinString* self, size_t n, char c) {
+    self->init_empty();
+    dstr_resize_c(self, n, c);
+}
+// DarwinFpos (above): passed and returned through memory. Only the offset carries anything for the byte streams the
+// game seeks in; the state is zero.
+// The game's std::istream objects are libc++ objects with the NDK's layout (as the other istream members bridged here).
+DarwinFpos d_istream_tellg(void* self) {
+    DarwinFpos r{};
+    r.off = static_cast<int64_t>(reinterpret_cast<std::istream*>(self)->tellg());
+    return r;
+}
+void* d_istream_seekg_pos(void* self, DarwinFpos pos) {
+    reinterpret_cast<std::istream*>(self)->seekg(static_cast<std::streamoff>(pos.off), std::ios_base::beg);
+    return self;
 }
 void dstr_init_n(DarwinString* self, const char* s, size_t n) {
     self->init_empty();
@@ -1626,6 +1649,13 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEmmPKcm", &dstr_compare_pos_cstr_n);
     reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE2atEm", &dstr_at);
     reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6__initEPKcm", &dstr_init_n);
+    reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6__initEPKcmm", &dstr_init_reserve);
+    reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6__initEmc", &dstr_init_fill);
+    reg("__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE5tellgEv", &d_istream_tellg);
+    reg("__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE5seekgENS_4fposI11__mbstate_tEE", &d_istream_seekg_pos);
+    reg("__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEl", &_ZNSt6__ndk113basic_ostreamIcNS_11char_traitsIcEEElsEl);
+    reg("__ZNSt3__15mutexD2Ev", &ThisReturning<&d_mutex_dtor>::call);
+    reg("__ZTIi", ndk_zti_int);
     reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKcm", &dstr_assign_n);
     reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEmc", &dstr_append_fill);
     reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendERKS5_mm", &dstr_append_sub);

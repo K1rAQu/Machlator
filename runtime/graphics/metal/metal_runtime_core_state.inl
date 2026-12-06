@@ -175,8 +175,8 @@ inline void set_layout(vk::VkAllocatedImage& img, VkImageLayout l) {
 // g_vk_cmd_mtx exclusively). flush_init_locked is called by commits inside their submission-order section.
 VkCommandBuffer init_cmd_locked() MLR_REQUIRES(g_init_mtx);
 void flush_init_locked(uint64_t seq) MLR_REQUIRES(g_submit_mtx, g_init_mtx);
-void init_image_create_locked(VkImage img, VkImageAspectFlags aspect, uint32_t mips, uint32_t layers, VkImageLayout home)
-    MLR_REQUIRES(g_init_mtx);
+void init_image_create_locked(VkImage img, VkImageAspectFlags aspect, uint32_t mips, uint32_t layers, VkImageLayout home,
+                              bool clear = false) MLR_REQUIRES(g_init_mtx);
 extern std::vector<vk::VkAllocatedBuffer> g_init_staging MLR_GUARDED_BY(g_init_mtx);
 // GPU completion tracking (defined with the completion thread).
 extern std::atomic<uint64_t> g_completed_seq;
@@ -434,6 +434,23 @@ struct TexBufEntry {
 };
 vk::VkAllocatedBuffer g_tbuf_table{};
 uint64_t g_tbuf_table_bda = 0;
+// Native texel-buffer views (metal_shaders.hpp kTexelBufferBinding): per slot the VkBufferView written to binding 8
+// (VK_NULL_HANDLE = none, the entry has no kTexBufViewFlag and shaders take the device-address path). Unused slots
+// point at g_tbuf_fallback_view (one R32_UINT element of the null buffer). Guarded by g_bindless_mtx.
+bool g_texel_views_on = false;
+std::vector<VkBufferView> g_tbuf_views;
+VkBufferView g_tbuf_fallback_view = VK_NULL_HANDLE;
+std::atomic<uint32_t> g_stat_tbuf_views{0}, g_stat_tbuf_no_view{0};
+// Read-only buffer views (rbuf_views(), metal_shaders.hpp kRbufBinding): g_rbuf_views[slot] is the RGBA32_UINT view of
+// the MTLBuffer that holds the slot (MlrMTLBuffer::rview), slots of released buffers go back to g_rbuf_free once the
+// GPU is done with them; unused slots point at g_rbuf_fallback_view (16 zero bytes of the null buffer). Guarded by
+// g_bindless_mtx. Statistics: views made, buffers without one, binds whose offset the view word cannot carry.
+bool g_rbuf_on = false;
+std::vector<VkBufferView> g_rbuf_views;
+std::vector<uint32_t> g_rbuf_free;
+uint32_t g_rbuf_next = 1;
+VkBufferView g_rbuf_fallback_view = VK_NULL_HANDLE;
+std::atomic<uint64_t> g_stat_rbuf_views{0}, g_stat_rbuf_no_view{0}, g_stat_rbuf_freed{0};
 
 // What each bindless texture / sampler slot holds, for 53F4SLOT (cs:53f4e96f7f11 shadow-map fault diagnosis:
 // is the shadow map a dispatch references live, released by the game, or a recycled slot?). Guarded by
@@ -512,10 +529,20 @@ struct PushConstantsData {
     // slots: the translator reads them here (kPcInlineBufs, metal_shaders.hpp), saving the table load per draw.
     uint64_t bufs_a[kPcInlineBufs]{};
     uint64_t bufs_b[kPcInlineBufs]{};
+    // Read-only buffer view words of the same slots (rbuf_views(), metal_shaders.hpp; 0 = no view).
+    uint32_t views_a[kPcInlineBufs]{};
+    uint32_t views_b[kPcInlineBufs]{};
 };
 static_assert(offsetof(PushConstantsData, bufs_a) == kPcFirstInlineBuf * 8 &&
-                  offsetof(PushConstantsData, bufs_b) == (kPcFirstInlineBuf + kPcInlineBufs) * 8,
+                  offsetof(PushConstantsData, bufs_b) == (kPcFirstInlineBuf + kPcInlineBufs) * 8 &&
+                  offsetof(PushConstantsData, views_a) == kPcInlineViewOffset &&
+                  offsetof(PushConstantsData, views_b) == kPcInlineViewOffset + 4 * kPcInlineBufs,
               "PushConstantsData layout must match the AIR->SPIR-V translator");
+// Bytes of PushConstantsData a draw / dispatch pushes: the view words only where shaders read them (rbuf_views).
+inline uint32_t pc_push_bytes() {
+    return g_rbuf_on ? static_cast<uint32_t>(sizeof(PushConstantsData))
+                     : static_cast<uint32_t>(offsetof(PushConstantsData, views_a));
+}
 
 // GPU address ranges of every MTLBuffer (and runtime buffers), to explain VK_EXT_device_fault addresses.
 std::mutex g_buf_range_mtx;

@@ -155,11 +155,10 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private var lastThermalStatus = -1  // PowerManager.currentThermalStatus last written to the log
     private var lastBatteryKey = ""     // battery band / charging / power saver last written to the log
     private var lastGpuQueueNs = 0L
-    private lateinit var gamepadView: VirtualGamepadView
+    private lateinit var controlsView: ControlsView
     // The other control scheme: touches as the game's mouse and keyboard (live.controlScheme picks one).
-    private lateinit var touchView: TouchControlsView
-    private lateinit var controlLayout: ControlLayout
-    private lateinit var editorBar: ControlsEditorBar
+    private lateinit var controls: ControlProfiles
+    private lateinit var editor: ControlsEditor
     private lateinit var activityManager: ActivityManager
     private val memInfo = ActivityManager.MemoryInfo()
     private val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
@@ -746,31 +745,27 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             ),
         )
 
-        // On-screen controls over the whole window, one of two schemes: the gamepad (the game sees a connected
-        // GCController) or touches as mouse and keyboard. Both gears open the settings panel; both layouts can be
-        // edited (ControlLayout).
-        controlLayout = ControlLayout.load(this)
-        gamepadView = VirtualGamepadView(this, controlLayout)
-        root.addView(
-            gamepadView,
-            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
-        )
-        touchView = TouchControlsView(this, controlLayout)
-        touchView.toGame = { x, y ->
+        // On-screen controls over the whole window: one view that runs the layout chosen for this game (a virtual
+        // gamepad, keyboard and mouse, or the player's own; ControlProfiles). Its gear opens the settings panel.
+        controls = ControlProfiles.load(this)
+        controlsView = ControlsView(this)
+        controlsView.toGame = { x, y ->
             // The picture is the surface view (centred, its aspect kept): the touch as a fraction of it.
             val w = surfaceView.width.coerceAtLeast(1)
             val h = surfaceView.height.coerceAtLeast(1)
             android.graphics.PointF((x - surfaceView.x) / w, (y - surfaceView.y) / h)
         }
         root.addView(
-            touchView,
+            controlsView,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
         )
         applyPadSettings()
-        gamepadView.onGearTap = { openSettings() }
-        touchView.onGearTap = { openSettings() }
-        editorBar = ControlsEditorBar(this) { finishLayoutEditor() }
-        root.addView(editorBar.root, editorBar.layoutParams())
+        controlsView.onGearTap = { openSettings() }
+        editor = ControlsEditor(this) { finishLayoutEditor() }
+        root.addView(
+            editor.root,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
+        )
 
         settingsPanel = GameSettingsPanel(
             this,
@@ -779,11 +774,12 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             // Frame generation is LSFG only (0.1.235): it can be switched on in a run that shows the game and got a
             // Lossless.dll from the launcher.
             frameGenLaunched = !psoWarmupOnly && !intent.getStringExtra(EXTRA_LSFG_DLL).isNullOrEmpty(),
+            controls = { controls },
             onPadChanged = { applyPadSettings() },
             onEditLayout = { startLayoutEditor() },
             onHudChanged = { applyHudMode() },
             onExit = { quitGame() },
-            onClosed = { activeControls().wake() },
+            onClosed = { controlsView.wake() },
         )
         root.addView(
             settingsPanel.root,
@@ -869,55 +865,39 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         for (row in logRows) row.visibility = log
     }
 
-    private fun touchSchemeOn(): Boolean = live.controlScheme == LiveSettings.SCHEME_TOUCH
-
-    private fun activeControls(): EditableControlsView = if (touchSchemeOn()) touchView else gamepadView
-
     private fun applyPadSettings() {
-        // One scheme on screen; the other one is released and hidden.
-        val touch = touchSchemeOn()
-        val shown = activeControls()
-        val hidden: EditableControlsView = if (touch) gamepadView else touchView
-        if (hidden.visibility == View.VISIBLE) hidden.reset()
-        hidden.visibility = View.GONE
-        shown.visibility = View.VISIBLE
-        touchView.active = touch
-        touchView.lookSens = live.lookSens
-        // A real controller replaces the on-screen one; only the gear stays, and it always fades out then.
-        val enabled = live.padEnabled && !physicalConnected
-        gamepadView.controlsEnabled = enabled
-        touchView.controlsEnabled = enabled
+        // The layout chosen in the panel; whatever the previous one held is released by the view.
+        if (controlsView.profile !== controls.selected) controlsView.profile = controls.selected
+        controlsView.active = true
+        controlsView.lookSens = live.lookSens
+        // A real controller replaces the on-screen controls; only the gear stays, and it always fades out then.
+        controlsView.controlsEnabled = live.padEnabled && !physicalConnected
         val hideMs = live.padAutoHideSec * 1000L
-        for (v in arrayOf(gamepadView, touchView)) {
-            v.autoHideMs = if (physicalConnected && hideMs == 0L) 3000L else hideMs
-            v.baseAlpha = live.padOpacity / 100f
-        }
+        controlsView.autoHideMs = if (physicalConnected && hideMs == 0L) 3000L else hideMs
+        controlsView.baseAlpha = live.padOpacity / 100f
     }
 
     private fun openSettings() {
-        if (::editorBar.isInitialized && editorBar.isShown) finishLayoutEditor()
+        if (::editor.isInitialized && editor.isShown) finishLayoutEditor()
         // Whatever was held on the controls is released: the panel takes the touches from here on.
-        gamepadView.reset()
-        touchView.reset()
+        controlsView.reset()
         settingsPanel.show()
     }
 
-    /** Layout editor for the scheme on screen: the controls stop reaching the game until Done. */
+    /** Layout editor for the layout on screen: the controls stop reaching the game until Done. */
     private fun startLayoutEditor() {
         settingsPanel.hide()
-        val v = activeControls()
         // Edit the full set even when a physical controller hid the buttons.
-        v.controlsEnabled = true
-        v.editing = true
-        editorBar.show(v, if (touchSchemeOn()) tr("TOUCH", "КАСАНИЯ") else tr("GAMEPAD", "ГЕЙМПАД"))
+        controlsView.controlsEnabled = true
+        controlsView.editing = true
+        editor.show(controlsView, controls)
     }
 
     private fun finishLayoutEditor() {
-        if (!editorBar.isShown) return
-        editorBar.hide()
-        gamepadView.editing = false
-        touchView.editing = false
-        controlLayout.save(this)
+        if (!editor.isShown) return
+        editor.hide()
+        controlsView.editing = false
+        controls.save(this)
         applyPadSettings()
     }
 
@@ -951,8 +931,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             physicalConnected = now
             // What the departed source was holding must not stay pressed in the game.
             if (now) {
-                gamepadView.reset()
-                touchView.reset()
+                controlsView.reset()
             } else {
                 physicalPad.reset()
             }
@@ -1068,6 +1047,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 profileId,
                 appBundle,
                 exePath,
+                GameLibrary.current?.id ?: "",
             )
             // The runtime is gone once nativeRunGame returned (it saved the pipeline cache and flushed the log
             // itself): nothing native may be called from here on.
@@ -1105,10 +1085,9 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     override fun onPause() {
         super.onPause()
         // Fingers lifted while backgrounded never deliver ACTION_UP: release everything in the game.
-        if (::gamepadView.isInitialized) gamepadView.reset()
-        if (::touchView.isInitialized) touchView.reset()
+        if (::controlsView.isInitialized) controlsView.reset()
         // A layout being edited is kept even if the app is closed from the background.
-        if (::editorBar.isInitialized && editorBar.isShown) controlLayout.save(this)
+        if (::editor.isInitialized && editor.isShown) controls.save(this)
         if (launched) physicalPad.reset()
         if (launched) MachlatorJni.nativeSetAppFocused(false)
     }
@@ -1165,7 +1144,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
      * 2 s (a stray edge swipe must not kill it).
      */
     private fun handleBack() {
-        if (::editorBar.isInitialized && editorBar.isShown) {
+        if (::editor.isInitialized && editor.isShown) {
             finishLayoutEditor()
             return
         }

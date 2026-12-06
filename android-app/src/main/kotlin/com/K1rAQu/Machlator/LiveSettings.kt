@@ -40,8 +40,9 @@ class LiveSettings {
     var padAutoHideSec = 5
     var padOpacity = 80
     /**
-     * On-screen control scheme (0.1.257): SCHEME_PAD (the virtual gamepad) or SCHEME_TOUCH (touches as the game's mouse
-     * and keyboard, TouchControlsView). The settings above apply to both.
+     * No longer chosen here: the layout on screen is ControlProfiles.selected. Read once, to carry the old choice over:
+     * SCHEME_PAD (the virtual gamepad) or SCHEME_TOUCH (touches as the game's mouse
+     * and keyboard). The settings above apply to every layout.
      */
     var controlScheme = SCHEME_PAD
     /** Look sensitivity of the touch scheme's swipe, percent. */

@@ -6,7 +6,9 @@
 
 #include <string>
 
+#include "../../frameworks/frameworks_core.hpp"
 #include "../../game/engine_module.hpp"
+#include "../../objc/objc_runtime.hpp"
 #include "ue4_shims.hpp"
 
 namespace machlator::game {
@@ -49,6 +51,8 @@ public:
     }
 
     void register_host_symbols(loader::SymbolResolver& resolver, loader::DyldRuntime& dyld) override {
+        objc::register_block_classes();
+        frameworks::register_foundation_extras(resolver);
         frameworks::register_ue4_shims(resolver, dyld);
     }
 };

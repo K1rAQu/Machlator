@@ -40,6 +40,90 @@ struct PassAttList {
     const T* end() const { return items.data() + n; }
 };
 
+// Occlusion query pools (VisQueryPool, see enc_set_visibility_result_mode): free list under g_vis_mtx, which also
+// guards the encoders' vis_slots lists. Lock order: a recording lock (RecGuard) before g_vis_mtx.
+std::mutex g_vis_mtx;
+std::vector<VisQueryPool*> g_vis_pool_free;
+std::atomic<uint32_t> g_vis_pools_created{0};
+// UE4 gives nearly every render pass the visibilityResultBuffer, but only a few of them begin queries. A pass
+// reserves (and resets) queries only if the pass with the same attachments (att_hash) did last time: this many.
+// A pass that begins queries without a reservation writes its slots "visible" once and reserves from then on.
+std::unordered_map<uint64_t, uint32_t> g_vis_pass_need;  // guarded by g_vis_mtx
+
+// Object destructor of the encoder that took its command buffer's query pool: runs when its last reference goes,
+// which the command buffer holds until the GPU completed it (or until it dies uncommitted), so the pool is idle.
+void vis_encoder_dtor(objc::ObjcObject* o) {
+    auto* enc = static_cast<MlrMTLRenderCommandEncoder*>(o);
+    std::lock_guard lock(g_vis_mtx);
+    if (enc->vis_pool && enc->vis_pool_owner) g_vis_pool_free.push_back(enc->vis_pool);
+    enc->vis_pool = nullptr;
+    enc->vis_pool_owner = false;
+    delete enc->vis_slots;
+    enc->vis_slots = nullptr;
+}
+
+// Before the pass of `enc` begins (outside it, under cb's recording lock; enc->att_hash set): reserve and reset the
+// queries the pass is expected to begin, from cb's query pool.
+void vis_pool_begin_locked(MlrMTLRenderCommandEncoder* enc, MlrMTLCommandBuffer* cb) {
+    if (!enc->vis_buf || enc->vis_buf->vk_buf.buffer == VK_NULL_HANDLE || cb->cmd == VK_NULL_HANDLE) return;
+    VisQueryPool* p = cb->vis_pool;
+    uint32_t reserve = 0;
+    {
+        std::lock_guard lock(g_vis_mtx);
+        auto it = g_vis_pass_need.find(enc->att_hash);
+        if (it == g_vis_pass_need.end()) return;
+        const uint32_t need = it->second;
+        reserve = std::min((need + need / 4 + 16 + 63) & ~63u, kVisPoolQueries);
+        // The command buffer's pool is full: this pass takes a new one (the previous owner still gives back its own).
+        if (p && cb->vis_pool_next + reserve > kVisPoolQueries) p = nullptr;
+        if (!p && !g_vis_pool_free.empty()) {
+            p = g_vis_pool_free.back();
+            g_vis_pool_free.pop_back();
+        }
+    }
+    if (p != cb->vis_pool) {  // taken from the free list
+        cb->vis_pool = p;
+        cb->vis_pool_next = 0;
+        enc->vis_pool_owner = true;
+    }
+    if (!p) {
+        VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qci.queryType = VK_QUERY_TYPE_OCCLUSION;
+        qci.queryCount = kVisPoolQueries;
+        VkQueryPool qp = VK_NULL_HANDLE;
+        if (vkCreateQueryPool(g_vk->device(), &qci, nullptr, &qp) != VK_SUCCESS) {
+            static std::atomic<uint32_t> s_err{0};
+            if (s_err.fetch_add(1, std::memory_order_relaxed) < 4) {
+                MLR_LOGE(kTag, "Occlusion queries: vkCreateQueryPool failed: the pass's slots are written \"visible\"");
+            }
+            return;
+        }
+        p = new VisQueryPool{qp};
+        cb->vis_pool = p;
+        cb->vis_pool_next = 0;
+        enc->vis_pool_owner = true;
+        const uint32_t n = g_vis_pools_created.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 4 || (n & (n - 1)) == 0) {
+            MLR_LOGI(kTag, "Occlusion queries: query pool #%u created (%u queries, precise counting=%d)", n,
+                     kVisPoolQueries, g_vk->occlusion_precise_enabled() ? 1 : 0);
+        }
+    }
+    enc->vis_pool = p;  // vis_reset 0 until the range is reserved: no query begins
+    if (enc->vis_pool_owner) objc::set_object_dtor(enc, &vis_encoder_dtor);
+    if (cb->vis_pool_next + reserve > kVisPoolQueries) {
+        static std::atomic<uint32_t> s_warn{0};
+        if (s_warn.fetch_add(1, std::memory_order_relaxed) < 4) {
+            MLR_LOGW(kTag, "Occlusion queries: command buffer %p used its %u queries: pass slots written \"visible\"",
+                     static_cast<void*>(cb), kVisPoolQueries);
+        }
+        return;
+    }
+    enc->vis_base = cb->vis_pool_next;
+    enc->vis_reset = reserve;
+    cb->vis_pool_next += reserve;
+    vkCmdResetQueryPool(cb->cmd, p->pool, enc->vis_base, reserve);
+}
+
 // parallel: root of a parallelRenderCommandEncoder. Its render pass is begun with SECONDARY_COMMAND_BUFFERS
 // contents: the sub-encoders record into secondary command buffers, executed in creation order at its end.
 void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor* rpd, bool parallel) {
@@ -51,6 +135,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     enc->vs_args_dirty = true;
     enc->fs_args_dirty = true;
     if (!cb || cb->cmd == VK_NULL_HANDLE || !rpd || !g_vk) return enc;
+    enc->vis_buf = static_cast<MlrMTLBuffer*>(rpd->visibility_buffer);
     {
         // Recording mode, like the blit encoder's creation: the flush only touches `cb`. Until 0.1.95 this took the
         // lock exclusively, which stopped every recording thread once per render pass (~130 times per frame in log
@@ -134,8 +219,9 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
                          tex->vk_img.width, tex->vk_img.height, static_cast<unsigned long long>(tex->usage));
             }
         }
-        if (tex->vk_img.depth > 1) {
-            // Rendering into a 3D slice needs a 2D view of a 2D_ARRAY_COMPATIBLE image (not implemented).
+        if (tex->vk_img.depth > 1 && !tex->rt_slices_3d) {
+            // Rendering into a 3D slice needs a 2D view of a 2D_ARRAY_COMPATIBLE image: only 3D textures created with
+            // MTLTextureUsageRenderTarget are made that way (dev_new_texture).
             static std::atomic<uint32_t> s_warn{0};
             if (s_warn.fetch_add(1, std::memory_order_relaxed) < 5) {
                 MLR_LOGW(kTag, "Render pass into 3D texture id=0x%llx (%ux%ux%u, depthPlane %llu) skipped: unsupported",
@@ -147,14 +233,20 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         return true;
     };
     MlrMTLTexture* swap_tex = nullptr;
+    // Layered pass (renderTargetArrayLength): every attachment is viewed with that many layers / 3D slices and the
+    // framebuffer gets the smallest count any of them holds (Vulkan: layers <= each attachment's layer count).
+    const uint32_t want_layers = static_cast<uint32_t>(std::clamp<uint64_t>(rpd->rt_array_length, 1, 2048));
+    uint32_t fb_layers = want_layers;
     for (uint32_t i = 0; i < kMaxColorAttachments; ++i) {
         auto* a = rpd->color_attachments ? rpd->color_attachments->atts[i] : nullptr;
         if (!a || !a->texture) continue;
         MlrMTLTexture* tex = a->texture;
         if (!usable(tex, a->depth_plane)) continue;
         VkExtent2D e{};
-        VkImageView v = render_target_view(tex, a->level, a->slice, e);
+        uint32_t got_layers = 1;
+        VkImageView v = render_target_view(tex, a->level, a->slice, e, want_layers, a->depth_plane, &got_layers);
         if (v == VK_NULL_HANDLE) continue;
+        fb_layers = std::min(fb_layers, got_layers);
         sig.color[i] = tex->vk_img.format != VK_FORMAT_UNDEFINED ? tex->vk_img.format : g_vk->swapchain_format();
         cviews[i] = v;
         catts[i] = a;
@@ -186,22 +278,26 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
             }
         } else {
             VkExtent2D e{};
-            dsv = render_target_view(ds_tex, dsa->level, dsa->slice, e);
+            uint32_t got_layers = 1;
+            dsv = render_target_view(ds_tex, dsa->level, dsa->slice, e, want_layers, dsa->depth_plane, &got_layers);
             if (dsv != VK_NULL_HANDLE) {
+                fb_layers = std::min(fb_layers, got_layers);
                 sig.ds = ds_tex->vk_img.format;
                 add_extent(e);
             }
         }
     }
     if (!have_ext) {
-        if (rpd->rt_width && rpd->rt_height) {
-            static std::atomic<uint32_t> s_warn{0};
-            if (s_warn.fetch_add(1, std::memory_order_relaxed) < 5) {
-                MLR_LOGW(kTag, "Attachment-less render pass (%llux%llu) not implemented: draws skipped",
-                         static_cast<unsigned long long>(rpd->rt_width), static_cast<unsigned long long>(rpd->rt_height));
-            }
+        if (!rpd->rt_width || !rpd->rt_height) return enc;
+        // Attachment-less pass (renderTargetWidth / Height: fragment shaders that only write buffers / textures):
+        // a Vulkan render pass and framebuffer without attachments of that size. Skipped until 0.1.41.
+        ext.width = static_cast<uint32_t>(std::min<uint64_t>(rpd->rt_width, 16384));
+        ext.height = static_cast<uint32_t>(std::min<uint64_t>(rpd->rt_height, 16384));
+        have_ext = true;
+        static std::atomic<uint32_t> s_info{0};
+        if (s_info.fetch_add(1, std::memory_order_relaxed) < 5) {
+            MLR_LOGI(kTag, "Attachment-less render pass %ux%u layers=%u", ext.width, ext.height, fb_layers);
         }
-        return enc;
     }
     const uint32_t n_color = sig.color_count();
     // Skinning statistics (skin_stats): G-buffer = depth + 3 or more colors, depth only = shadow maps / depth passes.
@@ -223,6 +319,31 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     if (rp_num <= 5) {
         MLR_LOGI(kTag, "RenderPass #%llu: %ux%u colors=%u ds=%d swap=%d", static_cast<unsigned long long>(rp_num),
                  ext.width, ext.height, n_color, static_cast<int>(sig.ds), swap_tex ? 1 : 0);
+    }
+    for (uint32_t i = 0; i < kMaxColorAttachments; ++i) {
+        if (!catts[i] || !cube_trace::on(catts[i]->texture) ||
+            !cube_trace::take_for(reinterpret_cast<const void*>(catts[i]->texture->vk_img.image), cube_trace::kPass,
+                                  cube_trace::kPassesPerImage)) {
+            continue;
+        }
+        const MlrMTLTexture* t = catts[i]->texture;
+        cb->cube_traced.store(true, std::memory_order_relaxed);
+        MLR_LOGI(kTag, "CubeTrace pass cb=%p enc=%p color%u id=0x%llx img=%p level %u layer %u (cube %u face %u) %ux%u "
+                 "load=%llu store=%llu colors=%u ds=%d layers=%u", static_cast<void*>(cb), static_cast<void*>(enc), i,
+                 static_cast<unsigned long long>(t->gpu_id), reinterpret_cast<void*>(t->vk_img.image),
+                 cube_trace::level_of(t, catts[i]->level), cube_trace::layer_of(t, catts[i]->slice),
+                 cube_trace::layer_of(t, catts[i]->slice) / 6, cube_trace::layer_of(t, catts[i]->slice) % 6, ext.width,
+                 ext.height, static_cast<unsigned long long>(catts[i]->load_action),
+                 static_cast<unsigned long long>(catts[i]->store_action), n_color, static_cast<int>(sig.ds), fb_layers);
+    }
+    if (cube_trace::on(ds_tex) && dsv != VK_NULL_HANDLE &&
+        cube_trace::take_for(reinterpret_cast<const void*>(ds_tex->vk_img.image), cube_trace::kPass,
+                             cube_trace::kPassesPerImage)) {
+        cb->cube_traced.store(true, std::memory_order_relaxed);
+        MLR_LOGI(kTag, "CubeTrace pass cb=%p enc=%p depth id=0x%llx level %u layer %u %ux%u",
+                 static_cast<void*>(cb), static_cast<void*>(enc), static_cast<unsigned long long>(ds_tex->gpu_id),
+                 cube_trace::level_of(ds_tex, dsa->level), cube_trace::layer_of(ds_tex, dsa->slice), ext.width,
+                 ext.height);
     }
 
     // Recording mode (RecGuard: shared g_vk_cmd_mtx + this command buffer) since 2026-11-28
@@ -444,7 +565,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     fb_key.reserve(3 + views.size());
     fb_key.push_back(reinterpret_cast<uint64_t>(rp));
     fb_key.push_back(ext.width);
-    fb_key.push_back(ext.height);
+    fb_key.push_back(ext.height | (static_cast<uint64_t>(fb_layers) << 32));
     for (VkImageView v : views) fb_key.push_back(reinterpret_cast<uint64_t>(v));
     enc->active_fb = VK_NULL_HANDLE;
     {
@@ -461,7 +582,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         fbci.pAttachments = views.data();
         fbci.width = ext.width;
         fbci.height = ext.height;
-        fbci.layers = 1;
+        fbci.layers = fb_layers;
         if (vkCreateFramebuffer(g_vk->device(), &fbci, nullptr, &enc->active_fb) != VK_SUCCESS ||
             enc->active_fb == VK_NULL_HANDLE) {
             enc->active_fb = VK_NULL_HANDLE;
@@ -519,6 +640,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
     rpbi.renderArea = {{0, 0}, ext};
     rpbi.clearValueCount = static_cast<uint32_t>(clears.size());
     rpbi.pClearValues = clears.data();
+    vis_pool_begin_locked(enc, cb);  // occlusion queries: reset outside the pass
     sync_test::full_barrier(cb->cmd, sync_test::kRpBegin);
     vkCmdBeginRenderPass(cb->cmd, &rpbi, parallel ? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS : VK_SUBPASS_CONTENTS_INLINE);
     enc->in_render_pass = true;
@@ -655,6 +777,16 @@ void enc_set_scissor(MlrMTLRenderCommandEncoder* enc, objc::SEL, MTLScissorRect 
         enc->sc_pending = false;
     }
 }
+// Read-only view word of buffer index `idx` of a render stage (rbuf_views): from the view slot of the bound buffer
+// and its offset. Slots 0..7 travel in the push constants, the rest in the StageArgs table (dirty on a change).
+inline void enc_set_view_word(StageArgs& args, bool& dirty, uint64_t idx, uint32_t slot, uint64_t off) {
+    if (!g_rbuf_on) return;
+    const uint32_t w = rbuf_word(slot, off);
+    if (args.buf_views[idx] == w) return;
+    args.buf_views[idx] = w;
+    if (stage_args_slot_in_table(idx)) dirty = true;
+}
+
 // Records a vertex-stage buffer both as a device address (argument buffers / vertex pulling) and as
 // VkBuffer + offset (fixed-function vertex input of PSOs with an MTLVertexDescriptor).
 void enc_set_vertex_buffer(MlrMTLRenderCommandEncoder* enc, MlrMTLBuffer* buf, uint64_t off, uint64_t idx) {
@@ -664,6 +796,10 @@ void enc_set_vertex_buffer(MlrMTLRenderCommandEncoder* enc, MlrMTLBuffer* buf, u
     if (enc->vs_args.buffers[idx] != bda) {
         enc->vs_args.buffers[idx] = bda;
         if (stage_args_slot_in_table(idx)) enc->vs_args_dirty = true;
+    }
+    if (g_rbuf_on) {
+        enc->vs_rslot[idx] = base ? rbuf_slot_of(buf) : 0u;
+        enc_set_view_word(enc->vs_args, enc->vs_args_dirty, idx, enc->vs_rslot[idx], off);
     }
     enc->vs_buf_base[idx] = base;
     ubo_slot_set_buffer(enc->vs_ubo, idx, buf);
@@ -968,6 +1104,8 @@ void resolve_draw_push_constants(MlrMTLRenderCommandEncoder* enc, PushConstantsD
     pc.fs_args_bda = enc->fs_args_bda;
     std::memcpy(pc.bufs_a, enc->vs_args.buffers, sizeof(pc.bufs_a));
     std::memcpy(pc.bufs_b, enc->fs_args.buffers, sizeof(pc.bufs_b));
+    std::memcpy(pc.views_a, enc->vs_args.buf_views, sizeof(pc.views_a));
+    std::memcpy(pc.views_b, enc->fs_args.buf_views, sizeof(pc.views_b));
 }
 
 // EXP kExpQcomUboCbuffers (metal_shaders.hpp kUboSet): pushes the uniform buffers a pipeline's shaders read. `mask`
@@ -1052,7 +1190,7 @@ void push_ubo_descriptors_locked(VkCommandBuffer cmd, VkPipelineBindPoint bp, ui
 void bind_graphics_push_and_desc_locked(MlrMTLCommandBuffer* cb, const PushConstantsData& pc,
                                         const MlrMTLRenderCommandEncoder* enc = nullptr)
     MLR_REQUIRES_SHARED(g_vk_cmd_mtx) {
-    vkCmdPushConstants(cb->cmd, g_shared_pipeline_layout, VK_SHADER_STAGE_ALL, 0, sizeof(pc), &pc);
+    vkCmdPushConstants(cb->cmd, g_shared_pipeline_layout, VK_SHADER_STAGE_ALL, 0, pc_push_bytes(), &pc);
     if (enc && enc->active_pso && ubo_cbuffers()) {
         const MlrMTLFunction* vf = enc->active_pso->vertex_fn;
         const MlrMTLFunction* ff = enc->active_pso->fragment_fn;

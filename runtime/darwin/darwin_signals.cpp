@@ -85,8 +85,58 @@ extern "C" int darwin_pthread_sigmask(int how, const uint32_t* set, uint32_t* os
     return linux_errno_to_darwin(r);
 }
 
+namespace {
+// Fatal signals stay with the runtime's crash handlers (they log the faulting thread, registers and the guest call
+// chain, then hand on to the system for a tombstone). A guest handler for them would get Linux siginfo/ucontext
+// layouts where it reads Darwin ones (UE4's FMacPlatformCrashContext reports "access memory at address 0x0" from the
+// wrong si_addr offset and then spins forever). The guest's handler is kept aside, so the guest reads back what it set.
+bool runtime_keeps_signal(int lsig) {
+    return lsig == SIGSEGV || lsig == SIGBUS || lsig == SIGILL || lsig == SIGFPE || lsig == SIGTRAP ||
+           lsig == SIGABRT || lsig == SIGSYS;
+}
+// Exception: a plain handler(int) without SA_SIGINFO is a probe (OpenSSL's armcap runs an instruction under a SIGILL
+// handler that siglongjmps back) and reads no layout, so it is installed; the runtime's handler comes back as soon as
+// the guest restores what it had (SIG_DFL or its crash handler).
+DarwinSigaction g_guest_fatal_actions[65] = {};
+struct sigaction g_runtime_fatal_actions[65] = {};
+bool g_runtime_fatal_saved[65] = {};
+
+bool is_probe_handler(const DarwinSigaction* act) {
+    const auto h = reinterpret_cast<uintptr_t>(act->handler);
+    return h > 1 && !(act->sa_flags & 0x0040 /* SA_SIGINFO */);
+}
+
+}  // namespace
+
 extern "C" int darwin_sigaction(int sig, const DarwinSigaction* act, DarwinSigaction* oact) {
     int lsig = darwin_sig_to_linux(sig);
+    const bool fatal = lsig > 0 && lsig < 65 && runtime_keeps_signal(lsig);
+    if (fatal) {
+        const DarwinSigaction previous = g_guest_fatal_actions[lsig];
+        if (act) {
+            if (!g_runtime_fatal_saved[lsig]) {
+                sigaction(lsig, nullptr, &g_runtime_fatal_actions[lsig]);
+                g_runtime_fatal_saved[lsig] = true;
+            }
+            g_guest_fatal_actions[lsig] = *act;
+        }
+        if (!act || !is_probe_handler(act)) {
+            if (act) {
+                sigaction(lsig, &g_runtime_fatal_actions[lsig], nullptr);
+                if (reinterpret_cast<uintptr_t>(act->handler) > 1) {
+                    MLR_LOGI(kTag, "Guest crash handler %p for signal %d (Darwin %d) kept aside: the runtime's crash "
+                             "handler stays", act->handler, lsig, sig);
+                }
+            }
+            if (oact) *oact = previous;
+            return 0;
+        }
+        // A probe handler: installed below like any other; the guest reads back its own previous action.
+        if (oact) {
+            *oact = previous;
+            oact = nullptr;
+        }
+    }
     struct sigaction lact{};
     struct sigaction loact{};
     if (act) {

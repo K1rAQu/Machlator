@@ -153,8 +153,43 @@ bool ensure_bindless_infra() {
                      slim, 2 * kMaxBindlessTextures);
         }
     }
-    const uint32_t binding_count = 8;
-    VkDescriptorSetLayoutBinding bindings[8]{};
+    // Binding 8: uniform texel buffers (native texture-buffer reads), same slot numbering. Counted against the sampled-
+    // image limits like bindings 0, 3, 4 and 6, so only where the full slot range still fits.
+    {
+        VkPhysicalDeviceDescriptorIndexingProperties dip{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES};
+        VkPhysicalDeviceProperties2 pp2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        pp2.pNext = &dip;
+        vkGetPhysicalDeviceProperties2(g_vk->physical_device(), &pp2);
+        const uint64_t slim = std::min(dip.maxPerStageDescriptorUpdateAfterBindSampledImages,
+                                       dip.maxDescriptorSetUpdateAfterBindSampledImages);
+        const uint64_t used = uint64_t{kMaxBindlessTextures} + g_max_bindless_depth + 2ull * g_max_bindless_extra;
+        g_texel_views_on = g_vk->texel_buffer_views() && slim >= used + kMaxBindlessTextures &&
+                           !(g_force_shader_quirks.load(std::memory_order_relaxed) & 64u);
+        if (g_texel_views_on) g_tbuf_views.assign(kMaxBindlessTextures, VK_NULL_HANDLE);
+        set_texel_buffer_views(g_texel_views_on);
+        MLR_LOGI(kTag, "Texture buffers: native texel-buffer views %s (binding %u, %u slots; sampled-image limit %llu, "
+                 "used %llu)", g_texel_views_on ? "ON" : "off (device-address reads)", kTexelBufferBinding,
+                 g_texel_views_on ? kMaxBindlessTextures : 0u, static_cast<unsigned long long>(slim),
+                 static_cast<unsigned long long>(used));
+        // Binding kRbufBinding (marker machlator_rbuf_views): RGBA32_UINT views of whole MTLBuffers, read-only buffer
+        // loads of render shaders through the texture cache. Counted like binding 8.
+        if (g_debug_opts.rbuf_views) {
+            VkFormatProperties fp{};
+            vkGetPhysicalDeviceFormatProperties(g_vk->physical_device(), VK_FORMAT_R32G32B32A32_UINT, &fp);
+            const bool fmt_ok = (fp.bufferFeatures & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT) != 0;
+            const bool fits = slim >= used + uint64_t{kMaxBindlessTextures} + kMaxRbufViews;
+            g_rbuf_on = g_texel_views_on && fmt_ok && fits;
+            if (g_rbuf_on) g_rbuf_views.assign(kMaxRbufViews, VK_NULL_HANDLE);
+            MLR_LOGW(kTag, "EXPERIMENT (machlator_rbuf_views): read-only buffers through texel views %s (binding %u, %u "
+                     "slots%s%s%s)", g_rbuf_on ? "ON" : "OFF", kRbufBinding, kMaxRbufViews,
+                     g_texel_views_on ? "" : "; no texel-buffer views", fmt_ok ? "" : "; RGBA32_UINT not a uniform texel buffer",
+                     fits ? "" : "; sampled-image limit too small");
+        }
+        set_rbuf_views(g_rbuf_on);
+    }
+    const uint32_t binding_count = g_rbuf_on ? 10 : g_texel_views_on ? 9 : 8;
+    VkDescriptorSetLayoutBinding bindings[10]{};
     bindings[0].binding = 0;
     bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
     bindings[0].descriptorCount = kMaxBindlessTextures;
@@ -187,11 +222,20 @@ bool ensure_bindless_infra() {
     bindings[7].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
     bindings[7].descriptorCount = kMaxBindlessSamplers;
     bindings[7].stageFlags = VK_SHADER_STAGE_ALL;
+    bindings[8].binding = kTexelBufferBinding;
+    bindings[8].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+    bindings[8].descriptorCount = kMaxBindlessTextures;
+    bindings[8].stageFlags = VK_SHADER_STAGE_ALL;
+    bindings[9].binding = kRbufBinding;
+    bindings[9].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+    bindings[9].descriptorCount = kMaxRbufViews;
+    bindings[9].stageFlags = VK_SHADER_STAGE_ALL;
 
     constexpr VkDescriptorBindingFlags kBindlessFlags =
         VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
-    VkDescriptorBindingFlags bflags[8] = {kBindlessFlags, kBindlessFlags, kBindlessFlags, kBindlessFlags,
-                                          kBindlessFlags, kBindlessFlags, kBindlessFlags, kBindlessFlags};
+    VkDescriptorBindingFlags bflags[10] = {kBindlessFlags, kBindlessFlags, kBindlessFlags, kBindlessFlags,
+                                           kBindlessFlags, kBindlessFlags, kBindlessFlags, kBindlessFlags,
+                                           kBindlessFlags, kBindlessFlags};
     VkDescriptorSetLayoutBindingFlagsCreateInfo bfci{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
     bfci.bindingCount = binding_count;
@@ -207,7 +251,7 @@ bool ensure_bindless_infra() {
         return false;
     }
 
-    VkDescriptorPoolSize pool_sizes[3]{};
+    VkDescriptorPoolSize pool_sizes[4]{};
     pool_sizes[0] = {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
                      kMaxBindlessTextures + 2 * g_max_bindless_extra + g_max_bindless_depth};
     pool_sizes[1] = {VK_DESCRIPTOR_TYPE_SAMPLER, 2 * kMaxBindlessSamplers};
@@ -216,7 +260,8 @@ bool ensure_bindless_infra() {
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpci.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
     dpci.maxSets = 1;
-    dpci.poolSizeCount = 3;
+    pool_sizes[3] = {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, kMaxBindlessTextures + (g_rbuf_on ? kMaxRbufViews : 0u)};
+    dpci.poolSizeCount = g_texel_views_on ? 4 : 3;
     dpci.pPoolSizes = pool_sizes;
     if (vkCreateDescriptorPool(dev, &dpci, nullptr, &g_bindless_pool) != VK_SUCCESS) {
         MLR_LOGE(kTag, "vkCreateDescriptorPool (bindless) failed");
@@ -344,7 +389,8 @@ bool ensure_bindless_infra() {
     // unit and null_bda points at the first aligned address inside it.
     constexpr VkDeviceSize kNullBufAlign = 1024 * 1024;
     if (g_vk->create_buffer(kNullBufBytes + kNullBufAlign, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                                                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                                                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                                                VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT,
                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, g_null_buf) &&
         g_null_buf.mapped && g_null_buf.device_address) {
         std::memset(g_null_buf.mapped, 0, kNullBufBytes + kNullBufAlign);
@@ -538,6 +584,55 @@ bool ensure_bindless_infra() {
             vkUpdateDescriptorSets(dev, 1, &w, 0, nullptr);
             filled += sp.count;
         }
+        if (g_texel_views_on) {
+            // Binding 8: one R32_UINT element of the null buffer in every slot until a texture buffer is published.
+            VkBufferViewCreateInfo bv{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
+            bv.buffer = g_null_buf.buffer;
+            bv.format = VK_FORMAT_R32_UINT;
+            bv.offset = 0;
+            bv.range = 4;
+            if (g_null_buf.buffer == VK_NULL_HANDLE ||
+                vkCreateBufferView(dev, &bv, nullptr, &g_tbuf_fallback_view) != VK_SUCCESS) {
+                g_tbuf_fallback_view = VK_NULL_HANDLE;
+                MLR_LOGW(kTag, "Bindless binding %u: no fallback texel-buffer view; unwritten slots stay undefined "
+                         "(shaders read them only with kTexBufViewFlag set)", kTexelBufferBinding);
+            } else {
+                std::vector<VkBufferView> views(kMaxBindlessTextures, g_tbuf_fallback_view);
+                VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                w.dstSet = g_bindless_set;
+                w.dstBinding = kTexelBufferBinding;
+                w.descriptorCount = kMaxBindlessTextures;
+                w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+                w.pTexelBufferView = views.data();
+                vkUpdateDescriptorSets(dev, 1, &w, 0, nullptr);
+                filled += kMaxBindlessTextures;
+            }
+        }
+        if (g_rbuf_on) {
+            // Binding kRbufBinding: one RGBA32_UINT element (16 zero bytes) of the null buffer in every slot. Shaders
+            // never fetch slot 0 or a slot without a view word, so this only keeps the table defined.
+            VkBufferViewCreateInfo bv{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
+            bv.buffer = g_null_buf.buffer;
+            bv.format = VK_FORMAT_R32G32B32A32_UINT;
+            bv.offset = 0;
+            bv.range = 16;
+            if (g_null_buf.buffer == VK_NULL_HANDLE ||
+                vkCreateBufferView(dev, &bv, nullptr, &g_rbuf_fallback_view) != VK_SUCCESS) {
+                g_rbuf_fallback_view = VK_NULL_HANDLE;
+                MLR_LOGW(kTag, "Bindless binding %u: no fallback view; unwritten slots stay undefined (never read)",
+                         kRbufBinding);
+            } else {
+                std::vector<VkBufferView> views(kMaxRbufViews, g_rbuf_fallback_view);
+                VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                w.dstSet = g_bindless_set;
+                w.dstBinding = kRbufBinding;
+                w.descriptorCount = kMaxRbufViews;
+                w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+                w.pTexelBufferView = views.data();
+                vkUpdateDescriptorSets(dev, 1, &w, 0, nullptr);
+                filled += kMaxRbufViews;
+            }
+        }
         if (g_max_bindless_extra < kMaxBindlessTextures || g_max_bindless_storage < kMaxBindlessTextures) {
             MLR_LOGW(kTag, "Bindless 3D/cube/storage tables smaller than %u slots: shader slot masking does not cover them",
                      kMaxBindlessTextures);
@@ -615,6 +710,20 @@ std::pair<uint32_t, uint32_t> texture_buffer_layout(uint64_t mtl_fmt) {
         case 20: return {2, 7};            // R16Unorm (seen in 0.1.13 logs: had no access path)
         case 23: case 24: return {2, 8};   // R16Uint / R16Sint (raw 16-bit)
         case 25: return {2, 9};            // R16Float
+        // UE4 vertex-factory SRVs (Lies of P 0.1.37 log: tangents RGBA8Snorm, UVs RG32Float, RGBA32Float).
+        case 72: return {4, 10};           // RGBA8Snorm
+        case 103: case 104: case 105: return {8, 11};    // RG32Uint / RG32Sint / RG32Float (raw 2 words)
+        case 123: case 124: case 125: return {16, 12};   // RGBA32Uint / RGBA32Sint / RGBA32Float (raw 4 words)
+        case 65: return {4, 13};           // RG16Float
+        case 115: return {8, 14};          // RGBA16Float
+        case 62: return {4, 15};           // RG16Snorm
+        case 112: return {8, 16};          // RGBA16Snorm
+        case 60: return {4, 17};           // RG16Unorm
+        case 110: return {8, 18};          // RGBA16Unorm
+        case 113: return {8, 19};          // RGBA16Uint (0.1.38 log: skin bone indices)
+        case 114: return {8, 20};          // RGBA16Sint
+        case 63: return {4, 21};           // RG16Uint
+        case 64: return {4, 22};           // RG16Sint
         default: break;
     }
     return {0, 0};
@@ -640,14 +749,174 @@ void register_texture_buffer(MlrMTLTexture* tex, uint64_t addr, uint8_t* host, u
     }
     const uint64_t elems = (bpp && kind) ? std::min<uint64_t>(bytes / bpp, tex->width) : 0;
     TexBufEntry e{addr, static_cast<uint32_t>(std::min<uint64_t>(elems, 0xFFFFFFFFu)), bpp | (kind << 8)};
+    // Native view (binding 8) where the device reads the format as a uniform texel buffer and the element range sits
+    // at an aligned offset: shaders then fetch through the texture cache with hardware format decode.
+    if (g_texel_views_on && kind != 0 && elems != 0 && tex->tbuf_vk != VK_NULL_HANDLE) {
+        const VkFormat vf = mtl_pixel_format_to_vk(tex->mtl_pixel_format);
+        const VkDeviceSize align = std::max<VkDeviceSize>(1, g_vk->min_texel_buffer_align());
+        const char* why = nullptr;
+        if (vf == VK_FORMAT_UNDEFINED) {
+            why = "no Vulkan format";
+        } else if (tex->tbuf_vk_off % align != 0) {
+            why = "offset not aligned";
+        } else if (elems > g_vk->max_texel_buffer_elems()) {
+            why = "more elements than maxTexelBufferElements";
+        } else {
+            VkFormatProperties fp{};
+            vkGetPhysicalDeviceFormatProperties(g_vk->physical_device(), vf, &fp);
+            if (!(fp.bufferFeatures & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT)) why = "format not a uniform texel buffer";
+        }
+        VkBufferView view = VK_NULL_HANDLE;
+        if (!why) {
+            VkBufferViewCreateInfo bv{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
+            bv.buffer = tex->tbuf_vk;
+            bv.format = vf;
+            bv.offset = tex->tbuf_vk_off;
+            bv.range = elems * bpp;
+            if (vkCreateBufferView(g_vk->device(), &bv, nullptr, &view) != VK_SUCCESS) {
+                view = VK_NULL_HANDLE;
+                why = "vkCreateBufferView failed";
+            }
+        }
+        if (view != VK_NULL_HANDLE) {
+            std::lock_guard lock(g_bindless_mtx);
+            if (g_tbuf_views[slot] != VK_NULL_HANDLE) {
+                // Not expected: a slot is reset (reset_bindless_slot) before it is handed out again.
+                MLR_LOGW(kTag, "Texture buffer slot %u still had a texel-buffer view; replaced", slot);
+                vkDestroyBufferView(g_vk->device(), g_tbuf_views[slot], nullptr);
+            }
+            g_tbuf_views[slot] = view;
+            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w.dstSet = g_bindless_set;
+            w.dstBinding = kTexelBufferBinding;
+            w.dstArrayElement = slot;
+            w.descriptorCount = 1;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+            w.pTexelBufferView = &view;
+            vkUpdateDescriptorSets(g_vk->device(), 1, &w, 0, nullptr);
+            e.meta |= kTexBufViewFlag;
+            g_stat_tbuf_views.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            g_stat_tbuf_no_view.fetch_add(1, std::memory_order_relaxed);
+            static std::atomic<uint32_t> s_nv{0};
+            if (s_nv.fetch_add(1, std::memory_order_relaxed) < 16) {
+                MLR_LOGW(kTag, "Texture buffer id=0x%llx %s x%llu: no texel-buffer view (%s, offset %llu, align %llu); "
+                         "shaders read it through its address",
+                         static_cast<unsigned long long>(tex->gpu_id), mtl_pixel_format_name(tex->mtl_pixel_format),
+                         static_cast<unsigned long long>(elems), why ? why : "?",
+                         static_cast<unsigned long long>(tex->tbuf_vk_off), static_cast<unsigned long long>(align));
+            }
+        }
+    }
     std::memcpy(static_cast<uint8_t*>(g_tbuf_table.mapped) + sizeof(TexBufEntry) * slot, &e, sizeof(e));
     static std::atomic<uint32_t> s_logs{0};
     if (s_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
-        MLR_LOGI(kTag, "Texture buffer id=0x%llx slot=%u %s x%llu elems at 0x%llx (%llu bytes, kind %u)",
+        MLR_LOGI(kTag, "Texture buffer id=0x%llx slot=%u %s x%llu elems at 0x%llx (%llu bytes, kind %u, %s)",
                  static_cast<unsigned long long>(tex->gpu_id), slot, mtl_pixel_format_name(tex->mtl_pixel_format),
                  static_cast<unsigned long long>(elems), static_cast<unsigned long long>(addr),
-                 static_cast<unsigned long long>(bytes), kind);
+                 static_cast<unsigned long long>(bytes), kind,
+                 (e.meta & kTexBufViewFlag) ? "native view" : "address reads");
     }
+}
+
+// Read-only buffer views (rbuf_views(), metal_shaders.hpp kRbufBinding): the slot of `b`'s RGBA32_UINT view of its whole
+// VkBuffer, made at its first bind to a render stage; 0 = none (feature off, no VkBuffer, too large, table full). The
+// slot goes back when the buffer is released (mtl_buffer_dtor, reap_released_resources).
+uint32_t rbuf_slot_of(MlrMTLBuffer* b) {
+    if (!g_rbuf_on || !b) return 0;
+    uint32_t s = b->rview.load(std::memory_order_acquire);
+    if (s != 0) return s == kRbufNone ? 0u : s;
+    std::lock_guard lock(g_bindless_mtx);
+    s = b->rview.load(std::memory_order_relaxed);
+    if (s != 0) return s == kRbufNone ? 0u : s;
+    const VkDeviceSize range = b->vk_buf.size & ~VkDeviceSize{15};
+    const char* why = nullptr;
+    if (b->vk_buf.buffer == VK_NULL_HANDLE) {
+        why = "no VkBuffer";
+    } else if (range == 0) {
+        why = "shorter than 16 bytes";
+    } else if (range / 16 > g_vk->max_texel_buffer_elems()) {
+        why = "more elements than maxTexelBufferElements";
+    }
+    uint32_t slot = 0;
+    if (!why) {
+        if (!g_rbuf_free.empty()) {
+            slot = g_rbuf_free.back();
+            g_rbuf_free.pop_back();
+        } else if (g_rbuf_next < kMaxRbufViews) {
+            slot = g_rbuf_next++;
+        } else {
+            why = "view table full";
+        }
+    }
+    VkBufferView view = VK_NULL_HANDLE;
+    if (!why) {
+        VkBufferViewCreateInfo bv{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
+        bv.buffer = b->vk_buf.buffer;
+        bv.format = VK_FORMAT_R32G32B32A32_UINT;
+        bv.offset = 0;
+        bv.range = range;
+        if (vkCreateBufferView(g_vk->device(), &bv, nullptr, &view) != VK_SUCCESS) {
+            view = VK_NULL_HANDLE;
+            why = "vkCreateBufferView failed";
+            g_rbuf_free.push_back(slot);
+        }
+    }
+    if (why) {
+        b->rview.store(kRbufNone, std::memory_order_release);
+        const uint64_t n = g_stat_rbuf_no_view.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 16 || (n & (n - 1)) == 0) {
+            MLR_LOGW(kTag, "Read-only buffer view #%llu not made for MTLBuffer len=%llu at 0x%llx (%s): its loads use "
+                     "the device address", static_cast<unsigned long long>(n),
+                     static_cast<unsigned long long>(b->vk_buf.size),
+                     static_cast<unsigned long long>(b->vk_buf.device_address), why);
+        }
+        return 0;
+    }
+    g_rbuf_views[slot] = view;
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = g_bindless_set;
+    w.dstBinding = kRbufBinding;
+    w.dstArrayElement = slot;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+    w.pTexelBufferView = &view;
+    vkUpdateDescriptorSets(g_vk->device(), 1, &w, 0, nullptr);
+    g_stat_rbuf_views.fetch_add(1, std::memory_order_relaxed);
+    b->rview.store(slot, std::memory_order_release);
+    return slot;
+}
+
+// A released buffer's view slot, once the GPU is done with it (reap_released_resources): back to the fallback view.
+void rbuf_release_slot(uint32_t slot) {
+    if (slot == 0 || slot >= g_rbuf_views.size()) return;
+    std::lock_guard lock(g_bindless_mtx);
+    if (g_rbuf_fallback_view != VK_NULL_HANDLE) {
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = g_bindless_set;
+        w.dstBinding = kRbufBinding;
+        w.dstArrayElement = slot;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+        w.pTexelBufferView = &g_rbuf_fallback_view;
+        vkUpdateDescriptorSets(g_vk->device(), 1, &w, 0, nullptr);
+    }
+    if (g_rbuf_views[slot] != VK_NULL_HANDLE) vkDestroyBufferView(g_vk->device(), g_rbuf_views[slot], nullptr);
+    g_rbuf_views[slot] = VK_NULL_HANDLE;
+    g_rbuf_free.push_back(slot);
+    g_stat_rbuf_freed.fetch_add(1, std::memory_order_relaxed);
+}
+
+// View word of a buffer bound at byte offset `off` (metal_shaders.hpp rbuf_views): slot | (off / 16) << 16, 0 = none.
+inline uint32_t rbuf_word(uint32_t slot, uint64_t off) {
+    if (slot == 0) return 0;
+    // Thread-local counters (no shared atomic per bind).
+    if ((off & 15u) != 0 || (off >> 4) > 0xFFFFu) {
+        hot_add(kHotRbufFar);
+        return 0;
+    }
+    hot_add(kHotRbufBinds);
+    return slot | static_cast<uint32_t>(off >> 4) << 16;
 }
 
 // Binding 6 (depth-compare table) at the texture's slot. Only depth-aspect 2D-array views of formats with
@@ -984,7 +1253,9 @@ uint64_t alloc_args_ring(MlrMTLCommandBuffer* target, MlrMTLCommandBuffer* owner
 // read as nil / slot 0, the same result the guard produced before).
 uint64_t alloc_stage_args(MlrMTLCommandBuffer* target, MlrMTLCommandBuffer* owner, const StageArgs* args) {
     hot_add(kHotStageArgsUploads);
-    uint64_t bda = alloc_args_ring(target, owner, args, sizeof(StageArgs));
+    // The view words at the end only where shaders read them (rbuf_views): 592 bytes otherwise, as before 0.1.58.
+    const size_t bytes = g_rbuf_on ? sizeof(StageArgs) : offsetof(StageArgs, buf_views);
+    uint64_t bda = alloc_args_ring(target, owner, args, bytes);
     if (bda) return bda;
     static std::atomic<bool> warned{false};
     if (!warned.exchange(true)) {

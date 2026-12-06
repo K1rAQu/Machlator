@@ -579,21 +579,6 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
              static_cast<double>(disp - s_disp) / f);
     s_sa = sa;
     s_disp = disp;
-    {
-        // Args ring self-check (2026-12-05): run totals; races must stay 0.
-        size_t chunks = 0;
-        {
-            std::lock_guard lock(g_bindless_mtx);
-            chunks = g_args_chunks.size();
-        }
-        MLR_LOGI(kTag, "Args ring check (run): %llu chunk reuses checked, %llu RACES (reused before the GPU finished "
-                 "a command buffer that wrote into it), %llu copies without a chunk reference | %zu chunks | reuse "
-                 "delay %llu presents",
-                 static_cast<unsigned long long>(g_args_reuses.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(g_args_reuse_races.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(g_args_unref_copies.load(std::memory_order_relaxed)), chunks,
-                 static_cast<unsigned long long>(g_args_delay_frames.load(std::memory_order_relaxed)));
-    }
 
     // Per-draw / per-dispatch CPU cost of recording (docs/runtime-audit.md R3-R6, R10; legacy_record_paths restores
     // the old paths). Shared recording locks per frame are in the "Recording lock" line.
@@ -1120,6 +1105,24 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
                  static_cast<double>(big_n - s_prev_big_n) / static_cast<double>(df),
                  static_cast<double>(big_bytes - s_prev_big_bytes) / (1024.0 * 1024.0) / static_cast<double>(df),
                  static_cast<unsigned long long>(big_n));
+        if (g_texel_views_on) {
+            MLR_LOGI(kTag, "Texture buffers in the run: %u with a native texel-buffer view, %u read through their "
+                     "address (no view)", g_stat_tbuf_views.load(std::memory_order_relaxed),
+                     g_stat_tbuf_no_view.load(std::memory_order_relaxed));
+        }
+        if (g_rbuf_on) {
+            uint64_t elig = 0, shaders = 0, loads = 0;
+            rbuf_translation_stats(elig, shaders, loads);
+            MLR_LOGI(kTag, "Read-only buffer views in the run: %llu views made (%llu released), %llu buffers without; "
+                     "binds with a view word %llu, at an offset it cannot carry %llu; shaders: %llu eligible, %llu read "
+                     "through views (%llu loads)",
+                     static_cast<unsigned long long>(g_stat_rbuf_views.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(g_stat_rbuf_freed.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(g_stat_rbuf_no_view.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(hot_sum(kHotRbufBinds)),
+                     static_cast<unsigned long long>(hot_sum(kHotRbufFar)), static_cast<unsigned long long>(elig),
+                     static_cast<unsigned long long>(shaders), static_cast<unsigned long long>(loads));
+        }
         // Render PSO compile pool (pso_compile_pool.inl), only for windows in which the game asked for PSOs.
         {
             static uint64_t s_jobs = 0, s_pool = 0, s_caller = 0, s_waits = 0, s_wait_ns = 0, s_queue_ns = 0;

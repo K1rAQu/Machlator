@@ -1,6 +1,7 @@
 #include "dyld_compat.hpp"
 
 #include <cstdio>
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 
@@ -108,14 +109,35 @@ std::string DyldRuntime::resolve_dylib_path(const std::string& dylib_ref, const 
     }
     if (dylib_ref.rfind("@rpath/", 0) == 0) {
         std::string rel = dylib_ref.substr(std::strlen("@rpath/"));
+        // dyld's order: the loading image's own LC_RPATH entries (@executable_path / @loader_path expanded), then the
+        // entries of the images that led to it (the main executable's chain), then the image's own directory. First
+        // user of the last two: Stray 1.5 (UE4 4.27), whose PhysX / APEX / vorbis dylibs sit in
+        // Engine/Binaries/ThirdParty/... and are found through "@loader_path/../../../Engine/..." entries; unresolved,
+        // they were skipped as "weak dylib missing" and the game called their functions through null pointers.
+        // From the Stray port.
+        const std::string loader_dir = fs::path(parent.path).parent_path().string();
         for (const auto& rp : parent.rpaths) {
             std::string expanded = rp;
             if (expanded.rfind("@executable_path", 0) == 0 && !executable_dir_.empty()) {
                 expanded = executable_dir_ + expanded.substr(std::strlen("@executable_path"));
+            } else if (expanded.rfind("@loader_path", 0) == 0 && !loader_dir.empty()) {
+                expanded = loader_dir + expanded.substr(std::strlen("@loader_path"));
             }
             fs::path candidate = (fs::path(expanded) / rel).lexically_normal();
             if (fs::exists(candidate)) {
                 return candidate.string();
+            }
+        }
+        for (const auto& rp : extra_rpaths_) {
+            fs::path candidate = (fs::path(rp) / rel).lexically_normal();
+            if (fs::exists(candidate)) {
+                return candidate.string();
+            }
+        }
+        if (!loader_dir.empty()) {
+            fs::path sibling = (fs::path(loader_dir) / rel).lexically_normal();
+            if (fs::exists(sibling)) {
+                return sibling.string();
             }
         }
         if (!executable_dir_.empty()) {
@@ -151,6 +173,22 @@ LoadedImage* DyldRuntime::load_image_locked(const std::string& path, std::string
 
     if (executable_dir_.empty() && parsed.header.filetype == macho::kMhExecute) {
         executable_dir_ = std::filesystem::path(path).parent_path().string();
+    }
+
+    // The image's expanded LC_RPATH entries stay known to the images it loads (libvorbis -> @rpath/libogg.dylib finds
+    // its sibling through the main executable's chain).
+    const std::string cur_loader_dir = std::filesystem::path(parsed.path).parent_path().string();
+    for (const auto& rp : parsed.rpaths) {
+        std::string expanded = rp;
+        if (expanded.rfind("@executable_path", 0) == 0 && !executable_dir_.empty()) {
+            expanded = executable_dir_ + expanded.substr(std::strlen("@executable_path"));
+        } else if (expanded.rfind("@loader_path", 0) == 0 && !cur_loader_dir.empty()) {
+            expanded = cur_loader_dir + expanded.substr(std::strlen("@loader_path"));
+        }
+        expanded = std::filesystem::path(expanded).lexically_normal().string();
+        if (std::find(extra_rpaths_.begin(), extra_rpaths_.end(), expanded) == extra_rpaths_.end()) {
+            extra_rpaths_.push_back(std::move(expanded));
+        }
     }
 
     // Recursively load bundled non-system dylib dependencies first

@@ -678,7 +678,10 @@ extern "C" int darwin_open_mode(const char* path, int oflag, int mode_arg) {
             MLR_LOGW(kTag, "open failed: '%s' -> '%s' (errno=%d)", path, mapped.c_str(), errno);
         }
     } else {
-        MLR_LOGI(kTag, "open ok(%d): '%s'", fd, mapped.c_str());
+        // Once per path: the pak reader opens the same chunk files ~35 times a second.
+        if (log_first_time(("open:" + mapped).c_str())) {
+            MLR_LOGI(kTag, "open ok(%d): '%s' (logged once per path)", fd, mapped.c_str());
+        }
         log_rendering_ini_once(mapped);
     }
     return fd;

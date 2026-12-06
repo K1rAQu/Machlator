@@ -241,7 +241,7 @@ void AirLowering::lower_cast(const AirInst& inst) {
         case 1: /* ZEXT */ {
             uint32_t src_t = mod.values[src_vi].type_id;
             bool is_bool_src = (src_spv == t_bool) ||
-                               (src_t < mod.types.size() && (mod.types[src_t].kind == AirType::Bool || mod.types[src_t].bits == 1));
+                               (src_t < mod.types.size() && (mod.types[src_t].kind == AirType::Bool || mod.types[src_t].bits == 1)) || air_is_bool(src_t);
             if (is_bool_src) {
                 if (rt != src_spv) {
                     // Lane-wise for <N x i1> (until cache v43 the constants were scalars there).
@@ -259,7 +259,7 @@ void AirLowering::lower_cast(const AirInst& inst) {
         case 2: /* SEXT */ {
             uint32_t src_t = mod.values[src_vi].type_id;
             bool is_bool_src = (src_spv == t_bool) ||
-                               (src_t < mod.types.size() && (mod.types[src_t].kind == AirType::Bool || mod.types[src_t].bits == 1));
+                               (src_t < mod.types.size() && (mod.types[src_t].kind == AirType::Bool || mod.types[src_t].bits == 1)) || air_is_bool(src_t);
             if (is_bool_src) {
                 if (rt != src_spv) {
                     res = spv.alloc_id();
@@ -279,12 +279,20 @@ void AirLowering::lower_cast(const AirInst& inst) {
         case 6: /* SITOFP */ {
             uint32_t src_t = mod.values[src_vi].type_id;
             bool is_bool_src = (src_spv == t_bool) ||
-                               (src_t < mod.types.size() && (mod.types[src_t].kind == AirType::Bool || mod.types[src_t].bits == 1));
+                               (src_t < mod.types.size() && (mod.types[src_t].kind == AirType::Bool || mod.types[src_t].bits == 1)) || air_is_bool(src_t);
             if (is_bool_src) {
                 res = spv.alloc_id();
                 uint32_t c_true = (inst.op_kind == 6) ? spv.const_f32(-1.0f) : spv.const_f32(1.0f);
                 uint32_t c_false = spv.const_f32(0.0f);
-                if (rt != t_f32 && inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Half) {
+                if (dst_lanes > 1) {
+                    // <N x i1> -> <N x float/half>: lane-wise constants (natively compiled MSL, Lies of P).
+                    c_true = float_splat(inst.explicit_type, inst.op_kind == 6 ? -1.0f : 1.0f);
+                    c_false = float_splat(inst.explicit_type, 0.0f);
+                    if (c_true == 0 || c_false == 0) {
+                        fail_reason = "Unsupported bool vector to float conversion";
+                        break;
+                    }
+                } else if (rt != t_f32 && inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Half) {
                     uint32_t ht = spv.alloc_id(), hf = spv.alloc_id();
                     spv.emit_op(115 /* OpFConvert */, {rt, ht, c_true});
                     spv.emit_op(115 /* OpFConvert */, {rt, hf, c_false});

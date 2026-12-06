@@ -173,8 +173,21 @@ void AirLowering::struct_exec(const cfg::PlanItem& it) {
                     StructLocalPhi& sp = lit->second;
                     size_t ii = 0;
                     while (ii < phi.phi_incoming.size() && phi.phi_incoming[ii].second != it.a) ++ii;
-                    if (sp.roots.empty() || struct_spill || ii == phi.phi_incoming.size()) {
-                        fail_reason = "Phi of local pointers: unsupported incoming (structured CFG)";
+                    // A relocated plan reloads spilled values per block, so the access-chain indices of an incoming
+                    // pointer are only known valid here when that pointer is a constant expression or is computed
+                    // in this edge's own block (Global cs Main_000045d4, CACAO: a pointer into a constant table
+                    // selected in a loop; cache v59).
+                    bool edge_local = false;
+                    if (ii < phi.phi_incoming.size() && phi.phi_incoming[ii].first >= 0) {
+                        const uint32_t iv = static_cast<uint32_t>(phi.phi_incoming[ii].first);
+                        static_local_root(iv, 0);  // fills lp_inst_of_val
+                        const int32_t di = iv < lp_inst_of_val.size() ? lp_inst_of_val[iv] : -1;
+                        edge_local = di < 0 || mod.insts[static_cast<size_t>(di)].bb_idx == it.a;
+                    }
+                    if (sp.roots.empty() || (struct_spill && !edge_local) || ii == phi.phi_incoming.size()) {
+                        fail_reason = sp.roots.empty() ? "Phi of local pointers: unsupported incoming (structured CFG)"
+                                      : struct_spill   ? "Phi of local pointers: relocated (spilled) structured CFG"
+                                                       : "Phi of local pointers: no incoming for this edge";
                         break;
                     }
                     const uint32_t v = static_cast<uint32_t>(phi.phi_incoming[ii].first);
@@ -192,12 +205,38 @@ void AirLowering::struct_exec(const cfg::PlanItem& it) {
                         sp.shape.root_type = pit->second.root_type;
                         sp.shape.idx_types = pit->second.idx_types;
                         if (sp.roots.size() > 1) sp.sel_var = new_entry_var(t_u32);
-                        for (uint32_t t : sp.shape.idx_types) {
+                        // Walk the root type along the indices: a struct member index stays this edge's constant
+                        // (OpAccessChain into a struct takes only constants; SPIRV-Cross's spvUnsafeArray wraps
+                        // every array in a struct), checked equal on the other edges below.
+                        uint32_t cur_t = sp.shape.root_type;
+                        for (size_t j = 0; j < sp.shape.idx_types.size(); ++j) {
+                            const uint32_t t = sp.shape.idx_types[j];
                             if (t == 0) {
                                 fail_reason = "Phi of local pointers: index of unknown type";
                                 break;
                             }
+                            uint32_t op = 0;
+                            std::vector<uint32_t> ops;
+                            const bool known = cur_t != 0 && spv.find_decl(cur_t, op, ops);
+                            if (known && op == 30 /* OpTypeStruct */) {
+                                uint32_t cop = 0;
+                                std::vector<uint32_t> cv;
+                                const uint32_t ci = pit->second.idxs[j];
+                                if (!spv.find_decl(ci, cop, cv) || cop != 43 /* OpConstant */ || cv.empty() ||
+                                    cv[0] >= ops.size()) {
+                                    fail_reason = "Phi of local pointers: struct member index is not a constant";
+                                    break;
+                                }
+                                sp.const_idx.push_back(ci);
+                                sp.idx_vars.push_back(0);
+                                cur_t = ops[cv[0]];
+                                continue;
+                            }
+                            sp.const_idx.push_back(0);
                             sp.idx_vars.push_back(new_entry_var(t));
+                            cur_t = !known ? 0
+                                    : (op == 28 || op == 29 || op == 23 || op == 24) && !ops.empty() ? ops[0]
+                                                                                                      : 0;
                         }
                         if (!fail_reason.empty()) break;
                     } else if (lp.storage != sp.shape.storage || lp.elem_spv_type != sp.shape.elem_spv_type ||
@@ -208,8 +247,16 @@ void AirLowering::struct_exec(const cfg::PlanItem& it) {
                     }
                     if (sp.sel_var) stores.emplace_back(sp.sel_var, spv.const_u32(sp.cand_of[ii]));
                     for (size_t j = 0; j < sp.idx_vars.size(); ++j) {
+                        if (sp.idx_vars[j] == 0) {
+                            if (pit->second.idxs[j] != sp.const_idx[j]) {
+                                fail_reason = "Phi of local pointers: operands select different struct members";
+                                break;
+                            }
+                            continue;
+                        }
                         stores.emplace_back(sp.idx_vars[j], pit->second.idxs[j]);
                     }
+                    if (!fail_reason.empty()) break;
                     continue;
                 }
                 if (phi.val_idx == ~0u || phi.val_idx >= struct_phi_var.size() || struct_phi_var[phi.val_idx] == 0) continue;
@@ -390,7 +437,21 @@ void AirLowering::lower_phi(const AirInst& inst) {
     if (struct_cfg) {
         if (auto lit = struct_local_phis.find(inst.val_idx); lit != struct_local_phis.end()) {
             const StructLocalPhi& sp = lit->second;
-            if (sp.roots.empty() || !sp.shaped || struct_spill) {
+            // A relocated plan: the selector / indices loaded here are plain SSA ids, valid only where this block
+            // dominates in the emitted order, so every use must be in the phi's own block (cache v59).
+            bool uses_local = true;
+            if (struct_spill) {
+                for (const auto& u : mod.insts) {
+                    if (u.bb_idx == inst.bb_idx) continue;
+                    bool uses = std::find(u.args.begin(), u.args.end(), inst.val_idx) != u.args.end();
+                    for (const auto& in : u.phi_incoming) uses = uses || (in.first == static_cast<int64_t>(inst.val_idx));
+                    if (uses) {
+                        uses_local = false;
+                        break;
+                    }
+                }
+            }
+            if (sp.roots.empty() || !sp.shaped || (struct_spill && !uses_local)) {
                 fail_reason = "Phi of local pointers: unsupported incoming (structured CFG)";
                 return;
             }
@@ -401,6 +462,10 @@ void AirLowering::lower_phi(const AirInst& inst) {
                 spv.emit_op(61 /* OpLoad */, {t_u32, m.sel, sp.sel_var});
             }
             for (size_t j = 0; j < sp.idx_vars.size(); ++j) {
+                if (sp.idx_vars[j] == 0) {
+                    m.idxs.push_back(sp.const_idx[j]);
+                    continue;
+                }
                 const uint32_t ld = spv.alloc_id();
                 spv.emit_op(61 /* OpLoad */, {m.idx_types[j], ld, sp.idx_vars[j]});
                 m.idxs.push_back(ld);
@@ -604,6 +669,22 @@ bool AirLowering::plan_control_flow() {
                 if (m_in_loop != UINT32_MAX && m_in_loop >= cont) shared_merge_conflict = true;
                 uint32_t m_in_sel = sel_merge_bb[b];
                 if (m_in_sel != UINT32_MAX && (m_in_sel > m_loop || m_in_sel == cont)) shared_merge_conflict = true;
+            }
+        }
+        // Selections nest too: a header inside selection [b..m) whose own merge lies past m leaves b's construct
+        // other than through m (short-circuit `a && b`: the inner header branches to the outer merge). spirv-val:
+        // "branches to the selection construct, but not to the selection header" (Chunk2, cache v58).
+        for (uint32_t b = 0; b < mod.num_bbs && !shared_merge_conflict; ++b) {
+            const uint32_t m = sel_merge_bb[b];
+            if (m == UINT32_MAX || m >= mod.num_bbs) continue;
+            const std::vector<uint8_t> in = fwd_reach(b);
+            for (uint32_t h = b + 1; h < m; ++h) {
+                if (!in[h]) continue;
+                const uint32_t mh = sel_merge_bb[h] != UINT32_MAX ? sel_merge_bb[h] : loop_hdr_merge_cont[h].first;
+                if (mh != UINT32_MAX && mh < mod.num_bbs && mh > m) {
+                    shared_merge_conflict = true;
+                    break;
+                }
             }
         }
     }

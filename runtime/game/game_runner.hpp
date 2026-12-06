@@ -13,6 +13,9 @@ struct RunnerConfig {
     // Which game profile to use (GameProfile::id() or its bundle id, game_profile.hpp); empty or unknown = none, the
     // game then runs on the core alone and app_bundle_dir / exe_path must be given.
     std::string profile_id;
+    // CFBundleIdentifier of the game's .app, as the launcher read it from Info.plist; what the game is told its bundle
+    // id is unless the profile names another one (GameProfile::reported_bundle_id).
+    std::string bundle_id;
     // The game folder: the game's working directory and the root its files are looked up in.
     std::string game_root;
     // The .app bundle and its executable; empty = the profile's names inside game_root.

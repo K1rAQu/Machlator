@@ -523,15 +523,32 @@ void record_drawable_composite(MlrMTLCommandBuffer* cb, MlrCAMetalDrawable* d) M
 // The drawable's swapchain image, under g_swapchain_op_mtx (defined with the surface state in metal_runtime.cpp: it
 // also covers swapchain changes), in short attempts: a present waiting for the lock (which is what frees an image)
 // runs between them.
+//
+// The Android swapchain does not wait out a finite acquire timeout: on the test phone (Android 16, Turnip) every
+// attempt comes back VK_TIMEOUT / VK_NOT_READY after ~2 us, so up to 0.1.57 this loop spun ~1000 times per frame on
+// one core for as long as the game waited for an image (log 120254: "AcquireNextImageKHR 1023.6/frame, avg 2 us"),
+// heat that the GPU shares. An attempt that returned well before its slice sleeps out the rest (acquire_retry_pause):
+// ~2 attempts per millisecond of waiting, at most half a millisecond later than the image came free.
+constexpr int64_t kAcquireRetrySliceNs = 500'000;
+inline void acquire_retry_pause(int64_t attempt_t0) {
+    const int64_t spent = mono_now_ns() - attempt_t0;
+    if (spent < kAcquireRetrySliceNs) {
+        std::this_thread::sleep_for(std::chrono::nanoseconds(kAcquireRetrySliceNs - spent));
+    } else {
+        std::this_thread::yield();
+    }
+}
+
 bool acquire_drawable_image(uint32_t& idx, VkSemaphore sem, VkResult& res) {
     for (;;) {
+        const int64_t t0 = mono_now_ns();
         {
             std::lock_guard slock(g_swapchain_op_mtx);
             if (g_vk->acquire_next_image(idx, sem, &res, 2'000'000)) return true;
         }
         if (res != VK_TIMEOUT && res != VK_NOT_READY) return false;
         if (g_surface_lost.load(std::memory_order_acquire)) return false;
-        std::this_thread::yield();
+        acquire_retry_pause(t0);
     }
 }
 
@@ -656,11 +673,13 @@ void plan(MlrMTLCommandBuffer* cb, Frame& out) {
         bool acquired = false;
         const int64_t deadline = mono_now_ns() + budget_ns;
         for (;;) {
+            const int64_t t0 = mono_now_ns();
             {
                 std::lock_guard slock(g_swapchain_op_mtx);
                 acquired = g_vk->acquire_next_image(idx, sem, &res, kAcquireSliceNs);
             }
             if (acquired || (res != VK_TIMEOUT && res != VK_NOT_READY) || mono_now_ns() >= deadline) break;
+            acquire_retry_pause(t0);  // the slice is not waited out either (see acquire_drawable_image)
         }
         if (!acquired) {
             vkDestroySemaphore(dev, sem, nullptr);

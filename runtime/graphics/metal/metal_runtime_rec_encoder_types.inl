@@ -65,6 +65,21 @@ inline void ubo_slot_set_ring(UboSlot* slots, uint64_t idx, VkBuffer vb, uint64_
     slots[idx] = (vb != VK_NULL_HANDLE && bda) ? UboSlot{vb, bda - vo, ring_bytes} : UboSlot{};
 }
 
+// Occlusion queries of render passes with a visibilityResultBuffer (enc_set_visibility_result_mode): one
+// VK_QUERY_TYPE_OCCLUSION pool per command buffer, taken from a free list by its first pass that reserves queries
+// and given back when that pass's encoder is freed, which happens after the command buffer completed (the command
+// buffer holds its encoders until then). Each pass reserves (and resets) its own range of the pool.
+struct VisQueryPool {
+    VkQueryPool pool = VK_NULL_HANDLE;
+};
+inline constexpr uint32_t kVisPoolQueries = 8192;
+inline constexpr uint32_t kVisNoQuery = UINT32_MAX;  // the slot is written "visible" (pool exhausted / no pool)
+struct VisQuery {
+    uint64_t offset;
+    uint32_t mode;   // MTLVisibilityResultMode: 1 Boolean, 2 Counting
+    uint32_t query;  // index in the pass's pool, or kVisNoQuery
+};
+
 struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     MlrMTLCommandBuffer* cmd_buf = nullptr;
     // Where draws and state are recorded (cmd, raster_owner, bound descriptor set, topology): cmd_buf itself, or
@@ -93,6 +108,10 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     bool fs_args_dirty = true;
     uint64_t vs_buf_base[32]{};
     uint64_t fs_buf_base[32]{};
+    // Read-only view slot of the MTLBuffer bound at each index (rbuf_slot_of; 0 = none): the *BufferOffset: setters
+    // make the view word (vs_args / fs_args .buf_views) from it.
+    uint32_t vs_rslot[32]{};
+    uint32_t fs_rslot[32]{};
     UboSlot vs_ubo[kPcInlineBufs]{};  // EXP kExpQcomUboCbuffers (UboSlot)
     UboSlot fs_ubo[kPcInlineBufs]{};
     UboPushCache ubo_pushed{};  // calloc'ed: invalid
@@ -150,6 +169,24 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     // R4: the dynamic raster state this encoder last sent to rec->cmd (dyn_valid false = unknown: send everything).
     bool dyn_valid = false;
     DynRasterValues dyn_sent{};
+    // Occlusion queries (MTLRenderPassDescriptor visibilityResultBuffer + setVisibilityResultMode:offset:), see
+    // enc_set_visibility_result_mode. vis_slots: the result slots this pass enabled, one entry per Vulkan query (a
+    // sub-encoder adds to its root's list under g_vis_mtx); after the pass resolve_visibility_results_locked copies
+    // the query results into vis_buf. vis_pool / vis_base / vis_reset / vis_next: the root's (or plain encoder's)
+    // query pool (its command buffer's), the range [vis_base, vis_base + vis_reset) reset for this pass before it
+    // began, and how many queries the pass asked for so far. vis_pool_owner: this encoder gives the pool back when it
+    // is freed. vis_active: query index + 1 active in this encoder's rec->cmd (0 = none), for slot vis_active_off in
+    // mode vis_active_mode. Zero (calloc) = none.
+    MlrMTLBuffer* vis_buf = nullptr;
+    std::vector<VisQuery>* vis_slots = nullptr;
+    VisQueryPool* vis_pool = nullptr;
+    bool vis_pool_owner = false;
+    uint32_t vis_base = 0;
+    uint32_t vis_reset = 0;
+    std::atomic<uint32_t> vis_next{0};
+    uint32_t vis_active = 0;
+    uint32_t vis_active_mode = 0;
+    uint64_t vis_active_off = 0;
 };
 
 struct MlrMTLComputeCommandEncoder : objc::ObjcObject {

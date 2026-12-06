@@ -63,13 +63,15 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeRunGame(
     jboolean gpu_breadcrumbs,
     jstring profile_id,
     jstring app_bundle_dir,
-    jstring exe_path) {
+    jstring exe_path,
+    jstring bundle_id) {
     ANativeWindow* window = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;
 
     machlator::game::RunnerConfig cfg;
     cfg.profile_id = jstring_to_std(env, profile_id);
     cfg.app_bundle_dir = jstring_to_std(env, app_bundle_dir);
     cfg.exe_path = jstring_to_std(env, exe_path);
+    cfg.bundle_id = jstring_to_std(env, bundle_id);
     cfg.game_root = jstring_to_std(env, game_root);
     cfg.data_dir = jstring_to_std(env, data_dir);
     cfg.log_file_path = jstring_to_std(env, log_path);

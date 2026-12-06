@@ -84,6 +84,15 @@ struct MetalDebugOptions {
     // vertex outside the clip volume and a fragment shader without inputs, so only the fixed cost of each draw is
     // left. Nothing of the G-buffer is drawn while it is on.
     bool gbuffer_null_vs = false;
+    // Measurement only (marker file machlator_gbuffer_raster_discard): the same pipelines keep the game's shaders with
+    // rasterizerDiscardEnable, so the vertex work and the fixed draw cost are left. Nothing of the G-buffer is drawn.
+    bool gbuffer_raster_discard = false;
+    // A/B (marker file machlator_clear_new_cubes, 0.1.69): new colour cube textures are cleared to zero when created.
+    // Did not change LoP's reflection noise (run 235749); kept as an A/B switch.
+    bool clear_new_cubes = false;
+    // Experiment (marker file machlator_rbuf_views, 0.1.58): read-only buffer loads of render shaders through texel views
+    // (metal_shaders.hpp rbuf_views). A shader cache variant of its own: the first run with it translates again.
+    bool rbuf_views = false;
     // The game's MetalFX frame generation (docs/metalfx_frame_interpolation.md). Up to 0.1.197 the words of the marker
     // file machlator_metalfx_framegen changed these values; since 0.1.198 nothing does (the runner leaves the
     // defaults), the other paths stay for a later setting. (mtlfx_fg_timed, the extrapolation mode's real frames at the

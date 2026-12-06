@@ -250,7 +250,7 @@ void ue4_exit_now(int code) {
     machlator::flush_log();
     ::_exit(code);
 }
-const char* ue4_getprogname() { return "LiesofP"; }
+const char* ue4_getprogname() { return app_executable_name().c_str(); }
 
 int ue4_mkstemp(char* tmpl) {
     if (!tmpl) {
@@ -2165,7 +2165,7 @@ void* ue4_steam_context_init(void* data) {
 // symbol table (nlist: _GErrorHist 0x10638b5e0, _GErrorExceptionDescription 0x1063b4190) plus the image slide.
 std::string read_tchar_global(const char* symbol, uint64_t vmaddr_1_5_0, size_t max_chars) {
     if (!g_dyld) return {};
-    loader::LoadedImage* img = g_dyld->find_loaded("LiesofP");
+    loader::LoadedImage* img = g_dyld->find_loaded(app_executable_name());
     if (!img) return {};
     const auto* p = static_cast<const uint32_t*>(g_dyld->lookup_symbol(img, symbol));
     if (!p) {

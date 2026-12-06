@@ -364,8 +364,10 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         has_buffer_marker_ = true;
     }
 
+    VkPhysicalDeviceVulkan11Features vk11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
     VkPhysicalDeviceVulkan12Features vk12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceVulkan13Features vk13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    vk11.pNext = &vk12;
     vk12.pNext = &vk13;
     // VK_EXT_device_fault: GPU fault address / vendor report after DEVICE_LOST.
     const bool fault_ext = avail_set.count(VK_EXT_DEVICE_FAULT_EXTENSION_NAME) != 0;
@@ -433,7 +435,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         query_tail = &rq_feat.pNext;
     }
     VkPhysicalDeviceFeatures2 feat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-    feat2.pNext = &vk12;
+    feat2.pNext = &vk11;
     vkGetPhysicalDeviceFeatures2(physical_device_, &feat2);
 
     has_dynamic_rendering_ = (vk13.dynamicRendering == VK_TRUE);
@@ -508,6 +510,11 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     enable_feat2.features.depthClamp = feat2.features.depthClamp;          // MTL setDepthClipMode:Clamp
     has_depth_bias_clamp_ = feat2.features.depthBiasClamp == VK_TRUE;
     has_depth_clamp_ = feat2.features.depthClamp == VK_TRUE;
+    // Metal occlusion queries (setVisibilityResultMode:offset:) -> VK_QUERY_TYPE_OCCLUSION; Counting mode wants
+    // exact sample counts (VK_QUERY_CONTROL_PRECISE_BIT).
+    enable_feat2.features.occlusionQueryPrecise = feat2.features.occlusionQueryPrecise;
+    has_occlusion_precise_ = feat2.features.occlusionQueryPrecise == VK_TRUE;
+    MLR_LOGI(kTag, "Queries: occlusionQueryPrecise=%u", feat2.features.occlusionQueryPrecise);
     enable_feat2.features.dualSrcBlend = feat2.features.dualSrcBlend;  // MTLBlendFactorSource1*, [[color(0), index(1)]]
     has_dual_src_blend_ = feat2.features.dualSrcBlend == VK_TRUE;
     MLR_LOGI(kTag, "Blend: dualSrcBlend=%u", feat2.features.dualSrcBlend);
@@ -554,8 +561,30 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     en12.runtimeDescriptorArray = vk12.runtimeDescriptorArray;
     en12.shaderSampledImageArrayNonUniformIndexing = vk12.shaderSampledImageArrayNonUniformIndexing;
     en12.shaderStorageImageArrayNonUniformIndexing = vk12.shaderStorageImageArrayNonUniformIndexing;
+    // Native texel-buffer views (metal_shaders.hpp kTexelBufferBinding): Metal texture buffers read as uniform texel
+    // buffers from the bindless set, which is update-after-bind and indexed per draw / per lane.
+    en12.descriptorBindingUniformTexelBufferUpdateAfterBind = vk12.descriptorBindingUniformTexelBufferUpdateAfterBind;
+    en12.shaderUniformTexelBufferArrayDynamicIndexing = vk12.shaderUniformTexelBufferArrayDynamicIndexing;
+    en12.shaderUniformTexelBufferArrayNonUniformIndexing = vk12.shaderUniformTexelBufferArrayNonUniformIndexing;
+    texel_buffer_views_ = vk12.descriptorBindingUniformTexelBufferUpdateAfterBind == VK_TRUE &&
+                          vk12.shaderUniformTexelBufferArrayDynamicIndexing == VK_TRUE &&
+                          vk12.shaderUniformTexelBufferArrayNonUniformIndexing == VK_TRUE;
+    min_texel_buffer_align_ = props.limits.minTexelBufferOffsetAlignment;
+    max_texel_buffer_elems_ = props.limits.maxTexelBufferElements;
+    MLR_LOGI(kTag, "Texel buffers: updateAfterBind=%u dynamicIndexing=%u nonUniformIndexing=%u "
+             "minTexelBufferOffsetAlignment=%llu maxTexelBufferElements=%u -> native texture-buffer reads %s",
+             vk12.descriptorBindingUniformTexelBufferUpdateAfterBind,
+             vk12.shaderUniformTexelBufferArrayDynamicIndexing,
+             vk12.shaderUniformTexelBufferArrayNonUniformIndexing,
+             static_cast<unsigned long long>(props.limits.minTexelBufferOffsetAlignment),
+             props.limits.maxTexelBufferElements, texel_buffer_views_ ? "ON" : "off");
     en12.vulkanMemoryModel = vk12.vulkanMemoryModel;  // LSFG shaders (see storageImageExtendedFormats above)
     en12.vulkanMemoryModelDeviceScope = vk12.vulkanMemoryModelDeviceScope;
+    // [[render_target_array_index]] vertex outputs -> BuiltIn Layer from the vertex stage (layered render passes).
+    en12.shaderOutputLayer = vk12.shaderOutputLayer;
+    en12.shaderOutputViewportIndex = vk12.shaderOutputViewportIndex;
+    MLR_LOGI(kTag, "Layered rendering: shaderOutputLayer=%u shaderOutputViewportIndex=%u maxFramebufferLayers=%u",
+             vk12.shaderOutputLayer, vk12.shaderOutputViewportIndex, props.limits.maxFramebufferLayers);
 
     VkPhysicalDeviceVulkan13Features en13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     en13.dynamicRendering = vk13.dynamicRendering;
@@ -635,6 +664,9 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     // Constant buffers through push-descriptor UBOs (metal_shaders.hpp kUboSet; default since 0.1.279), on Qualcomm's
     // proprietary driver only. Needs VK_KHR_push_descriptor, std430 / scalar uniform blocks (uint arrays of stride 4),
     // 64 KiB per binding and an offset alignment the runtime's 256-byte rounding satisfies.
+    // Not on Turnip: LoP 0.1.50 A/B on Adreno 825 (marker machlator_no_ubo_cbuffers, logs 111515 / 112256, same scene):
+    // with UBOs the G-buffer cost 31 us/draw against 27, the depth prepass 8.1 against 7.0, the GPU frame 49.8 ms
+    // against 45.8 (~1500 push-descriptor updates a frame), and render PSOs no longer took the GPL fast link.
     if (ubo_cbuffers_requested_) {
         const bool pd_ext = avail_set.count(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) != 0;
         const bool layout_ok = vk12.uniformBufferStandardLayout == VK_TRUE || vk12.scalarBlockLayout == VK_TRUE;
@@ -645,10 +677,11 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
             en12.uniformBufferStandardLayout = vk12.uniformBufferStandardLayout;
             ubo_cbuffers_ = true;
         }
-        MLR_LOGI(kTag, "Constant buffers as UBOs: Qualcomm driver=%u push_descriptor=%u "
+        MLR_LOGI(kTag, "Constant buffers as UBOs: Qualcomm driver=%u Turnip=%u push_descriptor=%u "
                  "uniformBufferStandardLayout=%u scalarBlockLayout=%u maxUniformBufferRange=%u "
                  "minUniformBufferOffsetAlignment=%llu -> %s",
-                 driver_is_qualcomm_ ? 1u : 0u, pd_ext ? 1u : 0u, vk12.uniformBufferStandardLayout,
+                 driver_is_qualcomm_ ? 1u : 0u, driver_is_turnip_ ? 1u : 0u, pd_ext ? 1u : 0u,
+                 vk12.uniformBufferStandardLayout,
                  vk12.scalarBlockLayout, props.limits.maxUniformBufferRange,
                  static_cast<unsigned long long>(props.limits.minUniformBufferOffsetAlignment),
                  ubo_cbuffers_ ? "ON" : "off (needs all of them)");
@@ -703,7 +736,15 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
              avail_set.count("VK_KHR_ray_tracing_position_fetch") ? 1u : 0u,
              rt_ext ? as_feat.accelerationStructure : 0u, rt_ext ? rq_feat.rayQuery : 0u,
              ray_query_requested_ ? 1u : 0u, has_ray_query_ ? 1u : 0u);
-    enable_feat2.pNext = &en12;
+    // [[base_vertex]] / [[base_instance]] -> BuiltIn BaseVertex / BaseInstance (air_lower_interface.cpp).
+    VkPhysicalDeviceVulkan11Features en11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+    en11.shaderDrawParameters = vk11.shaderDrawParameters;
+    MLR_LOGI(kTag, "shaderDrawParameters=%u", vk11.shaderDrawParameters);
+    if (!vk11.shaderDrawParameters) {
+        MLR_LOGE(kTag, "shaderDrawParameters unsupported: vertex shaders reading [[base_vertex]] / [[base_instance]] will fail");
+    }
+    en11.pNext = &en12;
+    enable_feat2.pNext = &en11;
 
     float q_prio = 1.0f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -1454,7 +1495,14 @@ bool VkContext::load_pipeline_cache(const std::string& path) {
     std::fseek(f, 0, SEEK_END);
     long sz = std::ftell(f);
     std::fseek(f, 0, SEEK_SET);
-    if (sz > 32 && sz < (512L << 20)) {
+    if (sz >= kMaxPipelineCacheFile) {
+        // Until 0.1.61 this case read nothing and was logged as "truncated: 0 bytes" (log 185930: 596 MiB).
+        std::fclose(f);
+        MLR_LOGW("MLR_VK", "Pipeline cache %s ignored: %ld MiB, over the %ld MiB read limit (cold start)", path.c_str(),
+                 sz >> 20, kMaxPipelineCacheFile >> 20);
+        return false;
+    }
+    if (sz > 32) {
         data.resize(static_cast<size_t>(sz));
         if (std::fread(data.data(), 1, data.size(), f) != data.size()) data.clear();
     }
@@ -1526,6 +1574,10 @@ bool VkContext::save_pipeline_cache(const std::string& path) {
     }
     last_saved_cache_size_.store(data.size(), std::memory_order_relaxed);
     MLR_LOGI("MLR_VK", "Pipeline cache saved: %s (%zu KiB)", path.c_str(), data.size() / 1024);
+    if (data.size() >= static_cast<size_t>(kMaxPipelineCacheFile)) {
+        MLR_LOGW("MLR_VK", "Pipeline cache %s is %zu MiB, over the %ld MiB read limit: the next start ignores it",
+                 path.c_str(), data.size() >> 20, kMaxPipelineCacheFile >> 20);
+    }
     return true;
 }
 uint32_t VkContext::find_memory_type(uint32_t type_filter, VkMemoryPropertyFlags props) const {
@@ -1993,8 +2045,10 @@ bool VkContext::create_image(
     VkImageCreateFlags flags,
     VkImageUsageFlags view_usage,
     bool reinterpret_views,
-    const MemoryPlacer* placer) {
-    const bool is_3d = depth > 1;
+    const MemoryPlacer* placer,
+    bool force_3d) {
+    const bool is_3d = depth > 1 || force_3d;
+    if (is_3d) depth = std::max(1u, depth);
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ici.flags = flags;
     ici.imageType = is_3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
@@ -2023,6 +2077,9 @@ bool VkContext::create_image(
         case VK_FORMAT_BC3_UNORM_BLOCK: view_formats[1] = VK_FORMAT_BC3_SRGB_BLOCK; break;
         case VK_FORMAT_BC7_SRGB_BLOCK: view_formats[1] = VK_FORMAT_BC7_UNORM_BLOCK; break;
         case VK_FORMAT_BC7_UNORM_BLOCK: view_formats[1] = VK_FORMAT_BC7_SRGB_BLOCK; break;
+        // One-way pairs (srgb_to_unorm only): the sRGB image is MUTABLE_FORMAT, its UNORM twin stays plain.
+        case VK_FORMAT_R8_SRGB: view_formats[1] = VK_FORMAT_R8_UNORM; break;
+        case VK_FORMAT_R8G8_SRGB: view_formats[1] = VK_FORMAT_R8G8_UNORM; break;
         default: break;
     }
     VkImageFormatListCreateInfo fmt_list{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};

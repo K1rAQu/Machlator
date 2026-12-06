@@ -157,7 +157,9 @@ public:
         // MUTABLE_FORMAT image whose views may use any format of reinterpret_view_formats(format)
         // (Metal MTLTextureUsagePixelFormatView); otherwise only the sRGB <-> UNORM twin is listed.
         bool reinterpret_views = false,
-        const MemoryPlacer* placer = nullptr);  // see MemoryPlacer
+        const MemoryPlacer* placer = nullptr,  // see MemoryPlacer
+        // VK_IMAGE_TYPE_3D even at depth 1 (Metal MTLTextureType3D 1x1x1: UE4's black / white volume textures).
+        bool force_3d = false);
     void destroy_image(VkAllocatedImage& img);
 
     // Device memory blocks a MemoryPlacer sub-allocates from (counted as memory_stats().heaps). With buffer device
@@ -258,8 +260,9 @@ public:
     uint64_t alloc_busy_ns() const { return alloc_busy_ns_.load(std::memory_order_relaxed); }
     static int64_t now_ns() { return steady_ns(); }
 
-    // Replaces the (empty) pipeline cache with one seeded from `path` when the file exists and its
-    // header matches this device/driver. Call before any pipeline is created.
+    // Replaces the (empty) pipeline cache with one seeded from `path` when the file exists, is smaller than
+    // kMaxPipelineCacheFile and its header matches this device/driver. Call before any pipeline is created.
+    static constexpr long kMaxPipelineCacheFile = 512L << 20;
     bool load_pipeline_cache(const std::string& path);
     // Writes the current pipeline cache to `path` (via a temp file + rename). Thread-safe.
     bool save_pipeline_cache(const std::string& path);
@@ -312,6 +315,8 @@ public:
     bool depth_clamp_dynamic_enabled() const { return has_dyn_depth_clamp_; }
     // depthClamp feature (enabled whenever offered): depthClampEnable in a pipeline's rasterization state.
     bool depth_clamp_enabled() const { return has_depth_clamp_; }
+    // occlusionQueryPrecise: MTLVisibilityResultModeCounting queries get exact sample counts.
+    bool occlusion_precise_enabled() const { return has_occlusion_precise_; }
     // MTLSamplerDescriptor.maxAnisotropy > 1 / MTLSamplerAddressModeMirrorClampToEdge.
     bool sampler_anisotropy_enabled() const { return has_sampler_aniso_; }
     float max_sampler_anisotropy() const { return max_sampler_aniso_; }
@@ -349,6 +354,11 @@ public:
     bool ubo_cbuffers() const { return ubo_cbuffers_; }
     // No shaderClipDistance (Mali): the translator emulates [[clip_distance]] (metal_shaders.hpp).
     bool clip_distance_emulated() const { return clip_distance_emulated_; }
+    // Uniform texel buffers in an update-after-bind, dynamically / non-uniformly indexed bindless array (native
+    // texture-buffer reads, metal_shaders.hpp kTexelBufferBinding).
+    bool texel_buffer_views() const { return texel_buffer_views_; }
+    VkDeviceSize min_texel_buffer_align() const { return min_texel_buffer_align_; }
+    uint32_t max_texel_buffer_elems() const { return max_texel_buffer_elems_; }
     PFN_vkCmdPushDescriptorSetKHR push_descriptor_set() const { return push_descriptor_set_; }
 
     // Wave width of translated shaders. The translator models Metal's 32-lane SIMD-groups as the two halves of a
@@ -444,6 +454,7 @@ private:
     bool has_depth_clip_control_ = false;
     bool has_depth_bias_clamp_ = false;
     bool has_depth_clamp_ = false;
+    bool has_occlusion_precise_ = false;
     bool has_dual_src_blend_ = false;
     bool has_dyn_depth_clamp_ = false;
     bool has_sampler_aniso_ = false;
@@ -459,6 +470,9 @@ private:
     bool has_module_ids_ = false;
     bool ubo_cbuffers_requested_ = true;
     bool clip_distance_emulated_ = false;
+    bool texel_buffer_views_ = false;
+    VkDeviceSize min_texel_buffer_align_ = 256;
+    uint32_t max_texel_buffer_elems_ = 0;
     bool robust_image_off_ = false;
     bool ubo_cbuffers_ = false;
     bool driver_is_qualcomm_ = false;

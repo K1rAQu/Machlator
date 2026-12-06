@@ -110,9 +110,15 @@ AirLowering::SampleLod AirLowering::sample_lod(const AirInst& in, const std::str
         }
     }
     if (has(min_lod_arg) && !const_is_zero(in.args[min_lod_arg])) {
-        // MinLod needs the MinLod capability (shaderResourceMinLod); no game shader passes one. Until cache v43
-        // it was ignored with a warning.
-        r.min_lod = true;
+        // MinLod needs the MinLod capability (shaderResourceMinLod, not enabled on the device). Lies of P (UE4 4.27)
+        // passes one in its texture-streaming samples (sample_texture_2d_grad, 148 fragment shaders): failing the
+        // translation stubbed those whole materials out, while ignoring the clamp only samples a finer mip than the
+        // streamer asked for (every mip level is resident here). Ignored, logged once per shader (v51).
+        if (!min_lod_logged) {
+            min_lod_logged = true;
+            MLR_LOGI("AIR2SPV", "%s: %s min_lod_clamp ignored (no MinLod capability): a finer mip may be sampled",
+                     fn.name.c_str(), callee.c_str());
+        }
     }
     if (mask) {
         r.ops.push_back(mask);
@@ -261,8 +267,11 @@ bool AirLowering::call_sample_texture_3d_cube(const AirInst& inst, const std::st
         }
         // 3d: (.., float3, i1, int3 offset, i1 is_level, float, float min_lod, i32);
         // cube_array: (.., float3, layer, i1 is_level, float, float min_lod, i32); cube: no layer.
+        // 3d_grad: (.., float3, float3 dPdx, float3 dPdy, i1, int3 offset, i32) -- no level / min_lod arguments.
+        const bool is_grad_3d = !is_cube && cname.rfind("air.sample_texture_3d_grad", 0) == 0;
         const uint32_t lf = is_cube ? (is_cube_arr ? 4u : 3u) : 5u;
-        SampleLod sl = sample_lod(inst, cname, lf, lf + 1, ~0u, is_cube ? ~0u : 4u, lf + 2);
+        SampleLod sl = is_grad_3d ? sample_lod(inst, cname, ~0u, ~0u, 3u, 6u, ~0u)
+                                  : sample_lod(inst, cname, lf, lf + 1, ~0u, is_cube ? ~0u : 4u, lf + 2);
         if (sl.min_lod) {
             fail_reason = "min_lod_clamp is not translated: " + cname;
             return true;
@@ -303,8 +312,7 @@ bool AirLowering::call_sample_texture_3d_cube(const AirInst& inst, const std::st
         mod.values[inst.val_idx].spv_id = pack;
         mod.values[inst.val_idx].spv_type = ret_st;
     } else {
-        mod.values[inst.val_idx].spv_id = col;
-        mod.values[inst.val_idx].spv_type = t_v4f32;
+        set_tex_vector_result(inst, col);
     }
     return true;
 }
@@ -411,6 +419,130 @@ bool AirLowering::call_sample_compare_depth(const AirInst& inst, const std::stri
     return true;
 }
 
+// air.sample_depth_cube.f32 (25 calls in the global metallib, one form): (depthcube tex, smp, i32 1, float3 dir,
+// i1 is_level = true, float level, i32 0) -> float. The cube-array view of binding 4 read as a colour image, red
+// channel (the depth), at the given level.
+bool AirLowering::call_sample_depth_cube(const AirInst& inst, const std::string& cname) {
+    if (!(cname.rfind("air.sample_depth_cube.", 0) == 0 && var_texcube != 0 && inst.val_idx != ~0u)) return false;
+    size_t di = 2;
+    while (di < inst.args.size()) {
+        const uint32_t vt = mod.values[inst.args[di]].type_id;
+        if (vt < mod.types.size() && mod.types[vt].kind == AirType::Vector) break;
+        ++di;
+    }
+    if (di + 2 >= inst.args.size() || const_flag(inst.args[di + 1]) != 1) {
+        fail_reason = "Unsupported sample_depth_cube form (bias or argument layout): " + cname;
+        return true;
+    }
+    uint32_t tid32 = emit_slot32(get_val(inst.args[0]), kTexGpuIdBase);
+    spv.add_decorate(tid32, kSpvDecNonUniform);
+    uint32_t sid32 = emit_slot32(get_val(inst.args[1]), kSmpGpuIdBase);
+    spv.add_decorate(sid32, kSpvDecNonUniform);
+    uint32_t tex_ptr = spv.alloc_id();
+    spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, t_imgcube), tex_ptr, var_texcube, tid32});
+    spv.add_decorate(tex_ptr, kSpvDecNonUniform);
+    uint32_t tex_obj = spv.alloc_id();
+    spv.emit_op(61, {t_imgcube, tex_obj, tex_ptr});
+    spv.add_decorate(tex_obj, kSpvDecNonUniform);
+    uint32_t smp_ptr = spv.alloc_id();
+    spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, t_sampler), smp_ptr, var_samplers, sid32});
+    spv.add_decorate(smp_ptr, kSpvDecNonUniform);
+    uint32_t smp_obj = spv.alloc_id();
+    spv.emit_op(61, {t_sampler, smp_obj, smp_ptr});
+    spv.add_decorate(smp_obj, kSpvDecNonUniform);
+    uint32_t si = spv.alloc_id();
+    spv.emit_op(86 /* OpSampledImage */, {t_sampled_imgcube, si, tex_obj, smp_obj});
+    spv.add_decorate(si, kSpvDecNonUniform);
+    const uint32_t dir = get_val(inst.args[di]);
+    uint32_t c[3];
+    for (uint32_t k = 0; k < 3; ++k) {
+        c[k] = spv.alloc_id();
+        spv.emit_op(81 /* OpCompositeExtract */, {t_f32, c[k], dir, k});
+    }
+    uint32_t coord = spv.alloc_id();
+    spv.emit_op(80 /* OpCompositeConstruct */, {t_v4f32, coord, c[0], c[1], c[2], spv.const_f32(0.0f)});
+    uint32_t col = spv.alloc_id();
+    spv.emit_op(88 /* OpImageSampleExplicitLod */, {t_v4f32, col, si, coord, 0x2 /* Lod */, get_val(inst.args[di + 2])});
+    set_tex_vector_result(inst, col);
+    return true;
+}
+
+// air.sample_compare_depth_cube.f32 (Lies of P / UE4 shadow cube maps, 152 calls in the global metallib, all
+// one form): (depthcube tex, smp, i32 1, float3 dir, float ref, i1 is_level = true, float level = 0, i32 0).
+// Cube-array view of binding 4 as a Depth=1 image, compare sampler of binding 7, layer 0, explicit Lod 0 (as the
+// 2D compare above). Any other level / bias form fails the translation.
+bool AirLowering::call_sample_compare_depth_cube(const AirInst& inst, const std::string& cname) {
+    if (!(cname.rfind("air.sample_compare_depth_cube.", 0) == 0 && var_texcube_depth != 0)) return false;
+    auto kind_of = [&](uint32_t air_val) -> int {
+        uint32_t vt = mod.values[air_val].type_id;
+        return vt < mod.types.size() ? static_cast<int>(mod.types[vt].kind) : -1;
+    };
+    size_t di = 2;
+    while (di < inst.args.size() && kind_of(inst.args[di]) != static_cast<int>(AirType::Vector)) ++di;
+    const size_t ri = di + 1;
+    if (ri >= inst.args.size() || kind_of(inst.args[ri]) != static_cast<int>(AirType::Float)) {
+        fail_reason = "Unsupported sample_compare_depth_cube argument layout: " + cname;
+        return true;
+    }
+    if (ri + 2 < inst.args.size() && !(const_flag(inst.args[ri + 1]) == 1 && const_is_zero(inst.args[ri + 2]))) {
+        fail_reason = "sample_compare_depth_cube with a bias or a level above 0: " + cname;
+        return true;
+    }
+    uint32_t tid32 = emit_slot32(get_val(inst.args[0]), kTexGpuIdBase);
+    spv.add_decorate(tid32, kSpvDecNonUniform);
+    uint32_t sid32 = emit_slot32(get_val(inst.args[1]), kSmpGpuIdBase);
+    spv.add_decorate(sid32, kSpvDecNonUniform);
+    uint32_t tex_ptr = spv.alloc_id();
+    spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, t_imgcube_depth), tex_ptr, var_texcube_depth, tid32});
+    spv.add_decorate(tex_ptr, kSpvDecNonUniform);
+    uint32_t tex_obj = spv.alloc_id();
+    spv.emit_op(61, {t_imgcube_depth, tex_obj, tex_ptr});
+    spv.add_decorate(tex_obj, kSpvDecNonUniform);
+    uint32_t smp_ptr = spv.alloc_id();
+    spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, t_sampler), smp_ptr, var_cmp_samplers, sid32});
+    spv.add_decorate(smp_ptr, kSpvDecNonUniform);
+    uint32_t smp_obj = spv.alloc_id();
+    spv.emit_op(61, {t_sampler, smp_obj, smp_ptr});
+    spv.add_decorate(smp_obj, kSpvDecNonUniform);
+    uint32_t si = spv.alloc_id();
+    spv.emit_op(86 /* OpSampledImage */, {t_sampled_imgcube_depth, si, tex_obj, smp_obj});
+    spv.add_decorate(si, kSpvDecNonUniform);
+    const uint32_t dir = get_val(inst.args[di]);
+    uint32_t c[3];
+    for (uint32_t k = 0; k < 3; ++k) {
+        c[k] = spv.alloc_id();
+        spv.emit_op(81 /* OpCompositeExtract */, {t_f32, c[k], dir, k});
+    }
+    uint32_t coord = spv.alloc_id();
+    spv.emit_op(80 /* OpCompositeConstruct */, {t_v4f32, coord, c[0], c[1], c[2], spv.const_f32(0.0f)});
+    uint32_t res = spv.alloc_id();
+    spv.emit_op(90 /* OpImageSampleDrefExplicitLod */,
+                {t_f32, res, si, coord, get_val(inst.args[ri]), 0x2 /* Lod */, spv.const_f32(0.0f)});
+    if (inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Struct) {
+        const auto& st = mod.types[inst.explicit_type];
+        uint32_t ret_st = map_type(inst.explicit_type);
+        std::vector<uint32_t> fields{ret_st, spv.alloc_id()};
+        for (size_t mi = 0; mi < st.elems.size(); ++mi) {
+            uint32_t m_spv = map_type(st.elems[mi]);
+            uint32_t m_val = spv.const_null(m_spv);
+            if (mi == 0 && m_spv == t_f32) {
+                m_val = res;
+            } else if (mi == 0 && st.elems[0] < mod.types.size() && mod.types[st.elems[0]].kind == AirType::Half) {
+                m_val = spv.alloc_id();
+                spv.emit_op(115 /* OpFConvert */, {m_spv, m_val, res});
+            }
+            fields.push_back(m_val);
+        }
+        spv.emit_op(80 /* OpCompositeConstruct */, fields);
+        mod.values[inst.val_idx].spv_id = fields[1];
+        mod.values[inst.val_idx].spv_type = ret_st;
+    } else {
+        mod.values[inst.val_idx].spv_id = res;
+        mod.values[inst.val_idx].spv_type = t_f32;
+    }
+    return true;
+}
+
 // air.sample_texture_2d_array, air.sample_texture_2d
 bool AirLowering::call_sample_texture_2d(const AirInst& inst, const std::string& cname) {
     if (!((cname.find("air.sample_texture_2d_array") != std::string::npos ||
@@ -513,8 +645,7 @@ bool AirLowering::call_sample_texture_2d(const AirInst& inst, const std::string&
             mod.values[inst.val_idx].spv_id = pack;
             mod.values[inst.val_idx].spv_type = ret_st;
         } else {
-            mod.values[inst.val_idx].spv_id = c_v4f;
-            mod.values[inst.val_idx].spv_type = t_v4f32;
+            set_tex_vector_result(inst, c_v4f);
         }
     };
     pack_tex_ret(col);
@@ -522,18 +653,87 @@ bool AirLowering::call_sample_texture_2d(const AirInst& inst, const std::string&
 }
 
 // air.read_texture_2d_array, air.read_texture_2d
+// A texture call whose AIR result is a plain vector, not the { texel, residency } struct of the Metal shader
+// converter (natively compiled MSL, Lies of P): the lowering carries the texel as a vec4 of floats (integer texels
+// bitcast into it), so give it the AIR type here. Kept as a float vec4 before 0.1.29, and the int uses after it then
+// read a float (OpConvertUToF on a float, OpCompositeExtract of uint from vec4: invalid SPIR-V, Turnip crashed).
+void AirLowering::set_tex_vector_result(const AirInst& inst, uint32_t c_v4f) {
+    uint32_t id = c_v4f, type = t_v4f32;
+    const uint32_t rt_air = inst.explicit_type;
+    if (rt_air < mod.types.size() && mod.types[rt_air].kind == AirType::Vector && !mod.types[rt_air].elems.empty() &&
+        mod.types[rt_air].elems[0] < mod.types.size()) {
+        const AirType& et = mod.types[mod.types[rt_air].elems[0]];
+        const uint32_t n = mod.types[rt_air].count;
+        uint32_t v4 = c_v4f, v4_t = t_v4f32;
+        if (et.kind == AirType::Int && et.bits == 32) {
+            v4_t = spv.type_vector(map_type(mod.types[rt_air].elems[0]), 4);
+            v4 = spv.alloc_id();
+            spv.emit_op(124 /* OpBitcast */, {v4_t, v4, c_v4f});
+        } else if (et.kind == AirType::Half) {
+            v4_t = spv.type_vector(map_type(mod.types[rt_air].elems[0]), 4);
+            v4 = spv.alloc_id();
+            spv.emit_op(115 /* OpFConvert */, {v4_t, v4, c_v4f});
+        }
+        if (n >= 2 && n < 4) {
+            type = map_type(rt_air);
+            id = spv.alloc_id();
+            std::vector<uint32_t> ops{type, id, v4, v4};
+            for (uint32_t i = 0; i < n; ++i) ops.push_back(i);
+            spv.emit_op(79 /* OpVectorShuffle */, ops);
+        } else {
+            id = v4;
+            type = v4_t;
+        }
+    } else if (rt_air < mod.types.size() && (mod.types[rt_air].kind == AirType::Float ||
+                                              mod.types[rt_air].kind == AirType::Half ||
+                                              mod.types[rt_air].kind == AirType::Int)) {
+        // A scalar result (depth / single channel read): the first component.
+        const AirType& st = mod.types[rt_air];
+        type = map_type(rt_air);
+        uint32_t x = spv.alloc_id();
+        spv.emit_op(81 /* OpCompositeExtract */, {t_f32, x, c_v4f, 0});
+        if (st.kind == AirType::Int && st.bits == 32) {
+            id = spv.alloc_id();
+            spv.emit_op(124 /* OpBitcast */, {type, id, x});
+        } else if (st.kind == AirType::Half) {
+            id = spv.alloc_id();
+            spv.emit_op(115 /* OpFConvert */, {type, id, x});
+        } else if (st.kind == AirType::Float) {
+            id = x;
+        } else {
+            id = c_v4f;
+            type = t_v4f32;
+        }
+    }
+    mod.values[inst.val_idx].spv_id = id;
+    mod.values[inst.val_idx].spv_type = type;
+}
+
 bool AirLowering::call_read_texture_2d(const AirInst& inst, const std::string& cname) {
     if (!((cname.find("air.read_texture_2d_array") != std::string::npos ||
-        cname.find("air.read_texture_2d") != std::string::npos) && inst.args.size() >= 2)) {
+        cname.find("air.read_texture_2d") != std::string::npos || cname.rfind("air.read_texture_1d.", 0) == 0) &&
+          inst.args.size() >= 2)) {
         return false;
     }
     uint32_t tex_h = get_val(inst.args[0]);
     uint32_t xy = get_val(inst.args[1]);
     uint32_t tid32 = emit_slot32(tex_h, kTexGpuIdBase);
     spv.add_decorate(tid32, kSpvDecNonUniform);
-    uint32_t x0 = spv.alloc_id(), y0 = spv.alloc_id();
-    spv.emit_op(81, {t_u32, x0, xy, 0});
-    spv.emit_op(81, {t_u32, y0, xy, 1});
+    // air.read_texture_1d (Global cs Main_000045d4, CACAO's texture1d<uint> g_LoadCounter): a scalar coordinate; 1D
+    // textures are 2D images of height 1. air.read_texture_2d_ms: multisampled textures are created single-sampled
+    // (MSAA is not implemented; the game creates none), so every sample reads the texel itself (cache v59).
+    const bool is_1d = cname.rfind("air.read_texture_1d", 0) == 0;
+    const bool is_ms = cname.find("_ms") != std::string::npos;
+    uint32_t x0 = 0, y0 = 0;
+    if (is_1d) {
+        x0 = xy;
+        y0 = spv.const_u32(0);
+    } else {
+        x0 = spv.alloc_id();
+        y0 = spv.alloc_id();
+        spv.emit_op(81, {t_u32, x0, xy, 0});
+        spv.emit_op(81, {t_u32, y0, xy, 1});
+    }
     uint32_t z0 = spv.const_u32(0);
     if (cname.find("array") != std::string::npos && inst.args.size() > 2) {
         uint32_t zt = mod.values[inst.args[2]].type_id;
@@ -573,7 +773,7 @@ bool AirLowering::call_read_texture_2d(const AirInst& inst, const std::string& c
         spv.add_decorate(tex_obj, kSpvDecNonUniform);
         uint32_t lod_arg = (cname.find("array") != std::string::npos) ? 3u : 2u;
         uint32_t lod = spv.const_u32(0);
-        if (inst.args.size() > lod_arg) {
+        if (inst.args.size() > lod_arg && !is_ms) {
             uint32_t lt = mod.values[inst.args[lod_arg]].type_id;
             if (lt < mod.types.size() && mod.types[lt].kind == AirType::Int) {
                 lod = get_val(inst.args[lod_arg]);
@@ -622,8 +822,7 @@ bool AirLowering::call_read_texture_2d(const AirInst& inst, const std::string& c
             mod.values[inst.val_idx].spv_id = pack;
             mod.values[inst.val_idx].spv_type = ret_st;
         } else {
-            mod.values[inst.val_idx].spv_id = c_v4f;
-            mod.values[inst.val_idx].spv_type = t_v4f32;
+            set_tex_vector_result(inst, c_v4f);
         }
     };
     pack_tex_ret(col);
@@ -695,16 +894,22 @@ bool AirLowering::call_write_texture(const AirInst& inst, const std::string& cna
 
 // air.gather_texture_2d_array.v4f32, air.gather_texture_2d_array.u.v4i32, air.gather_texture_2d_array.s.v4i32
 bool AirLowering::call_gather_texture_2d(const AirInst& inst, const std::string& cname) {
+    const bool is_arr = cname.rfind("air.gather_texture_2d_array.", 0) == 0;
     if (!((cname.rfind("air.gather_texture_2d_array.v4f32", 0) == 0 ||
         cname.rfind("air.gather_texture_2d_array.u.v4i32", 0) == 0 ||
-        cname.rfind("air.gather_texture_2d_array.s.v4i32", 0) == 0) && inst.args.size() >= 7 &&
+        cname.rfind("air.gather_texture_2d_array.s.v4i32", 0) == 0 ||
+        cname.rfind("air.gather_texture_2d.v4f32", 0) == 0 || cname.rfind("air.gather_texture_2d.u.v4i32", 0) == 0 ||
+        cname.rfind("air.gather_texture_2d.s.v4i32", 0) == 0) && inst.args.size() >= (is_arr ? 7u : 6u) &&
         inst.val_idx != ~0u)) {
         return false;
     }
-    // (tex, smp, float2 coord, uint layer, bool, int2 offset, int component, ...)
+    // 2d_array: (tex, smp, float2 coord, uint layer, bool, int2 offset, int component, ...)
+    // 2d:       (tex, smp, float2 coord, bool, int2 offset, int component, ...) -- layer 0 of the 2D-array view
+    // (Lies of P / UE4: 1621 calls in the global metallib, every one with a constant component).
     // Integer variants gather through the uint/int binding-0 alias and bitcast to the float carrier.
-    const auto& comp_v = mod.values[inst.args[6]];
-    const auto& off_v = mod.values[inst.args[5]];
+    const size_t off_i = is_arr ? 5 : 4;
+    const auto& comp_v = mod.values[inst.args[off_i + 1]];
+    const auto& off_v = mod.values[inst.args[off_i]];
     bool off_zero = off_v.kind == AirValue::Const &&
                     (off_v.is_null || (off_v.elems.empty() && off_v.data_words.empty() && off_v.u_val == 0));
     if (comp_v.kind != AirValue::Const) {
@@ -738,8 +943,11 @@ bool AirLowering::call_gather_texture_2d(const AirInst& inst, const std::string&
     uint32_t u0 = spv.alloc_id(), v0 = spv.alloc_id();
     spv.emit_op(81, {t_f32, u0, uv, 0});
     spv.emit_op(81, {t_f32, v0, uv, 1});
-    uint32_t lf = spv.alloc_id();
-    spv.emit_op(112 /* OpConvertUToF */, {t_f32, lf, get_val(inst.args[3])});
+    uint32_t lf = spv.const_f32(0.0f);
+    if (is_arr) {
+        lf = spv.alloc_id();
+        spv.emit_op(112 /* OpConvertUToF */, {t_f32, lf, get_val(inst.args[3])});
+    }
     uint32_t uvw = spv.alloc_id();
     spv.emit_op(80 /* OpCompositeConstruct */, {t_v3f32, uvw, u0, v0, lf});
     uint32_t col = spv.alloc_id();
@@ -748,9 +956,11 @@ bool AirLowering::call_gather_texture_2d(const AirInst& inst, const std::string&
     if (off_zero) {
         spv.emit_op(96 /* OpImageGather */, {gather_t, gather_res, si, uvw, spv.const_u32(static_cast<uint32_t>(comp_v.u_val & 3))});
     } else {
-        spv.add_capability(25 /* ImageGatherExtended */);
+        // ConstOffset (0x8) for a constant offset: core Vulkan, no ImageGatherExtended needed.
+        const bool const_off = off_v.kind == AirValue::Const;
+        if (!const_off) spv.add_capability(25 /* ImageGatherExtended */);
         spv.emit_op(96 /* OpImageGather */, {gather_t, gather_res, si, uvw, spv.const_u32(static_cast<uint32_t>(comp_v.u_val & 3)),
-                                             0x10 /* Offset */, get_val(inst.args[5])});
+                                             const_off ? 0x8u /* ConstOffset */ : 0x10u /* Offset */, get_val(inst.args[off_i])});
     }
     if (view.is_int) spv.emit_op(124 /* OpBitcast */, {t_v4f32, col, gather_res});
     const bool int_gather = cname.find(".v4i32") != std::string::npos;
@@ -771,8 +981,7 @@ bool AirLowering::call_gather_texture_2d(const AirInst& inst, const std::string&
         mod.values[inst.val_idx].spv_id = fields[1];
         mod.values[inst.val_idx].spv_type = ret_st;
     } else {
-        mod.values[inst.val_idx].spv_id = col;
-        mod.values[inst.val_idx].spv_type = t_v4f32;
+        set_tex_vector_result(inst, col);
     }
     return true;
 }
@@ -1032,6 +1241,32 @@ bool AirLowering::call_texture_buffer(const AirInst& inst, const std::string& cn
         }
     }
     uint32_t inb = op2(176 /* OpULessThan */, t_bool, coord, elems);
+    const uint32_t tk = cname.find(".u.") != std::string::npos ? 1u : cname.find(".s.") != std::string::npos ? 2u : 0u;
+    if (is_read && var_tbuf[tk] != 0) {
+        // Native view when the entry has one (tb_fetch_fn), the device-address decode otherwise. The element address
+        // is computed inside tb_fetch_fn's fallback branch: computed here, the driver kept the 64-bit multiply-add in
+        // the native path too (~14 instructions per fetch in the hot G-buffer vertex shaders, v62).
+        if (tb_read_fn == 0) {
+            tb_read_fn = spv.alloc_id();
+            tb_read_fn_t = spv.type_function(t_v4u32, {t_u64, t_bool, t_u32, t_u32, t_u32, t_u64, t_u32});
+        }
+        if (tb_fetch_fn[tk] == 0) {
+            tb_fetch_fn[tk] = spv.alloc_id();
+            if (tb_fetch_fn_t == 0) {
+                tb_fetch_fn_t =
+                    spv.type_function(t_v4u32, {t_u32, t_u32, t_u32, t_u64, t_bool, t_u32, t_u32, t_u64, t_u32});
+            }
+        }
+        uint32_t slot32 = spv.alloc_id();
+        spv.emit_op(113 /* OpUConvert */, {t_u32, slot32, slot});
+        uint32_t res = spv.alloc_id();
+        spv.emit_op(57 /* OpFunctionCall */, {t_v4u32, res, tb_fetch_fn[tk], slot32, coord, meta, base, inb, kind, bpp,
+                                              null_bda, u32c(float_res ? 0x3f800000u : 1u)});
+        uint32_t ret_carrier = spv.alloc_id();
+        spv.emit_op(124 /* OpBitcast */, {t_v4f32, ret_carrier, res});
+        if (inst.val_idx != ~0u) pack_v4_result(inst, ret_carrier);
+        return true;
+    }
     uint32_t coord64 = spv.alloc_id();
     spv.emit_op(113 /* OpUConvert */, {t_u64, coord64, coord});
     uint32_t bpp64 = spv.alloc_id();
@@ -1043,61 +1278,15 @@ bool AirLowering::call_texture_buffer(const AirInst& inst, const std::string& cn
     uint32_t sh = op2(132 /* OpIMul */, t_u32, op2(199, t_u32, boff32, u32c(3)), u32c(8));
     uint32_t ret_carrier = 0;
     if (is_read) {
-        // OOB / unpublished -> address 0 (null guard page reads zero).
-        uint32_t raddr = spv.alloc_id();
-        spv.emit_op(169 /* OpSelect */, {t_u64, raddr, inb, waddr, spv.const_u64(0)});
-        uint32_t word = emit_phys_load(t_u32, 4, raddr);
-        uint32_t b0 = op2(199, t_u32, op2(194, t_u32, word, sh), u32c(0xFF));
-        auto byte_k = [&](uint32_t k) { return op2(199, t_u32, op2(194, t_u32, word, u32c(8 * k)), u32c(0xFF)); };
-        uint32_t one_bits = float_res ? 0x3f800000u : 1u;
-        auto unorm = [&](uint32_t bv) {
-            uint32_t f = spv.alloc_id();
-            spv.emit_op(112 /* OpConvertUToF */, {t_f32, f, bv});
-            uint32_t fs = op2(133 /* OpFMul */, t_f32, f, spv.const_f32(1.0f / 255.0f));
-            uint32_t bits = spv.alloc_id();
-            spv.emit_op(124 /* OpBitcast */, {t_u32, bits, fs});
-            return bits;
-        };
-        auto vec4 = [&](uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
-            uint32_t r = spv.alloc_id();
-            spv.emit_op(80 /* OpCompositeConstruct */, {t_v4u32, r, a, b, c, d});
-            return r;
-        };
-        uint32_t z = u32c(0);
-        uint32_t v_raw = vec4(word, z, z, u32c(one_bits));
-        uint32_t v_r8n = vec4(unorm(b0), z, z, u32c(0x3f800000u));
-        uint32_t v_r8u = vec4(b0, z, z, u32c(one_bits));
-        uint32_t v_rgba8n = vec4(unorm(byte_k(0)), unorm(byte_k(1)), unorm(byte_k(2)), unorm(byte_k(3)));
-        uint32_t v_rgba8u = vec4(byte_k(0), byte_k(1), byte_k(2), byte_k(3));
-        // 16-bit kinds: element = half-word at the (2-byte aligned) shift.
-        uint32_t h0 = op2(199, t_u32, op2(194, t_u32, word, sh), u32c(0xFFFF));
-        uint32_t h0f = spv.alloc_id();
-        spv.emit_op(112 /* OpConvertUToF */, {t_f32, h0f, h0});
-        uint32_t r16n = spv.alloc_id();
-        spv.emit_op(124 /* OpBitcast */, {t_u32, r16n, op2(133 /* OpFMul */, t_f32, h0f, spv.const_f32(1.0f / 65535.0f))});
-        uint32_t h2 = spv.alloc_id();
-        spv.emit_op(12 /* OpExtInst */, {spv.type_vector(t_f32, 2), h2, glsl_ext, 62 /* UnpackHalf2x16 */, h0});
-        uint32_t hx = spv.alloc_id();
-        spv.emit_op(81 /* OpCompositeExtract */, {t_f32, hx, h2, 0});
-        uint32_t r16f = spv.alloc_id();
-        spv.emit_op(124 /* OpBitcast */, {t_u32, r16f, hx});
-        uint32_t v_r16n = vec4(r16n, z, z, u32c(0x3f800000u));
-        uint32_t v_r16u = vec4(h0, z, z, u32c(one_bits));
-        uint32_t v_r16f = vec4(r16f, z, z, u32c(0x3f800000u));
-        uint32_t res = v_raw;
-        auto pick = [&](uint32_t k, uint32_t v) {
-            uint32_t is_k = op2(170 /* OpIEqual */, t_bool, kind, u32c(k));
-            uint32_t r = spv.alloc_id();
-            spv.emit_op(169 /* OpSelect */, {t_v4u32, r, is_k, v, res});
-            res = r;
-        };
-        pick(3, v_r8n);
-        pick(4, v_r8u);
-        pick(5, v_rgba8n);
-        pick(6, v_rgba8u);
-        pick(7, v_r16n);
-        pick(8, v_r16u);
-        pick(9, v_r16f);
+        // Decoded by tb_read_fn: the raw 32-bit kinds take one load, the switch over the other formats sits behind
+        // a branch (see tb_read_fn in air_lower.hpp).
+        if (tb_read_fn == 0) {
+            tb_read_fn = spv.alloc_id();
+            tb_read_fn_t = spv.type_function(t_v4u32, {t_u64, t_bool, t_u32, t_u32, t_u32, t_u64, t_u32});
+        }
+        uint32_t res = spv.alloc_id();
+        spv.emit_op(57 /* OpFunctionCall */, {t_v4u32, res, tb_read_fn, waddr, inb, sh, kind, bpp, null_bda,
+                                              u32c(float_res ? 0x3f800000u : 1u)});
         ret_carrier = spv.alloc_id();
         spv.emit_op(124 /* OpBitcast */, {t_v4f32, ret_carrier, res});
     } else {
@@ -1111,12 +1300,12 @@ bool AirLowering::call_texture_buffer(const AirInst& inst, const std::string& cn
             spv.emit_op(169 /* OpSelect */, {t_u64, a2, thread_inactive, write_sink, addr});
             addr = a2;
         }
-        uint32_t ptr = spv.alloc_id();
-        spv.emit_op(120 /* OpConvertUToPtr */, {spv.type_pointer(kSpvStoragePhysicalStorageBuffer, t_u32), ptr, addr});
         uint32_t dv = get_val(data_vi);
         uint32_t dt = mod.values[data_vi].spv_type ? mod.values[data_vi].spv_type
                                                   : map_type(mod.values[data_vi].type_id);
         if (is_atomic) {
+            uint32_t ptr = spv.alloc_id();
+            spv.emit_op(120 /* OpConvertUToPtr */, {spv.type_pointer(kSpvStoragePhysicalStorageBuffer, t_u32), ptr, addr});
             uint32_t v = dv;
             if (is_vec(data_vi)) {
                 v = spv.alloc_id();
@@ -1129,9 +1318,8 @@ bool AirLowering::call_texture_buffer(const AirInst& inst, const std::string& cn
             ret_carrier = spv.alloc_id();
             spv.emit_op(124 /* OpBitcast */, {t_v4f32, ret_carrier, v4});
         } else {
-            // Encode the texel for every kind, then merge it into its word: full-word kinds
-            // replace the word (AND 0, OR value), byte kinds clear and set their byte.
-            uint32_t cf = 0, cu = 0;  // float view / uint view of the color
+            // Float and uint views of the color; tb_write_fn encodes the texel for the buffer's kind.
+            uint32_t cf = 0, cu = 0;
             bool data_is_float = dt == t_v4f32;
             {
                 const uint32_t ti = mod.values[data_vi].type_id;
@@ -1158,56 +1346,399 @@ bool AirLowering::call_texture_buffer(const AirInst& inst, const std::string& cn
                 cf = spv.alloc_id();
                 spv.emit_op(112 /* OpConvertUToF */, {t_v4f32, cf, cu});
             }
-            auto comp = [&](uint32_t v, uint32_t ty, uint32_t k) {
-                uint32_t r = spv.alloc_id();
-                spv.emit_op(81 /* OpCompositeExtract */, {ty, r, v, k});
-                return r;
-            };
-            uint32_t w_raw = comp(cu, t_u32, 0);
-            uint32_t packn = spv.alloc_id();
-            spv.emit_op(12 /* OpExtInst */, {t_u32, packn, glsl_ext, 55 /* PackUnorm4x8 */, cf});
-            auto ubyte = [&](uint32_t k) {
-                return op2(196 /* OpShiftLeftLogical */, t_u32, op2(199, t_u32, comp(cu, t_u32, k), u32c(0xFF)),
-                           u32c(8 * k));
-            };
-            uint32_t w_rgba8u = op2(197, t_u32, op2(197, t_u32, ubyte(0), ubyte(1)), op2(197, t_u32, ubyte(2), ubyte(3)));
-            uint32_t b_n = op2(199, t_u32, packn, u32c(0xFF));          // R8Unorm byte
-            uint32_t b_u = op2(199, t_u32, w_raw, u32c(0xFF));          // R8Uint byte
-            auto is_k = [&](uint32_t k) { return op2(170 /* OpIEqual */, t_bool, kind, u32c(k)); };
-            auto sel = [&](uint32_t c, uint32_t a, uint32_t b) {
-                uint32_t r = spv.alloc_id();
-                spv.emit_op(169 /* OpSelect */, {t_u32, r, c, a, b});
-                return r;
-            };
-            uint32_t byte_v = sel(is_k(3), b_n, b_u);
-            // 16-bit kinds (7 R16Unorm, 8 R16Uint/Sint, 9 R16Float): half-word value.
-            const uint32_t t_v2f32 = spv.type_vector(t_f32, 2);
-            uint32_t c2 = spv.alloc_id();
-            spv.emit_op(79 /* OpVectorShuffle */, {t_v2f32, c2, cf, cf, 0, 0xFFFFFFFFu});
-            uint32_t c2z = spv.alloc_id();
-            spv.emit_op(82 /* OpCompositeInsert */, {t_v2f32, c2z, spv.const_f32(0.0f), c2, 1});
-            uint32_t pack16n = spv.alloc_id();
-            spv.emit_op(12 /* OpExtInst */, {t_u32, pack16n, glsl_ext, 57 /* PackUnorm2x16 */, c2z});
-            uint32_t pack16f = spv.alloc_id();
-            spv.emit_op(12 /* OpExtInst */, {t_u32, pack16f, glsl_ext, 58 /* PackHalf2x16 */, c2z});
-            uint32_t half_v = op2(199, t_u32, sel(is_k(7), pack16n, sel(is_k(9), pack16f, w_raw)), u32c(0xFFFF));
-            uint32_t is_half = op2(166 /* OpLogicalOr */, t_bool, is_k(7),
-                                   op2(166, t_bool, is_k(8), is_k(9)));
-            uint32_t word_v = sel(is_k(5), packn, sel(is_k(6), w_rgba8u, w_raw));
-            uint32_t is_byte = op2(166 /* OpLogicalOr */, t_bool, is_k(3), is_k(4));
-            uint32_t bmask = op2(196, t_u32, sel(is_half, u32c(0xFFFF), u32c(0xFF)), sh);
-            uint32_t nmask = spv.alloc_id();
-            spv.emit_op(200 /* OpNot */, {t_u32, nmask, bmask});
-            uint32_t is_sub = op2(166, t_bool, is_byte, is_half);
-            uint32_t and_m = sel(is_sub, nmask, u32c(0));
-            uint32_t or_v = sel(is_sub, op2(196, t_u32, sel(is_half, half_v, byte_v), sh), word_v);
-            uint32_t r1 = spv.alloc_id(), r2 = spv.alloc_id();
-            spv.emit_op(240 /* OpAtomicAnd */, {t_u32, r1, ptr, u32c(1 /* Device */), u32c(0), and_m});
-            spv.emit_op(241 /* OpAtomicOr */, {t_u32, r2, ptr, u32c(1 /* Device */), u32c(0), or_v});
+            if (tb_write_fn == 0) {
+                tb_write_fn = spv.alloc_id();
+                tb_write_fn_t = spv.type_function(
+                    t_void, {t_u64, t_u64, t_bool, t_u32, t_u32, t_u32, t_u64, t_bool, t_v4u32, t_v4f32});
+            }
+            const uint32_t inact = thread_inactive != 0 ? thread_inactive : spv.const_bool(false);
+            spv.emit_op(57 /* OpFunctionCall */, {t_void, spv.alloc_id(), tb_write_fn, addr, waddr, inb, sh, kind, bpp,
+                                                  sink, inact, cu, cf});
         }
     }
     if (ret_carrier != 0 && inst.val_idx != ~0u) pack_v4_result(inst, ret_carrier);
     return true;
+}
+
+// uvec4 tb_fetch_k(u32 slot, u32 coord, u32 meta, u64 base, bool inb, u32 kind, u32 bpp, u64 null_bda,
+// u32 one_bits): the texel bits of element `coord` of the texture buffer in `slot`. With kTexBufViewFlag in `meta` the
+// slot has a native uniform texel buffer view (binding kTexelBufferBinding, element type k: float / uint / sint):
+// OpImageFetch, i.e. the texture cache and the hardware format decode (missing components read 0, alpha 1, as in
+// Metal). Out of range (!inb) returns zeros without fetching past the view. Otherwise tb_read_fn decodes the element
+// from its device address (base + coord * bpp, computed only in that branch).
+void AirLowering::emit_tb_fetch_fn(uint32_t k) {
+    spv.begin_function(t_v4u32, tb_fetch_fn[k], tb_fetch_fn_t);
+    const uint32_t slot = spv.alloc_id(), coord = spv.alloc_id(), meta = spv.alloc_id(), base = spv.alloc_id(),
+                   inb = spv.alloc_id(), kind = spv.alloc_id(), bpp = spv.alloc_id(), nullp = spv.alloc_id(),
+                   one_bits = spv.alloc_id();
+    spv.emit_op(55 /* OpFunctionParameter */, {t_u32, slot});
+    spv.emit_op(55, {t_u32, coord});
+    spv.emit_op(55, {t_u32, meta});
+    spv.emit_op(55, {t_u64, base});
+    spv.emit_op(55, {t_bool, inb});
+    spv.emit_op(55, {t_u32, kind});
+    spv.emit_op(55, {t_u32, bpp});
+    spv.emit_op(55, {t_u64, nullp});
+    spv.emit_op(55, {t_u32, one_bits});
+    spv.add_label_id(spv.alloc_id());
+    auto op2 = [&](uint16_t opc, uint32_t ty, uint32_t a, uint32_t b) {
+        uint32_t r = spv.alloc_id();
+        spv.emit_op(opc, {ty, r, a, b});
+        return r;
+    };
+    const uint32_t has_view = op2(171 /* OpINotEqual */, t_bool,
+                                  op2(199 /* OpBitwiseAnd */, t_u32, meta, spv.const_u32(kTexBufViewFlag)),
+                                  spv.const_u32(0));
+    const uint32_t l_nat = spv.alloc_id(), l_emu = spv.alloc_id(), l_merge = spv.alloc_id();
+    spv.emit_op(247 /* OpSelectionMerge */, {l_merge, 0});
+    spv.emit_op(250 /* OpBranchConditional */, {has_view, l_nat, l_emu});
+    // Native view.
+    spv.add_label_id(l_nat);
+    uint32_t ptr = spv.alloc_id();
+    spv.emit_op(65 /* OpAccessChain */, {spv.type_pointer(kSpvStorageUniformConstant, t_tbuf[k]), ptr, var_tbuf[k], slot});
+    spv.add_decorate(ptr, kSpvDecNonUniform);
+    uint32_t img = spv.alloc_id();
+    spv.emit_op(61 /* OpLoad */, {t_tbuf[k], img, ptr});
+    spv.add_decorate(img, kSpvDecNonUniform);
+    uint32_t c = spv.alloc_id();
+    spv.emit_op(169 /* OpSelect */, {t_u32, c, inb, coord, spv.const_u32(0)});
+    const uint32_t fetch_t = k == 0 ? t_v4f32 : k == 1 ? t_v4u32 : spv.type_vector(t_i32, 4);
+    uint32_t texel = spv.alloc_id();
+    spv.emit_op(95 /* OpImageFetch */, {fetch_t, texel, img, c});
+    uint32_t bits = texel;
+    if (fetch_t != t_v4u32) {
+        bits = spv.alloc_id();
+        spv.emit_op(124 /* OpBitcast */, {t_v4u32, bits, texel});
+    }
+    const uint32_t t_bv4 = spv.type_vector(t_bool, 4);
+    uint32_t inb4 = spv.alloc_id();
+    spv.emit_op(80 /* OpCompositeConstruct */, {t_bv4, inb4, inb, inb, inb, inb});
+    uint32_t v_nat = spv.alloc_id();
+    spv.emit_op(169 /* OpSelect */, {t_v4u32, v_nat, inb4, bits, spv.const_null(t_v4u32)});
+    spv.emit_op(249 /* OpBranch */, {l_merge});
+    // Device-address decode.
+    spv.add_label_id(l_emu);
+    uint32_t coord64 = spv.alloc_id();
+    spv.emit_op(113 /* OpUConvert */, {t_u64, coord64, coord});
+    uint32_t bpp64 = spv.alloc_id();
+    spv.emit_op(113 /* OpUConvert */, {t_u64, bpp64, bpp});
+    const uint32_t boff = op2(132 /* OpIMul */, t_u64, coord64, bpp64);
+    const uint32_t waddr = op2(128 /* OpIAdd */, t_u64, base, op2(199, t_u64, boff, spv.const_u64(~3ull)));
+    uint32_t boff32 = spv.alloc_id();
+    spv.emit_op(113 /* OpUConvert */, {t_u32, boff32, boff});
+    const uint32_t sh = op2(132 /* OpIMul */, t_u32, op2(199, t_u32, boff32, spv.const_u32(3)), spv.const_u32(8));
+    uint32_t v_emu = spv.alloc_id();
+    spv.emit_op(57 /* OpFunctionCall */, {t_v4u32, v_emu, tb_read_fn, waddr, inb, sh, kind, bpp, nullp, one_bits});
+    spv.emit_op(249 /* OpBranch */, {l_merge});
+    spv.add_label_id(l_merge);
+    const uint32_t out = spv.alloc_id();
+    spv.emit_op(245 /* OpPhi */, {t_v4u32, out, v_nat, l_nat, v_emu, l_emu});
+    spv.emit_op(254 /* OpReturnValue */, {out});
+    spv.end_function();
+}
+
+// uvec4 tb_read(u64 waddr, bool inb, u32 sh, u32 kind, u32 bpp, u64 null_bda, u32 one_bits): the texel bits of
+// the element whose word is at `waddr` (byte shift `sh`), for texture-buffer kind `kind` (kTexBufKind*, metal_runtime
+// texture_buffer_layout). Out of range (!inb) reads the null buffer (zeros). one_bits: the alpha a 1-3 component
+// integer / raw read returns (1, or 1.0f bits for a float read).
+void AirLowering::emit_tb_read_fn() {
+    spv.begin_function(t_v4u32, tb_read_fn, tb_read_fn_t);
+    const uint32_t waddr = spv.alloc_id(), inb = spv.alloc_id(), sh = spv.alloc_id(), kind = spv.alloc_id(),
+                   bpp = spv.alloc_id(), nullp = spv.alloc_id(), one_bits = spv.alloc_id();
+    spv.emit_op(55 /* OpFunctionParameter */, {t_u64, waddr});
+    spv.emit_op(55, {t_bool, inb});
+    spv.emit_op(55, {t_u32, sh});
+    spv.emit_op(55, {t_u32, kind});
+    spv.emit_op(55, {t_u32, bpp});
+    spv.emit_op(55, {t_u64, nullp});
+    spv.emit_op(55, {t_u32, one_bits});
+    spv.add_label_id(spv.alloc_id());
+    auto u32c = [&](uint32_t c) { return spv.const_u32(c); };
+    auto op2 = [&](uint16_t opc, uint32_t ty, uint32_t a, uint32_t b) {
+        uint32_t r = spv.alloc_id();
+        spv.emit_op(opc, {ty, r, a, b});
+        return r;
+    };
+    const uint32_t t_ptr_u32 = spv.type_pointer(kSpvStoragePhysicalStorageBuffer, t_u32);
+    auto load_u32 = [&](uint32_t a) {
+        uint32_t p = spv.alloc_id();
+        spv.emit_op(120 /* OpConvertUToPtr */, {t_ptr_u32, p, a});
+        uint32_t v = spv.alloc_id();
+        spv.emit_op(61 /* OpLoad */, {t_u32, v, p, 0x2 /* Aligned */, 4});
+        return v;
+    };
+    auto vec4 = [&](uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+        uint32_t r = spv.alloc_id();
+        spv.emit_op(80 /* OpCompositeConstruct */, {t_v4u32, r, a, b, c, d});
+        return r;
+    };
+    uint32_t raddr = spv.alloc_id();
+    spv.emit_op(169 /* OpSelect */, {t_u64, raddr, inb, waddr, nullp});
+    const uint32_t word = load_u32(raddr);
+    const uint32_t z = u32c(0);
+    const uint32_t fast = op2(166 /* OpLogicalOr */, t_bool, op2(170 /* OpIEqual */, t_bool, kind, u32c(1)),
+                              op2(170, t_bool, kind, u32c(2)));
+    const uint32_t l_fast = spv.alloc_id(), l_slow = spv.alloc_id(), l_merge = spv.alloc_id();
+    spv.emit_op(247 /* OpSelectionMerge */, {l_merge, 0});
+    spv.emit_op(250 /* OpBranchConditional */, {fast, l_fast, l_slow});
+    // Raw 32-bit kinds (R32Uint / R32Sint / R32Float).
+    spv.add_label_id(l_fast);
+    const uint32_t v_fast = vec4(word, z, z, one_bits);
+    spv.emit_op(249 /* OpBranch */, {l_merge});
+    // Every other kind: decode the element for each kind and select by `kind`.
+    spv.add_label_id(l_slow);
+    uint32_t res = 0;
+    {
+        uint32_t b0 = op2(199, t_u32, op2(194, t_u32, word, sh), u32c(0xFF));
+        auto byte_k = [&](uint32_t k) { return op2(199, t_u32, op2(194, t_u32, word, u32c(8 * k)), u32c(0xFF)); };
+        auto unorm = [&](uint32_t bv) {
+            uint32_t f = spv.alloc_id();
+            spv.emit_op(112 /* OpConvertUToF */, {t_f32, f, bv});
+            uint32_t fs = op2(133 /* OpFMul */, t_f32, f, spv.const_f32(1.0f / 255.0f));
+            uint32_t bits = spv.alloc_id();
+            spv.emit_op(124 /* OpBitcast */, {t_u32, bits, fs});
+            return bits;
+        };
+        uint32_t v_raw = vec4(word, z, z, one_bits);
+        uint32_t v_r8n = vec4(unorm(b0), z, z, u32c(0x3f800000u));
+        uint32_t v_r8u = vec4(b0, z, z, one_bits);
+        uint32_t v_rgba8n = vec4(unorm(byte_k(0)), unorm(byte_k(1)), unorm(byte_k(2)), unorm(byte_k(3)));
+        uint32_t v_rgba8u = vec4(byte_k(0), byte_k(1), byte_k(2), byte_k(3));
+        // 16-bit kinds: element = half-word at the (2-byte aligned) shift.
+        uint32_t h0 = op2(199, t_u32, op2(194, t_u32, word, sh), u32c(0xFFFF));
+        uint32_t h0f = spv.alloc_id();
+        spv.emit_op(112 /* OpConvertUToF */, {t_f32, h0f, h0});
+        uint32_t r16n = spv.alloc_id();
+        spv.emit_op(124 /* OpBitcast */, {t_u32, r16n, op2(133 /* OpFMul */, t_f32, h0f, spv.const_f32(1.0f / 65535.0f))});
+        uint32_t h2 = spv.alloc_id();
+        spv.emit_op(12 /* OpExtInst */, {spv.type_vector(t_f32, 2), h2, glsl_ext, 62 /* UnpackHalf2x16 */, h0});
+        uint32_t hx = spv.alloc_id();
+        spv.emit_op(81 /* OpCompositeExtract */, {t_f32, hx, h2, 0});
+        uint32_t r16f = spv.alloc_id();
+        spv.emit_op(124 /* OpBitcast */, {t_u32, r16f, hx});
+        uint32_t v_r16n = vec4(r16n, z, z, u32c(0x3f800000u));
+        uint32_t v_r16u = vec4(h0, z, z, one_bits);
+        uint32_t v_r16f = vec4(r16f, z, z, u32c(0x3f800000u));
+        // Multi-word kinds (bpp 8 / 16, element-aligned so the shift is 0): word k is read only when
+        // 4k < bpp and the element is in range, so 4-byte formats never touch memory past their element.
+        auto word_k = [&](uint32_t k) {
+            uint32_t ok = op2(167 /* OpLogicalAnd */, t_bool, inb, op2(176 /* OpULessThan */, t_bool, u32c(4 * k), bpp));
+            uint32_t a = spv.alloc_id();
+            spv.emit_op(169 /* OpSelect */, {t_u64, a, ok, op2(128, t_u64, waddr, spv.const_u64(4 * k)), nullp});
+            return load_u32(a);
+        };
+        uint32_t w1 = word_k(1), w2 = word_k(2), w3 = word_k(3);
+        const uint32_t t_v2f = spv.type_vector(t_f32, 2);
+        const uint32_t t_v2u = spv.type_vector(t_u32, 2);
+        // GLSL.std.450 2x16 unpack of `w` -> {x bits, y bits}.
+        auto unpack2 = [&](uint32_t ext_op, uint32_t w) {
+            uint32_t f2 = spv.alloc_id();
+            spv.emit_op(12 /* OpExtInst */, {t_v2f, f2, glsl_ext, ext_op, w});
+            uint32_t u2 = spv.alloc_id();
+            spv.emit_op(124 /* OpBitcast */, {t_v2u, u2, f2});
+            uint32_t x = spv.alloc_id(), y = spv.alloc_id();
+            spv.emit_op(81 /* OpCompositeExtract */, {t_u32, x, u2, 0});
+            spv.emit_op(81 /* OpCompositeExtract */, {t_u32, y, u2, 1});
+            return std::pair<uint32_t, uint32_t>{x, y};
+        };
+        uint32_t v_rgba8s = 0;
+        {
+            uint32_t f4 = spv.alloc_id();
+            spv.emit_op(12 /* OpExtInst */, {t_v4f32, f4, glsl_ext, 63 /* UnpackSnorm4x8 */, word});
+            v_rgba8s = spv.alloc_id();
+            spv.emit_op(124 /* OpBitcast */, {t_v4u32, v_rgba8s, f4});
+        }
+        uint32_t v_rg32 = vec4(word, w1, z, one_bits);
+        uint32_t v_rgba32 = vec4(word, w1, w2, w3);
+        uint32_t one_f = u32c(0x3f800000u);
+        auto two_word = [&](uint32_t ext_op, bool four) {
+            auto [x, y] = unpack2(ext_op, word);
+            if (!four) return vec4(x, y, z, one_f);
+            auto [zz, ww] = unpack2(ext_op, w1);
+            return vec4(x, y, zz, ww);
+        };
+        uint32_t v_rg16f = two_word(62 /* UnpackHalf2x16 */, false);
+        uint32_t v_rgba16f = two_word(62, true);
+        uint32_t v_rg16s = two_word(60 /* UnpackSnorm2x16 */, false);
+        uint32_t v_rgba16s = two_word(60, true);
+        uint32_t v_rg16n = two_word(61 /* UnpackUnorm2x16 */, false);
+        uint32_t v_rgba16n = two_word(61, true);
+        // 16-bit integer pairs: zero- (Uint) or sign-extended (Sint) halves of each word.
+        auto lo16 = [&](uint32_t w, bool sgn) {
+            if (!sgn) return op2(199, t_u32, w, u32c(0xFFFF));
+            return op2(195 /* OpShiftRightArithmetic */, t_u32, op2(196 /* OpShiftLeftLogical */, t_u32, w, u32c(16)), u32c(16));
+        };
+        auto hi16 = [&](uint32_t w, bool sgn) { return op2(sgn ? 195 : 194, t_u32, w, u32c(16)); };
+        uint32_t v_rgba16u = vec4(lo16(word, false), hi16(word, false), lo16(w1, false), hi16(w1, false));
+        uint32_t v_rgba16i = vec4(lo16(word, true), hi16(word, true), lo16(w1, true), hi16(w1, true));
+        uint32_t v_rg16u = vec4(lo16(word, false), hi16(word, false), z, one_bits);
+        uint32_t v_rg16i = vec4(lo16(word, true), hi16(word, true), z, one_bits);
+        res = v_raw;
+        auto pick = [&](uint32_t k, uint32_t v) {
+            uint32_t is_k = op2(170 /* OpIEqual */, t_bool, kind, u32c(k));
+            uint32_t r = spv.alloc_id();
+            spv.emit_op(169 /* OpSelect */, {t_v4u32, r, is_k, v, res});
+            res = r;
+        };
+        pick(3, v_r8n);
+        pick(4, v_r8u);
+        pick(5, v_rgba8n);
+        pick(6, v_rgba8u);
+        pick(7, v_r16n);
+        pick(8, v_r16u);
+        pick(9, v_r16f);
+        pick(10, v_rgba8s);
+        pick(11, v_rg32);
+        pick(12, v_rgba32);
+        pick(13, v_rg16f);
+        pick(14, v_rgba16f);
+        pick(15, v_rg16s);
+        pick(16, v_rgba16s);
+        pick(17, v_rg16n);
+        pick(18, v_rgba16n);
+        pick(19, v_rgba16u);
+        pick(20, v_rgba16i);
+        pick(21, v_rg16u);
+        pick(22, v_rg16i);
+    }
+    spv.emit_op(249 /* OpBranch */, {l_merge});
+    spv.add_label_id(l_merge);
+    const uint32_t out = spv.alloc_id();
+    spv.emit_op(245 /* OpPhi */, {t_v4u32, out, v_fast, l_fast, res, l_slow});
+    spv.emit_op(254 /* OpReturnValue */, {out});
+    spv.end_function();
+}
+
+// void tb_write(u64 addr, u64 waddr, bool inb, u32 sh, u32 kind, u32 bpp, u64 sink, bool inactive, uvec4 cu,
+// vec4 cf): stores the texel (uint view cu, float view cf) as an element of kind `kind`. addr: the element's word,
+// already redirected to `sink` when out of range or the thread is inactive; words 1..3 of multi-word kinds go to
+// `sink` likewise.
+void AirLowering::emit_tb_write_fn() {
+    spv.begin_function(t_void, tb_write_fn, tb_write_fn_t);
+    const uint32_t addr = spv.alloc_id(), waddr = spv.alloc_id(), inb = spv.alloc_id(), sh = spv.alloc_id(),
+                   kind = spv.alloc_id(), bpp = spv.alloc_id(), sink = spv.alloc_id(), inact = spv.alloc_id(),
+                   cu = spv.alloc_id(), cf = spv.alloc_id();
+    spv.emit_op(55 /* OpFunctionParameter */, {t_u64, addr});
+    spv.emit_op(55, {t_u64, waddr});
+    spv.emit_op(55, {t_bool, inb});
+    spv.emit_op(55, {t_u32, sh});
+    spv.emit_op(55, {t_u32, kind});
+    spv.emit_op(55, {t_u32, bpp});
+    spv.emit_op(55, {t_u64, sink});
+    spv.emit_op(55, {t_bool, inact});
+    spv.emit_op(55, {t_v4u32, cu});
+    spv.emit_op(55, {t_v4f32, cf});
+    spv.add_label_id(spv.alloc_id());
+    auto u32c = [&](uint32_t c) { return spv.const_u32(c); };
+    auto op2 = [&](uint16_t opc, uint32_t ty, uint32_t a, uint32_t b) {
+        uint32_t r = spv.alloc_id();
+        spv.emit_op(opc, {ty, r, a, b});
+        return r;
+    };
+    auto comp = [&](uint32_t v, uint32_t ty, uint32_t k) {
+        uint32_t r = spv.alloc_id();
+        spv.emit_op(81 /* OpCompositeExtract */, {ty, r, v, k});
+        return r;
+    };
+    const uint32_t t_ptr_u32 = spv.type_pointer(kSpvStoragePhysicalStorageBuffer, t_u32);
+    const uint32_t ptr = spv.alloc_id();
+    spv.emit_op(120 /* OpConvertUToPtr */, {t_ptr_u32, ptr, addr});
+    const uint32_t fast = op2(166 /* OpLogicalOr */, t_bool, op2(170 /* OpIEqual */, t_bool, kind, u32c(1)),
+                              op2(170, t_bool, kind, u32c(2)));
+    const uint32_t l_fast = spv.alloc_id(), l_slow = spv.alloc_id(), l_merge = spv.alloc_id();
+    spv.emit_op(247 /* OpSelectionMerge */, {l_merge, 0});
+    spv.emit_op(250 /* OpBranchConditional */, {fast, l_fast, l_slow});
+    // Raw 32-bit kinds: the element is the whole word.
+    spv.add_label_id(l_fast);
+    spv.emit_op(62 /* OpStore */, {ptr, comp(cu, t_u32, 0), 0x2 /* Aligned */, 4});
+    spv.emit_op(249 /* OpBranch */, {l_merge});
+    // Every other kind: encode the texel for each kind, then merge it into its word: full-word kinds replace the
+    // word (AND 0, OR value), byte / half-word kinds clear and set their part (atomically: neighbours share it).
+    spv.add_label_id(l_slow);
+    {
+        uint32_t w_raw = comp(cu, t_u32, 0);
+        uint32_t packn = spv.alloc_id();
+        spv.emit_op(12 /* OpExtInst */, {t_u32, packn, glsl_ext, 55 /* PackUnorm4x8 */, cf});
+        auto ubyte = [&](uint32_t k) {
+            return op2(196 /* OpShiftLeftLogical */, t_u32, op2(199, t_u32, comp(cu, t_u32, k), u32c(0xFF)),
+                       u32c(8 * k));
+        };
+        uint32_t w_rgba8u = op2(197, t_u32, op2(197, t_u32, ubyte(0), ubyte(1)), op2(197, t_u32, ubyte(2), ubyte(3)));
+        uint32_t b_n = op2(199, t_u32, packn, u32c(0xFF));          // R8Unorm byte
+        uint32_t b_u = op2(199, t_u32, w_raw, u32c(0xFF));          // R8Uint byte
+        auto is_k = [&](uint32_t k) { return op2(170 /* OpIEqual */, t_bool, kind, u32c(k)); };
+        auto sel = [&](uint32_t c, uint32_t a, uint32_t b) {
+            uint32_t r = spv.alloc_id();
+            spv.emit_op(169 /* OpSelect */, {t_u32, r, c, a, b});
+            return r;
+        };
+        uint32_t byte_v = sel(is_k(3), b_n, b_u);
+        // 16-bit kinds (7 R16Unorm, 8 R16Uint/Sint, 9 R16Float): half-word value.
+        const uint32_t t_v2f32 = spv.type_vector(t_f32, 2);
+        uint32_t c2 = spv.alloc_id();
+        spv.emit_op(79 /* OpVectorShuffle */, {t_v2f32, c2, cf, cf, 0, 0xFFFFFFFFu});
+        uint32_t c2z = spv.alloc_id();
+        spv.emit_op(82 /* OpCompositeInsert */, {t_v2f32, c2z, spv.const_f32(0.0f), c2, 1});
+        uint32_t pack16n = spv.alloc_id();
+        spv.emit_op(12 /* OpExtInst */, {t_u32, pack16n, glsl_ext, 57 /* PackUnorm2x16 */, c2z});
+        uint32_t pack16f = spv.alloc_id();
+        spv.emit_op(12 /* OpExtInst */, {t_u32, pack16f, glsl_ext, 58 /* PackHalf2x16 */, c2z});
+        uint32_t half_v = op2(199, t_u32, sel(is_k(7), pack16n, sel(is_k(9), pack16f, w_raw)), u32c(0xFFFF));
+        uint32_t is_half = op2(166 /* OpLogicalOr */, t_bool, is_k(7), op2(166, t_bool, is_k(8), is_k(9)));
+        // Multi-component kinds 10..18: first word packed from xy (or all four for RGBA8Snorm).
+        uint32_t xy = spv.alloc_id(), zw = spv.alloc_id();
+        spv.emit_op(79 /* OpVectorShuffle */, {t_v2f32, xy, cf, cf, 0, 1});
+        spv.emit_op(79 /* OpVectorShuffle */, {t_v2f32, zw, cf, cf, 2, 3});
+        auto pack2 = [&](uint32_t ext_op, uint32_t v2) {
+            uint32_t r = spv.alloc_id();
+            spv.emit_op(12 /* OpExtInst */, {t_u32, r, glsl_ext, ext_op, v2});
+            return r;
+        };
+        uint32_t packs4 = spv.alloc_id();
+        spv.emit_op(12 /* OpExtInst */, {t_u32, packs4, glsl_ext, 54 /* PackSnorm4x8 */, cf});
+        auto either = [&](uint32_t a, uint32_t b) { return op2(166 /* OpLogicalOr */, t_bool, is_k(a), is_k(b)); };
+        // 16-bit integer pairs (kinds 19..22): (a & 0xFFFF) | (b << 16).
+        auto pair16 = [&](uint32_t a, uint32_t b) {
+            return op2(197 /* OpBitwiseOr */, t_u32, op2(199, t_u32, comp(cu, t_u32, a), u32c(0xFFFF)),
+                       op2(196 /* OpShiftLeftLogical */, t_u32, comp(cu, t_u32, b), u32c(16)));
+        };
+        uint32_t is_i16 = op2(166, t_bool, either(19, 20), either(21, 22));
+        uint32_t word_v = sel(is_k(5), packn, sel(is_k(6), w_rgba8u, sel(is_i16, pair16(0, 1),
+                          sel(is_k(10), packs4,
+                          sel(either(13, 14), pack2(58 /* PackHalf2x16 */, xy),
+                          sel(either(15, 16), pack2(56 /* PackSnorm2x16 */, xy),
+                          sel(either(17, 18), pack2(57 /* PackUnorm2x16 */, xy), w_raw)))))));
+        // Words 1..3 (only for bpp > 4k; otherwise, out of range or inactive -> sink).
+        {
+            uint32_t word1 = sel(is_k(14), pack2(58, zw), sel(is_k(16), pack2(56, zw),
+                             sel(is_k(18), pack2(57, zw), sel(either(19, 20), pair16(2, 3), comp(cu, t_u32, 1)))));
+            const uint32_t words[3] = {word1, comp(cu, t_u32, 2), comp(cu, t_u32, 3)};
+            for (uint32_t k = 1; k <= 3; ++k) {
+                uint32_t ok = op2(167 /* OpLogicalAnd */, t_bool, inb, op2(176 /* OpULessThan */, t_bool, u32c(4 * k), bpp));
+                uint32_t ak = spv.alloc_id();
+                spv.emit_op(169 /* OpSelect */, {t_u64, ak, ok, op2(128, t_u64, waddr, spv.const_u64(4 * k)), sink});
+                uint32_t a2 = spv.alloc_id();
+                spv.emit_op(169 /* OpSelect */, {t_u64, a2, inact, sink, ak});
+                uint32_t pk = spv.alloc_id();
+                spv.emit_op(120 /* OpConvertUToPtr */, {t_ptr_u32, pk, a2});
+                spv.emit_op(62 /* OpStore */, {pk, words[k - 1], 0x2 /* Aligned */, 4});
+            }
+        }
+        uint32_t is_byte = op2(166 /* OpLogicalOr */, t_bool, is_k(3), is_k(4));
+        uint32_t bmask = op2(196, t_u32, sel(is_half, u32c(0xFFFF), u32c(0xFF)), sh);
+        uint32_t nmask = spv.alloc_id();
+        spv.emit_op(200 /* OpNot */, {t_u32, nmask, bmask});
+        uint32_t is_sub = op2(166, t_bool, is_byte, is_half);
+        uint32_t and_m = sel(is_sub, nmask, u32c(0));
+        uint32_t or_v = sel(is_sub, op2(196, t_u32, sel(is_half, half_v, byte_v), sh), word_v);
+        uint32_t r1 = spv.alloc_id(), r2 = spv.alloc_id();
+        spv.emit_op(240 /* OpAtomicAnd */, {t_u32, r1, ptr, u32c(1 /* Device */), u32c(0), and_m});
+        spv.emit_op(241 /* OpAtomicOr */, {t_u32, r2, ptr, u32c(1 /* Device */), u32c(0), or_v});
+    }
+    spv.emit_op(249 /* OpBranch */, {l_merge});
+    spv.add_label_id(l_merge);
+    spv.emit_op(253 /* OpReturn */, {});
+    spv.end_function();
 }
 
 // Storage images, 3D / cube / depth-compare textures and integer views, declared for the texture functions the shader calls.
@@ -1289,6 +1820,38 @@ void AirLowering::declare_images() {
         if (want_u) declare_storage(t_u32, 1 /* 2D */, 1 /* arrayed */, 2, t_simg_u, var_simg_u);
         if (want_s) declare_storage(t_i32, 1 /* 2D */, 1 /* arrayed */, 2, t_simg_s, var_simg_s);
     }
+    if (texel_buffer_views()) {
+        // Native texture-buffer reads (tb_fetch_fn). Not in a shader that also writes or atomically updates texture
+        // buffers: those go through device addresses, and a texture-cache fetch of the same memory in the same
+        // dispatch would not see them (Metal's read_write texture buffers are coherent within the thread).
+        bool want[3] = {false, false, false}, writes = false;
+        for (const auto& ins : mod.insts) {
+            if (ins.rec_code != 34 /* CALL */ || ins.callee_val_idx >= mod.values.size()) continue;
+            const std::string& n = mod.values[ins.callee_val_idx].name;
+            if (n.rfind("air.read_texture_buffer_1d", 0) == 0) {
+                want[n.find(".u.") != std::string::npos ? 1 : n.find(".s.") != std::string::npos ? 2 : 0] = true;
+            } else if (n.rfind("air.write_texture_buffer_1d", 0) == 0 ||
+                       (n.rfind("air.atomic_", 0) == 0 && n.find("_explicit_texture_buffer_1d") != std::string::npos)) {
+                writes = true;
+            }
+        }
+        if (!writes && (want[0] || want[1] || want[2])) {
+            spv.add_capability(46 /* SampledBuffer */);
+            spv.add_capability(5304 /* UniformTexelBufferArrayDynamicIndexing */);
+            spv.add_capability(5311 /* UniformTexelBufferArrayNonUniformIndexing */);
+            const uint32_t elem_t[3] = {t_f32, t_u32, t_i32};
+            for (uint32_t k = 0; k < 3; ++k) {
+                if (!want[k]) continue;
+                t_tbuf[k] = spv.type_image(elem_t[k], 5 /* DimBuffer */, 0, 0, 0, 1 /* sampled */, 0 /* Unknown */);
+                var_tbuf[k] = spv.add_variable(
+                    spv.type_pointer(kSpvStorageUniformConstant, spv.type_runtime_array(t_tbuf[k])),
+                    kSpvStorageUniformConstant);
+                spv.add_decorate(var_tbuf[k], kSpvDecDescriptorSet, {0});
+                spv.add_decorate(var_tbuf[k], kSpvDecBinding, {kTexelBufferBinding});
+                iface_vars.push_back(var_tbuf[k]);
+            }
+        }
+    }
     {
         bool want_3d = false, want_cube = false;
         for (const auto& ins : mod.insts) {
@@ -1300,7 +1863,7 @@ void AirLowering::declare_images() {
                 n.rfind("air.get_height_texture_3d", 0) == 0 || n.rfind("air.get_depth_texture_3d", 0) == 0) {
                 want_3d = true;
             }
-            if (n.rfind("air.sample_texture_cube", 0) == 0) want_cube = true;
+            if (n.rfind("air.sample_texture_cube", 0) == 0 || n.rfind("air.sample_depth_cube", 0) == 0) want_cube = true;
         }
         if (want_3d) {
             t_img3d = spv.type_image(t_f32, 2 /* Dim3D */, 0, 0, 0, 1 /* sampled */, 0 /* Unknown */);
@@ -1323,13 +1886,12 @@ void AirLowering::declare_images() {
         }
     }
     {
-        bool want_cmp = false;
+        bool want_cmp = false, want_cmp_cube = false;
         for (const auto& ins : mod.insts) {
             if (ins.rec_code != 34 /* CALL */ || ins.callee_val_idx >= mod.values.size()) continue;
-            if (mod.values[ins.callee_val_idx].name.rfind("air.sample_compare_depth_2d", 0) == 0) {
-                want_cmp = true;
-                break;
-            }
+            const std::string& n = mod.values[ins.callee_val_idx].name;
+            if (n.rfind("air.sample_compare_depth_2d", 0) == 0) want_cmp = true;
+            if (n.rfind("air.sample_compare_depth_cube", 0) == 0) want_cmp_cube = true;
         }
         if (want_cmp) {
             t_img2d_arr_depth = spv.type_image(t_f32, 1 /* Dim2D */, 1 /* depth */, 1 /* arrayed */, 0, 1 /* sampled */,
@@ -1340,11 +1902,26 @@ void AirLowering::declare_images() {
             spv.add_decorate(var_tex_depth, kSpvDecDescriptorSet, {0});
             spv.add_decorate(var_tex_depth, kSpvDecBinding, {6});
             t_sampled_img_depth = spv.type_sampled_image(t_img2d_arr_depth);
+            iface_vars.push_back(var_tex_depth);
+        }
+        if (want_cmp_cube) {
+            // Shadow cube maps (UE4 point / spot light shadows): the cube-array views of binding 4, as Depth=1 images.
+            spv.add_capability(45 /* SampledCubeArray */);
+            t_imgcube_depth = spv.type_image(t_f32, 3 /* DimCube */, 1 /* depth */, 1 /* arrayed */, 0, 1 /* sampled */,
+                                             0 /* Unknown */);
+            var_texcube_depth = spv.add_variable(
+                spv.type_pointer(kSpvStorageUniformConstant, spv.type_runtime_array(t_imgcube_depth)),
+                kSpvStorageUniformConstant);
+            spv.add_decorate(var_texcube_depth, kSpvDecDescriptorSet, {0});
+            spv.add_decorate(var_texcube_depth, kSpvDecBinding, {4});
+            t_sampled_imgcube_depth = spv.type_sampled_image(t_imgcube_depth);
+            iface_vars.push_back(var_texcube_depth);
+        }
+        if (want_cmp || want_cmp_cube) {
             var_cmp_samplers = spv.add_variable(spv.type_pointer(kSpvStorageUniformConstant, t_smp_rarray),
                                                 kSpvStorageUniformConstant);
             spv.add_decorate(var_cmp_samplers, kSpvDecDescriptorSet, {0});
             spv.add_decorate(var_cmp_samplers, kSpvDecBinding, {7});
-            iface_vars.push_back(var_tex_depth);
             iface_vars.push_back(var_cmp_samplers);
         }
     }

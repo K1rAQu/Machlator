@@ -18,6 +18,11 @@
 
 // Fallback IMP for unimplemented selectors (assembly below): logs, then returns nil / 0 in x0, x1 and d0-d3.
 extern "C" void mlr_objc_unimplemented_sel();
+extern "C" void* darwin_NSConcreteStackBlock[32];   // darwin_dispatch.cpp
+extern "C" void* darwin_NSConcreteMallocBlock[32];
+extern "C" void* darwin_NSConcreteGlobalBlock[32];
+extern "C" void* darwin_Block_copy(void* blk);
+extern "C" void darwin_Block_release(void* blk);
 // Host libc++abi (the game's C++ frames already use it as ___gxx_personality_v0).
 extern "C" int __gxx_personality_v0(int, int, uint64_t, void*, void*);
 extern "C" void* __cxa_begin_catch(void* exception_object);
@@ -1337,7 +1342,13 @@ ObjcObject* ns_alloc(ObjcClass* cls, SEL) {
     return alloc_object(norm, norm ? norm->instance_size : sizeof(ObjcObject));
 }
 ObjcObject* ns_init(ObjcObject* self, SEL) { return self; }
-ObjcObject* ns_new(ObjcClass* cls, SEL s) { return ns_init(ns_alloc(cls, s), s); }
+// +new is +alloc then -init sent to the instance: a class's own -init (MTLRenderPassDescriptor's makes its attachment
+// objects) must run. Calling NSObject's -init directly left such instances half-built (Lies of P's render pass pool
+// makes its descriptors with +new: -colorAttachments was nil and the first render pass crashed).
+ObjcObject* ns_new(ObjcClass* cls, SEL s) {
+    static const SEL s_init = register_selector("init");
+    return static_cast<ObjcObject*>(mlr_objc_msgSend(ns_alloc(cls, s), s_init));
+}
 ObjcObject* ns_retain(ObjcObject* self, SEL) { retain_object(self); return self; }
 void ns_release(ObjcObject* self, SEL) { release_object(self); }
 ObjcObject* ns_autorelease(ObjcObject* self, SEL) { return autorelease_object(self); }
@@ -1480,6 +1491,53 @@ void* rt_objc_unsafeClaimAutoreleasedReturnValue(void* obj) {
 void* rt_objc_retainAutorelease(void* obj) {
     rt_objc_retain(obj);
     return autorelease_object(static_cast<ObjcObject*>(obj));
+}
+// objc4's objc_retainAutoreleaseReturnValue: retain, then the return-value half of the handshake.
+void* rt_objc_retainAutoreleaseReturnValue(void* obj) {
+    rt_objc_retain(obj);
+    return rt_objc_autoreleaseReturnValue(obj);
+}
+// --- Introspection (first user: Unreal Engine 4.27, Lies of P; carried over from that game's port) -------------------
+// ue4::imp_cache<id<MTL...>>::Register caches the IMP of every Metal method once per class through
+// class_getMethodImplementation and calls it directly afterwards; an unimplemented selector gets the logging IMP that
+// objc_msgSend would have used (objc4 returns _objc_msgForward there).
+IMP rt_class_getMethodImplementation(ObjcClass* cls, SEL sel) {
+    ObjcClass* c = cls ? normalize_class(cls) : nullptr;
+    if (!c || !sel) return unimplemented_imp();
+    std::lock_guard lock(g_objc_mtx);
+    for (int depth = 0; c != nullptr && depth < 64; c = normalize_class(c->superclass), ++depth) {
+        if (auto it = c->methods.find(std::string_view(sel)); it != c->methods.end()) return it->second;
+    }
+    return unimplemented_imp();
+}
+size_t rt_class_getInstanceSize(ObjcClass* cls) {
+    const ObjcClass* c = cls ? normalize_class(cls) : nullptr;
+    return c ? c->instance_size : 0;
+}
+// objc_constructInstance / objc_destructInstance: the caller owns the memory (UE4 placement-constructs ObjC objects in
+// its own allocations); the runtime only sets the isa. Associated objects of such an instance are not cleared.
+void* rt_objc_constructInstance(ObjcClass* cls, void* bytes) {
+    if (!cls || !bytes) return nullptr;
+    static_cast<ObjcObject*>(bytes)->isa = cls;
+    return bytes;
+}
+void* rt_objc_destructInstance(void* obj) { return obj; }
+ObjcClass* rt_object_getClass(void* obj) {
+    if (!obj || !is_valid_heap_objc_ptr(obj)) return nullptr;
+    return static_cast<ObjcObject*>(obj)->isa;
+}
+ObjcClass* rt_object_setClass(void* obj, ObjcClass* cls) {
+    if (!obj || !is_valid_heap_objc_ptr(obj)) return nullptr;
+    ObjcClass* old = static_cast<ObjcObject*>(obj)->isa;
+    static_cast<ObjcObject*>(obj)->isa = cls;
+    imp_cache_invalidate();  // the cache is keyed by isa: an isa swap to a class with other methods must not hit
+    return old;
+}
+// Atomic copy of a C++ ivar (non-trivial property type): objc4 serialises on a striped spinlock keyed by address.
+void rt_objc_copyCppObjectAtomic(void* dest, const void* src, void (*copy_helper)(void*, const void*)) {
+    static std::mutex s_mtx;
+    std::lock_guard lock(s_mtx);
+    if (copy_helper) copy_helper(dest, src);
 }
 void* rt_objc_autoreleasePoolPush() { return autorelease_pool_push(); }
 void rt_objc_autoreleasePoolPop(void* token) { autorelease_pool_pop(token); }
@@ -1715,6 +1773,46 @@ void register_macho_objc_metadata(const loader::LoadedImage& img) {
         }
         MLR_LOGI(kTag, "Registered guest ObjC class: %s (inst=%u)", pc.host->name, pc.ro->instance_size);
     }
+    // Pass 2b: categories (__objc_catlist), after every class of the image is known. Lies of P (UE4) adds methods to
+    // host classes this way (NSThread +gameThread / -isGameThread, NSWindow, NSApplication, NSString helpers), and to
+    // its own classes. category_t: name, cls, instanceMethods, classMethods, protocols, instanceProperties. cls is a
+    // bind to _OBJC_CLASS_$_X (a host class, or the placeholder made for a class nobody provides) or a rebase to a raw
+    // guest class. Category methods replace methods of the same name, as objc4 attaches them in front.
+    struct RawObjcCategory {
+        uint64_t name;
+        uint64_t cls;
+        uint64_t instance_methods;
+        uint64_t class_methods;
+        uint64_t protocols;
+        uint64_t instance_properties;
+    };
+    size_t categories = 0, categories_without_class = 0;
+    for (const char* seg_name : {"__DATA_CONST", "__DATA"}) {
+        if (const auto* sec = img.parsed.find_section(seg_name, "__objc_catlist")) {
+            auto** cats = reinterpret_cast<RawObjcCategory**>(img.vm_to_host(sec->addr));
+            const size_t cnt = sec->size / sizeof(RawObjcCategory*);
+            for (size_t i = 0; i < cnt; ++i) {
+                const RawObjcCategory* cat = cats[i];
+                if (!cat) continue;
+                const char* cat_name = cat->name ? reinterpret_cast<const char*>(cat->name) : "?";
+                ObjcClass* target = cat->cls ? normalize_class(reinterpret_cast<void*>(cat->cls)) : nullptr;
+                if (!target) {
+                    ++categories_without_class;
+                    MLR_LOGW(kTag, "ObjC category (%s) on a class that is not loaded (cls %p): its methods are not "
+                             "attached", cat_name, reinterpret_cast<void*>(cat->cls));
+                    continue;
+                }
+                load_raw_method_list(target, cat->instance_methods);
+                if (target->isa) load_raw_method_list(target->isa, cat->class_methods);
+                ++categories;
+                MLR_LOGI(kTag, "ObjC category %s(%s) attached", target->name ? target->name : "?", cat_name);
+            }
+        }
+    }
+    if (categories || categories_without_class) {
+        MLR_LOGI(kTag, "ObjC categories: %zu attached, %zu without a class", categories, categories_without_class);
+    }
+
     // Superclass links changed outside the method tables: cached lookups through these classes may be stale.
     imp_cache_invalidate();
 
@@ -1810,6 +1908,9 @@ void register_objc_runtime(loader::SymbolResolver& resolver) {
     reg("_objc_msgSendSuper2", &mlr_objc_msgSendSuper2);
     reg("_objc_alloc", &rt_objc_alloc);
     reg("_objc_alloc_init", &rt_objc_alloc_init);
+    // objc4's objc_opt_new: [cls new] (first seen: Stray 1.5 makes its objects with it; unresolved, they were nil and
+    // the application never got a delegate).
+    reg("_objc_opt_new", +[](ObjcClass* cls) -> void* { return cls ? ns_new(cls, nullptr) : nullptr; });
     reg("_objc_retain", &rt_objc_retain);
     reg("_objc_release", &rt_objc_release);
     reg("_objc_autorelease", &rt_objc_autorelease);
@@ -1818,6 +1919,14 @@ void register_objc_runtime(loader::SymbolResolver& resolver) {
     reg("_objc_claimAutoreleasedReturnValue", &rt_objc_claimAutoreleasedReturnValue);
     reg("_objc_unsafeClaimAutoreleasedReturnValue", &rt_objc_unsafeClaimAutoreleasedReturnValue);
     reg("_objc_retainAutorelease", &rt_objc_retainAutorelease);
+    reg("_objc_retainAutoreleaseReturnValue", &rt_objc_retainAutoreleaseReturnValue);
+    reg("_class_getMethodImplementation", &rt_class_getMethodImplementation);
+    reg("_class_getInstanceSize", &rt_class_getInstanceSize);
+    reg("_objc_constructInstance", &rt_objc_constructInstance);
+    reg("_objc_destructInstance", &rt_objc_destructInstance);
+    reg("_object_getClass", &rt_object_getClass);
+    reg("_object_setClass", &rt_object_setClass);
+    reg("_objc_copyCppObjectAtomic", &rt_objc_copyCppObjectAtomic);
     reg("_objc_autoreleasePoolPush", &rt_objc_autoreleasePoolPush);
     reg("_objc_autoreleasePoolPop", &rt_objc_autoreleasePoolPop);
     reg("_objc_storeStrong", &rt_objc_storeStrong);
@@ -1848,6 +1957,42 @@ void register_objc_runtime(loader::SymbolResolver& resolver) {
     reg("___objc_personality_v0", &__gxx_personality_v0);
 
     if (!g_legacy_paths_set.load(std::memory_order_relaxed)) log_paths_mode("default; set_legacy_paths not called");
+}
+
+// Blocks are Objective-C objects whose isa is one of the _NSConcrete*Block words (darwin_dispatch.cpp). UE4's mtlpp
+// keeps completion handlers in ns::Object<block> and calls -retain / -release through a method table it builds with
+// class_getMethodImplementation(object_getClass(block), ...): without classes behind those words the table held
+// "unimplemented" stubs and the first command buffer commit crashed reading a class name out of block memory (Lies of
+// P port). The classes follow libclosure: a stack block's -retain does nothing and its -copy makes the heap copy; a
+// malloc block's -retain / -copy count up, -release down; global blocks are never freed.
+void register_block_classes() {
+    struct BlockClass {
+        void* raw;
+        const char* name;
+        IMP retain;
+        IMP release;
+    };
+    const IMP self_imp = reinterpret_cast<IMP>(+[](void* self, SEL) -> void* { return self; });
+    const IMP noop_imp = reinterpret_cast<IMP>(+[](void*, SEL) {});
+    const IMP copy_imp = reinterpret_cast<IMP>(+[](void* self, SEL) -> void* { return darwin_Block_copy(self); });
+    const IMP release_imp = reinterpret_cast<IMP>(+[](void* self, SEL) { darwin_Block_release(self); });
+    const BlockClass block_classes[] = {
+        {darwin_NSConcreteStackBlock, "__NSStackBlock__", self_imp, noop_imp},
+        {darwin_NSConcreteMallocBlock, "__NSMallocBlock__", copy_imp, release_imp},
+        {darwin_NSConcreteGlobalBlock, "__NSGlobalBlock__", self_imp, noop_imp},
+    };
+    for (const BlockClass& b : block_classes) {
+        ObjcClass* c = register_class(b.name, g_ns_object_class, sizeof(ObjcObject));
+        register_method(c, "retain", b.retain);
+        register_method(c, "release", b.release);
+        register_method(c, "copy", b.raw == darwin_NSConcreteGlobalBlock ? self_imp : copy_imp);
+        register_method(c, "copyWithZone:", b.raw == darwin_NSConcreteGlobalBlock ? self_imp : copy_imp);
+        register_method(c, "autorelease", self_imp);
+        register_method(c, "dealloc", noop_imp);
+        std::unique_lock lock(g_raw_mtx);
+        g_raw_class_map[b.raw] = c;
+        raw_map_set_locked(b.raw, c);
+    }
 }
 
 }  // namespace machlator::objc

@@ -522,6 +522,7 @@ void completion_thread_main() {
             }
         }
         const int64_t done_ns = mono_now_ns();
+        if (pc.cb) staging_check::on_complete(pc.cb);  // before status / handlers let the engine reuse its buffers
         if (status == 4 && pc.fence != VK_NULL_HANDLE) gpu_timing_collect(pc.seq);
         if (pc.cb) {
             // GPU busy time: from max(submit, previous completion) to this completion.

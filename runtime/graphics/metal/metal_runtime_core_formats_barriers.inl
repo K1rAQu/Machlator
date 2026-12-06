@@ -88,6 +88,13 @@ VkFormat srgb_to_unorm(VkFormat f) {
         case VK_FORMAT_BC2_SRGB_BLOCK: return VK_FORMAT_BC2_UNORM_BLOCK;
         case VK_FORMAT_BC3_SRGB_BLOCK: return VK_FORMAT_BC3_UNORM_BLOCK;
         case VK_FORMAT_BC7_SRGB_BLOCK: return VK_FORMAT_BC7_UNORM_BLOCK;
+        // R8Unorm_sRGB / RG8Unorm_sRGB (MTL 11 / 31): the game views R8Unorm_sRGB textures as R8Unorm (usage 0, no
+        // PixelFormatView; Metal allows sRGB <-> UNORM views without it). Until 0.1.63 the pair was missing, the image
+        // was not MUTABLE_FORMAT and the view kept the sRGB format, so the shader read sRGB-decoded (darker) values
+        // ("Texture view format 9 differs from image format 15", log 202839). One-way: srgb_twin of R8_UNORM /
+        // R8G8_UNORM stays themselves, so those (very common) images keep a plain single format.
+        case VK_FORMAT_R8_SRGB: return VK_FORMAT_R8_UNORM;
+        case VK_FORMAT_R8G8_SRGB: return VK_FORMAT_R8G8_UNORM;
         default: return f;
     }
 }
@@ -130,11 +137,43 @@ VkImageUsageFlags view_usage_for(const MlrMTLTexture* t, VkFormat fmt) {
 // spans every mip and layer, so attachments get dedicated views, cached per image subresource (texture
 // objects never release their images, so the views live as long as the images).
 std::mutex g_rt_view_mtx;
-std::map<std::tuple<VkImage, uint32_t, uint32_t, VkFormat>, VkImageView> g_rt_views;
+std::map<std::tuple<VkImage, uint32_t, uint32_t, VkFormat, uint32_t>, VkImageView> g_rt_views;
 
 // Returns VK_NULL_HANDLE (and logs) when the level/slice is outside the image.
-VkImageView render_target_view(const MlrMTLTexture* tex, uint64_t level, uint64_t slice, VkExtent2D& out_ext) {
+// Layered passes (renderTargetArrayLength > 1) ask for `want_layers` layers from the slice on; *out_layers gets what the
+// view holds (clamped to the image). 3D render targets (rt_slices_3d) are viewed as 2D / 2D-array views of their depth
+// slices at `level`, starting at depth_plane.
+VkImageView render_target_view(const MlrMTLTexture* tex, uint64_t level, uint64_t slice, VkExtent2D& out_ext,
+                               uint32_t want_layers = 1, uint64_t depth_plane = 0, uint32_t* out_layers = nullptr) {
     const auto& img = tex->vk_img;
+    if (out_layers) *out_layers = 1;
+    if (tex->rt_slices_3d) {  // also a 3D image of depth 1 (img_3d)
+        const uint64_t mip = static_cast<uint64_t>(tex->view_base_mip) + level;
+        const uint32_t slices = mip < img.mip_levels ? std::max(1u, img.depth >> mip) : 0u;
+        if (mip >= img.mip_levels || depth_plane >= slices) {
+            static std::atomic<uint32_t> s_warn{0};
+            if (s_warn.fetch_add(1, std::memory_order_relaxed) < 10) {
+                MLR_LOGW(kTag, "Render target level %llu / depthPlane %llu outside 3D texture id=0x%llx (%u mips, depth %u): "
+                         "pass skipped", static_cast<unsigned long long>(mip), static_cast<unsigned long long>(depth_plane),
+                         static_cast<unsigned long long>(tex->gpu_id), img.mip_levels, img.depth);
+            }
+            return VK_NULL_HANDLE;
+        }
+        const uint32_t n = std::min<uint32_t>(std::max(1u, want_layers), slices - static_cast<uint32_t>(depth_plane));
+        out_ext = {std::max(1u, img.width >> mip), std::max(1u, img.height >> mip)};
+        if (out_layers) *out_layers = n;
+        const auto key = std::make_tuple(img.image, static_cast<uint32_t>(mip), static_cast<uint32_t>(depth_plane),
+                                         img.format, n | 0x80000000u /* 3D slices */);
+        std::lock_guard lock(g_rt_view_mtx);
+        auto it = g_rt_views.find(key);
+        if (it != g_rt_views.end()) return it->second;
+        VkImageView v = create_2d_array_view(img.image, img.format, vk_attachment_aspect(img.format), 1, n,
+                                             static_cast<uint32_t>(mip), static_cast<uint32_t>(depth_plane),
+                                             n > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
+                                             view_usage_for(tex, img.format));
+        if (v != VK_NULL_HANDLE) g_rt_views.emplace(key, v);
+        return v;
+    }
     const uint64_t mip = static_cast<uint64_t>(tex->view_base_mip) + level;
     const uint64_t layer = static_cast<uint64_t>(tex->view_base_layer) + slice;
     if (mip >= img.mip_levels || layer >= img.array_layers) {
@@ -153,16 +192,27 @@ VkImageView render_target_view(const MlrMTLTexture* tex, uint64_t level, uint64_
     // (img.format): it gets a view of its own below.
     const bool is_ds = vk_format_is_depth(img.format);
     const bool view_in_image_format = tex->view_levels == 0 || !(tex->mutable_srgb || tex->mutable_any);
-    if (tex->is_swapchain_image || (!is_ds && img.mip_levels == 1 && img.array_layers == 1 && view_in_image_format)) {
+    // Layered pass: the layers from `layer` on, as many as asked and the image (or the texture view) holds.
+    uint32_t n = 1;
+    if (want_layers > 1) {
+        const uint32_t avail = img.array_layers - static_cast<uint32_t>(layer);
+        const uint32_t own = tex->view_layers == 0 ? avail
+                             : (tex->view_layers > slice ? tex->view_layers - static_cast<uint32_t>(slice) : 1u);
+        n = std::max(1u, std::min({want_layers, avail, own}));
+    }
+    if (out_layers) *out_layers = n;
+    if (n == 1 && (tex->is_swapchain_image ||
+                   (!is_ds && img.mip_levels == 1 && img.array_layers == 1 && view_in_image_format))) {
         return img.view;
     }
     const VkImageAspectFlags aspect = vk_attachment_aspect(img.format);
-    const auto key = std::make_tuple(img.image, static_cast<uint32_t>(mip), static_cast<uint32_t>(layer), img.format);
+    const auto key = std::make_tuple(img.image, static_cast<uint32_t>(mip), static_cast<uint32_t>(layer), img.format, n);
     std::lock_guard lock(g_rt_view_mtx);
     auto it = g_rt_views.find(key);
     if (it != g_rt_views.end()) return it->second;
-    VkImageView v = create_2d_array_view(img.image, img.format, aspect, 1, 1, static_cast<uint32_t>(mip),
-                                         static_cast<uint32_t>(layer), VK_IMAGE_VIEW_TYPE_2D,
+    VkImageView v = create_2d_array_view(img.image, img.format, aspect, 1, n, static_cast<uint32_t>(mip),
+                                         static_cast<uint32_t>(layer),
+                                         n > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
                                          view_usage_for(tex, img.format));
     if (v != VK_NULL_HANDLE) g_rt_views.emplace(key, v);
     return v;

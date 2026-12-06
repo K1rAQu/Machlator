@@ -480,9 +480,27 @@ void* rpdesc_init(MlrMTLRenderPassDescriptor* self, objc::SEL) {
     }
     return self;
 }
-void* rpdesc_color_atts(MlrMTLRenderPassDescriptor* self, objc::SEL) { return self ? self->color_attachments : nullptr; }
+void* rpdesc_color_atts(MlrMTLRenderPassDescriptor* self, objc::SEL) {
+    if (self && !self->color_attachments) {
+        static std::atomic<int> s_logged{0};
+        if (s_logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+            MLR_LOGW(kTag, "-[MTLRenderPassDescriptor colorAttachments] on %p (class %s): no attachment array (the "
+                     "descriptor never ran -init), called from %p", static_cast<void*>(self),
+                     self->isa ? self->isa->name : "?", __builtin_return_address(0));
+        }
+    }
+    return self ? self->color_attachments : nullptr;
+}
 void* rpcolor_arr_at(MlrMTLRenderPassColorAttachmentArray* self, objc::SEL, uint64_t idx) {
-    return (self && idx < 8) ? self->atts[idx] : nullptr;
+    if (!self || idx >= 8) {
+        static std::atomic<int> s_logged{0};
+        if (s_logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+            MLR_LOGW(kTag, "MTLRenderPassColorAttachmentDescriptorArray[%llu] on %p: nil (8 slots), called from %p",
+                     static_cast<unsigned long long>(idx), static_cast<void*>(self), __builtin_return_address(0));
+        }
+        return nullptr;
+    }
+    return self->atts[idx];
 }
 void rpcolor_set_tex(MlrMTLRenderPassColorAttachment* self, objc::SEL, MlrMTLTexture* t) { if (self) self->texture = t; }
 void rpcolor_set_load(MlrMTLRenderPassColorAttachment* self, objc::SEL, uint64_t la) { if (self) self->load_action = la; }

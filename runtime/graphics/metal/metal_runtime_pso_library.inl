@@ -158,8 +158,12 @@ std::atomic<uint64_t> g_stat_fn_spv_dropped{0}, g_stat_fn_air_dropped{0}, g_stat
 // found no usable cache entry and translated the PSO library's AIR again / failed.
 std::atomic<uint64_t> g_stat_fn_modules_dropped{0}, g_stat_fn_module_bytes_dropped{0};
 std::atomic<uint64_t> g_stat_fn_module_rebuilds{0}, g_stat_fn_module_retranslated{0}, g_stat_fn_module_failed{0};
+// Shader debugging (launcher Debug switch, dump_all_fallback_air) keeps the sources of fallback functions only: until
+// 0.1.64 it kept every function's SPIR-V, AIR and module (~2.3 GiB more after loading, log 212649: RSS 5.4 GiB, then
+// the low memory killer), though dump_function_locked reads dropped sources back from disk anyway.
 void drop_fn_sources(MlrMTLFunction* fn) {
-    if (!fn || fn->module == VK_NULL_HANDLE || g_debug_opts.dump_all_fallback_air || t_psolib_warmup) return;
+    if (!fn || fn->module == VK_NULL_HANDLE || t_psolib_warmup) return;
+    if (fn->is_fallback && g_debug_opts.dump_all_fallback_air) return;
     if (!fn->spirv.empty() && !fn->spv_cache_path.empty()) {
         const uint64_t spv_bytes = fn->spirv.size() * sizeof(uint32_t);
         g_stat_fn_src_bytes_dropped.fetch_add(spv_bytes, std::memory_order_relaxed);
@@ -491,11 +495,19 @@ VkPipeline compile_graphics_pipeline_for_rp(
     // a G-buffer pass.
     // The null-VS experiment (build_null_vs_spirv) takes the same pipelines and replaces both stages; its FS has no
     // inputs, since the null VS writes no varyings.
-    const bool null_fs = (g_gbuffer_null_fs || g_gbuffer_null_vs) && !t_psolib_warmup && !debug_fullscreen_vs &&
-                         rasterization_enabled && fn_has_module(fs_fn) && !fs_fn->is_fallback &&
-                         sig.color_count() >= 3 && sig.ds != VK_FORMAT_UNDEFINED &&
-                         sig.color[0] == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+    const bool gbuffer_experiment =
+        (g_gbuffer_null_fs || g_gbuffer_null_vs || g_gbuffer_raster_discard) && !t_psolib_warmup &&
+        !debug_fullscreen_vs && rasterization_enabled && fn_has_module(fs_fn) && !fs_fn->is_fallback &&
+        sig.color_count() >= 3 && sig.ds != VK_FORMAT_UNDEFINED &&
+        (sig.color[0] == VK_FORMAT_A2R10G10B10_UNORM_PACK32 ||
+         // Lies of P (UE4 4.27 base pass): scene color B10G11R11 + GBufferA..E, depth-stencil.
+         (sig.color[0] == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && sig.color_count() >= 5));
+    const bool null_fs = gbuffer_experiment && (g_gbuffer_null_fs || g_gbuffer_null_vs);
     const bool null_vs = null_fs && g_gbuffer_null_vs;
+    // Raster-discard experiment: the game's stages unchanged, nothing rasterized. What the G-buffer draws keep is the
+    // vertex work (attribute fetch, vertex shader, primitive assembly) plus the fixed cost of a draw.
+    const bool raster_discard = gbuffer_experiment && !null_fs && g_gbuffer_raster_discard;
+    if (raster_discard && !cache_only) g_null_fs_pipelines.fetch_add(1, std::memory_order_relaxed);
     // by_id: the game's stages are named by module identifier (fn_stage_by_identifier) with
     // FAIL_ON_PIPELINE_COMPILE_REQUIRED; *id_miss = the cache did not have the pipeline (the caller compiles again
     // without by_id). Not used for stub stages and the experiments.
@@ -623,6 +635,7 @@ VkPipeline compile_graphics_pipeline_for_rp(
         }
 
         GfxFixedState fx(rasterization_enabled, sig, blend, vin, depth_clamp);
+        if (raster_discard) fx.rs.rasterizerDiscardEnable = VK_TRUE;
         const uint32_t n_color = fx.n_color;
         const BlendStates& cbas = fx.cbas;
         const uint32_t n_dyn = fx.dyn.dynamicStateCount;
@@ -687,10 +700,14 @@ VkPipeline compile_graphics_pipeline_for_rp(
             g_pipelines_created.fetch_add(1, std::memory_order_relaxed);
             return out_pipe;
         }
-        if (res == VK_SUCCESS && !force_stub && !debug_fullscreen_vs && !t_psolib_warmup && !null_fs && !used_id) {
-            // Driver statistics of the first pipeline of this shader pair; a heavy spiller also gets its
-            // assembly logged (needs the shader modules, so before they are destroyed).
-            const std::string key = trace_fn_tag(vs_fn) + "+" + trace_fn_tag(fs_fn);
+        const std::string pair_key =
+            (vs_fn && fs_fn) ? trace_fn_tag(vs_fn) + "+" + trace_fn_tag(fs_fn) : std::string();
+        if (res == VK_SUCCESS && !force_stub && !debug_fullscreen_vs && !null_fs && !used_id &&
+            (!t_psolib_warmup || (g_perf_diag && !pair_key.empty() && hot_pipeline_wanted(pair_key)))) {
+            // Driver statistics of the first pipeline of this shader pair; a heavy spiller (or a hot pipeline of the
+            // previous session, also inside the warm-up) gets its assembly logged (needs the shader modules, so
+            // before they are destroyed).
+            const std::string& key = pair_key;
             const std::string st = note_driver_stats(key, out_pipe);
             if (!st.empty()) maybe_dump_driver_ir(key, st, gpci);
         }
@@ -711,8 +728,14 @@ VkPipeline compile_graphics_pipeline_for_rp(
 
     // Not logged per PSO any more: with a warm VkPipelineCache most of these are cache hits, and one line per
     // PSO read as "everything is compiled again". Real compile cost shows up as "Slow pipeline compile".
+    // A hot pipeline of the previous session (hot_pipelines.txt) is compiled from its modules, even during the PSO
+    // warm-up and when the pipeline cache has it: the driver-assembly dump (maybe_dump_driver_ir) needs the modules
+    // and a real compile. Until 0.1.52 the hot render pipelines of LoP were never dumped (all were cache hits).
+    const bool hot_dump = g_perf_diag && vs_fn && fs_fn && !null_fs && !debug_fullscreen_vs &&
+                          hot_pipeline_wanted(trace_fn_tag(vs_fn) + "+" + trace_fn_tag(fs_fn));
     if (cache_only) {
-        if (null_fs || debug_fullscreen_vs) return VK_NULL_HANDLE;  // experiments compile in full
+        if (null_fs || raster_discard || debug_fullscreen_vs) return VK_NULL_HANDLE;  // experiments compile in full
+        if (hot_dump) return VK_NULL_HANDLE;                        // compiled in full below for the dump
         return build_with_stages(false, /*by_id=*/true);  // an identifier miss = not cached as well
     }
     static std::atomic<uint64_t> gfx_pso_log{0};
@@ -723,7 +746,8 @@ VkPipeline compile_graphics_pipeline_for_rp(
                  fn_name_or(fs_fn, "stub"), fn_words(fs_fn), fn_tag(fs_fn),
                  debug_fullscreen_vs ? " [DEBUG fullscreen VS]" : "");
     }
-    VkPipeline pipe = build_with_stages(false, /*by_id=*/!debug_fullscreen_vs && !null_fs);
+    VkPipeline pipe =
+        build_with_stages(false, /*by_id=*/!debug_fullscreen_vs && !null_fs && !raster_discard && !hot_dump);
     if (pipe == VK_NULL_HANDLE && id_miss) pipe = build_with_stages(false);  // not cached: compile from the modules
     if (pipe != VK_NULL_HANDLE && !debug_fullscreen_vs) {
         psolib_record_graphics(vs_fn, fs_fn, rasterization_enabled, sig, blend, vin, depth_clamp);
@@ -1307,9 +1331,13 @@ PipelineWarmupResult warm_up_pipelines_impl() {
     // States already compiled into the current VkPipelineCache (stale when the cache was not loaded: a new
     // cache version, a driver update or a first run).
     const std::string& cache_path = g_debug_opts.pipeline_cache_path;
-    // Next to the per-driver cache file (key_pipeline_cache_by_driver): vk_pipeline_cache.<uuid>.warmed.txt.
+    // Next to the cache file of this driver and translation variant (key_pipeline_cache_by_driver):
+    // vk_pipeline_cache.<uuid><variant>.warmed.v2.txt. One shared list (until 0.1.59) made an rbuf_views run skip the
+    // warm-up of its own modules and compile them in game all session (log 165212). Lists of 0.1.60 and earlier
+    // (.warmed.txt) drop their cache file at start (key_pipeline_cache_by_driver).
     const std::string warmed_path =
-        cache_path.empty() ? std::string() : std::filesystem::path(cache_path).replace_extension(".warmed.txt").string();
+        cache_path.empty() ? std::string()
+                           : std::filesystem::path(cache_path).replace_extension(".warmed.v2.txt").string();
     std::unordered_set<std::string> warmed;
     if (!warmed_path.empty()) {
         if (!g_pipeline_cache_loaded.load()) {

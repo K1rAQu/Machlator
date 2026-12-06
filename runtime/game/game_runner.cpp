@@ -935,6 +935,13 @@ GamePaths prepare_process(const RunnerConfig& cfg, GameProfile* profile) {
 
     darwin::set_path_mappings(cfg.game_root, cfg.data_dir);
     frameworks::set_app_paths(paths.bundle_dir, cfg.data_dir);
+    {
+        const size_t slash = paths.exe_path.rfind('/');
+        const std::string exe_name = slash == std::string::npos ? paths.exe_path : paths.exe_path.substr(slash + 1);
+        const std::string bundle_id = profile ? profile->reported_bundle_id() : cfg.bundle_id;
+        frameworks::set_app_identity(bundle_id, exe_name);
+        MLR_LOGI(kTag, "bundle=%s id=%s executable=%s", paths.bundle_dir.c_str(), bundle_id.c_str(), exe_name.c_str());
+    }
     frameworks::set_run_loop_max_ms(cfg.run_loop_max_ms);
     // The game has no UserSettings.json resolution of its own here and renders at the size of the screen it sees
     // (NSScreen / NSWindow / CGDisplay modes); CAMetalLayer drawables start at that size. The launcher's resolution
@@ -1238,14 +1245,34 @@ bool warm_up_pso_library(const RunnerConfig& cfg) {
 // Every import without a host implementation is logged when it is bound (once per symbol), not only when it is
 // called: data symbols (class refs, constants such as AVFoundation keys) are read, never called, so a call-only log
 // missed them. They get a trampoline address, which is wrong data for them.
-void log_unresolved_imports(loader::SymbolResolver& resolver, TrampolinePool& trampolines) {
-    resolver.set_unresolved_handler([&trampolines](const std::string& lib, const std::string& sym) -> void* {
+//
+// placeholder_classes (on when an engine module is active; from the Lies of P port): an Objective-C class nobody
+// provides (AVPlayer, NSUserDefaults, ...) becomes a placeholder subclass of NSObject under that name instead of a
+// stub address. Messages to it then go through objc_msgSend, which logs the selector and answers nil, instead of
+// jumping through a class pointer that is really code. Cyberpunk 2077 runs without it, as it was tested.
+void log_unresolved_imports(loader::SymbolResolver& resolver, TrampolinePool& trampolines, bool placeholder_classes) {
+    resolver.set_unresolved_handler([&trampolines, placeholder_classes](const std::string& lib,
+                                                                        const std::string& sym) -> void* {
         static std::mutex s_mtx;
         static std::unordered_set<std::string> s_seen;
         bool first = false;
         {
             std::lock_guard lock(s_mtx);
             first = s_seen.insert(lib + "|" + sym).second;
+        }
+        if (placeholder_classes) {
+            const bool is_cls = sym.rfind("_OBJC_CLASS_$_", 0) == 0;
+            const bool is_meta = sym.rfind("_OBJC_METACLASS_$_", 0) == 0;
+            if (is_cls || is_meta) {
+                const std::string name = sym.substr(is_cls ? 14 : 18);
+                objc::ObjcClass* cls = objc::lookup_class(name.c_str());
+                if (!cls) {
+                    cls = objc::register_class(strdup(name.c_str()), objc::lookup_class("NSObject"));
+                    MLR_LOGW(kTag, "UNRESOLVED ObjC class [%s] %s: placeholder NSObject subclass (methods log, answer nil)",
+                             lib.c_str(), name.c_str());
+                }
+                if (cls) return is_cls ? static_cast<void*>(cls) : static_cast<void*>(cls->isa);
+            }
         }
         if (first) {
             // C++ typeinfo/vtables/VTT (__ZTI/__ZTV/__ZTT/__ZTS), facet ids (...2idE), ObjC classes and Apple
@@ -1456,7 +1483,8 @@ int run_game(const RunnerConfig& cfg) {
     register_host_symbols(resolver, dyld, paths.exe_path, vk_ctx);
     // The engine module of this game, if its bundle is recognised: after the core's shims, it fills only the names
     // nobody else provides.
-    if (EngineModule* engine = find_engine_for(paths.bundle_dir)) {
+    EngineModule* const engine = find_engine_for(paths.bundle_dir);
+    if (engine) {
         MLR_LOGI(kTag, "Engine module: %s (%s)", engine->id(), engine->display_name());
         engine->register_host_symbols(resolver, dyld);
     } else {
@@ -1472,7 +1500,7 @@ int run_game(const RunnerConfig& cfg) {
     }
 
     if (cfg.ab_flags & RunnerConfig::kExpRam8Gb) simulate_8gb_phone(vk_ctx);
-    log_unresolved_imports(resolver, trampolines);
+    log_unresolved_imports(resolver, trampolines, engine != nullptr);
     if (profile) {
         resolver.set_export_interceptor(
             [profile](const std::string& image_basename, const std::string& name, void* addr) {

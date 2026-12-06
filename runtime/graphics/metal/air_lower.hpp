@@ -101,8 +101,12 @@ inline uint32_t varying_location(const std::string& name) {
         const char* prefix;
         uint32_t base, count;
     };
-    static const Prefix kPrefixes[] = {
-        {"texcoord", 0, 20}, {"sys_texcoord", 20, 2}, {"sys_texoord", 22, 2}, {"sv_clipdistance", 24, 2}};
+    // Lies of P (UE4 hlslcc): every varying is [[user(locnN)]], N = 0..12 in its metallibs. A shader uses one naming
+    // scheme or the other, so locnN shares Locations 0..19 with texcoordN. Up to cache v52 these names were unknown:
+    // each stage numbered them from kVaryingFallbackBase in its own order, so a fragment shader reading a subset of
+    // the vertex outputs read the wrong ones (Slate UV from the position varying: a uniformly grey screen).
+    static const Prefix kPrefixes[] = {{"texcoord", 0, 20},    {"locn", 0, 20},        {"sys_texcoord", 20, 2},
+                                       {"sys_texoord", 22, 2}, {"sv_clipdistance", 24, 2}};
     size_t d = name.size();
     while (d > 0 && name[d - 1] >= '0' && name[d - 1] <= '9') --d;
     if (d == name.size() || name.size() - d > 3) return UINT32_MAX;
@@ -149,7 +153,7 @@ private:
 
     enum class FragOut : uint8_t { None, Float, UInt, SInt, Depth, SampleMask };
 
-    enum class VsOut : uint8_t { Float, UInt, Clip };
+    enum class VsOut : uint8_t { Float, UInt, Clip, Layer };  // Layer: BuiltIn Layer / ViewportIndex (scalar int)
 
     struct FragInputVar {
         uint32_t var = 0;
@@ -183,6 +187,7 @@ private:
         std::vector<uint32_t> ops;
         bool min_lod = false;  // a min_lod_clamp the lowering does not translate: the caller fails the translation
     };
+    bool min_lod_logged = false;  // a min_lod_clamp of this shader was ignored and logged (sample_lod)
 
     struct PendingPhi {
         size_t op_start = 0;
@@ -233,7 +238,8 @@ private:
         bool shaped = false;
         MultiLocalPtr shape;             // storage / types / root_type (sel, idxs unused)
         uint32_t sel_var = 0;
-        std::vector<uint32_t> idx_vars;
+        std::vector<uint32_t> idx_vars;   // 0 at a struct position (const_idx)
+        std::vector<uint32_t> const_idx;  // per index: the struct member constant (OpAccessChain needs one), else 0
     };
 
     // ---- Structured lowering: plan item execution ---------------------------------------------------
@@ -295,6 +301,12 @@ private:
     std::vector<uint32_t> iface_vars{};
     // Built-ins & Stage I/O variables
     uint32_t in_vid{}, in_iid{}, in_frag_coord{}, in_gid{}, in_lid{}, in_wgid{};
+    // The 32-bit scalars of a local variable's AIR type at byte offsets 0, 4, .., 4(n-1): {access chain indices, AIR
+    // type}, type ~0u where no scalar starts. False when a member in that range is not 32-bit or a hole precedes a
+    // present lane; trailing holes (float3 padding) are allowed. For <n x 32-bit> loads / stores at a struct / array start.
+    bool local_lanes32(uint32_t air_t, uint32_t n, std::vector<std::pair<std::vector<uint32_t>, uint32_t>>& lanes);
+    uint32_t in_base_vertex{}, in_base_instance{};  // vertex stage, only when [[base_vertex]] / [[base_instance]] is read
+    uint32_t in_layer{}, in_viewport_index{};       // fragment stage [[render_target_array_index]] / [[viewport_array_index]]
     uint32_t in_lidx{}, in_nwg{}, in_sg_lane{}, in_sg_id{}, in_sg_size{}, wg_size_const{};
     uint32_t out_pos{};
     std::vector<uint32_t> out_targets{};  // indexed by render_target or struct field
@@ -338,6 +350,8 @@ private:
     // fallback). Dref sampling of a color view (the binding-0 RGBA8 fallback) or through a sampler without
     // compareEnable is undefined and faulted the Adreno TP (SMMU read-invalid, DEVICE_LOST in cs:53f4e96f7f11).
     uint32_t t_img2d_arr_depth{}, var_tex_depth{}, t_sampled_img_depth{}, var_cmp_samplers{};
+    // air.sample_compare_depth_cube: Depth=1 cube-array alias of binding 4 (the cube views).
+    uint32_t t_imgcube_depth{}, var_texcube_depth{}, t_sampled_imgcube_depth{};
     // Integer views of binding 0 (aliased descriptors, same slot numbering). Reading an R32_UINT / RG16_SINT
     // texture through the float-typed image is undefined in Vulkan (format numeric type must match the
     // OpTypeImage Sampled Type), so .u./.s. reads and gathers use these aliases instead.
@@ -353,6 +367,20 @@ private:
     // point (722 UAV flag writes, light/tile atomics) still happened for discarded fragments. The conditional demote
     // lives in its own function: a call does not split the AIR block (OpPhi predecessors are block start labels).
     uint32_t demote_fn{}, demote_fn_t{};
+    // Texture-buffer element decode / encode (call_texture_buffer), in functions of their own for the same reason:
+    // a branch takes the raw 32-bit kinds (R32Uint / R32Sint / R32Float: one load or store) past the switch over all
+    // formats. Until v59 every access decoded (and a write encoded and merged with two atomics) every format and
+    // selected the result: Niagara's cs:8422 (~110 accesses) grew to 177k words, ~20k instructions with spills,
+    // 10 ms per dispatch on Adreno 825. 0 = not used.
+    uint32_t tb_read_fn{}, tb_read_fn_t{}, tb_write_fn{}, tb_write_fn_t{};
+    void emit_tb_read_fn();
+    void emit_tb_write_fn();
+    // Native texture-buffer reads (v61, texel_buffer_views()): bindless uniform texel buffers (set 0, binding
+    // kTexelBufferBinding) aliased as float / uint / sint element types (index 0 / 1 / 2: .v4f / .u. / .s. reads),
+    // declared by declare_images when the shader reads texture buffers of that type. tb_fetch_fn[k] fetches through
+    // the view when the table entry has kTexBufViewFlag and calls tb_read_fn otherwise (in a function: see above).
+    uint32_t t_tbuf[3]{}, var_tbuf[3]{}, tb_fetch_fn[3]{}, tb_fetch_fn_t{};
+    void emit_tb_fetch_fn(uint32_t k);
 
     // --- State set up by begin_entry_function() (or used from there on).
     // Compute shaders with threadgroup barriers need barrier-safe control flow: the grid clip keeps the threads
@@ -444,6 +472,20 @@ private:
     uint32_t ubo_loads = 0;  // loads that went through a block (statistics)
     // The block of `slot` and the word delta of the parameter's address `bda_u64` ({} = the slot has no block).
     UboRoot make_ubo_root(uint32_t slot, uint32_t bda_u64);
+    // Read-only buffers through texel views (rbuf_views(), metal_shaders.hpp kRbufBinding): set by declare_rbuf_views
+    // for a vertex / fragment shader that writes no device memory. rbuf_roots: guarded root of a [[buffer(n)]]
+    // parameter -> u32 id of its view word (push constant or StageArgs). emit_root_load reads a dynamically indexed
+    // load off such a root through rbuf_fn[words] (the view when the word has one and the words sit in one 16-byte
+    // element, the device address otherwise; a function so the AIR block is not split).
+    bool rbuf_on = false;
+    uint32_t t_rbuf_img{}, var_rbuf{};
+    std::unordered_map<uint32_t, uint32_t> rbuf_roots;
+    uint32_t rbuf_fn[5]{}, rbuf_fn_t[5]{};
+    uint32_t rbuf_loads = 0;
+    void declare_rbuf_views();
+    uint32_t rbuf_view_word(uint32_t loc, bool fragment);
+    void emit_rbuf_fn(uint32_t words);
+    uint32_t ptr_addrspace(uint32_t vid);  // address space of a pointer value through GEP / cast chains, ~0u = none
 
     // --- State set up by setup_grid_clip() (or used from there on).
     uint32_t bb0_lbl{};
@@ -638,6 +680,9 @@ private:
     void pack_v4_result(const AirInst& inst, uint32_t c_v4f);
     bool call_sample_texture_3d_cube(const AirInst& inst, const std::string& cname);
     bool call_sample_compare_depth(const AirInst& inst, const std::string& cname);
+    bool call_sample_compare_depth_cube(const AirInst& inst, const std::string& cname);
+    bool call_sample_depth_cube(const AirInst& inst, const std::string& cname);
+    bool call_llvm_memcpy(const AirInst& inst, const std::string& cname);
     bool call_sample_texture_2d(const AirInst& inst, const std::string& cname);
     bool call_read_texture_2d(const AirInst& inst, const std::string& cname);
     bool call_write_texture(const AirInst& inst, const std::string& cname);
@@ -676,6 +721,8 @@ private:
     bool call_max_u(const AirInst& inst, const std::string& cname);
     bool call_dfdx(const AirInst& inst, const std::string& cname);
     bool call_dfdy(const AirInst& inst, const std::string& cname);
+    bool call_fwidth(const AirInst& inst, const std::string& cname);
+    bool call_const_query(const AirInst& inst, const std::string& cname);
     bool call_fast_sqrt(const AirInst& inst, const std::string& cname);
     bool call_fast_rsqrt(const AirInst& inst, const std::string& cname);
     bool call_fast_sin(const AirInst& inst, const std::string& cname);
@@ -689,6 +736,14 @@ private:
     bool call_fast_saturate(const AirInst& inst, const std::string& cname);
     bool call_dot(const AirInst& inst, const std::string& cname);
     bool call_convert_f(const AirInst& inst, const std::string& cname);
+    bool call_convert_int(const AirInst& inst, const std::string& cname);
+    bool call_discard_fragment(const AirInst& inst, const std::string& cname);
+    bool call_any_all(const AirInst& inst, const std::string& cname);
+    bool call_generic_math(const AirInst& inst, const std::string& cname);
+    bool call_llvm_memset(const AirInst& inst, const std::string& cname);
+    uint32_t float_splat(uint32_t air_type, float v);
+    bool air_is_bool(uint32_t air_type) const;
+    void set_tex_vector_result(const AirInst& inst, uint32_t c_v4f);
     bool call_ignored_intrinsic(const AirInst& inst, const std::string& cname);
     bool call_barrier(const AirInst& inst, const std::string& cname);
     bool call_irconverter_discard(const AirInst& inst, const std::string& cname);

@@ -831,7 +831,8 @@ bool decode_air_module(const MetallibFunction& fn, AirModule& mod, std::string& 
                     for (size_t k = 0; k < onode.elems.size(); ++k) {
                         const std::string& s = get_md_str(onode.elems[k]);
                         if (s == "air.position" || s == "air.depth" || s == "air.sample_mask" || s == "air.stencil" ||
-                            s == "air.clip_distance") {
+                            s == "air.clip_distance" || s == "air.render_target_array_index" ||
+                            s == "air.viewport_array_index") {
                             om.semantic = s;
                         } else if (s == "air.invariant") {
                             om.invariant = true;
@@ -905,7 +906,13 @@ bool decode_air_module(const MetallibFunction& fn, AirModule& mod, std::string& 
                         "air.thread_index_in_quadgroup", "air.threads_per_simdgroup",
                         // [[attribute(n)]] stage-in (location_index = n; Metal Shader Converter starts at 11)
                         // and [[front_facing]]: read as 0 until 0.1.15 -- every stage-in vertex position was 0.
-                        "air.vertex_input", "air.front_facing"};
+                        "air.vertex_input", "air.front_facing",
+                        // [[base_vertex]] / [[base_instance]] (UE4 vertex factories, ~900 vertex shaders in Lies of P):
+                        // BuiltIn BaseVertex / BaseInstance since cache v57 (read as 0 before).
+                        "air.base_vertex", "air.base_instance",
+                        // Fragment [[render_target_array_index]] / [[viewport_array_index]]: BuiltIn Layer /
+                        // ViewportIndex inputs (layered passes, cache v57).
+                        "air.render_target_array_index", "air.viewport_array_index"};
                     auto known = [](const std::string& s) {
                         for (const char* n : kKnownSemantics) {
                             if (s == n) return true;

@@ -292,10 +292,15 @@ void AirLowering::declare_types() {
     // members. bufs_a = [[buffer(0..7)]] of the vertex / compute stage, bufs_b = those of the fragment stage: the
     // preamble reads them from the constant file instead of loading them from the StageArgs table, one memory round
     // less per draw on the argument-buffer pointer chain.
+    // rbuf_views(): then u32 views_a[kPcInlineBufs], views_b[kPcInlineBufs] as 16 u32 members (kPcFirstInlineView..).
     pc_members = std::vector<uint32_t>(kPcFirstInlineBuf + 2 * kPcInlineBufs, t_u64);
+    if (rbuf_views()) pc_members.resize(kPcFirstInlineView + 2 * kPcInlineBufs, t_u32);
     t_pc_struct = spv.type_struct(pc_members);
     spv.add_decorate(t_pc_struct, kSpvDecBlock);
-    for (uint32_t m = 0; m < pc_members.size(); ++m) spv.add_member_decorate(t_pc_struct, m, kSpvDecOffset, {m * 8});
+    for (uint32_t m = 0; m < pc_members.size(); ++m) {
+        const uint32_t off = m < kPcFirstInlineView ? m * 8 : kPcInlineViewOffset + (m - kPcFirstInlineView) * 4;
+        spv.add_member_decorate(t_pc_struct, m, kSpvDecOffset, {off});
+    }
     var_pc = spv.add_variable(spv.type_pointer(kSpvStoragePushConstant, t_pc_struct), kSpvStoragePushConstant);
     // Bindless Texture2DArray & Sampler descriptor arrays (set = 0)
     t_img2d_arr = spv.type_image(t_f32, 1 /* Dim2D */, 0, 1 /* arrayed */, 0, 1 /* sampled */, 0 /* Unknown */);

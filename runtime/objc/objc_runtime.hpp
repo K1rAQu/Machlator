@@ -179,4 +179,9 @@ void register_objc_runtime(loader::SymbolResolver& resolver);
 extern "C" void* mlr_objc_msgSend(void* self, SEL op, ...);
 extern "C" void* mlr_objc_msgSendSuper2(ObjcSuper* sup, SEL op, ...);
 
+// Gives the three block isa words (_NSConcreteStackBlock, ...) Objective-C classes with -retain / -release / -copy,
+// so a block answers messages and class_getMethodImplementation like an object. Called by an engine module whose
+// games treat blocks as objects (Unreal Engine 4); other games keep the behaviour they were tested with.
+void register_block_classes();
+
 }  // namespace machlator::objc

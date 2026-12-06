@@ -70,6 +70,8 @@ private:
     SymbolResolver& resolver_;
     mutable std::recursive_mutex mtx_;  // everything below except the range table
     std::string executable_dir_;
+    // Expanded LC_RPATH entries of every image loaded so far (resolve_dylib_path).
+    std::vector<std::string> extra_rpaths_;
     std::vector<std::unique_ptr<LoadedImage>> images_;
     std::unordered_map<std::string, LoadedImage*> by_basename_;
     uint64_t next_image_id_ = 1;

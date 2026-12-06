@@ -137,8 +137,9 @@ extern "C" int darwin_sysctlbyname(
         *darwin_errno_ptr() = kDarwinEINVAL;
         return -1;
     }
-    MLR_LOGI(kTag, "sysctlbyname('%s')", name);
     std::string k(name);
+    // Once per name: the game polls vm.swapusage ~37 times a second.
+    if (log_first_time(("sysctlbyname:" + k).c_str())) MLR_LOGI(kTag, "sysctlbyname('%s') (logged once per name)", name);
     if (k == "hw.ncpu" || k == "hw.physicalcpu" || k == "hw.physicalcpu_max" ||
         k == "hw.logicalcpu" || k == "hw.logicalcpu_max" || k == "hw.activecpu") {
         return write_sysctl_val<int32_t>(oldp, oldlenp, cpu_count_answer(name));
@@ -181,7 +182,7 @@ extern "C" int darwin_sysctlbyname(
     if (k == "machdep.cpu.brand_string") {
         // An Apple chip name the game knows, with the phone's own SoC after it (the launcher's name for it, else ro.soc.*;
         // device_info.cpp). The launcher passes the name before the game starts.
-        static const std::string s_brand = "Apple M2 (Machlator " + device::soc_brand() + ")";
+        static const std::string s_brand = "Apple M2 (LoPort-Android " + device::soc_brand() + ")";
         return write_sysctl_str(oldp, oldlenp, s_brand.c_str());
     }
     if (k == "kern.ostype") {
@@ -519,6 +520,11 @@ extern "C" void* darwin_dlopen(const char* path, int /*mode*/) {
     if (!path) return g_dyld->image_count() > 0 ? reinterpret_cast<void*>(1) : nullptr;
     if (auto* existing = g_dyld->find_loaded(path)) {
         return existing;
+    }
+    if (g_dyld->is_host_provided_dylib(path)) {
+        // Its exports are host shims (e.g. the offline Steam API): dlsym on the pseudo handle searches them.
+        MLR_LOGI(kTag, "dlopen(%s) -> host-provided library (runtime shim)", path);
+        return reinterpret_cast<void*>(1);
     }
     std::string err;
     auto* loaded = g_dyld->load_image(path, err);

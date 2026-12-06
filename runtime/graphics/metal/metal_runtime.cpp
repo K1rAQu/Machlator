@@ -444,6 +444,17 @@ void set_debug_options(const MetalDebugOptions& opts) {
                  "shader without inputs: the G-buffer draws keep only their fixed cost, the world is not drawn. "
                  "Compare \"GPU rt\" us/draw with the other runs. Remove the file afterwards.");
     }
+    g_gbuffer_raster_discard = opts.gbuffer_raster_discard && !g_gbuffer_null_fs && !g_gbuffer_null_vs;
+    if (g_gbuffer_raster_discard) {
+        MLR_LOGW(kTag, "EXPERIMENT (machlator_gbuffer_raster_discard): the same G-buffer pipelines keep the game's "
+                 "shaders but rasterize nothing (rasterizerDiscardEnable): the G-buffer draws keep the vertex work and "
+                 "the fixed draw cost, the world is not drawn. Compare \"GPU rt\" us/draw with the other runs. Remove "
+                 "the file afterwards.");
+    }
+    g_clear_new_cubes = opts.clear_new_cubes;
+    if (g_clear_new_cubes) {
+        MLR_LOGW(kTag, "A/B (machlator_clear_new_cubes): new colour cube textures are cleared to zero when created");
+    }
 }
 
 void set_fps_limit(uint32_t fps) {

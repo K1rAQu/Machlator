@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 
 #include "../../core/logger.hpp"
@@ -67,6 +68,48 @@ uint32_t AirLowering::guard_addr(uint32_t addr_u64, uint32_t* mask_out) {
 // into the null buffer's zero region [null_bda, null_bda + kWriteSinkOffset) (a pointer derived from a redirected
 // root: its guard ran at the root, not here), and for inactive threads. A write through nil must never make
 // later nil reads return non-zero data.
+bool AirLowering::local_lanes32(uint32_t air_t, uint32_t n,
+                                std::vector<std::pair<std::vector<uint32_t>, uint32_t>>& lanes) {
+    lanes.assign(n, {{}, ~0u});
+    bool ok = true;
+    std::vector<uint32_t> path;
+    std::function<void(uint32_t, uint64_t, int)> walk = [&](uint32_t t, uint64_t off, int depth) {
+        if (!ok || off >= 4ull * n) return;
+        if (t >= mod.types.size() || depth > 8) {
+            ok = false;
+            return;
+        }
+        const AirType& at = mod.types[t];
+        if (at.kind == AirType::Struct) {
+            for (uint32_t f = 0; f < at.elems.size(); ++f) {
+                path.push_back(f);
+                walk(at.elems[f], off + air_struct_field_offset(mod, t, f), depth + 1);
+                path.pop_back();
+            }
+        } else if ((at.kind == AirType::Array || at.kind == AirType::Vector) && !at.elems.empty()) {
+            const uint64_t es = air_type_byte_size(mod, at.elems[0]);
+            if (es == 0) {
+                ok = false;
+                return;
+            }
+            for (uint32_t i = 0; i < at.count && off + i * es < 4ull * n; ++i) {
+                path.push_back(i);
+                walk(at.elems[0], off + i * es, depth + 1);
+                path.pop_back();
+            }
+        } else if ((at.kind == AirType::Float || (at.kind == AirType::Int && at.bits == 32)) && off % 4 == 0) {
+            lanes[off / 4] = {path, t};
+        } else {
+            ok = false;
+        }
+    };
+    walk(air_t, 0, 0);
+    uint32_t present = 0;
+    for (uint32_t k = 0; k < n && lanes[k].second != ~0u; ++k) present = k + 1;
+    for (uint32_t k = present; k < n; ++k) ok = ok && lanes[k].second == ~0u;
+    return ok && present > 0;
+}
+
 uint32_t AirLowering::store_addr(uint32_t addr_u64) {
     auto op = [&](uint32_t opcode, uint32_t type, std::initializer_list<uint32_t> args) {
         uint32_t id = spv.alloc_id();
@@ -250,6 +293,30 @@ uint32_t AirLowering::emit_root_load(uint32_t air_t, uint32_t res_t, uint32_t ro
         t_ptr_psb_u32_s4 = spv.type_pointer(kSpvStoragePhysicalStorageBuffer, t_u32);
         spv.add_decorate(t_ptr_psb_u32_s4, 6 /* ArrayStride */, {4});
     }
+    // rbuf_views(): a dynamically indexed load off a [[buffer(n)]] root of a shader that writes no device memory goes
+    // through rbuf_fn (texel view of the bound MTLBuffer, or the device address when it has none).
+    if (dyn != 0 && !rbuf_roots.empty()) {
+        if (auto it = rbuf_roots.find(root); it != rbuf_roots.end()) {
+            uint32_t widx = dyn;
+            if (off != 0) {
+                widx = spv.alloc_id();
+                spv.emit_op(128 /* OpIAdd */, {t_u32, widx, dyn, spv.const_u32(off / 4)});
+            }
+            if (rbuf_fn[words] == 0) {
+                rbuf_fn[words] = spv.alloc_id();
+                const uint32_t rt = words == 1 ? t_u32 : spv.type_vector(t_u32, words);
+                rbuf_fn_t[words] = spv.type_function(rt, {t_u32, t_u32, t_u64});
+            }
+            const uint32_t raw_t = words == 1 ? t_u32 : spv.type_vector(t_u32, words);
+            const uint32_t raw = spv.alloc_id();
+            spv.emit_op(57 /* OpFunctionCall */, {raw_t, raw, rbuf_fn[words], it->second, widx, root});
+            ++rbuf_loads;
+            if (raw_t == res_t) return raw;
+            const uint32_t out = spv.alloc_id();
+            spv.emit_op(124 /* OpBitcast */, {res_t, out, raw});
+            return out;
+        }
+    }
     uint32_t base_ptr = 0;
     if (read_only) {
         if (t_rarr_u32_s4 == 0) {
@@ -292,6 +359,91 @@ uint32_t AirLowering::emit_root_load(uint32_t air_t, uint32_t res_t, uint32_t ro
     const uint32_t out = spv.alloc_id();
     spv.emit_op(124 /* OpBitcast */, {res_t, out, raw});
     return out;
+}
+
+// uintN rbuf_load_N(u32 vw, u32 widx, u64 root): words widx .. widx + N - 1 of the buffer at `root`. With a view word
+// (slot = vw & 0xFFFF != 0) whose element e = (vw >> 16) * 4 + widx keeps the N words inside one 16-byte texel, one
+// OpImageFetch of the RGBA32_UINT view in bindless binding kRbufBinding (the slot is dynamically uniform: one per draw
+// and buffer index, no NonUniform). Otherwise the device-address words, as emit_root_load reads them (one deref
+// chain off the root, so Turnip still vectorizes them).
+void AirLowering::emit_rbuf_fn(uint32_t words) {
+    const uint32_t rt = words == 1 ? t_u32 : spv.type_vector(t_u32, words);
+    spv.begin_function(rt, rbuf_fn[words], rbuf_fn_t[words]);
+    const uint32_t vw = spv.alloc_id(), widx = spv.alloc_id(), root = spv.alloc_id();
+    spv.emit_op(55 /* OpFunctionParameter */, {t_u32, vw});
+    spv.emit_op(55, {t_u32, widx});
+    spv.emit_op(55, {t_u64, root});
+    spv.add_label_id(spv.alloc_id());
+    auto op2 = [&](uint16_t opc, uint32_t ty, uint32_t a, uint32_t b) {
+        const uint32_t r = spv.alloc_id();
+        spv.emit_op(opc, {ty, r, a, b});
+        return r;
+    };
+    const uint32_t slot = op2(199 /* OpBitwiseAnd */, t_u32, vw, spv.const_u32(0xFFFFu));
+    const uint32_t base_e = op2(196 /* OpShiftLeftLogical */, t_u32, op2(194 /* OpShiftRightLogical */, t_u32, vw,
+                                                                          spv.const_u32(16)),
+                                spv.const_u32(2));
+    const uint32_t e = op2(128 /* OpIAdd */, t_u32, base_e, widx);
+    const uint32_t sub = op2(199, t_u32, e, spv.const_u32(3));
+    const uint32_t has_view = op2(171 /* OpINotEqual */, t_bool, slot, spv.const_u32(0));
+    const uint32_t fits = op2(178 /* OpULessThanEqual */, t_bool, sub, spv.const_u32(4 - words));
+    const uint32_t use_view = op2(167 /* OpLogicalAnd */, t_bool, has_view, fits);
+    const uint32_t l_view = spv.alloc_id(), l_mem = spv.alloc_id(), l_merge = spv.alloc_id();
+    spv.emit_op(247 /* OpSelectionMerge */, {l_merge, 0});
+    spv.emit_op(250 /* OpBranchConditional */, {use_view, l_view, l_mem});
+    // Texel view.
+    spv.add_label_id(l_view);
+    const uint32_t ptr = spv.alloc_id();
+    spv.emit_op(65 /* OpAccessChain */, {spv.type_pointer(kSpvStorageUniformConstant, t_rbuf_img), ptr, var_rbuf, slot});
+    const uint32_t img = spv.alloc_id();
+    spv.emit_op(61 /* OpLoad */, {t_rbuf_img, img, ptr});
+    const uint32_t texel = spv.alloc_id();
+    spv.emit_op(95 /* OpImageFetch */, {t_v4u32, texel, img, op2(194, t_u32, e, spv.const_u32(2))});
+    uint32_t v_view = texel;
+    if (words < 4) {
+        std::vector<uint32_t> comps;
+        for (uint32_t k = 0; k < words; ++k) {
+            const uint32_t ci = k == 0 ? sub : op2(128, t_u32, sub, spv.const_u32(k));
+            const uint32_t c = spv.alloc_id();
+            spv.emit_op(77 /* OpVectorExtractDynamic */, {t_u32, c, texel, ci});
+            comps.push_back(c);
+        }
+        if (words == 1) {
+            v_view = comps[0];
+        } else {
+            v_view = spv.alloc_id();
+            std::vector<uint32_t> ops{rt, v_view};
+            ops.insert(ops.end(), comps.begin(), comps.end());
+            spv.emit_op(80 /* OpCompositeConstruct */, ops);
+        }
+    }
+    spv.emit_op(249 /* OpBranch */, {l_merge});
+    // Device address.
+    spv.add_label_id(l_mem);
+    const uint32_t base_ptr = spv.alloc_id();
+    spv.emit_op(120 /* OpConvertUToPtr */, {t_ptr_psb_u32_s4, base_ptr, root});
+    std::vector<uint32_t> w;
+    for (uint32_t k = 0; k < words; ++k) {
+        const uint32_t idx = k == 0 ? widx : op2(128, t_u32, widx, spv.const_u32(k));
+        const uint32_t ep = spv.alloc_id();
+        spv.emit_op(67 /* OpPtrAccessChain */, {t_ptr_psb_u32_s4, ep, base_ptr, idx});
+        const uint32_t v = spv.alloc_id();
+        spv.emit_op(61 /* OpLoad */, {t_u32, v, ep, 0x2 /* Aligned */, 4});
+        w.push_back(v);
+    }
+    uint32_t v_mem = w[0];
+    if (words > 1) {
+        v_mem = spv.alloc_id();
+        std::vector<uint32_t> ops{rt, v_mem};
+        ops.insert(ops.end(), w.begin(), w.end());
+        spv.emit_op(80 /* OpCompositeConstruct */, ops);
+    }
+    spv.emit_op(249 /* OpBranch */, {l_merge});
+    spv.add_label_id(l_merge);
+    const uint32_t out = spv.alloc_id();
+    spv.emit_op(245 /* OpPhi */, {rt, out, v_view, l_view, v_mem, l_mem});
+    spv.emit_op(254 /* OpReturnValue */, {out});
+    spv.end_function();
 }
 
 // Pointer to the first scalar/vector inside an aggregate local (LLVM stores to an array/struct base
@@ -1205,10 +1357,90 @@ void AirLowering::lower_load(const AirInst& inst) {
                     }
                     return t;
                 };
-                return norm(x) == norm(y);
+                if (norm(x) == norm(y)) return true;
+                // Same total width, other shape (an int local read as half2 / uchar4 / short2): OpBitcast handles it.
+                const uint32_t bx = spv.numeric_type_bits(x), by = spv.numeric_type_bits(y);
+                return bx != 0 && bx == by;
             };
+            // A 4-lane load from a 3-lane vector local (float3 / int3 occupy 16 bytes in AIR, and natively compiled
+            // MSL loads them as <4 x T>; 154 Lies of P vertex shaders): load the 3 lanes, the 4th is undefined.
+            const uint32_t l_air = local_ptrs[pvi].elem_air_type;
+            const uint32_t r_air = inst.explicit_type;
+            if (!same_width(et, res_t) && l_air < mod.types.size() && r_air < mod.types.size() &&
+                mod.types[l_air].kind == AirType::Vector && mod.types[r_air].kind == AirType::Vector &&
+                mod.types[l_air].count == 3 && mod.types[r_air].count == 4 && !mod.types[l_air].elems.empty() &&
+                !mod.types[r_air].elems.empty() && mod.types[l_air].elems[0] < mod.types.size() &&
+                mod.types[r_air].elems[0] < mod.types.size() &&
+                mod.types[mod.types[l_air].elems[0]].bits == mod.types[mod.types[r_air].elems[0]].bits) {
+                uint32_t raw = spv.alloc_id();
+                spv.emit_op(61 /* OpLoad */, {et, raw, local_ptrs[pvi].spv_ptr});
+                const uint32_t v4_t = spv.type_vector(map_type(mod.types[l_air].elems[0]), 4);
+                const uint32_t wide = (v4_t == res_t) ? out_id : spv.alloc_id();
+                spv.emit_op(79 /* OpVectorShuffle */, {v4_t, wide, raw, raw, 0, 1, 2, 0xFFFFFFFFu});
+                if (wide != out_id) spv.emit_op(124 /* OpBitcast */, {res_t, out_id, wide});
+                mod.values[inst.val_idx].spv_id = out_id;
+                mod.values[inst.val_idx].spv_type = res_t;
+                return;
+            }
+            if (!same_width(et, res_t) && r_air < mod.types.size() && mod.types[r_air].kind == AirType::Vector &&
+                !mod.types[r_air].elems.empty() && l_air < mod.types.size() &&
+                (mod.types[l_air].kind == AirType::Struct || mod.types[l_air].kind == AirType::Array)) {
+                // A <N x 32-bit> load from the start of a local struct / array (Lies of P cs Main_00002b67, 8 global
+                // compute shaders): lane k is the 32-bit scalar at byte offset 4k of the variable.
+                const uint32_t lane_air = mod.types[r_air].elems[0];
+                const uint32_t n = mod.types[r_air].count;
+                const bool lane32 = lane_air < mod.types.size() &&
+                                    (mod.types[lane_air].kind == AirType::Float ||
+                                     (mod.types[lane_air].kind == AirType::Int && mod.types[lane_air].bits == 32));
+                std::vector<std::pair<std::vector<uint32_t>, uint32_t>> lanes;  // access path, AIR type
+                // Trailing lanes without a scalar are padding (the 4th lane of a float3 element, as in
+                // { [8 x float3] }): undefined in Metal too, read as 0 here.
+                if (lane32 && n >= 2 && n <= 4 && local_lanes32(l_air, n, lanes)) {
+                    const uint32_t lt = map_type(lane_air);
+                    std::vector<uint32_t> cc{res_t, out_id};
+                    for (const auto& [lp, lair] : lanes) {
+                        if (lair == ~0u) {
+                            cc.push_back(spv.const_null(lt));
+                            continue;
+                        }
+                        const uint32_t st = map_type(lair);
+                        uint32_t sp = local_ptrs[pvi].spv_ptr;
+                        if (!lp.empty()) {
+                            sp = spv.alloc_id();
+                            std::vector<uint32_t> ops{spv.type_pointer(local_ptrs[pvi].storage, st), sp, local_ptrs[pvi].spv_ptr};
+                            for (uint32_t i : lp) ops.push_back(spv.const_u32(i));
+                            spv.emit_op(65 /* OpAccessChain */, ops);
+                        }
+                        uint32_t v = spv.alloc_id();
+                        spv.emit_op(61 /* OpLoad */, {st, v, sp});
+                        if (st != lt) {
+                            uint32_t b = spv.alloc_id();
+                            spv.emit_op(124 /* OpBitcast */, {lt, b, v});
+                            v = b;
+                        }
+                        cc.push_back(v);
+                    }
+                    if (spv.type_vector(lt, n) == res_t) {
+                        spv.emit_op(80 /* OpCompositeConstruct */, cc);
+                    } else {
+                        const uint32_t vt = spv.type_vector(lt, n);
+                        cc[0] = vt;
+                        cc[1] = spv.alloc_id();
+                        spv.emit_op(80 /* OpCompositeConstruct */, cc);
+                        spv.emit_op(124 /* OpBitcast */, {res_t, out_id, cc[1]});
+                    }
+                    mod.values[inst.val_idx].spv_id = out_id;
+                    mod.values[inst.val_idx].spv_type = res_t;
+                    return;
+                }
+            }
             if (!same_width(et, res_t)) {
-                fail_reason = "Mismatched local load type";
+                fail_reason = "Mismatched local load type (local " + std::to_string(spv.numeric_type_bits(et)) +
+                              " bits, load " + std::to_string(spv.numeric_type_bits(res_t)) + " bits, local AIR kind " +
+                              std::to_string(local_ptrs[pvi].elem_air_type < mod.types.size()
+                                                 ? static_cast<int>(mod.types[local_ptrs[pvi].elem_air_type].kind)
+                                                 : -1) +
+                              ")";
                 return;
             }
             uint32_t raw = spv.alloc_id();
@@ -1314,18 +1546,69 @@ void AirLowering::lower_store(const AirInst& inst) {
             // a uint): bitcast between scalar/vector types of the same total width.
             uint32_t dst_ptr = local_ptrs[pvi].spv_ptr;
             const uint32_t val_bits = spv.numeric_type_bits(val_spv_t);
-            if (spv.numeric_type_bits(dst_et) != val_bits && val_bits != 0) {
+            const bool vec3_from_vec4 = spv.numeric_type_bits(dst_et) == 96 && val_bits == 128;
+            if (spv.numeric_type_bits(dst_et) != val_bits && val_bits != 0 && !vec3_from_vec4) {
                 auto [leaf_ptr, leaf_t] = first_leaf_ptr(local_ptrs[pvi], val_bits);
                 dst_ptr = leaf_ptr;
                 dst_et = leaf_t;
             }
             const uint32_t db = spv.numeric_type_bits(dst_et), vb = spv.numeric_type_bits(val_spv_t);
+            // <4 x T> stored into a 3-lane vector local (16-byte float3 / int3 in AIR): store lanes 0..2.
+            const uint32_t d_air = local_ptrs[pvi].elem_air_type, v_air = mod.values[vvi].type_id;
+            if (db == 96 && vb == 128 && dst_ptr == local_ptrs[pvi].spv_ptr && d_air < mod.types.size() &&
+                v_air < mod.types.size() && mod.types[d_air].kind == AirType::Vector && mod.types[d_air].count == 3 &&
+                mod.types[v_air].kind == AirType::Vector && mod.types[v_air].count == 4 &&
+                !mod.types[v_air].elems.empty()) {
+                const uint32_t v3_t = spv.type_vector(map_type(mod.types[v_air].elems[0]), 3);
+                uint32_t narrow = spv.alloc_id();
+                spv.emit_op(79 /* OpVectorShuffle */, {v3_t, narrow, val_id, val_id, 0, 1, 2});
+                if (v3_t != dst_et) {
+                    const uint32_t bc = spv.alloc_id();
+                    spv.emit_op(124 /* OpBitcast */, {dst_et, bc, narrow});
+                    narrow = bc;
+                }
+                spv.emit_op(62 /* OpStore */, {dst_ptr, narrow});
+                return;
+            }
             if (dst_et == val_spv_t) {
                 spv.emit_op(62 /* OpStore */, {dst_ptr, val_id});
             } else if (db != 0 && db == vb) {
                 uint32_t bc = spv.alloc_id();
                 spv.emit_op(124 /* OpBitcast */, {dst_et, bc, val_id});
                 spv.emit_op(62 /* OpStore */, {dst_ptr, bc});
+            } else if (std::vector<std::pair<std::vector<uint32_t>, uint32_t>> lanes;
+                       v_air < mod.types.size() && mod.types[v_air].kind == AirType::Vector &&
+                       !mod.types[v_air].elems.empty() && mod.types[v_air].count >= 2 && mod.types[v_air].count <= 4 &&
+                       mod.types[v_air].elems[0] < mod.types.size() &&
+                       (mod.types[mod.types[v_air].elems[0]].kind == AirType::Float ||
+                        (mod.types[mod.types[v_air].elems[0]].kind == AirType::Int &&
+                         mod.types[mod.types[v_air].elems[0]].bits == 32)) &&
+                       d_air < mod.types.size() &&
+                       (mod.types[d_air].kind == AirType::Struct || mod.types[d_air].kind == AirType::Array) &&
+                       local_lanes32(d_air, mod.types[v_air].count, lanes)) {
+                // <N x 32-bit> stored at the start of a local struct / array (float4 into { [16 x float3] }, 8 global
+                // shaders): lane k -> the 32-bit scalar at byte offset 4k; lanes over padding are dropped.
+                const uint32_t lt = map_type(mod.types[v_air].elems[0]);
+                for (uint32_t k = 0; k < lanes.size(); ++k) {
+                    const auto& [lp, lair] = lanes[k];
+                    if (lair == ~0u) continue;
+                    const uint32_t st = map_type(lair);
+                    uint32_t lane = spv.alloc_id();
+                    spv.emit_op(81 /* OpCompositeExtract */, {lt, lane, val_id, k});
+                    if (st != lt) {
+                        const uint32_t bc = spv.alloc_id();
+                        spv.emit_op(124 /* OpBitcast */, {st, bc, lane});
+                        lane = bc;
+                    }
+                    uint32_t sp = local_ptrs[pvi].spv_ptr;
+                    if (!lp.empty()) {
+                        sp = spv.alloc_id();
+                        std::vector<uint32_t> ops{spv.type_pointer(local_ptrs[pvi].storage, st), sp, local_ptrs[pvi].spv_ptr};
+                        for (uint32_t i : lp) ops.push_back(spv.const_u32(i));
+                        spv.emit_op(65 /* OpAccessChain */, ops);
+                    }
+                    spv.emit_op(62 /* OpStore */, {sp, lane});
+                }
             } else {
                 fail_reason = "Mismatched local alloca OpStore type (dst " + std::to_string(db) + " bits, value " +
                               std::to_string(vb) + " bits)";

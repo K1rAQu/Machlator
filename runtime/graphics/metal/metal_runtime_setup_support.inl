@@ -417,9 +417,16 @@ void storage_write_selftest() {
 // shared by the stock driver and the Turnip builds was rejected (header mismatch) and then overwritten every time the
 // driver changed, so each switch cost a cold 37 s warm-up (logs 182639, 185457). Caches of other drivers are kept,
 // the least recently written beyond kKeepOtherDrivers are deleted (each holds up to ~150 MB).
+//
+// And one per translation variant (shader_variant_suffix(), e.g. _q128 with machlator_rbuf_views): the same states build
+// other modules there. Until 0.1.60 both variants filled one file, which outgrew load_pipeline_cache's 512 MiB read
+// limit (596 MiB after an rbuf warm-up, log 181337); the next start ignored it, warmed up cold and overwrote it with
+// one variant, losing the other (log 185930). The variant is known once ensure_bindless_infra() has looked at the
+// device, so it runs here (the PSO warm-up would run it a few ms later anyway).
 void key_pipeline_cache_by_driver() {
     std::string& p = g_debug_opts.pipeline_cache_path;
     if (p.empty() || !g_vk || g_vk->physical_device() == VK_NULL_HANDLE) return;
+    if (!ensure_bindless_infra()) MLR_LOGW(kTag, "Pipeline cache: bindless setup failed, translation variant unknown");
     namespace fs = std::filesystem;
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(g_vk->physical_device(), &props);
@@ -430,9 +437,25 @@ void key_pipeline_cache_by_driver() {
     const fs::path orig(p);
     const std::string base = orig.stem().string();  // vk_pipeline_cache or vk_pipeline_cache_ir3-<flag>
     const fs::path dir = orig.parent_path();
-    p = (dir / (base + "." + uuid + orig.extension().string())).string();
-    MLR_LOGI(kTag, "Pipeline cache file for this driver (%s, driverVersion 0x%x, pipelineCacheUUID %s): %s",
-             props.deviceName, props.driverVersion, uuid, p.c_str());
+    const std::string variant = shader_variant_suffix();
+    p = (dir / (base + "." + uuid + variant + orig.extension().string())).string();
+    MLR_LOGI(kTag, "Pipeline cache file for this driver (%s, driverVersion 0x%x, pipelineCacheUUID %s, translation "
+             "variant '%s'): %s", props.deviceName, props.driverVersion, uuid, variant.c_str(), p.c_str());
+    {
+        // A PSO warm-up list of 0.1.60 or earlier (.warmed.txt) next to it: the file may hold the pipelines of another
+        // translation variant (one file for all, log 185930), and both would outgrow the read limit together. It
+        // starts again empty; the warm-up fills it (.warmed.v2.txt).
+        fs::path legacy = fs::path(p).replace_extension(".warmed.txt");
+        std::error_code lec;
+        if (fs::exists(legacy, lec) && !fs::exists(fs::path(p).replace_extension(".warmed.v2.txt"), lec)) {
+            const auto sz = fs::file_size(p, lec);
+            fs::remove(p, lec);
+            fs::remove(legacy, lec);
+            MLR_LOGW(kTag, "Pipeline cache of 0.1.60 or earlier (%llu KiB, maybe of another translation variant) "
+                     "dropped: this start warms up from an empty cache", static_cast<unsigned long long>(
+                         sz == static_cast<std::uintmax_t>(-1) ? 0 : sz / 1024));
+        }
+    }
 
     constexpr size_t kKeepOtherDrivers = 2;
     std::vector<std::pair<fs::file_time_type, fs::path>> others;
@@ -448,8 +471,11 @@ void key_pipeline_cache_by_driver() {
         std::error_code rec;
         const auto sz = fs::file_size(others[i].second, rec);
         fs::remove(others[i].second, rec);
-        fs::path warmed = others[i].second;
-        fs::remove(warmed.replace_extension(".warmed.txt"), rec);
+        // Its PSO warm-up lists (the variant is part of the stem); .warmed.txt = 0.1.60 and earlier.
+        for (const char* ext : {".warmed.v2.txt", ".warmed.txt"}) {
+            fs::path warmed = others[i].second;
+            fs::remove(warmed.replace_extension(ext), rec);
+        }
         MLR_LOGI(kTag, "Pipeline cache of another driver removed (keeping the %zu newest): %s (%llu KiB)",
                  kKeepOtherDrivers, others[i].second.string().c_str(),
                  static_cast<unsigned long long>(sz == static_cast<std::uintmax_t>(-1) ? 0 : sz / 1024));

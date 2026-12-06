@@ -204,6 +204,7 @@ struct InitImageOp {
     VkImageLayout from = VK_IMAGE_LAYOUT_UNDEFINED;  // layout before the batch
     VkImageLayout home = VK_IMAGE_LAYOUT_UNDEFINED;  // layout after the batch
     bool upload = false;                             // has queued copies (passes through TRANSFER_DST)
+    bool clear = false;                              // new texture cleared to zero first (machlator_clear_new_cubes)
     std::vector<uint32_t> copies;                    // indices into g_init_copies
 };
 struct InitCopy {
@@ -414,19 +415,22 @@ void record_init_images_locked(bool closing) MLR_REQUIRES(g_init_mtx) {
     }
     std::vector<VkImageMemoryBarrier> pre, post;
     pre.reserve(g_init_images.size());
+    bool clears = false;
     for (const InitImageOp& op : g_init_images) {
+        const bool xfer = op.upload || op.clear;  // passes through TRANSFER_DST
+        clears = clears || op.clear;
         VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         b.image = op.image;
         b.subresourceRange = {op.aspect, 0, std::max(1u, op.mips), 0, std::max(1u, op.layers)};
         b.oldLayout = op.from;
-        b.newLayout = op.upload ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : op.home;
+        b.newLayout = xfer ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : op.home;
         b.srcAccessMask = op.from == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_MEMORY_WRITE_BIT;
-        b.dstAccessMask = op.upload ? VK_ACCESS_TRANSFER_WRITE_BIT
-                                    : (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        b.dstAccessMask = xfer ? VK_ACCESS_TRANSFER_WRITE_BIT
+                               : (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
         if (b.oldLayout != b.newLayout) pre.push_back(b);
-        if (op.upload && op.home != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+        if (xfer && op.home != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
             b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
             b.newLayout = op.home;
             b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -442,6 +446,23 @@ void record_init_images_locked(bool closing) MLR_REQUIRES(g_init_mtx) {
     vkCmdPipelineBarrier(g_init_cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
                          nullptr, static_cast<uint32_t>(pre.size()), pre.data());
     count_barrier(kBarInitBatch);
+    if (clears) {
+        // Defined contents for new textures (machlator_clear_new_cubes): zero, as fresh textures are on the Mac. Zeroed
+        // memory behind a compressed (UBWC) image transitioned out of UNDEFINED is not such an image.
+        const VkClearColorValue zero{};
+        for (const InitImageOp& op : g_init_images) {
+            if (!op.clear) continue;
+            const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, std::max(1u, op.mips), 0,
+                                                std::max(1u, op.layers)};
+            vkCmdClearColorImage(g_init_cmd, op.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
+        }
+        VkMemoryBarrier cb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        cb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        cb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(g_init_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &cb, 0,
+                             nullptr, 0, nullptr);
+        count_barrier(kBarInitBatch);
+    }
     for (const InitCopy& c : g_init_copies) {
         vkCmdCopyBufferToImage(g_init_cmd, c.src, c.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c.region);
     }
@@ -457,8 +478,8 @@ void record_init_images_locked(bool closing) MLR_REQUIRES(g_init_mtx) {
 }
 
 // New texture: UNDEFINED -> `home` in the init batch (queued). Caller holds g_init_mtx.
-void init_image_create_locked(VkImage img, VkImageAspectFlags aspect, uint32_t mips, uint32_t layers, VkImageLayout home)
-    MLR_REQUIRES(g_init_mtx) {
+void init_image_create_locked(VkImage img, VkImageAspectFlags aspect, uint32_t mips, uint32_t layers, VkImageLayout home,
+                              bool clear) MLR_REQUIRES(g_init_mtx) {
     if (img == VK_NULL_HANDLE) return;
     g_stat_init_ops.fetch_add(1, std::memory_order_relaxed);
     auto it = g_init_image_index.find(img);
@@ -473,6 +494,7 @@ void init_image_create_locked(VkImage img, VkImageAspectFlags aspect, uint32_t m
     op.layers = layers;
     op.from = VK_IMAGE_LAYOUT_UNDEFINED;
     op.home = home;
+    op.clear = clear;
     if (it != g_init_image_index.end()) {
         g_init_images[it->second] = std::move(op);
     } else {

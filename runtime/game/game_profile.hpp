@@ -53,6 +53,9 @@ public:
     // --- Identity -------------------------------------------------------------------------------------------------
     virtual const char* id() const = 0;               // short name the launcher passes, e.g. "cp2077"
     virtual const char* bundle_id() const = 0;        // CFBundleIdentifier of the game's .app
+    // What -[NSBundle bundleIdentifier] answers to the game. The real id by default; a profile whose game was brought
+    // up with another one (its caches and settings folders are named after it) keeps that.
+    virtual const char* reported_bundle_id() const { return bundle_id(); }
     virtual const char* display_name() const = 0;     // for the log banner
     virtual const char* bundle_name() const = 0;      // "<Name>.app" inside the game folder
     virtual const char* executable_name() const = 0;  // file in <bundle>/Contents/MacOS/

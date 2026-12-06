@@ -490,6 +490,7 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     reg_cf("_CFDataGetBytePtr", &cf_data_get_ptr);
     reg_cf("_CFDataGetLength", &cf_data_get_len);
     reg_cf("_CFDataGetTypeID", &cf_data_type_id);
+    reg_cf("_CFStringGetTypeID", +[]() -> uint64_t { return kTypeIdString; });
     reg_cf("_CFDictionaryGetTypeID", &cf_dict_type_id);
     reg_cf("_CFDictionaryGetValue", &cf_dict_get_value);
     reg_cf("_CFNumberGetTypeID", &cf_number_type_id);

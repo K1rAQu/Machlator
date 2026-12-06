@@ -856,18 +856,23 @@ std::atomic<bool> g_u64_bitcast_split{true};
 std::atomic<bool> g_sg_inactive_unsafe{false};
 std::atomic<bool> g_ubo_cbuffers{false};
 std::atomic<bool> g_clip_emulated{false};
+std::atomic<bool> g_texel_views{true};
+std::atomic<bool> g_rbuf_views{false};
 
 // The cache variant suffix of this run ("" for Turnip without developer switches), see disk_cache_file.
 std::string disk_cache_variant_suffix() {
     // "_q<mask>": 1 = no clustered subgroup operations, 2 = no u64 -> uvec2 bitcast, 8 = broadcasts never name a
     // lane that is not running (4 was a withdrawn experiment of 0.1.121), 16 = constant buffers through UBOs (0.1.272,
-    // EXP bit), 32 = clip distances emulated (driver without shaderClipDistance). No suffix = none of them (Turnip).
+    // EXP bit), 32 = clip distances emulated (driver without shaderClipDistance), 64 = no native texel-buffer views,
+    // 128 = read-only buffers through texel views (rbuf_views, 0.1.58). No suffix = none of them (Turnip).
     // "_e<mask>": translator_env_switches() (developer environment switches; none in a normal run).
     const int quirks = (g_subgroup_clustered.load(std::memory_order_relaxed) ? 0 : 1) |
                        (g_u64_bitcast_split.load(std::memory_order_relaxed) ? 0 : 2) |
                        (g_sg_inactive_unsafe.load(std::memory_order_relaxed) ? 8 : 0) |
                        (g_ubo_cbuffers.load(std::memory_order_relaxed) ? 16 : 0) |
-                       (g_clip_emulated.load(std::memory_order_relaxed) ? 32 : 0);
+                       (g_clip_emulated.load(std::memory_order_relaxed) ? 32 : 0) |
+                       (g_texel_views.load(std::memory_order_relaxed) ? 0 : 64) |
+                       (g_rbuf_views.load(std::memory_order_relaxed) ? 128 : 0);
     const uint32_t env = translator_env_switches();
     char suffix[24] = "";
     int n = 0;
@@ -946,6 +951,8 @@ bool disk_cache_store(const std::string& path, const MetallibFunction& fn,
 }
 
 }  // namespace
+
+std::string shader_variant_suffix() { return disk_cache_variant_suffix(); }
 
 bool read_cached_spirv(const std::string& path, std::vector<uint32_t>& out_spirv) {
     FILE* f = path.empty() ? nullptr : std::fopen(path.c_str(), "rb");
@@ -1121,6 +1128,29 @@ bool ubo_cbuffers() { return g_ubo_cbuffers.load(std::memory_order_relaxed); }
 void set_clip_distance_emulated(bool on) { g_clip_emulated.store(on, std::memory_order_relaxed); }
 
 bool clip_distance_emulated() { return g_clip_emulated.load(std::memory_order_relaxed); }
+
+void set_texel_buffer_views(bool on) { g_texel_views.store(on, std::memory_order_relaxed); }
+
+bool texel_buffer_views() { return g_texel_views.load(std::memory_order_relaxed); }
+
+void set_rbuf_views(bool on) { g_rbuf_views.store(on, std::memory_order_relaxed); }
+
+bool rbuf_views() { return g_rbuf_views.load(std::memory_order_relaxed); }
+
+std::atomic<uint64_t> g_rbuf_eligible{0}, g_rbuf_shaders{0}, g_rbuf_loads{0};
+
+void note_rbuf_translation(uint32_t loads) {
+    g_rbuf_eligible.fetch_add(1, std::memory_order_relaxed);
+    if (loads == 0) return;
+    g_rbuf_shaders.fetch_add(1, std::memory_order_relaxed);
+    g_rbuf_loads.fetch_add(loads, std::memory_order_relaxed);
+}
+
+void rbuf_translation_stats(uint64_t& eligible, uint64_t& shaders, uint64_t& loads) {
+    eligible = g_rbuf_eligible.load(std::memory_order_relaxed);
+    shaders = g_rbuf_shaders.load(std::memory_order_relaxed);
+    loads = g_rbuf_loads.load(std::memory_order_relaxed);
+}
 
 uint32_t spirv_ubo_binding_mask(const std::vector<uint32_t>& words) {
     // OpDecorate <id> DescriptorSet kUboSet, then OpDecorate <id> Binding b of the same id.
@@ -1512,6 +1542,24 @@ uint32_t SpirvBuilder::numeric_type_bits(uint32_t type_id) const {
         if (id == type_id) return numeric_type_bits(static_cast<uint32_t>(key >> 8)) * static_cast<uint32_t>(key & 0xFF);
     }
     return 0;
+}
+
+bool SpirvBuilder::find_decl(uint32_t id, uint32_t& opcode, std::vector<uint32_t>& operands) const {
+    const std::vector<uint32_t>& w = types_consts_;
+    for (size_t i = 0; i < w.size();) {
+        const uint32_t op = w[i] & 0xFFFF, wc = w[i] >> 16;
+        if (wc == 0 || i + wc > w.size()) return false;
+        // Types carry their result id first; constants (OpConstant* / OpSpecConstant*) a result type, then the id.
+        const bool is_const = (op >= 41 && op <= 46) || (op >= 48 && op <= 52);
+        const size_t rid = is_const ? 2 : 1;
+        if (wc > rid && w[i + rid] == id) {
+            opcode = op;
+            operands.assign(w.begin() + static_cast<std::ptrdiff_t>(i + rid + 1), w.begin() + static_cast<std::ptrdiff_t>(i + wc));
+            return true;
+        }
+        i += wc;
+    }
+    return false;
 }
 
 uint32_t SpirvBuilder::type_array(uint32_t elem_type, uint32_t len_const_id) {

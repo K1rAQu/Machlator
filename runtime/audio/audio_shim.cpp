@@ -68,40 +68,183 @@ using AURenderCallback = int32_t (*)(
     uint32_t inNumberFrames,
     AudioBufferList* ioData);
 
+// AudioStreamBasicDescription (CoreAudioBaseTypes.h), 40 bytes.
+struct StreamDesc {
+    double mSampleRate;
+    uint32_t mFormatID;
+    uint32_t mFormatFlags;
+    uint32_t mBytesPerPacket;
+    uint32_t mFramesPerPacket;
+    uint32_t mBytesPerFrame;
+    uint32_t mChannelsPerFrame;
+    uint32_t mBitsPerChannel;
+    uint32_t mReserved;
+};
+static_assert(sizeof(StreamDesc) == 40);
+
+constexpr uint32_t kFmtFlagFloat = 0x1;
+constexpr uint32_t kFmtFlagSignedInt = 0x4;
+constexpr uint32_t kFmtFlagPacked = 0x8;
+constexpr uint32_t kFmtFlagNonInterleaved = 0x20;
+constexpr uint32_t kMaxRenderChannels = 16;
+constexpr uint32_t kMaxFramesPerSlice = 4096;
+
+// The canonical AUHAL client format on macOS: Float32, packed, non-interleaved, stereo, 48 kHz.
+constexpr StreamDesc default_stream_desc() {
+    return StreamDesc{48000.0, 0x6c70636dU /* 'lpcm' */, kFmtFlagFloat | kFmtFlagPacked | kFmtFlagNonInterleaved,
+                      4, 1, 4, 2, 32, 0};
+}
+
+// One instance stands for both an AUGraph and its output unit (AUGraphNodeInfo hands the graph out as the
+// unit), and for a unit made with AudioComponentInstanceNew. `format` is the client-side format the guest
+// set on the input scope (kAudioUnitProperty_StreamFormat); the render callback is called with an
+// AudioBufferList laid out for it and its output is converted to the interleaved float AAudio stream.
 struct AUGraphInstance {
     AURenderCallback callback = nullptr;
     void* refcon = nullptr;
+    StreamDesc format = default_stream_desc();
     uint32_t sample_rate = 48000;
-    uint32_t channels = 2;
+    uint32_t channels = 2;  // AAudio stream channel count (<= 2)
     std::atomic<bool> running{false};
+    // Render diagnostics (audio thread only, read by the log lines it writes itself).
+    uint64_t render_calls = 0;
+    uint64_t rendered_frames = 0;
+    uint64_t error_calls = 0;
+    float peak = 0.0f;
+    std::chrono::steady_clock::time_point next_report{};
+    std::vector<float> planar;  // kMaxRenderChannels * kMaxFramesPerSlice scratch
 #ifdef __ANDROID__
     AAudioStream* stream = nullptr;
 #endif
 };
 
+// Output gain (launcher / in-game panel "Volume", 0.1.41). Wwise's mix is mastered for desktop speakers and
+// headphones: log 090608 shows it passed through at full scale (peaks 0.1-0.77), which sounds quiet on a phone
+// speaker at full system volume. The gain applies to every AAudio stream; above kKnee a soft limiter bends the
+// samples toward 1.0 instead of clipping them.
+std::atomic<float> g_output_gain{2.0f};
+
+void apply_output_gain(float* buf, size_t n) {
+    const float g = g_output_gain.load(std::memory_order_relaxed);
+    if (g == 1.0f) return;
+    constexpr float kKnee = 0.8f;
+    constexpr float kRange = 1.0f - kKnee;
+    for (size_t i = 0; i < n; ++i) {
+        const float y = buf[i] * g;
+        const float a = std::fabs(y);
+        buf[i] = a <= kKnee ? y : std::copysign(kKnee + kRange * std::tanh((a - kKnee) / kRange), y);
+    }
+}
+
 #ifdef __ANDROID__
+// Reads sample `f` of channel `c` from the guest-rendered buffers as float.
+float read_sample(const StreamDesc& fmt, const AudioBufferList* abl, uint32_t c, uint32_t f) {
+    const bool non_interleaved = (fmt.mFormatFlags & kFmtFlagNonInterleaved) != 0;
+    const uint32_t ch = std::max<uint32_t>(1, fmt.mChannelsPerFrame);
+    const void* base;
+    size_t index;
+    if (non_interleaved) {
+        base = abl->mBuffers[c].mData;
+        index = f;
+    } else {
+        base = abl->mBuffers[0].mData;
+        index = static_cast<size_t>(f) * ch + c;
+    }
+    if (!base) return 0.0f;
+    if (fmt.mFormatFlags & kFmtFlagFloat) {
+        if (fmt.mBitsPerChannel == 64) return static_cast<float>(static_cast<const double*>(base)[index]);
+        return static_cast<const float*>(base)[index];
+    }
+    if (fmt.mBitsPerChannel == 16) return static_cast<float>(static_cast<const int16_t*>(base)[index]) * (1.0f / 32768.0f);
+    if (fmt.mBitsPerChannel == 32) return static_cast<float>(static_cast<const int32_t*>(base)[index]) * (1.0f / 2147483648.0f);
+    return 0.0f;
+}
+
 aaudio_data_callback_result_t aaudio_callback(
     AAudioStream* /*stream*/,
     void* user_data,
     void* audio_data,
     int32_t num_frames) {
     auto* g = static_cast<AUGraphInstance*>(user_data);
+    const uint32_t out_ch = g ? g->channels : 2;
+    auto* out = static_cast<float*>(audio_data);
+    const size_t out_bytes = static_cast<size_t>(num_frames) * out_ch * sizeof(float);
     if (!g || !g->callback || !g->running.load(std::memory_order_relaxed)) {
-        std::memset(audio_data, 0, static_cast<size_t>(num_frames) * 2 * sizeof(float));
+        std::memset(audio_data, 0, out_bytes);
         return AAUDIO_CALLBACK_RESULT_CONTINUE;
     }
 
-    uint32_t flags = 0;
-    AudioTimeStamp ts{};
-    AudioBufferList abl{};
-    abl.mNumberBuffers = 1;
-    abl.mBuffers[0].mNumberChannels = g->channels;
-    abl.mBuffers[0].mDataByteSize = static_cast<uint32_t>(num_frames) * g->channels * sizeof(float);
-    abl.mBuffers[0].mData = audio_data;
+    const StreamDesc fmt = g->format;
+    const uint32_t src_ch = std::clamp<uint32_t>(fmt.mChannelsPerFrame, 1, kMaxRenderChannels);
+    const bool non_interleaved = (fmt.mFormatFlags & kFmtFlagNonInterleaved) != 0;
+    const uint32_t bytes_per_sample = std::max<uint32_t>(1, fmt.mBitsPerChannel / 8);
+    if (g->planar.size() < static_cast<size_t>(kMaxRenderChannels) * kMaxFramesPerSlice * 2) {
+        g->planar.assign(static_cast<size_t>(kMaxRenderChannels) * kMaxFramesPerSlice * 2, 0.0f);  // 8-byte samples fit
+    }
 
-    int32_t err = g->callback(g->refcon, &flags, &ts, 0, static_cast<uint32_t>(num_frames), &abl);
-    if (err != 0) {
-        std::memset(audio_data, 0, abl.mBuffers[0].mDataByteSize);
+    // AudioBufferList with one buffer per channel (non-interleaved) or a single interleaved buffer.
+    alignas(16) uint8_t abl_storage[sizeof(uint32_t) * 2 + sizeof(AudioBuffer) * kMaxRenderChannels]{};
+    auto* abl = reinterpret_cast<AudioBufferList*>(abl_storage);
+
+    uint32_t done = 0;
+    while (done < static_cast<uint32_t>(num_frames)) {
+        const uint32_t n = std::min<uint32_t>(static_cast<uint32_t>(num_frames) - done, kMaxFramesPerSlice);
+        auto* scratch = reinterpret_cast<uint8_t*>(g->planar.data());
+        std::memset(scratch, 0, static_cast<size_t>(src_ch) * n * bytes_per_sample);
+        if (non_interleaved) {
+            abl->mNumberBuffers = src_ch;
+            for (uint32_t c = 0; c < src_ch; ++c) {
+                abl->mBuffers[c].mNumberChannels = 1;
+                abl->mBuffers[c].mDataByteSize = n * bytes_per_sample;
+                abl->mBuffers[c].mData = scratch + static_cast<size_t>(c) * kMaxFramesPerSlice * 8;
+            }
+        } else {
+            abl->mNumberBuffers = 1;
+            abl->mBuffers[0].mNumberChannels = src_ch;
+            abl->mBuffers[0].mDataByteSize = n * src_ch * bytes_per_sample;
+            abl->mBuffers[0].mData = scratch;
+        }
+
+        uint32_t flags = 0;
+        AudioTimeStamp ts{};
+        ts.mSampleTime = static_cast<double>(g->rendered_frames);
+        ts.mHostTime = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+        ts.mRateScalar = 1.0;
+        ts.mFlags = 0x7;  // SampleTimeValid | HostTimeValid | RateScalarValid
+        const int32_t err = g->callback(g->refcon, &flags, &ts, 0, n, abl);
+        ++g->render_calls;
+        g->rendered_frames += n;
+        if (g->render_calls == 1) {
+            MLR_LOGI(kTag, "AU render callback: first call (%u frames, %u ch %s, %u-bit %s) -> err %d, flags 0x%x",
+                     n, src_ch, non_interleaved ? "planar" : "interleaved", fmt.mBitsPerChannel,
+                     (fmt.mFormatFlags & kFmtFlagFloat) ? "float" : "int", err, flags);
+        }
+        float* dst = out + static_cast<size_t>(done) * out_ch;
+        if (err != 0) {
+            ++g->error_calls;
+            std::memset(dst, 0, static_cast<size_t>(n) * out_ch * sizeof(float));
+        } else {
+            for (uint32_t f = 0; f < n; ++f) {
+                for (uint32_t c = 0; c < out_ch; ++c) {
+                    const float v = read_sample(fmt, abl, std::min(c, src_ch - 1), f);
+                    dst[static_cast<size_t>(f) * out_ch + c] = v;
+                    g->peak = std::max(g->peak, std::fabs(v));
+                }
+            }
+        }
+        done += n;
+    }
+    apply_output_gain(out, static_cast<size_t>(num_frames) * out_ch);
+
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= g->next_report) {
+        if (g->next_report.time_since_epoch().count() != 0) {
+            MLR_LOGI(kTag, "AU render: %llu calls, %llu frames, %llu errors, peak %.4f since last report",
+                     static_cast<unsigned long long>(g->render_calls), static_cast<unsigned long long>(g->rendered_frames),
+                     static_cast<unsigned long long>(g->error_calls), static_cast<double>(g->peak));
+            g->peak = 0.0f;
+        }
+        g->next_report = now + std::chrono::seconds(10);
     }
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
@@ -152,6 +295,13 @@ int32_t au_graph_set_input_cb(AUGraphInstance* g, int32_t /*node*/, uint32_t /*b
 int32_t au_graph_start(AUGraphInstance* g) {
     if (!g) return -50;
     g->running.store(true);
+    if (g->format.mSampleRate >= 8000.0 && g->format.mSampleRate <= 192000.0) {
+        g->sample_rate = static_cast<uint32_t>(g->format.mSampleRate);
+    }
+    g->channels = 2;  // mono is duplicated, channels past the second are dropped (read_sample)
+    MLR_LOGI(kTag, "AU start: client format %.0f Hz, %u ch, flags 0x%x, %u bits, callback %p",
+             g->format.mSampleRate, g->format.mChannelsPerFrame, g->format.mFormatFlags, g->format.mBitsPerChannel,
+             reinterpret_cast<void*>(g->callback));
 #ifdef __ANDROID__
     if (!g->stream) {
         AAudioStreamBuilder* builder = nullptr;
@@ -162,9 +312,15 @@ int32_t au_graph_start(AUGraphInstance* g) {
             AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
             AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
             AAudioStreamBuilder_setDataCallback(builder, aaudio_callback, g);
-            if (AAudioStreamBuilder_openStream(builder, &g->stream) == AAUDIO_OK && g->stream) {
-                AAudioStream_requestStart(g->stream);
-                MLR_LOGI(kTag, "AAudio stream started (%u Hz, %u ch)", g->sample_rate, g->channels);
+            const aaudio_result_t open_rc = AAudioStreamBuilder_openStream(builder, &g->stream);
+            if (open_rc == AAUDIO_OK && g->stream) {
+                const aaudio_result_t start_rc = AAudioStream_requestStart(g->stream);
+                MLR_LOGI(kTag, "AAudio stream started (%u Hz, %u ch; device rate %d, burst %d, start rc %d)",
+                         g->sample_rate, g->channels, AAudioStream_getSampleRate(g->stream),
+                         AAudioStream_getFramesPerBurst(g->stream), start_rc);
+            } else {
+                MLR_LOGE(kTag, "AAudio openStream failed (%d): AU output stays silent", open_rc);
+                g->stream = nullptr;
             }
             AAudioStreamBuilder_delete(builder);
         }
@@ -474,9 +630,7 @@ static_assert(offsetof(AQBuffer, mAudioDataByteSize) == 16, "AudioQueueBuffer la
 using AQOutputCallback = void (*)(void* user, void* queue, AQBuffer* buffer);
 
 constexpr uint32_t kFmtLinearPCM = 0x6C70636D;  // 'lpcm'
-constexpr uint32_t kFmtFlagFloat = 1u << 0;
-constexpr uint32_t kFmtFlagSignedInt = 1u << 2;
-constexpr uint32_t kFmtFlagNonInterleaved = 1u << 5;
+// kFmtFlagFloat / kFmtFlagSignedInt / kFmtFlagNonInterleaved: defined with StreamDesc above.
 
 struct AudioQueueObj {
     AQStreamDesc fmt{};
@@ -563,6 +717,7 @@ aaudio_data_callback_result_t aq_aaudio_callback(AAudioStream*, void* user, void
     if (written < static_cast<uint32_t>(num_frames)) {
         std::memset(out + written * ch, 0, (static_cast<size_t>(num_frames) - written) * ch * sizeof(float));
     }
+    apply_output_gain(out, static_cast<size_t>(written) * ch);
     if (returned_any) q->cv.notify_one();
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
@@ -986,6 +1141,7 @@ aaudio_data_callback_result_t av_aaudio_callback(
         offset += chunk;
         remaining -= chunk;
     }
+    apply_output_gain(out, static_cast<size_t>(num_frames) * kAvOutChannels);
     // Two vDSO clock reads and four relaxed atomics per ~10 ms callback. The max is only raised here and reset by
     // the stats thread, hence the compare-exchange.
     const uint64_t dt = static_cast<uint64_t>(std::max<int64_t>(0, monotonic_ns() - t0));
@@ -1469,6 +1625,16 @@ void set_legacy_spatial_output(bool legacy) {
 
 bool legacy_spatial_output() { return g_legacy_spatial.load(std::memory_order_relaxed); }
 
+void set_output_gain_percent(int percent) {
+    const int p = std::clamp(percent, 25, 400);
+    static std::atomic<bool> s_logged{false};
+    const float old = g_output_gain.exchange(static_cast<float>(p) / 100.0f, std::memory_order_relaxed);
+    if (old != static_cast<float>(p) / 100.0f || !s_logged.exchange(true)) {
+        MLR_LOGI(kTag, "Audio output gain: %d%% (%+.1f dB, soft limiter above -1.9 dBFS)", p,
+                 20.0 * std::log10(static_cast<double>(p) / 100.0));
+    }
+}
+
 void apply_output_mode(const loader::LoadedImage& main_img) {
     // AkAVAudioEngineSink spatial gate (function vm 0x100498f5c, called from Init at 0x10049865c), after it has read
     // [[engine outputNode] outputFormatForBus:0].channelCount into w23:
@@ -1558,6 +1724,110 @@ void apply_output_mode(const loader::LoadedImage& main_img) {
              static_cast<unsigned long long>(kBranchVm), static_cast<void*>(insn));
 }
 
+// --- AudioUnit properties (AUHAL output unit) ---
+constexpr uint32_t kAUPropSampleRate = 2;
+constexpr uint32_t kAUPropStreamFormat = 8;
+constexpr uint32_t kAUPropElementCount = 11;
+constexpr uint32_t kAUPropLatency = 12;
+constexpr uint32_t kAUPropMaxFramesPerSlice = 14;
+constexpr uint32_t kAUPropSetRenderCallback = 23;
+constexpr uint32_t kAUPropShouldAllocateBuffer = 51;
+constexpr uint32_t kAUOutPropCurrentDevice = 2000;
+constexpr uint32_t kAUOutPropIsRunning = 2001;
+constexpr uint32_t kAUOutPropEnableIO = 2003;
+constexpr uint32_t kAUOutPropHasIO = 2006;
+constexpr uint32_t kAUScopeInput = 1;
+constexpr int32_t kAUInvalidPropertyError = -10879;
+constexpr int32_t kAUInvalidPropertyValueError = -10851;
+
+void log_au_property_once(const char* what, uint32_t prop, uint32_t scope, uint32_t elem, const char* note) {
+    static std::mutex mtx;
+    static std::vector<uint64_t> seen;
+    const uint64_t key = (static_cast<uint64_t>(prop) << 24) ^ (static_cast<uint64_t>(scope) << 8) ^ elem ^
+                         (static_cast<uint64_t>(what[9]) << 56);
+    {
+        std::lock_guard lock(mtx);
+        if (std::find(seen.begin(), seen.end(), key) != seen.end()) return;
+        seen.push_back(key);
+    }
+    MLR_LOGI(kTag, "%s(prop %u, scope %u, elem %u): %s", what, prop, scope, elem, note);
+}
+
+int32_t audio_unit_set_property(AUGraphInstance* u, uint32_t prop, uint32_t scope, uint32_t elem, const void* data,
+                                uint32_t size) {
+    if (!u) return -50;
+    if (prop == kAUPropStreamFormat) {
+        if (!data || size < sizeof(StreamDesc)) return kAUInvalidPropertyValueError;
+        StreamDesc d{};
+        std::memcpy(&d, data, sizeof(d));
+        MLR_LOGI(kTag, "AudioUnitSetProperty(StreamFormat, scope %u, elem %u): %.0f Hz '%s' flags 0x%x, %u ch, %u bits, "
+                 "%u bytes/frame", scope, elem, d.mSampleRate, fourcc_str(d.mFormatID).c_str(), d.mFormatFlags,
+                 d.mChannelsPerFrame, d.mBitsPerChannel, d.mBytesPerFrame);
+        // The input scope is the side the render callback feeds; the output scope of an AUHAL is the device side.
+        if (scope == kAUScopeInput) {
+            const bool supported = d.mFormatID == fourcc("lpcm") && d.mChannelsPerFrame >= 1 &&
+                                   d.mChannelsPerFrame <= kMaxRenderChannels &&
+                                   (((d.mFormatFlags & kFmtFlagFloat) && (d.mBitsPerChannel == 32 || d.mBitsPerChannel == 64)) ||
+                                    ((d.mFormatFlags & kFmtFlagSignedInt) && (d.mBitsPerChannel == 16 || d.mBitsPerChannel == 32)));
+            if (!supported) {
+                MLR_LOGW(kTag, "AudioUnitSetProperty(StreamFormat): unsupported client format, refused");
+                return kAUInvalidPropertyValueError;
+            }
+            u->format = d;
+        }
+        return 0;
+    }
+    if (prop == kAUPropSetRenderCallback) {
+        if (!data || size < sizeof(void*) * 2) return kAUInvalidPropertyValueError;
+        struct CallbackStruct {
+            AURenderCallback proc;
+            void* refcon;
+        } s{};
+        std::memcpy(&s, data, sizeof(s));
+        u->callback = s.proc;
+        u->refcon = s.refcon;
+        MLR_LOGI(kTag, "AudioUnitSetProperty(SetRenderCallback): proc=%p", reinterpret_cast<void*>(s.proc));
+        return 0;
+    }
+    log_au_property_once("AudioUnitSetProperty", prop, scope, elem, "accepted, not applied");
+    return 0;
+}
+
+int32_t audio_unit_get_property(AUGraphInstance* u, uint32_t prop, uint32_t scope, uint32_t elem, void* out_data,
+                                uint32_t* io_size) {
+    if (!io_size) return -50;
+    std::vector<uint8_t> v;
+    auto put = [&v](const auto& x) {
+        v.resize(sizeof(x));
+        std::memcpy(v.data(), &x, sizeof(x));
+    };
+    switch (prop) {
+        case kAUPropStreamFormat:
+            if (scope == kAUScopeInput && u) {
+                put(u->format);
+            } else {
+                StreamDesc dev = default_stream_desc();  // device side: what the AAudio stream gets
+                put(dev);
+            }
+            break;
+        case kAUPropSampleRate: put(kHalSampleRate); break;
+        case kAUPropElementCount: put(uint32_t{1}); break;
+        case kAUPropLatency: put(0.0); break;
+        case kAUPropMaxFramesPerSlice: put(kMaxFramesPerSlice); break;
+        case kAUPropShouldAllocateBuffer: put(uint32_t{1}); break;
+        case kAUOutPropCurrentDevice: put(kHalOutputDevice); break;
+        case kAUOutPropIsRunning: put(uint32_t{u && u->running.load() ? 1U : 0U}); break;
+        case kAUOutPropEnableIO: put(uint32_t{scope == kAUScopeInput ? 0U : 1U}); break;
+        case kAUOutPropHasIO: put(uint32_t{scope == kAUScopeInput ? 0U : 1U}); break;
+        default:
+            log_au_property_once("AudioUnitGetProperty", prop, scope, elem, "not implemented -> kAudioUnitErr_InvalidProperty");
+            return kAUInvalidPropertyError;
+    }
+    const uint32_t n = std::min<uint32_t>(*io_size, static_cast<uint32_t>(v.size()));
+    if (out_data && n) std::memcpy(out_data, v.data(), n);
+    *io_size = n;
+    return 0;
+}
 
 void register_audio_shims(loader::SymbolResolver& resolver) {
     auto reg_at = [&](const char* name, auto ptr) {
@@ -1574,27 +1844,19 @@ void register_audio_shims(loader::SymbolResolver& resolver) {
     reg_at("_AUGraphSetNodeInputCallback", &au_graph_set_input_cb);
     reg_at("_AUGraphStart", &au_graph_start);
     reg_at("_AUGraphStop", &au_graph_stop);
-    reg_at("_AudioUnitSetProperty", +[](void*, uint32_t, uint32_t, uint32_t, const void*, uint32_t) -> int32_t { return 0; });
-    reg_at("_AudioUnitGetProperty", +[](void*, uint32_t, uint32_t, uint32_t, void* out_data, uint32_t* io_size) -> int32_t {
-        if (out_data && io_size && *io_size > 0) {
-            std::memset(out_data, 0, *io_size);
-        }
-        return 0;
-    });
+    reg_at("_AudioUnitSetProperty", &audio_unit_set_property);
+    reg_at("_AudioUnitGetProperty", &audio_unit_get_property);
     reg_at("_AudioUnitInitialize", +[](void*) -> int32_t { return 0; });
     reg_at("_AudioUnitSetParameter", +[](void*, uint32_t, uint32_t, uint32_t, float, uint32_t) -> int32_t { return 0; });
     reg_at("_AudioUnitUninitialize", +[](void*) -> int32_t { return 0; });
-    reg_at("_AudioOutputUnitStart", +[](void*) -> int32_t { return 0; });
-    reg_at("_AudioOutputUnitStop", +[](void*) -> int32_t { return 0; });
+    reg_at("_AudioOutputUnitStart", +[](AUGraphInstance* u) -> int32_t { return au_graph_start(u); });
+    reg_at("_AudioOutputUnitStop", &au_graph_stop);
     reg_at("_AudioComponentFindNext", +[](void*, const void*) -> void* { return reinterpret_cast<void*>(1); });
     reg_at("_AudioComponentInstanceNew", +[](void*, void** out_unit) -> int32_t {
         if (out_unit) *out_unit = new AUGraphInstance();
         return 0;
     });
-    reg_at("_AudioComponentInstanceDispose", +[](void* unit) -> int32_t {
-        delete static_cast<AUGraphInstance*>(unit);
-        return 0;
-    });
+    reg_at("_AudioComponentInstanceDispose", &dispose_au_graph);
     reg_at("_AudioQueueNewOutput", &aq_new_output);
     reg_at("_AudioQueueAllocateBuffer", &aq_allocate_buffer);
     reg_at("_AudioQueueEnqueueBuffer", &aq_enqueue_buffer);

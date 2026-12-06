@@ -20,6 +20,10 @@ void set_display_config(const DisplayConfig& cfg);
 // The screen the game sees (NSScreen / NSWindow / CGDisplay); CAMetalLayer drawables default to this size.
 DisplayConfig get_display_config();
 void set_app_paths(const std::string& bundle_dir, const std::string& docs_dir);
+// What the game is told about itself: -[NSBundle bundleIdentifier], and the executable's file name
+// (-[NSBundle executablePath], NSProcessInfo, getprogname). Set by the runner before the frameworks are registered.
+void set_app_identity(const std::string& bundle_id, const std::string& executable_name);
+const std::string& app_executable_name();
 void set_run_loop_max_ms(uint64_t max_ms);
 void request_app_quit();
 // Android activity resumed (true) / paused (false) -> the game window becomes / resigns key
@@ -111,6 +115,12 @@ void wake_main_run_loop_now();
 // tick), and a wait of up to wait_ms for a wake-up (or the next NSTimer).
 void main_run_loop_tick();
 void main_run_loop_wait(int64_t wait_ms);
+
+// Foundation / CoreFoundation beyond the core's own set (frameworks_core_extra.inl): NSString formatting, NSNumber,
+// mutable arrays and dictionaries, NSFileManager, NSError, NSURL, NSLocale, NSUserDefaults, NSCondition, mutable
+// CFDictionary, CFEqual ... Called by an engine module after register_framework_shims; it replaces the thin
+// versions of the same classes' methods, so games that were tested without it are not given it.
+void register_foundation_extras(loader::SymbolResolver& resolver);
 
 // Registers CoreFoundation, Foundation, AppKit, CoreGraphics, IOKit,
 // QuartzCore, GameController, CoreHaptics, Audio stubs/shims strictly

@@ -35,6 +35,11 @@ void register_audio_shims(loader::SymbolResolver& resolver);
 void set_legacy_spatial_output(bool legacy);
 bool legacy_spatial_output();
 
+// Output gain of every AAudio stream, percent (25..400; 200 by default: Wwise's desktop master is quiet on a phone
+// speaker). Above -1.9 dBFS a soft limiter rounds the peaks off instead of clipping. Any thread, any time (launcher at
+// start, in-game panel live; JNI nativeSetAudioGain).
+void set_output_gain_percent(int percent);
+
 // Applies the mode chosen above to the loaded game executable: in stereo mode, verifies the 20 words around vm
 // 0x100499010 and writes the nop (a window that already holds the nop is reported as applied); in legacy mode it
 // only logs. Any mismatch is logged with the words found and the binary is left as it is (= the legacy behaviour).

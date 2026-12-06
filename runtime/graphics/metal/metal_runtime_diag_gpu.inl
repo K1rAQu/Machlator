@@ -110,7 +110,16 @@ std::atomic<uint32_t> g_force_shader_quirks{0};
 bool g_gbuffer_null_fs = false;
 // MetalDebugOptions::gbuffer_null_vs: the same pipelines also get build_null_vs_spirv (and a null FS without inputs).
 bool g_gbuffer_null_vs = false;
-std::atomic<uint32_t> g_null_fs_pipelines{0};
+// MetalDebugOptions::gbuffer_raster_discard: the same pipelines keep the game's stages with rasterizerDiscardEnable.
+bool g_gbuffer_raster_discard = false;
+// MetalDebugOptions::clear_new_cubes (marker machlator_clear_new_cubes, A/B since 0.1.69, off by default): new colour
+// cube textures are cleared to zero in the init batch instead of leaving UNDEFINED with zeroed memory behind them.
+// LoP's level allocates its reflection-capture array for 194 cubes and uploads 136 (coverage, log 233602). The clear
+// did NOT remove the colour noise / floor rectangles: run 235749 (marker on) still showed both, so the unwritten slots
+// are not what the shading reads there.
+bool g_clear_new_cubes = false;
+std::atomic<uint64_t> g_stat_cleared_cubes{0};
+std::atomic<uint32_t> g_null_fs_pipelines{0};  // pipelines built for any of the three experiments
 vk::VkAllocatedBuffer g_breadcrumb_buf{};
 std::atomic<uint32_t> g_bc_seq{0};
 std::array<std::string, kBcSlots> g_bc_desc;                     // guarded by g_trace_mtx
@@ -278,7 +287,7 @@ std::atomic<int> g_ir_dumps{0};
 // of those pipelines when they are created (at most kHotDumpMax), so the costliest shaders of the last run can be
 // inspected without knowing them in advance.
 constexpr size_t kHotKeep = 4;   // per category (render pipelines, compute pipelines)
-constexpr int kHotDumpMax = 8;
+constexpr int kHotDumpMax = 24;  // 8 until 0.1.51: the carried-over list is longer, render keys were never reached
 std::mutex g_hot_mtx;
 std::unordered_map<std::string, double> g_hot_ms;      // pipeline key -> max ms/frame seen this session
 std::unordered_set<std::string> g_hot_wanted;          // keys from the previous session's .hot file
@@ -390,6 +399,13 @@ void save_hot_pipelines() {
     for (const auto& k : out) std::fprintf(f, "%s\n", k.c_str());
     std::fclose(f);
     std::rename(tmp.c_str(), path.c_str());
+}
+
+// Whether `key` ("vs:..+fs:.." or "cs:..") is a hot pipeline of the previous session still waiting for its dump.
+bool hot_pipeline_wanted(const std::string& key) {
+    if (g_hot_dumps.load(std::memory_order_relaxed) >= kHotDumpMax) return false;
+    std::lock_guard<std::mutex> lk(g_hot_mtx);
+    return g_hot_wanted.count(key) != 0;
 }
 
 void maybe_dump_driver_ir(const std::string& key, const std::string& stats, VkGraphicsPipelineCreateInfo gpci) {
@@ -766,9 +782,10 @@ void log_gpu_timing_window(double secs, uint64_t frames) {
                   [](const auto& a, const auto& b) { return a.second.sum_ms > b.second.sum_ms; });
         const uint32_t null_fs = g_null_fs_pipelines.load(std::memory_order_relaxed);
         const std::string null_note =
-            (g_gbuffer_null_fs || g_gbuffer_null_vs)
-                ? (std::string(g_gbuffer_null_vs ? " EXPERIMENT: null vertex + fragment shader in "
-                                                 : " EXPERIMENT: null fragment shader in ") +
+            (g_gbuffer_null_fs || g_gbuffer_null_vs || g_gbuffer_raster_discard)
+                ? (std::string(g_gbuffer_null_vs   ? " EXPERIMENT: null vertex + fragment shader in "
+                               : g_gbuffer_null_fs ? " EXPERIMENT: null fragment shader in "
+                                                   : " EXPERIMENT: rasterizer discard in ") +
                    std::to_string(null_fs) + " G-buffer pipelines")
                 : "";
         MLR_LOGI(kTag, "GPU per render target (render passes by first attachment, %zu targets)%s:", rows_rt.size(),

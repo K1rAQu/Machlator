@@ -39,6 +39,7 @@ struct DeferredRelease {
     VkImage image = VK_NULL_HANDLE;
     ImageOwner owner{};
     uint32_t slot = UINT32_MAX;
+    uint32_t rbuf_slot = 0;  // read-only view slot of a released buffer (rbuf_slot_of), 0 = none
     std::vector<VkPipeline> pipelines;  // of a released render / compute PSO (its variants included)
 };
 std::mutex g_release_mtx;  // guards everything below
@@ -125,6 +126,8 @@ void mtl_buffer_dtor(objc::ObjcObject* obj) {
     DeferredRelease d;
     d.ticket = make_retire_ticket();
     d.buf = b->vk_buf;
+    const uint32_t rv = b->rview.load(std::memory_order_acquire);
+    if (rv != 0 && rv != kRbufNone) d.rbuf_slot = rv;  // the view goes before its buffer
     std::lock_guard lock(g_release_mtx);
     g_releases.push_back(std::move(d));
 }
@@ -200,6 +203,22 @@ void reset_bindless_slot(uint32_t slot) {
     }
     std::lock_guard lock(g_bindless_mtx);
     if (n) vkUpdateDescriptorSets(g_vk->device(), n, w, 0, nullptr);
+    if (slot < g_tbuf_views.size() && g_tbuf_views[slot] != VK_NULL_HANDLE) {
+        // The texture buffer's native view (register_texture_buffer): the GPU is done with the slot (retire ticket), so
+        // the slot points back at the fallback view and the view goes.
+        if (g_tbuf_fallback_view != VK_NULL_HANDLE) {
+            VkWriteDescriptorSet tw{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            tw.dstSet = g_bindless_set;
+            tw.dstBinding = kTexelBufferBinding;
+            tw.dstArrayElement = slot;
+            tw.descriptorCount = 1;
+            tw.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+            tw.pTexelBufferView = &g_tbuf_fallback_view;
+            vkUpdateDescriptorSets(g_vk->device(), 1, &tw, 0, nullptr);
+        }
+        vkDestroyBufferView(g_vk->device(), g_tbuf_views[slot], nullptr);
+        g_tbuf_views[slot] = VK_NULL_HANDLE;
+    }
     if (SlotDiag* d = slot_diag_locked(0x10000001ULL + slot)) {
         d->state = 3;
         d->depth_view = 0;
@@ -314,7 +333,7 @@ void reap_released_resources() MLR_EXCLUDES(g_init_mtx, g_submit_mtx) {
             {
                 // Render-target views are cached per VkImage; the handle value may be reused.
                 std::lock_guard lock(g_rt_view_mtx);
-                auto it = g_rt_views.lower_bound(std::make_tuple(d.image, 0u, 0u, static_cast<VkFormat>(0)));
+                auto it = g_rt_views.lower_bound(std::make_tuple(d.image, 0u, 0u, static_cast<VkFormat>(0), 0u));
                 while (it != g_rt_views.end() && std::get<0>(it->first) == d.image) {
                     d.owner.views.push_back(it->second);
                     it = g_rt_views.erase(it);
@@ -344,6 +363,7 @@ void reap_released_resources() MLR_EXCLUDES(g_init_mtx, g_submit_mtx) {
             g_stat_freed_images.fetch_add(1, std::memory_order_relaxed);
         }
         if (d.accel != VK_NULL_HANDLE) vkDestroyAccelerationStructureKHR(dev, d.accel, nullptr);  // before its buffer
+        if (d.rbuf_slot != 0) rbuf_release_slot(d.rbuf_slot);  // before its buffer too
         if (d.buf.buffer != VK_NULL_HANDLE) {
             unregister_buffer_range(d.buf.device_address, d.ticket.present);
             g_stat_freed_buffer_bytes.fetch_add(d.buf.size, std::memory_order_relaxed);
@@ -363,19 +383,26 @@ void reap_released_resources() MLR_EXCLUDES(g_init_mtx, g_submit_mtx) {
 // Does the driver keep its framebuffer compression (UBWC on Adreno) on this kind of image? Logged once per pixel format
 // and usage class (storage / attachment / sampled only), from VK_EXT_image_compression_control's query. Storage usage
 // is the usual reason a driver drops it; an uncompressed render target costs memory bandwidth on every pass.
+// The key also holds the image's format list (list_kind: 0 none, 1 sRGB twin, 2 whole size class) and whether it is
+// a screen-sized image (>= 1024 x 512): the first image of a format is often a 1x1 stand-in and said nothing about
+// the render targets (0.1.56: the G-buffer targets of LoP are compressed; the NONE lines of log 120254 were 1x1s).
 void log_image_compression(VkImage img, VkFormat fmt, VkImageUsageFlags usage, VkImageAspectFlags aspect,
-                           uint64_t mtl_fmt) {
+                           uint64_t mtl_fmt, uint32_t list_kind, uint32_t w, uint32_t h) {
     const PFN_vkGetImageSubresourceLayout2EXT get = g_vk ? g_vk->get_image_layout2() : nullptr;
     if (!get || img == VK_NULL_HANDLE) return;
     const uint32_t cls = (usage & VK_IMAGE_USAGE_STORAGE_BIT) ? 2u
                          : (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
                              ? 1u : 0u;
+    const uint32_t big = (w >= 1024 && h >= 512) ? 1u : 0u;
     static std::mutex s_mtx;
     static std::unordered_set<uint64_t> s_seen;
     {
         std::lock_guard lock(s_mtx);
-        if (!s_seen.insert((static_cast<uint64_t>(fmt) << 2) | cls).second) return;
+        if (!s_seen.insert((static_cast<uint64_t>(fmt) << 8) | (cls << 4) | ((list_kind & 3u) << 1) | big).second) {
+            return;
+        }
     }
+    static const char* const kList[] = {"no format list", "sRGB twin list", "size-class list", "?"};
     VkImageCompressionPropertiesEXT cp{VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT};
     VkSubresourceLayout2EXT layout{VK_STRUCTURE_TYPE_SUBRESOURCE_LAYOUT_2_EXT};
     layout.pNext = &cp;
@@ -391,12 +418,13 @@ void log_image_compression(VkImage img, VkFormat fmt, VkImageUsageFlags usage, V
                                                                                                     : "default (lossless)";
     static const char* const kCls[] = {"sampled only", "attachment", "storage"};
     if (cp.imageCompressionFlags == VK_IMAGE_COMPRESSION_DISABLED_EXT && cls != 0) {
-        MLR_LOGW(kTag, "Image compression: %s (VkFormat %d), %s, usage 0x%x: NONE - the driver keeps it uncompressed",
-                 mtl_pixel_format_name(mtl_fmt), static_cast<int>(fmt), kCls[cls], static_cast<unsigned>(usage));
+        MLR_LOGW(kTag, "Image compression: %s (VkFormat %d) %ux%u, %s, usage 0x%x, %s: NONE - the driver keeps it "
+                 "uncompressed", mtl_pixel_format_name(mtl_fmt), static_cast<int>(fmt), w, h, kCls[cls],
+                 static_cast<unsigned>(usage), kList[list_kind & 3u]);
     } else {
-        MLR_LOGI(kTag, "Image compression: %s (VkFormat %d), %s, usage 0x%x: %s (flags 0x%x)",
-                 mtl_pixel_format_name(mtl_fmt), static_cast<int>(fmt), kCls[cls], static_cast<unsigned>(usage), what,
-                 static_cast<unsigned>(cp.imageCompressionFlags));
+        MLR_LOGI(kTag, "Image compression: %s (VkFormat %d) %ux%u, %s, usage 0x%x, %s: %s (flags 0x%x)",
+                 mtl_pixel_format_name(mtl_fmt), static_cast<int>(fmt), w, h, kCls[cls], static_cast<unsigned>(usage),
+                 kList[list_kind & 3u], what, static_cast<unsigned>(cp.imageCompressionFlags));
     }
 }
 
@@ -467,7 +495,13 @@ bool dev_supports_family(MlrMTLDevice*, objc::SEL, int64_t family) {
     // Support Mac2 (2002), Common1..3 (3001..3003), Apple1..7 (1001..1007); reject Metal3 (5001) / Apple8+
     bool ok = (family >= 1001 && family <= 1007) || (family >= 2001 && family <= 2002) ||
               (family >= 3001 && family <= 3003);
-    MLR_LOGI(kTag, "MTLDevice supportsFamily:%lld -> %d", static_cast<long long>(family), ok ? 1 : 0);
+    // The game asks every frame (~45 calls/s): each family is logged once.
+    char key[48];
+    std::snprintf(key, sizeof(key), "supportsFamily:%lld", static_cast<long long>(family));
+    if (log_first_time(key)) {
+        MLR_LOGI(kTag, "MTLDevice supportsFamily:%lld -> %d (logged once per family)", static_cast<long long>(family),
+                 ok ? 1 : 0);
+    }
     return ok;
 }
 
@@ -573,6 +607,16 @@ bool dev_supports_sample_count(MlrMTLDevice*, objc::SEL, uint64_t sc) {
     return sc == 1 || sc == 2 || sc == 4;
 }
 bool dev_supports_feature_set(MlrMTLDevice*, objc::SEL, uint64_t) { return true; }
+// macOS 13 shader-compilation hint (Lies of P sets it right after MTLCreateSystemDefaultDevice). Pipelines are
+// compiled by the Vulkan driver here, so the hint only changes what the getter reports.
+std::atomic<bool> g_dev_max_concurrent_compile{false};
+void dev_set_should_max_concurrent_compile(MlrMTLDevice*, objc::SEL, bool on) {
+    g_dev_max_concurrent_compile.store(on, std::memory_order_relaxed);
+}
+bool dev_should_max_concurrent_compile(MlrMTLDevice*, objc::SEL) {
+    return g_dev_max_concurrent_compile.load(std::memory_order_relaxed);
+}
+uint64_t dev_max_concurrent_compile_tasks(MlrMTLDevice*, objc::SEL) { return 2; }
 uint64_t dev_min_align(MlrMTLDevice*, objc::SEL, uint64_t) { return 256; }
 void* dev_new_command_queue_max(MlrMTLDevice* self, objc::SEL sel, uint64_t) {
     return dev_new_command_queue(self, sel);
@@ -665,7 +709,10 @@ MlrMTLBuffer* new_mtl_buffer(MlrMTLDevice* dev, uint64_t len, uint64_t opts, uin
             len,
             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                 VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                // Any buffer may back a texture buffer (newTextureWithDescriptor:offset:bytesPerRow:), read through a
+                // native texel-buffer view (register_texture_buffer).
+                VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT,
             mem,
             buf->vk_buf,
             heapmem::t_heap ? &placer : nullptr);
@@ -782,6 +829,219 @@ VkColorComponentFlags mtl_write_mask_to_vk(uint64_t m) {
     if (m & 0x1) out |= VK_COLOR_COMPONENT_A_BIT;
     return out;
 }
+
+// --- Cube texture trace (diagnostic, 0.1.66) ---
+// Reflection captures (UE4: the scene rendered into the six faces of a scratch cube, filtered mip by mip, copied into
+// the capture array) come out differently from run to run: some starts show a bright scene, others a dark one with
+// coloured rectangles and noise where the captures are sampled (A/B with -ExecCmds=r.ReflectionEnvironment 0: logs
+// 221911 / 223124; marker shots 213710 dark, 213944 bright, same build). Every cube texture larger than 1x1 is marked
+// (MlrMTLTexture::cube_traced, inherited by its views); every write to one (render pass, copy, upload, mipmaps), every
+// readback and the first binds as a shader texture are logged with their command buffer, and that command buffer's
+// submission number when it commits: the order the GPU sees them in. kMaxLines bounds the log; each image also has a
+// budget per kind of line, so per-frame work (point light shadow cubes rendered every frame: 1275 of the first
+// 2500 lines in log 224710, which ran out before the level loaded) cannot use up what the level load needs.
+namespace cube_trace {
+constexpr uint32_t kMaxLines = 12000;  // writes, readbacks, commits
+constexpr uint32_t kMaxBinds = 600;    // shader binds (sampled every frame once the captures exist)
+// Lines per image and kind (take_for).
+constexpr uint32_t kPassesPerImage = 24, kWritesPerImage = 4000, kReadbacksPerImage = 64, kBindsPerImage = 8,
+                   kViewsPerImage = 32;
+std::atomic<uint32_t> g_lines{0};
+std::atomic<uint32_t> g_binds{0};
+std::mutex g_budget_mtx;
+std::unordered_map<uint64_t, uint32_t> g_budget;  // (image ^ kind salt) -> lines logged
+inline bool on(const MlrMTLTexture* t) { return t != nullptr && t->cube_traced; }
+inline bool take_line() { return g_lines.fetch_add(1, std::memory_order_relaxed) < kMaxLines; }
+// One line of kind `kind` (any small number) for image `img`, at most `per_image` of them, within kMaxLines.
+inline bool take_for(const void* img, uint32_t kind, uint32_t per_image) {
+    {
+        std::lock_guard lock(g_budget_mtx);
+        uint32_t& n = g_budget[reinterpret_cast<uint64_t>(img) ^ (static_cast<uint64_t>(kind) << 60)];
+        if (n >= per_image) return false;
+        ++n;
+    }
+    return take_line();
+}
+inline bool take_bind(const void* img) {
+    if (g_binds.load(std::memory_order_relaxed) >= kMaxBinds) return false;
+    std::lock_guard lock(g_budget_mtx);
+    uint32_t& n = g_budget[reinterpret_cast<uint64_t>(img) ^ (7ULL << 60)];
+    if (n >= kBindsPerImage) return false;
+    ++n;
+    return g_binds.fetch_add(1, std::memory_order_relaxed) < kMaxBinds;
+}
+enum Kind : uint32_t { kPass = 1, kWrite = 2, kReadback = 3, kView = 4 };
+// A new image may reuse the handle of a destroyed one: it starts with full budgets.
+inline void reset(const void* img) {
+    std::lock_guard lock(g_budget_mtx);
+    for (uint64_t kind : {1ULL, 2ULL, 3ULL, 4ULL, 7ULL}) g_budget.erase(reinterpret_cast<uint64_t>(img) ^ (kind << 60));
+}
+// Absolute image layer / level of `slice` / `level` of texture `t` (which may be a view), and the cube and face.
+inline uint32_t layer_of(const MlrMTLTexture* t, uint64_t slice) { return t->view_base_layer + static_cast<uint32_t>(slice); }
+inline uint32_t level_of(const MlrMTLTexture* t, uint64_t level) { return t->view_base_mip + static_cast<uint32_t>(level); }
+// Coverage (0.1.69): which levels of each layer were written by uploads / copies so far (bit per level), whatever the
+// line budgets. Reported with the bind lines: a layer the shaders may read that nothing wrote holds undefined data.
+std::unordered_map<uint64_t, std::vector<uint16_t>> g_cov;  // image -> per layer, levels written (under g_budget_mtx)
+inline void cover_init(const void* img, uint32_t layers) {
+    std::lock_guard lock(g_budget_mtx);
+    g_cov[reinterpret_cast<uint64_t>(img)] = std::vector<uint16_t>(layers, 0);
+}
+inline void cover(const void* img, uint32_t layer, uint32_t level, uint32_t layers = 1) {
+    if (level >= 16) return;
+    std::lock_guard lock(g_budget_mtx);
+    auto it = g_cov.find(reinterpret_cast<uint64_t>(img));
+    if (it == g_cov.end()) return;
+    for (uint32_t l = layer; l < layer + layers && l < it->second.size(); ++l) {
+        it->second[l] = static_cast<uint16_t>(it->second[l] | (1u << level));
+    }
+}
+// "layers complete/partial/unwritten of N, first gaps: layer:mask ..." for an image with `mips` levels.
+inline std::string coverage(const void* img, uint32_t mips) {
+    std::lock_guard lock(g_budget_mtx);
+    auto it = g_cov.find(reinterpret_cast<uint64_t>(img));
+    if (it == g_cov.end()) return "no coverage record";
+    const uint16_t full = static_cast<uint16_t>(mips >= 16 ? 0xFFFFu : ((1u << mips) - 1u));
+    uint32_t complete = 0, partial = 0, none = 0;
+    std::string gaps;
+    uint32_t shown = 0;
+    for (size_t l = 0; l < it->second.size(); ++l) {
+        const uint16_t m = static_cast<uint16_t>(it->second[l] & full);
+        if (m == full) {
+            ++complete;
+            continue;
+        }
+        ++(m == 0 ? none : partial);
+        if (shown++ < 8) {
+            char b[32];
+            std::snprintf(b, sizeof(b), " %zu:0x%x", l, m);
+            gaps += b;
+        }
+    }
+    char out[160];
+    std::snprintf(out, sizeof(out), "written: %u complete, %u partial, %u none of %zu layers (mips %u)%s%s", complete,
+                  partial, none, it->second.size(), mips, gaps.empty() ? "" : ", first gaps (layer:levels)", "");
+    return std::string(out) + gaps;
+}
+// A cube texture bound for a shader to read (or write: compute) at texture index `idx`.
+inline void note_bind(const char* stage, const void* cb, const void* enc, const MlrMTLTexture* t, uint64_t idx) {
+    if (!on(t)) return;
+    if (!take_bind(reinterpret_cast<const void*>(t->vk_img.image))) {
+        // Later state: a coverage line every 8192 binds of traced cubes with more than one cube, at most 40.
+        static std::atomic<uint32_t> s_calls{0}, s_lines{0};
+        if (t->vk_img.array_layers > 6 && (s_calls.fetch_add(1, std::memory_order_relaxed) & 8191) == 0 &&
+            s_lines.fetch_add(1, std::memory_order_relaxed) < 40) {
+            MLR_LOGI(kTag, "CubeTrace coverage id=0x%llx img=%p frame %llu: %s",
+                     static_cast<unsigned long long>(t->gpu_id), reinterpret_cast<void*>(t->vk_img.image),
+                     static_cast<unsigned long long>(g_present_count.load(std::memory_order_relaxed)),
+                     coverage(reinterpret_cast<const void*>(t->vk_img.image), t->vk_img.mip_levels).c_str());
+        }
+        return;
+    }
+    const std::string cov = coverage(reinterpret_cast<const void*>(t->vk_img.image), t->vk_img.mip_levels);
+    MLR_LOGI(kTag, "CubeTrace bind %s cb=%p enc=%p texture(%llu) id=0x%llx img=%p type=%llu levels %u+%u layers %u+%u; %s",
+             stage, cb, enc, static_cast<unsigned long long>(idx), static_cast<unsigned long long>(t->gpu_id),
+             reinterpret_cast<void*>(t->vk_img.image), static_cast<unsigned long long>(t->texture_type), t->view_base_mip,
+             t->view_levels, t->view_base_layer, t->view_layers, cov.c_str());
+}
+}  // namespace cube_trace
+
+// Staging-buffer race check (diagnostic, 0.1.68). Log 231224: while the 194-cube capture array of the level was filled
+// (9312 copyFromBuffer:...toTexture: from Shared staging buffers), one buffer address was the source of several copies
+// in a row, across commits of the same frame (e.g. 0xb4000074dfdf6a20: level 0 face 5 at 128 KiB, then level 1 face 0).
+// Either the engine's buffer pool handed the same MTLBuffer out again - its contents rewritten while a copy reading it
+// is still pending - or a released buffer's object memory was reused (harmless: the VkBuffer outlives the GPU work,
+// mtl_buffer_dtor). The source bytes of an upload are hashed when the copy is encoded, again at commit and once more
+// when the GPU has finished (before status and completed handlers tell the engine): any change in between is logged
+// with the buffer and the texture it fed. Uploads from mapped buffers only, at most kMaxChecks of them.
+namespace staging_check {
+// 0.1.68 (log 232405): 0 of the level's cube uploads changed; 151 per-frame uploads into two 2D textures (0x10000107
+// 544x544, 0x10000112 136x136) did change while pending on the GPU - open. Smaller budgets since 0.1.70 (CPU time).
+constexpr uint32_t kMaxChecks = 8000;      // uploads into other textures
+constexpr uint32_t kMaxCubeChecks = 2000;  // uploads into cube textures (cube_trace::on): a budget of their own
+constexpr uint64_t kMaxBytes = 4ULL << 20;  // larger uploads are not hashed
+constexpr uint32_t kMaxLogs = 300;
+std::atomic<uint32_t> g_checks{0}, g_cube_checks{0}, g_logs{0};
+std::atomic<uint64_t> g_changed_commit{0}, g_changed_gpu{0}, g_checked_gpu{0};
+inline uint64_t hash(const uint8_t* p, uint64_t n) {
+    uint64_t h = 1469598103934665603ULL ^ n;
+    uint64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, p + i, 8);
+        h = (h ^ w) * 1099511628211ULL;
+        h ^= h >> 29;
+    }
+    for (; i < n; ++i) h = (h ^ p[i]) * 1099511628211ULL;
+    return h;
+}
+// Called while recording a buffer -> texture copy (recording lock held).
+inline void note(MlrMTLCommandBuffer* cb, const MlrMTLBuffer* src, uint64_t soff, uint64_t len, const MlrMTLTexture* dst,
+                 uint32_t level, uint32_t layer, uint32_t w, uint32_t h) {
+    if (!cb || !src || !src->vk_buf.mapped || len == 0 || len > kMaxBytes || soff + len > src->vk_buf.size) return;
+    const bool cube = cube_trace::on(dst);
+    if ((cube ? g_cube_checks : g_checks).fetch_add(1, std::memory_order_relaxed) >= (cube ? kMaxCubeChecks : kMaxChecks)) {
+        return;
+    }
+    MlrMTLCommandBuffer::StagingCheck c;
+    c.bytes = static_cast<const uint8_t*>(src->vk_buf.mapped) + soff;
+    c.len = len;
+    c.hash_encode = hash(c.bytes, len);
+    c.buf = src;
+    c.vk_buf = src->vk_buf.buffer;
+    c.tex_id = dst->gpu_id;
+    c.img = dst->vk_img.image;
+    c.level = level;
+    c.layer = layer;
+    c.w = w;
+    c.h = h;
+    cb->staging_checks.push_back(c);
+}
+inline void report(const char* when, const MlrMTLCommandBuffer::StagingCheck& c, uint64_t seq, uint64_t before,
+                   uint64_t now) {
+    if (g_logs.fetch_add(1, std::memory_order_relaxed) >= kMaxLogs) return;
+    MLR_LOGW(kTag, "StagingCheck: source bytes changed %s (cb #%llu): buffer %p vk=0x%llx %llu bytes -> id=0x%llx img=%p "
+             "level %u layer %u (cube %u face %u) %ux%u, hash %016llx -> %016llx", when,
+             static_cast<unsigned long long>(seq), c.buf, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(c.vk_buf)),
+             static_cast<unsigned long long>(c.len), static_cast<unsigned long long>(c.tex_id),
+             reinterpret_cast<void*>(c.img), c.level, c.layer, c.layer / 6, c.layer % 6, c.w, c.h,
+             static_cast<unsigned long long>(before), static_cast<unsigned long long>(now));
+}
+// At commit (cb_number_locked): bytes written between encoding and commit are legal in Metal (the GPU reads them when
+// it runs), so the commit hash is the reference for the GPU-side check; a change here is logged as information.
+inline void on_commit(MlrMTLCommandBuffer* cb) {
+    for (auto& c : cb->staging_checks) {
+        c.hash_commit = hash(c.bytes, c.len);
+        if (c.hash_commit != c.hash_encode) {
+            g_changed_commit.fetch_add(1, std::memory_order_relaxed);
+            report("between encode and commit", c, cb->submit_seq, c.hash_encode, c.hash_commit);
+        }
+    }
+}
+// Completion thread, after the fence, before status / handlers: a change means the CPU wrote the buffer while the
+// GPU copy was pending. The VkBuffer (and its mapping) outlives this point (RetireTicket), whatever the object did.
+inline void on_complete(MlrMTLCommandBuffer* cb) {
+    if (cb->staging_checks.empty()) return;
+    for (const auto& c : cb->staging_checks) {
+        g_checked_gpu.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t now = hash(c.bytes, c.len);
+        if (now != c.hash_commit) {
+            g_changed_gpu.fetch_add(1, std::memory_order_relaxed);
+            report("while the GPU copy was pending", c, cb->submit_seq, c.hash_commit, now);
+        }
+    }
+    cb->staging_checks.clear();
+    cb->staging_checks.shrink_to_fit();
+    static std::atomic<uint64_t> s_next_summary{1000};
+    const uint64_t n = g_checked_gpu.load(std::memory_order_relaxed);
+    uint64_t next = s_next_summary.load(std::memory_order_relaxed);
+    if (n >= next && s_next_summary.compare_exchange_strong(next, next * 2)) {
+        MLR_LOGI(kTag, "StagingCheck: %llu uploads checked, %llu changed while pending on the GPU, %llu changed "
+                 "between encode and commit", static_cast<unsigned long long>(n),
+                 static_cast<unsigned long long>(g_changed_gpu.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_changed_commit.load(std::memory_order_relaxed)));
+    }
+}
+}  // namespace staging_check
 
 // --- Texture & TextureDescriptor ---
 void* texdesc_2d(objc::ObjcClass*, objc::SEL, uint64_t fmt, uint64_t w, uint64_t h, bool mipmapped) {
@@ -940,12 +1200,21 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* des
         // MTLTextureType: 5 = Cube (arrayLength 1), 6 = CubeArray (arrayLength = cube count), 7 = 3D.
         const bool cube_type = tex->texture_type == 5 || tex->texture_type == 6;
         const bool is_cube = cube_type && tex->width == tex->height;
-        const bool is_3d = tex->texture_type == 7 && tex->depth > 1;
+        // A 3D texture of depth 1 (UE4's 1x1x1 black / white volume textures, 5 in log 090608) is a VK_IMAGE_TYPE_3D
+        // image of depth 1 bound at binding 3 like any 3D texture: created as 2D until 0.1.41, 3D sampling read zeros.
+        // vk_img.depth stays 1, so copies / blits address it as a single-layer image (layer 0, z 0), which is valid.
+        // Render targets among them (usage 0x5, log 093000) get the 2D_ARRAY_COMPATIBLE path of 3D render targets
+        // below; mipmapped ones keep the 2D path (2D views of a 3D image need one mip).
+        const bool vol1 = tex->texture_type == 7 && tex->depth <= 1 && tex->mipmap_level_count <= 1 &&
+                          !is_depth && tex->sample_count <= 1;
+        const bool is_3d = tex->texture_type == 7 && (tex->depth > 1 || vol1);
         if (cube_type) layers = std::max(layers, 1u) * 6u;
         if (tex->texture_type == 7 && !is_3d) {
-            MLR_LOGW(kTag, "3D texture with depth 1 (%llux%llu fmt=%llu) created as 2D; 3D sampling will miss it",
-                     static_cast<unsigned long long>(tex->width), static_cast<unsigned long long>(tex->height),
-                     static_cast<unsigned long long>(tex->mtl_pixel_format));
+            MLR_LOGW(kTag, "3D texture with depth 1 (%llux%llu fmt=%llu mips=%llu usage=0x%llx) created as 2D; 3D sampling "
+                     "will miss it", static_cast<unsigned long long>(tex->width),
+                     static_cast<unsigned long long>(tex->height), static_cast<unsigned long long>(tex->mtl_pixel_format),
+                     static_cast<unsigned long long>(tex->mipmap_level_count),
+                     static_cast<unsigned long long>(desc->usage));
         }
         // MTLTextureUsageShaderWrite (0x2): also usable as a storage image from shaders
         // (2D/2D-array -> binding 2, 3D -> binding 5).
@@ -959,6 +1228,13 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* des
         bool want_storage = (desc->usage & 0x22) && !is_depth && tex->sample_count <= 1 &&
                             format_supports_storage(storage_fmt);
         VkImageCreateFlags img_flags = is_cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0u;
+        // 3D render targets (MTLTextureUsageRenderTarget: UE4's translucency lighting volumes, the color grading LUT):
+        // 2D / 2D-array views of the depth slices are attachments (render_target_view). Until 0.1.40 passes into them
+        // were skipped ("Render pass into 3D texture ... skipped").
+        if (is_3d && (desc->usage & 0x4) && (u & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
+            img_flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
+            tex->rt_slices_3d = true;
+        }
         // Both members of an sRGB / UNORM pair: Metal views between them without MTLTextureUsagePixelFormatView. Until
         // 0.1.214 only sRGB images were MUTABLE_FORMAT, so an sRGB view of a UNORM image kept the image format and
         // was read without sRGB decoding ("Texture view format 43 differs from image format 37" in log 212611). The
@@ -1009,8 +1285,12 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* des
                 img_flags,
                 own_view_usage,
                 reinterpret,
-                heapmem::t_heap ? &placer : pooled ? &pool : nullptr)) {
-            log_image_compression(tex->vk_img.image, vk_fmt, u, view_aspect, desc->pixel_format);
+                heapmem::t_heap ? &placer : pooled ? &pool : nullptr,
+                vol1)) {
+            const uint32_t list_kind = reinterpret ? 2u : (img_flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) ? 1u : 0u;
+            log_image_compression(tex->vk_img.image, vk_fmt, u, view_aspect, desc->pixel_format, list_kind,
+                                  static_cast<uint32_t>(tex->width), static_cast<uint32_t>(tex->height));
+            tex->img_3d = is_3d;
             tex->array_view = is_3d ? VK_NULL_HANDLE
                                     : create_2d_array_view(tex->vk_img.image, vk_fmt, view_aspect,
                                                            tex->vk_img.mip_levels, tex->vk_img.array_layers, 0, 0,
@@ -1047,8 +1327,16 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* des
                     g_stat_tex_gpu_zeroed.fetch_add(1, std::memory_order_relaxed);
                     g_stat_tex_gpu_zeroed_bytes.fetch_add(zsize, std::memory_order_relaxed);
                 }
+                // machlator_clear_new_cubes (A/B, 0.1.69): colour cube textures get defined (zero) contents.
+                bool clear = false;
+                if (g_clear_new_cubes && is_cube && !is_depth && bar_aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
+                    uint32_t blk_bytes = 4, blk_dim = 1;
+                    vk_format_block_info(vk_fmt, blk_bytes, blk_dim);
+                    clear = blk_dim == 1;  // no vkCmdClearColorImage for block-compressed formats
+                }
                 init_image_create_locked(tex->vk_img.image, bar_aspect, tex->vk_img.mip_levels,
-                                         tex->vk_img.array_layers, home);
+                                         tex->vk_img.array_layers, home, clear);
+                if (clear) g_stat_cleared_cubes.fetch_add(1, std::memory_order_relaxed);
             }
             tex->vk_img.current_layout = home;
             image_owner_create(tex, {tex->vk_img.view, tex->array_view, tex->cube_view, tex->storage_view});
@@ -1072,6 +1360,21 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* des
                          tex->vk_img.width, tex->vk_img.height, tex->vk_img.depth, tex->vk_img.array_layers,
                          tex->vk_img.mip_levels, static_cast<int>(vk_fmt), is_3d ? 3u : 0u,
                          tex->cube_view ? " + 4 (cube)" : "");
+            }
+            if (cube_type && tex->vk_img.width > 1) {
+                tex->cube_traced = true;
+                cube_trace::reset(reinterpret_cast<const void*>(tex->vk_img.image));
+                cube_trace::cover_init(reinterpret_cast<const void*>(tex->vk_img.image), tex->vk_img.array_layers);
+                if (cube_trace::take_line()) {
+                    MLR_LOGI(kTag, "CubeTrace new id=0x%llx img=%p type=%llu %ux%u layers=%u (%u cubes) mips=%u fmt=%d "
+                             "usage=0x%llx storage=%llu heap=%d home=%d",
+                             static_cast<unsigned long long>(tex->gpu_id), reinterpret_cast<void*>(tex->vk_img.image),
+                             static_cast<unsigned long long>(tex->texture_type), tex->vk_img.width, tex->vk_img.height,
+                             tex->vk_img.array_layers, tex->vk_img.array_layers / 6, tex->vk_img.mip_levels,
+                             static_cast<int>(vk_fmt), static_cast<unsigned long long>(desc->usage),
+                             static_cast<unsigned long long>((desc->resource_options >> 4) & 0xF),
+                             heapmem::t_heap ? 1 : 0, static_cast<int>(home));
+                }
             }
         }
     }
@@ -1151,6 +1454,31 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
             const std::vector<VkFormat> cls = vk::reinterpret_view_formats(a);
             return std::find(cls.begin(), cls.end(), b) != cls.end();
         };
+        // Which reinterpreting views the game really makes (what any narrower format list would have to keep): once
+        // per image format, view format, render-target-ness and outcome.
+        if (vk_fmt != t->vk_img.format && !is_depth) {
+            const bool ok = (t->mutable_srgb && formats_view_compatible(vk_fmt, t->vk_img.format)) ||
+                            (t->mutable_any && in_class(t->vk_img.format, vk_fmt));
+            const bool rt = (t->usage & 0x4) != 0;
+            static std::mutex s_pair_mtx;
+            static std::unordered_set<uint64_t> s_pairs;
+            bool first = false;
+            {
+                std::lock_guard lock(s_pair_mtx);
+                first = s_pairs.insert((static_cast<uint64_t>(t->vk_img.format) << 32) | (static_cast<uint64_t>(vk_fmt) << 2) |
+                                       (rt ? 2u : 0u) | (ok ? 1u : 0u)).second;
+            }
+            if (first) {
+                MLR_LOGI(kTag, "Texture view: VkFormat %d image viewed as %d (MTL %llu -> %llu, %s, usage 0x%llx, "
+                         "%llux%llu, format list %s): %s", static_cast<int>(t->vk_img.format), static_cast<int>(vk_fmt),
+                         static_cast<unsigned long long>(t->mtl_pixel_format),
+                         static_cast<unsigned long long>(v->mtl_pixel_format), rt ? "render target" : "texture",
+                         static_cast<unsigned long long>(t->usage), static_cast<unsigned long long>(t->width),
+                         static_cast<unsigned long long>(t->height),
+                         t->mutable_any ? "size class" : t->mutable_srgb ? "sRGB twin" : "none",
+                         ok ? "reinterpreted" : "NOT in the list, the image format is used");
+            }
+        }
         if (vk_fmt != t->vk_img.format && !(t->mutable_srgb && formats_view_compatible(vk_fmt, t->vk_img.format)) &&
             !(t->mutable_any && in_class(t->vk_img.format, vk_fmt))) {
             static std::atomic<uint32_t> s_fmt_warn{0};
@@ -1185,9 +1513,9 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
         mips = std::min(mips, t->vk_img.mip_levels - base_mip);
         layers = std::min(layers, t->vk_img.array_layers - base_layer);
         v->view_base_mip = base_mip;
-        v->view_base_layer = t->vk_img.depth > 1 ? 0 : base_layer;
+        v->view_base_layer = (t->vk_img.depth > 1 || t->img_3d) ? 0 : base_layer;
         v->view_levels = std::max(1u, mips);
-        v->view_layers = t->vk_img.depth > 1 ? 1u : std::max(1u, layers);
+        v->view_layers = (t->vk_img.depth > 1 || t->img_3d) ? 1u : std::max(1u, layers);
         const VkImageLayout home = v->storage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         v->storage_view = VK_NULL_HANDLE;
         v->cube_view = VK_NULL_HANDLE;
@@ -1197,7 +1525,7 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
         v->vk_img.format = vk_fmt;
         const VkFormat storage_fmt = t->mutable_srgb ? srgb_to_unorm(vk_fmt) : vk_fmt;
         note_slot_live(v);
-        if (t->vk_img.depth > 1) {
+        if (t->vk_img.depth > 1 || t->img_3d) {
             // View of a 3D texture: only a 3D view of the same image is valid (no 2D-array aliasing).
             VkImageView v3d = create_2d_array_view(t->vk_img.image, vk_fmt, aspect, mips, 1, base_mip, 0,
                                                    VK_IMAGE_VIEW_TYPE_3D, vusage);
@@ -1235,6 +1563,14 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
         v->own_mask |= kTexOwnTbufBacking | kTexOwnSlot;
         note_slot_live(v);
         register_texture_buffer(v, t->tbuf_addr, t->tbuf_host, t->tbuf_bytes);
+    }
+    if (cube_trace::on(v) && cube_trace::take_for(reinterpret_cast<const void*>(v->vk_img.image), cube_trace::kView,
+                                                  cube_trace::kViewsPerImage)) {
+        MLR_LOGI(kTag, "CubeTrace view id=0x%llx of id=0x%llx img=%p type=%llu fmt=%d levels %u+%u layers %u+%u",
+                 static_cast<unsigned long long>(v->gpu_id), static_cast<unsigned long long>(t->gpu_id),
+                 reinterpret_cast<void*>(v->vk_img.image), static_cast<unsigned long long>(v->texture_type),
+                 static_cast<int>(v->vk_img.format), v->view_base_mip, v->view_levels, v->view_base_layer,
+                 v->view_layers);
     }
     return v;
 }

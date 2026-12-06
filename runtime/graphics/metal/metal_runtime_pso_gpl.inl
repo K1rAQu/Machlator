@@ -170,7 +170,7 @@ std::atomic<uint64_t> g_gpl_variant_fills{0};  // pass-format / depth-clamp vari
 bool gpl_on() {
     return g_debug_opts.pipeline_library && g_vk && g_vk->supports_pipeline_library() &&
            g_vk->pipeline_library_fast_linking() && g_vk->supports_cache_control() && !t_psolib_warmup &&
-           !g_gbuffer_null_fs && !g_gbuffer_null_vs;
+           !g_gbuffer_null_fs && !g_gbuffer_null_vs && !g_gbuffer_raster_discard;
 }
 
 // A stable name for a function's shader: the PSO library key (FNV of stage, name and AIR) when there is one.

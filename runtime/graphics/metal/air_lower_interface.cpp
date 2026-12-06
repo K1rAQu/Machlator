@@ -310,6 +310,12 @@ void AirLowering::lower_ret(const AirInst& inst) {
                                         {spv.type_pointer(kSpvStorageOutput, t_f32), ptr, out_clip, spv.const_u32(k)});
                             spv.emit_op(62 /* OpStore */, {ptr, e});
                         }
+                    } else if (fi < out_targets.size() && out_targets[fi] && kind == VsOut::Layer) {
+                        // ushort / uint / uchar layer index -> u32 (lane 0 of the int view).
+                        uint32_t v4 = coerce_to_v4int(fv, fair_t, false);
+                        uint32_t s = spv.alloc_id();
+                        spv.emit_op(81 /* OpCompositeExtract */, {t_u32, s, v4, 0});
+                        spv.emit_op(62 /* OpStore */, {out_targets[fi], s});
                     } else if (fi < out_targets.size() && out_targets[fi] && kind == VsOut::UInt) {
                         spv.emit_op(62 /* OpStore */, {out_targets[fi], coerce_to_v4int(fv, fair_t, false)});
                     } else if (fi < out_targets.size() && out_targets[fi]) {
@@ -341,6 +347,7 @@ void AirLowering::lower_ret(const AirInst& inst) {
 void AirLowering::declare_stage_interface() {
     iface_vars = {var_pc, var_textures, var_samplers};
     declare_ubo_blocks();
+    declare_rbuf_views();
     if (fn.stage == ShaderStage::Vertex) {
         in_vid = spv.add_variable(spv.type_pointer(kSpvStorageInput, t_u32), kSpvStorageInput);
         spv.add_decorate(in_vid, kSpvDecBuiltIn, {kSpvBuiltInVertexIndex});
@@ -358,6 +365,30 @@ void AirLowering::declare_stage_interface() {
         iface_vars.push_back(in_vid);
         iface_vars.push_back(in_iid);
         iface_vars.push_back(out_pos);
+        // [[base_vertex]] / [[base_instance]] (UE4 manual vertex fetch subtracts them from vertex_id / instance_id):
+        // BuiltIn BaseVertex / BaseInstance, DrawParameters capability (VkPhysicalDeviceVulkan11Features
+        // shaderDrawParameters). Metal and Vulkan agree: vertexOffset (indexed) or firstVertex, and firstInstance.
+        in_base_vertex = in_base_instance = 0;
+        bool want_bv = false, want_bi = false;
+        for (const auto& m : mod.param_meta) {
+            if (m.unused) continue;
+            want_bv |= m.semantic == "air.base_vertex";
+            want_bi |= m.semantic == "air.base_instance";
+        }
+        if (want_bv || want_bi) {
+            spv.add_capability(4427 /* DrawParameters */);
+            spv.add_extension("SPV_KHR_shader_draw_parameters");
+        }
+        if (want_bv) {
+            in_base_vertex = spv.add_variable(spv.type_pointer(kSpvStorageInput, t_u32), kSpvStorageInput);
+            spv.add_decorate(in_base_vertex, kSpvDecBuiltIn, {4424 /* BaseVertex */});
+            iface_vars.push_back(in_base_vertex);
+        }
+        if (want_bi) {
+            in_base_instance = spv.add_variable(spv.type_pointer(kSpvStorageInput, t_u32), kSpvStorageInput);
+            spv.add_decorate(in_base_instance, kSpvDecBuiltIn, {4425 /* BaseInstance */});
+            iface_vars.push_back(in_base_instance);
+        }
 
         // [[user(name)]] outputs -> Location from the name (see varying_location); integer ones as uvec4 so the
         // fragment side can read them flat and bit-exact. [[clip_distance]] -> BuiltIn ClipDistance: until v32 it
@@ -402,6 +433,18 @@ void AirLowering::declare_stage_interface() {
                 }
                 out_targets[om.field_idx] = out_clip;
                 vs_out_kind[om.field_idx] = VsOut::Clip;
+                continue;
+            }
+            if (om.semantic == "air.render_target_array_index" || om.semantic == "air.viewport_array_index") {
+                // Layered rendering: BuiltIn Layer (9) / ViewportIndex (10) from the vertex stage (SPIR-V 1.5
+                // ShaderLayer / ShaderViewportIndex, Vulkan 1.2 shaderOutputLayer / shaderOutputViewportIndex).
+                const bool layer = om.semantic == "air.render_target_array_index";
+                spv.add_capability(layer ? 69u /* ShaderLayer */ : 70u /* ShaderViewportIndex */);
+                uint32_t var = spv.add_variable(spv.type_pointer(kSpvStorageOutput, t_u32), kSpvStorageOutput);
+                spv.add_decorate(var, kSpvDecBuiltIn, {layer ? 9u : 10u});
+                iface_vars.push_back(var);
+                out_targets[om.field_idx] = var;
+                vs_out_kind[om.field_idx] = VsOut::Layer;
                 continue;
             }
             if (om.semantic != "air.vertex_output") {
@@ -595,6 +638,18 @@ void AirLowering::declare_stage_interface() {
                 in_front_facing = spv.add_variable(spv.type_pointer(kSpvStorageInput, t_bool), kSpvStorageInput);
                 spv.add_decorate(in_front_facing, kSpvDecBuiltIn, {17 /* FrontFacing */});
                 iface_vars.push_back(in_front_facing);
+            } else if ((pm.semantic == "air.render_target_array_index" || pm.semantic == "air.viewport_array_index") &&
+                       !pm.unused) {
+                // Layered passes: the layer / viewport the primitive went to (BuiltIn Layer 9 / ViewportIndex 10).
+                const bool layer = pm.semantic == "air.render_target_array_index";
+                uint32_t& var = layer ? in_layer : in_viewport_index;
+                if (var == 0) {
+                    spv.add_capability(layer ? 69u /* ShaderLayer */ : 70u /* ShaderViewportIndex */);
+                    var = spv.add_variable(spv.type_pointer(kSpvStorageInput, t_u32), kSpvStorageInput);
+                    spv.add_decorate(var, kSpvDecBuiltIn, {layer ? 9u : 10u});
+                    spv.add_decorate(var, 14 /* Flat */);
+                    iface_vars.push_back(var);
+                }
             }
         }
         clip_emul = clip_distance_emulated();
@@ -707,6 +762,88 @@ AirLowering::UboRoot AirLowering::make_ubo_root(uint32_t slot, uint32_t bda_u64)
     return {ubo_slot_var[slot], delta};
 }
 
+uint32_t AirLowering::ptr_addrspace(uint32_t vid) {
+    for (int depth = 0; depth < 32 && vid < mod.values.size(); ++depth) {
+        const AirInst* d = def_of(vid);
+        if (d != nullptr && !d->args.empty() && (d->rec_code == 43 /* GEP */ || d->rec_code == 3 /* CAST */)) {
+            const uint32_t src = d->args[0];
+            const uint32_t st = src < mod.values.size() ? mod.values[src].type_id : ~0u;
+            // A GEP's base / a pointer cast's source; an int -> pointer cast ends the chain at its own type.
+            if (d->rec_code == 43 || (st < mod.types.size() && mod.types[st].kind == AirType::Pointer)) {
+                vid = src;
+                continue;
+            }
+        }
+        const uint32_t t = mod.values[vid].type_id;
+        if (t < mod.types.size() && mod.types[t].kind == AirType::Pointer) return mod.types[t].addrspace;
+        return ~0u;
+    }
+    return ~0u;
+}
+
+// Read-only buffers through texel views (rbuf_views(), metal_shaders.hpp): only for a vertex or fragment shader that
+// writes no device memory -- no store through a device pointer, no atomics, no texture-buffer write (texture buffers
+// live in MTLBuffer memory), no memcpy / memset into device memory -- so a texture-cache fetch can never miss one of
+// the shader's own writes. Declares the RGBA32_UINT texel view table (set 0, binding kRbufBinding).
+void AirLowering::declare_rbuf_views() {
+    if (!rbuf_views() || linked != nullptr) return;
+    if (fn.stage != ShaderStage::Vertex && fn.stage != ShaderStage::Fragment) return;
+    bool any_buf = false;
+    for (const auto& m : mod.param_meta) {
+        if (!m.unused && (m.semantic == "air.buffer" || m.semantic == "air.indirect_buffer") && m.location_idx < 32) {
+            any_buf = true;
+        }
+    }
+    if (!any_buf) return;
+    for (const auto& ins : mod.insts) {
+        const uint32_t rc = ins.rec_code;
+        if (rc == 59 /* ATOMICRMW */ || rc == 38 /* ATOMICRMW_OLD */ || rc == 46 /* CMPXCHG */ ||
+            rc == 37 /* CMPXCHG_OLD */) {
+            return;
+        }
+        if (rc == 24 || rc == 44 /* STORE */) {
+            for (uint32_t a : ins.args) {
+                if (ptr_addrspace(a) == 1) return;
+            }
+        }
+        if (rc == 34 /* CALL */ && ins.callee_val_idx < mod.values.size()) {
+            const std::string& n = mod.values[ins.callee_val_idx].name;
+            if (n.rfind("air.atomic", 0) == 0 || n.rfind("air.write_texture_buffer", 0) == 0 || n == "mlr.rq.init") {
+                return;
+            }
+            if ((n.rfind("llvm.memcpy", 0) == 0 || n.rfind("llvm.memset", 0) == 0 || n.rfind("llvm.memmove", 0) == 0) &&
+                !ins.args.empty() && ptr_addrspace(ins.args[0]) == 1) {
+                return;
+            }
+        }
+    }
+    spv.add_capability(46 /* SampledBuffer */);
+    spv.add_capability(5304 /* UniformTexelBufferArrayDynamicIndexing */);
+    t_rbuf_img = spv.type_image(t_u32, 5 /* DimBuffer */, 0, 0, 0, 1 /* sampled */, 0 /* Unknown */);
+    var_rbuf = spv.add_variable(spv.type_pointer(kSpvStorageUniformConstant, spv.type_runtime_array(t_rbuf_img)),
+                                kSpvStorageUniformConstant);
+    spv.add_decorate(var_rbuf, kSpvDecDescriptorSet, {0});
+    spv.add_decorate(var_rbuf, kSpvDecBinding, {kRbufBinding});
+    iface_vars.push_back(var_rbuf);
+    rbuf_on = true;
+}
+
+// The view word of [[buffer(loc)]]: push constant for buffers 0..7, StageArgs table for the rest.
+uint32_t AirLowering::rbuf_view_word(uint32_t loc, bool fragment) {
+    const uint32_t out = spv.alloc_id();
+    if (loc < kPcInlineBufs) {
+        const uint32_t member = kPcFirstInlineView + (fragment ? kPcInlineBufs : 0u) + loc;
+        const uint32_t p = spv.alloc_id();
+        spv.emit_op(65 /* OpAccessChain */,
+                    {spv.type_pointer(kSpvStoragePushConstant, t_u32), p, var_pc, spv.const_u32(member)});
+        spv.emit_op(61 /* OpLoad */, {t_u32, out, p});
+        return out;
+    }
+    const uint32_t addr = spv.alloc_id();
+    spv.emit_op(128 /* OpIAdd */, {t_u64, addr, stage_args_bda, spv.const_u64(kStageArgsViewOffset + loc * 4ull)});
+    return emit_stage_args_load(t_u32, 4, addr);
+}
+
 // Kernel / stage parameters: built-ins, inputs, buffers, textures.
 void AirLowering::bind_parameters() {
     // Materialize Entry Function Parameters
@@ -727,6 +864,22 @@ void AirLowering::bind_parameters() {
             uint32_t id = spv.alloc_id();
             spv.emit_op(61 /* OpLoad */, {t_u32, id, in_iid});
             v.spv_id = id;
+        } else if ((pm.semantic == "air.base_vertex" && in_base_vertex != 0) ||
+                   (pm.semantic == "air.base_instance" && in_base_instance != 0) ||
+                   (pm.semantic == "air.render_target_array_index" && in_layer != 0) ||
+                   (pm.semantic == "air.viewport_array_index" && in_viewport_index != 0)) {
+            const uint32_t src = pm.semantic == "air.base_vertex"                   ? in_base_vertex
+                                 : pm.semantic == "air.base_instance"               ? in_base_instance
+                                 : pm.semantic == "air.render_target_array_index"   ? in_layer
+                                                                                    : in_viewport_index;
+            uint32_t id = spv.alloc_id();
+            spv.emit_op(61 /* OpLoad */, {t_u32, id, src});
+            v.spv_id = id;
+            if (spv_t != t_u32 && spv_t != 0) {  // AIR i32 maps to uint; anything narrower is converted
+                uint32_t c = spv.alloc_id();
+                spv.emit_op(113 /* OpUConvert */, {spv_t, c, id});
+                v.spv_id = c;
+            }
         } else if (pm.semantic == "air.position") {
             uint32_t id = spv.alloc_id();
             spv.emit_op(61 /* OpLoad */, {t_v4f32, id, in_frag_coord});
@@ -900,6 +1053,10 @@ void AirLowering::bind_parameters() {
             if (pm.location_idx < kPcInlineBufs && ubo_slot_var[pm.location_idx] != 0) {
                 const UboRoot ur = make_ubo_root(static_cast<uint32_t>(pm.location_idx), v.spv_id);
                 if (ur.var != 0) ubo_roots[v.guarded_root] = ur;
+            }
+            if (rbuf_on) {
+                rbuf_roots[v.guarded_root] =
+                    rbuf_view_word(static_cast<uint32_t>(pm.location_idx), fn.stage == ShaderStage::Fragment);
             }
         } else if (pm.semantic == "air.texture" && pm.location_idx < 64) {
             uint32_t off_id = spv.const_u64(256ULL + static_cast<uint64_t>(pm.location_idx) * 4ULL);

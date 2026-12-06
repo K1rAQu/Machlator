@@ -15,6 +15,7 @@
 #include <string>
 #include <thread>
 #include <unistd.h>
+#include <unordered_set>
 
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -251,6 +252,17 @@ size_t get_recent_log_lines(char* out, size_t cap, int max_lines) {
     }
     out[off] = '\0';
     return off;
+}
+
+bool log_first_time(const char* key) {
+    if (!key) return false;
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (const char* p = key; *p; ++p) h = (h ^ static_cast<uint8_t>(*p)) * 0x100000001b3ULL;
+    static std::mutex s_mtx;
+    static std::unordered_set<uint64_t> s_seen;
+    std::lock_guard lock(s_mtx);
+    if (s_seen.size() >= 65536) return false;
+    return s_seen.insert(h).second;
 }
 
 void log_msg(LogLevel level, const char* tag, const char* fmt, ...) {

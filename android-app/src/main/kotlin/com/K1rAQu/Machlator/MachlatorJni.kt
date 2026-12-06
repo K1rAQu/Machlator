@@ -55,6 +55,8 @@ object MachlatorJni {
         // The game's .app folder and its executable (Contents/MacOS/<CFBundleExecutable>), as the library found them.
         appBundleDir: String,
         exePath: String,
+        // CFBundleIdentifier of the game (the library entry's id).
+        bundleId: String,
     ): Int
 
     /** The profile of Cyberpunk 2077 (runtime/profiles/cp2077): the launcher's game file check belongs to it. */

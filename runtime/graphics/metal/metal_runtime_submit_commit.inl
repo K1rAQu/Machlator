@@ -6,6 +6,10 @@
 // phase 5: split without changing the compiled code).
 
 void cb_present_drawable(MlrMTLCommandBuffer* cb, objc::SEL, MlrCAMetalDrawable* drw) {
+    if (static std::atomic<int> s_n{0}; s_n.fetch_add(1, std::memory_order_relaxed) < 6) {
+        MLR_LOGI(kTag, "presentDrawable: #%d cb %p drawable %p thread %d", s_n.load(std::memory_order_relaxed),
+                 static_cast<void*>(cb), static_cast<void*>(drw), static_cast<int>(gettid()));
+    }
     if (!cb || !drw) return;
     ExclusiveRec lock(g_vk_cmd_mtx, kExPresentDrawable);  // the drawable's acquire semaphore and swapchain image state
     if (cb->pending_present && cb->pending_present != drw) g_stat_present_replaced.fetch_add(1, std::memory_order_relaxed);
@@ -256,6 +260,12 @@ void cb_number_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES(g_submit_mtx) {
     cb->submit_ns = mono_now_ns();
     low_latency::note_commit(cb->submit_seq, cb->submit_ns, cb->pending_present != nullptr);
     frame_probe::on_commit(cb);
+    if (cb->cube_traced.exchange(false, std::memory_order_relaxed) && cube_trace::take_line()) {
+        MLR_LOGI(kTag, "CubeTrace commit cb=%p as #%llu (frame %llu)", static_cast<void*>(cb),
+                 static_cast<unsigned long long>(cb->submit_seq),
+                 static_cast<unsigned long long>(g_present_count.load(std::memory_order_relaxed)));
+    }
+    staging_check::on_commit(cb);
     cb->status.store(2, std::memory_order_release);  // MTLCommandBufferStatusCommitted
 }
 

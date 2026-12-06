@@ -145,6 +145,10 @@ void pace_next_drawable() {
 }
 
 void* layer_next_drawable(MlrCAMetalLayer* l, objc::SEL) {
+    if (static std::atomic<int> s_n{0}; s_n.fetch_add(1, std::memory_order_relaxed) < 6) {
+        MLR_LOGI(kTag, "nextDrawable #%d on thread %d (caller %p)", s_n.load(std::memory_order_relaxed),
+                 static_cast<int>(gettid()), __builtin_return_address(0));
+    }
     if (!g_vk || g_vk->device() == VK_NULL_HANDLE) return nullptr;
     apply_surface_changes();
     if (g_surface_lost.load(std::memory_order_acquire) || g_vk->swapchain() == VK_NULL_HANDLE) {
