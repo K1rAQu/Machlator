@@ -49,7 +49,7 @@ class LibraryActivity : Activity() {
         private const val REQ_PICK_TREE = 2002
         private const val REQ_PICK_DRIVER = 2003
         private const val REQ_PICK_LSFG = 2004
-        private const val COLUMNS = 2
+        private const val KEY_LIBRARY_LIST = "library_list"
         private const val KEY_WELCOME_DONE = "welcome_done"
     }
 
@@ -77,8 +77,10 @@ class LibraryActivity : Activity() {
         window.statusBarColor = Ui.BG
         window.navigationBarColor = Ui.BG_DEEP
 
+        // Portrait: pages over a bar of destinations. Landscape: a rail of destinations at the left, pages beside it.
+        val wide = ui.landscape
         val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+            orientation = if (wide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
             setBackgroundColor(Ui.BG)
         }
         val pageHost = FrameLayout(this)
@@ -95,14 +97,20 @@ class LibraryActivity : Activity() {
             pageHost.addView(scroll, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT))
         }
-        root.addView(pageHost, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         val (nav, mark) = ui.bottomNav(listOf(
             Icon.GAMES to tr("Games", "Игры"),
             Icon.COMPONENTS to tr("Components", "Компоненты"),
             Icon.SETTINGS to tr("Settings", "Настройки"),
-        )) { selectTab(it) }
+        ), vertical = wide) { selectTab(it) }
         markTab = mark
-        root.addView(nav)
+        if (wide) {
+            nav.setPadding(0, dp(8), 0, 0)
+            root.addView(nav, LinearLayout.LayoutParams(ui.railWidth, LinearLayout.LayoutParams.MATCH_PARENT))
+            root.addView(pageHost, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+        } else {
+            root.addView(pageHost, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+            root.addView(nav)
+        }
 
         welcome = buildWelcome()
         val frame = FrameLayout(this)
@@ -110,8 +118,9 @@ class LibraryActivity : Activity() {
         frame.addView(welcome)
         frame.setOnApplyWindowInsetsListener { _, insets ->
             val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+            sideInsets = bars.left + bars.right
             root.setPadding(bars.left, bars.top, bars.right, 0)
-            nav.setPadding(dp(8), 0, dp(8), bars.bottom)
+            if (wide) pageHost.setPadding(0, 0, 0, bars.bottom) else nav.setPadding(dp(8), 0, dp(8), bars.bottom)
             welcome.setPadding(bars.left + dp(28), bars.top + dp(24), bars.right + dp(28), bars.bottom + dp(24))
             insets
         }
@@ -160,7 +169,31 @@ class LibraryActivity : Activity() {
 
     private fun pageColumn(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(20), dp(20), dp(20), dp(28))
+        if (ui.landscape) setPadding(dp(20), dp(12), dp(20), dp(16)) else setPadding(dp(20), dp(20), dp(20), dp(28))
+    }
+
+    /** Left and right system insets (a display cut-out in landscape), known after the first layout pass. */
+    private var sideInsets = 0
+
+    /** Width a page's content has, in pixels: the screen without the rail, the insets and the page's padding. */
+    private fun contentWidth(): Int =
+        resources.displayMetrics.widthPixels - sideInsets - (if (ui.landscape) ui.railWidth else 0) - dp(40)
+
+    /** Lays [items] out in rows of [columns] equal cells with a gap between them. */
+    private fun <T> addGrid(col: LinearLayout, items: List<T>, columns: Int, gap: Int, cell: (T) -> View) {
+        for (rowItems in items.chunked(columns)) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for (i in 0 until columns) {
+                val e = rowItems.getOrNull(i)
+                // An empty cell keeps the column width; height 1 (a plain View asked to wrap takes all the room there is).
+                val lp = LinearLayout.LayoutParams(0, if (e != null) LinearLayout.LayoutParams.WRAP_CONTENT else 1, 1f).apply {
+                    if (i > 0) leftMargin = dp(gap)
+                    bottomMargin = dp(gap)
+                }
+                row.addView(if (e != null) cell(e) else View(this), lp)
+            }
+            col.addView(row)
+        }
     }
 
     private fun requestAccess() {
@@ -278,19 +311,29 @@ class LibraryActivity : Activity() {
             L10n.russian -> "$count ${ruPlural(count, "игра", "игры", "игр")}"
             else -> "$count ${if (count == 1) "game" else "games"}"
         }
-        head.addView(ui.screenTitle(tr("Library", "Библиотека"), subtitle),
+        val wide = ui.landscape
+        val asList = prefs().getBoolean(KEY_LIBRARY_LIST, false)
+        head.addView(ui.screenTitle(tr("Library", "Библиотека"), subtitle, compact = wide),
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         if (count > 0) {
+            // Cards or a list: the button shows the view a tap switches to.
+            head.addView(ui.iconButton(if (asList) Icon.GAMES else Icon.LIST, Ui.TEXT) {
+                prefs().edit().putBoolean(KEY_LIBRARY_LIST, !asList).apply()
+                showGames()
+            }.apply {
+                contentDescription = if (asList) tr("Show as cards", "Показать карточками") else tr("Show as a list", "Показать списком")
+                (layoutParams as LinearLayout.LayoutParams).rightMargin = dp(10)
+            })
             head.addView(ImageView(this).apply {
                 setImageDrawable(IconDrawable(Icon.PLUS, Ui.ON_ACCENT))
                 setPadding(dp(11), dp(11), dp(11), dp(11))
                 background = RoundDrawable(Ui.ACCENT, 0, 0f, dp(24).toFloat())
                 contentDescription = tr("Add game", "Добавить игру")
                 setOnClickListener { pickFolder() }
-            }, LinearLayout.LayoutParams(dp(48), dp(48)))
+            }, if (wide) LinearLayout.LayoutParams(dp(44), dp(44)) else LinearLayout.LayoutParams(dp(48), dp(48)))
         }
         col.addView(head)
-        col.addView(spacer(18))
+        col.addView(spacer(if (wide) 10 else 18))
 
         if (!hasAccess()) {
             col.addView(LinearLayout(this).apply {
@@ -339,21 +382,16 @@ class LibraryActivity : Activity() {
         }
 
         val sorted = games.sortedBy { it.name.lowercase() }
-        for (rowGames in sorted.chunked(COLUMNS)) {
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            for (i in 0 until COLUMNS) {
-                val e = rowGames.getOrNull(i)
-                // An empty cell keeps the column width; height 1 (a plain View asked to wrap takes all the room there is).
-                val lp = LinearLayout.LayoutParams(0, if (e != null) LinearLayout.LayoutParams.WRAP_CONTENT else 1, 1f).apply {
-                    if (i > 0) leftMargin = dp(12)
-                    bottomMargin = dp(12)
-                }
-                row.addView(if (e != null) gameCard(e) else View(this), lp)
-            }
-            col.addView(row)
+        val widthDp = (contentWidth() / resources.displayMetrics.density).toInt()
+        if (asList) {
+            addGrid(col, sorted, if (wide) 2 else 1, 8) { gameRow(it) }
+        } else {
+            // Two cards across on a phone held upright; on its side smaller ones (about 125 dp), as many as fit, so that
+            // a whole row with its captions is in view.
+            addGrid(col, sorted, if (wide) (widthDp / 125).coerceIn(3, 9) else (widthDp / 160).coerceIn(2, 4), 12) { gameCard(it) }
         }
-        col.addView(ui.body(tr("Hold a card for details or to remove the game from the library.",
-            "Удерживайте карточку, чтобы посмотреть сведения или убрать игру из библиотеки."), Ui.DIM, 12f).apply {
+        col.addView(ui.body(tr("Hold a game for details or to remove it from the library.",
+            "Удерживайте игру, чтобы посмотреть сведения или убрать её из библиотеки."), Ui.DIM, 12f).apply {
             gravity = Gravity.CENTER
             setPadding(0, dp(10), 0, 0)
         })
@@ -388,7 +426,7 @@ class LibraryActivity : Activity() {
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = RoundDrawable(Ui.SURFACE, Ui.LINE, dp(1).toFloat(), dp(24).toFloat())
-            setPadding(dp(10), dp(10), dp(10), dp(14))
+            if (ui.landscape) setPadding(dp(8), dp(8), dp(8), dp(10)) else setPadding(dp(10), dp(10), dp(10), dp(14))
             addView(artwork(e, dp(16).toFloat()), LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT))
             addView(TextView(this@LibraryActivity).apply {
@@ -396,11 +434,11 @@ class LibraryActivity : Activity() {
                 setTextColor(Ui.TEXT)
                 textSize = 15.5f
                 typeface = Ui.MEDIUM
-                maxLines = 2
-                minLines = 2
+                maxLines = if (ui.landscape) 1 else 2
+                minLines = if (ui.landscape) 1 else 2
                 ellipsize = android.text.TextUtils.TruncateAt.END
                 setLineSpacing(0f, 1.05f)
-                setPadding(dp(4), dp(12), dp(4), 0)
+                setPadding(dp(4), if (ui.landscape) dp(8) else dp(12), dp(4), 0)
             })
             addView(TextView(this@LibraryActivity).apply {
                 text = listOf(e.version, e.engine).filter { it.isNotEmpty() }.joinToString(" · ")
@@ -413,7 +451,7 @@ class LibraryActivity : Activity() {
             addView(LinearLayout(this@LibraryActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(4), dp(9), dp(4), 0)
+                setPadding(dp(4), if (ui.landscape) dp(5) else dp(9), dp(4), 0)
                 addView(View(this@LibraryActivity).apply { background = RoundDrawable(color, 0, 0f, dp(4).toFloat()) },
                     LinearLayout.LayoutParams(dp(8), dp(8)))
                 addView(TextView(this@LibraryActivity).apply {
@@ -431,8 +469,58 @@ class LibraryActivity : Activity() {
         }
     }
 
+    /** A game as a row of the list view: a small icon, the name, what it is and whether it runs. */
+    private fun gameRow(e: GameEntry): View {
+        val (verdict, color) = verdictText(e)
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = RoundDrawable(Ui.SURFACE, Ui.LINE, dp(1).toFloat(), dp(20).toFloat())
+            setPadding(dp(10), dp(10), dp(14), dp(10))
+            addView(artwork(e, dp(13).toFloat(), small = true), LinearLayout.LayoutParams(dp(54), LinearLayout.LayoutParams.WRAP_CONTENT))
+            addView(LinearLayout(this@LibraryActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(14), 0, 0, 0)
+                addView(TextView(this@LibraryActivity).apply {
+                    text = e.name
+                    setTextColor(Ui.TEXT)
+                    textSize = 15.5f
+                    typeface = Ui.MEDIUM
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                })
+                addView(TextView(this@LibraryActivity).apply {
+                    text = listOf(e.version, e.engine, e.store).filter { it.isNotEmpty() }.joinToString(" · ")
+                    setTextColor(Ui.MUTED)
+                    textSize = 12f
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    setPadding(0, dp(2), 0, 0)
+                })
+                addView(LinearLayout(this@LibraryActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(4), 0, 0)
+                    addView(View(this@LibraryActivity).apply { background = RoundDrawable(color, 0, 0f, dp(4).toFloat()) },
+                        LinearLayout.LayoutParams(dp(8), dp(8)))
+                    addView(TextView(this@LibraryActivity).apply {
+                        text = verdict + if (e.updated) tr(" · updated", " · обновлена") else ""
+                        setTextColor(color)
+                        textSize = 12f
+                        typeface = Ui.MEDIUM
+                        maxLines = 1
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                        setPadding(dp(7), 0, 0, 0)
+                    })
+                })
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            setOnClickListener { openGame(e) }
+            setOnLongClickListener { cardMenu(e); true }
+        }
+    }
+
     /** The icon taken from the game's .icns on a quiet square, or the first letter of its name when there is none. */
-    private fun artwork(e: GameEntry, radius: Float): View {
+    private fun artwork(e: GameEntry, radius: Float, small: Boolean = false): View {
         val f = GameLibrary.iconFile(this, e.id)
         val bmp = if (f.isFile) runCatching { BitmapFactory.decodeFile(f.absolutePath) }.getOrNull() else null
         return SquareFrame(this).apply {
@@ -443,14 +531,14 @@ class LibraryActivity : Activity() {
                 addView(ImageView(this@LibraryActivity).apply {
                     setImageBitmap(bmp)
                     scaleType = ImageView.ScaleType.FIT_CENTER
-                    val pad = dp(10)
+                    val pad = if (small) dp(4) else dp(10)
                     setPadding(pad, pad, pad, pad)
                 }, lp)
             } else {
                 addView(TextView(this@LibraryActivity).apply {
                     text = e.name.trim().take(1).uppercase()
                     setTextColor(Ui.ACCENT)
-                    textSize = 46f
+                    textSize = if (small) 22f else 46f
                     typeface = Ui.BOLD
                     gravity = Gravity.CENTER
                 }, lp)
@@ -662,8 +750,8 @@ class LibraryActivity : Activity() {
     private fun showComponents() {
         val col = componentsBody
         col.removeAllViews()
-        col.addView(ui.screenTitle(tr("Components", "Компоненты"), tr("Shared by all games", "Общие для всех игр")))
-        col.addView(spacer(18))
+        col.addView(ui.screenTitle(tr("Components", "Компоненты"), tr("Shared by all games", "Общие для всех игр"), compact = ui.landscape))
+        col.addView(spacer(if (ui.landscape) 10 else 18))
 
         val drv = ui.panel()
         drv.addView(ui.header("", tr("Vulkan drivers", "Драйверы Vulkan"), "adrenotools"))
@@ -715,6 +803,7 @@ class LibraryActivity : Activity() {
                 "Lossless.dll из папки программы Lossless Scaling, установленной в Steam; в приложение он не входит."),
             Ui.DIM, 12f))
         col.addView(fg, ui.panelLp())
+        if (ui.landscape) ui.twoColumns(col, 2, contentWidth())
     }
 
     /** A component in a list: name, a quiet line, an optional warning, and a delete button when it can be removed. */
@@ -753,8 +842,9 @@ class LibraryActivity : Activity() {
         val col = settingsBody
         col.removeAllViews()
         col.addView(ui.screenTitle(tr("Settings", "Настройки"),
-            tr("The launcher's own; a game's settings are on its screen", "Самого лаунчера; настройки игры — на её экране")))
-        col.addView(spacer(18))
+            tr("The launcher's own; a game's settings are on its screen", "Самого лаунчера; настройки игры — на её экране"),
+            compact = ui.landscape))
+        col.addView(spacer(if (ui.landscape) 10 else 18))
 
         val lang = ui.panel()
         lang.addView(ui.header("", tr("Language", "Язык")))
@@ -787,6 +877,7 @@ class LibraryActivity : Activity() {
         about.addView(ui.stat("Android", Build.VERSION.RELEASE ?: "?", Ui.TEXT))
         about.addView(ui.ghost(tr("Licences", "Лицензии")) { showLicences() }, ui.full(View(this), 12))
         col.addView(about, ui.panelLp())
+        if (ui.landscape) ui.twoColumns(col, 2, contentWidth())
     }
 
     /** The licence texts that travel inside the APK (assets/licenses/, put there by tools/build_apk.py). */

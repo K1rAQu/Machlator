@@ -14,7 +14,7 @@ import android.graphics.drawable.Drawable
  * fills except small dots.
  */
 enum class Icon {
-    GAMES, COMPONENTS, SETTINGS, PLAY, DISPLAY, CHIP, BUG, LOG, PLUS, BACK, FOLDER, TRASH, INFO, CHECK, DOWNLOAD
+    GAMES, COMPONENTS, SETTINGS, PLAY, DISPLAY, CHIP, BUG, LOG, PLUS, BACK, FOLDER, TRASH, INFO, CHECK, DOWNLOAD, LIST
 }
 
 class IconDrawable(private val icon: Icon, color: Int, private val sizePx: Int = -1) : Drawable() {
@@ -130,6 +130,13 @@ class IconDrawable(private val icon: Icon, color: Int, private val sizePx: Int =
                 path.reset()
                 path.moveTo(5f, 12.5f); path.lineTo(10f, 17.5f); path.lineTo(19f, 7f)
                 canvas.drawPath(path, stroke)
+            }
+            Icon.LIST -> {
+                // Three rows, each a dot and a line: a list.
+                for (y in listOf(6.5f, 12f, 17.5f)) {
+                    canvas.drawCircle(5.2f, y, 1.3f, fill)
+                    canvas.drawLine(9.5f, y, 20f, y, stroke)
+                }
             }
             Icon.DOWNLOAD -> {
                 canvas.drawLine(12f, 4f, 12f, 15f, stroke)

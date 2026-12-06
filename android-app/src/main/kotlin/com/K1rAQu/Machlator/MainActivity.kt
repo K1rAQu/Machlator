@@ -165,14 +165,24 @@ class MainActivity : Activity() {
         window.navigationBarColor = Ui.BG_DEEP
         loadPrefs()
 
+        // Portrait: the game's header, the pages, a bar of pages at the bottom. Landscape (height is scarce): a rail at
+        // the left with "back" and the pages, a one-line header, and each page's cards in two columns.
+        val wide = ui.landscape
         val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+            orientation = if (wide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
             setBackgroundColor(Ui.BG)
         }
-        root.addView(buildTopBar())
+        val main = if (wide) LinearLayout(this).apply { orientation = LinearLayout.VERTICAL } else root
+        main.addView(buildTopBar(wide))
 
         val pageHost = FrameLayout(this)
-        listOf(buildPlayPage(), buildGraphicsPage(), buildSystemPage(), buildDebugPage(), buildLogsPage()).forEach { content ->
+        val pageWidth = resources.displayMetrics.widthPixels - ui.railWidth - dp(32) - dp(40)  // rail, padding, cut-out allowance
+        val built = listOf(buildPlayPage(), buildGraphicsPage(), buildSystemPage(), buildDebugPage(), buildLogsPage())
+        if (wide) {
+            for (i in listOf(TAB_PLAY, TAB_GFX, TAB_SYSTEM)) (built[i] as? LinearLayout)?.let { ui.twoColumns(it, 0, pageWidth) }
+            if (::debugBody.isInitialized) ui.twoColumns(debugBody, 0, pageWidth)
+        }
+        built.forEach { content ->
             val scroll = ScrollView(this).apply {
                 isFillViewport = true
                 isVerticalScrollBarEnabled = false
@@ -181,15 +191,20 @@ class MainActivity : Activity() {
             pages += scroll
             pageHost.addView(scroll, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         }
-        root.addView(pageHost, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-        val nav = buildNavBar()
-        root.addView(nav)
+        main.addView(pageHost, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        val nav = buildNavBar(wide)
+        if (wide) {
+            root.addView(nav, LinearLayout.LayoutParams(ui.railWidth, LinearLayout.LayoutParams.MATCH_PARENT))
+            root.addView(main, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+        } else {
+            root.addView(nav)
+        }
         // targetSdk 35 draws edge-to-edge: keep the header below the status bar and the tabs above the
         // gesture bar (the nav background still extends under it).
         root.setOnApplyWindowInsetsListener { v, insets ->
             val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
             v.setPadding(bars.left, bars.top, bars.right, 0)
-            nav.setPadding(dp(4), 0, dp(4), bars.bottom)
+            if (wide) pageHost.setPadding(0, 0, 0, bars.bottom) else nav.setPadding(dp(4), 0, dp(4), bars.bottom)
             insets
         }
         setContentView(root)
@@ -315,9 +330,36 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------- chrome
 
     /** Back to the library, the game's icon, its name and what it is. */
-    private fun buildTopBar(): View = LinearLayout(this).apply {
+    private fun buildTopBar(compact: Boolean): View = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
+        if (compact) {
+            // Landscape: one line (icon, name, what it is); "back" is on the rail.
+            setPadding(dp(16), dp(8), dp(20), dp(4))
+            val icon = GameLibrary.iconFile(this@MainActivity, game.id)
+            val bmp = if (icon.isFile) runCatching { android.graphics.BitmapFactory.decodeFile(icon.absolutePath) }.getOrNull() else null
+            if (bmp != null) {
+                addView(android.widget.ImageView(this@MainActivity).apply { setImageBitmap(bmp) }, LinearLayout.LayoutParams(dp(26), dp(26)))
+            }
+            addView(TextView(this@MainActivity).apply {
+                text = game.name
+                setTextColor(Ui.TEXT)
+                textSize = 16f
+                typeface = Ui.BOLD
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                setPadding(dp(10), 0, 0, 0)
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = listOf(game.version, game.engine, game.store).filter { it.isNotEmpty() }.joinToString(" · ")
+                setTextColor(Ui.MUTED)
+                textSize = 12.5f
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                setPadding(dp(12), 0, 0, 0)
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            return@apply
+        }
         setPadding(dp(12), dp(10), dp(20), dp(10))
         addView(ui.iconButton(Icon.BACK, Ui.TEXT, filled = false) { backToLibrary() }.apply {
             contentDescription = tr("Library", "Библиотека")
@@ -356,8 +398,11 @@ class MainActivity : Activity() {
         finish()
     }
 
-    private fun buildNavBar(): View {
-        val (bar, mark) = ui.bottomNav(TABS) { selectTab(it) }
+    private fun buildNavBar(rail: Boolean): View {
+        val back = if (rail) ui.iconButton(Icon.BACK, Ui.TEXT, filled = false) { backToLibrary() }.apply {
+            contentDescription = tr("Library", "Библиотека")
+        } else null
+        val (bar, mark) = ui.bottomNav(TABS, vertical = rail, top = back) { selectTab(it) }
         markTab = mark
         return bar
     }

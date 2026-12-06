@@ -323,6 +323,21 @@ void AirLowering::declare_globals() {
         if (gv.kind != AirValue::Global) continue;
         if (gv.type_id >= mod.types.size() || mod.types[gv.type_id].kind == AirType::Function) continue;
         if (gv.init_id == 0 || gv.init_id - 1 >= mod.values.size()) continue;
+        if (gv.addrspace == 2 && gv.name.rfind("__air_sampler_state", 0) == 0) {
+            // A constexpr sampler (MSL `constexpr sampler s(...)`): a constant i64 that packs the sampler's settings,
+            // handed to air.sample_* as the sampler argument (listed in !air.sampler_states). First seen: Stray 1.5,
+            // its pshader_draw_pixel_* (the interface library's shaders). The packing is not decoded yet: the use
+            // reads as the nil sampler handle, which the slot mask turns into a table entry holding the default
+            // sampler (as the Stray port did, there by leaving the value unresolved). Declared as a Private i64
+            // variable it reached the slot arithmetic as a pointer: invalid SPIR-V, and Adreno's compiler crashed
+            // on it (Stray, 0.1.17).
+            MLR_LOGW("AIR2SPV", "%s: constexpr sampler %s (state bits 0x%llx) is not decoded: the default sampler is used",
+                     fn.name.c_str(), gv.name.c_str(),
+                     static_cast<unsigned long long>(mod.values[gv.init_id - 1].u_val));
+            mod.values[gidx].spv_type = t_u64;
+            mod.values[gidx].spv_id = spv.const_u64(0);
+            continue;
+        }
         const auto& init_v = mod.values[gv.init_id - 1];
         uint32_t spv_elem_ty = map_type(gv.type_id);
         uint32_t spv_init = 0;

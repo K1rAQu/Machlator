@@ -538,20 +538,61 @@ class UiKit(private val ctx: Context) {
     // ---- pieces shared by the launcher's screens ---------------------------------------------------------------------
 
     /** The large title at the top of a screen, with a quiet line under it. */
-    fun screenTitle(title: String, subtitle: String = ""): LinearLayout = LinearLayout(ctx).apply {
-        orientation = LinearLayout.VERTICAL
+    fun screenTitle(title: String, subtitle: String = "", compact: Boolean = false): LinearLayout = LinearLayout(ctx).apply {
+        // Compact (landscape, where height is scarce): one line, the quiet text beside the title.
+        orientation = if (compact) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+        if (compact) gravity = Gravity.BOTTOM
         addView(TextView(ctx).apply {
             text = title
             setTextColor(Ui.TEXT)
-            textSize = 28f
+            textSize = if (compact) 20f else 28f
             typeface = Ui.BOLD
-            maxLines = 2
+            maxLines = if (compact) 1 else 2
         })
         if (subtitle.isNotEmpty()) addView(TextView(ctx).apply {
             text = subtitle
             setTextColor(Ui.MUTED)
             textSize = 13f
-            setPadding(0, dp(2), 0, 0)
+            maxLines = if (compact) 1 else 3
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(if (compact) dp(12) else 0, dp(2), 0, if (compact) dp(2) else 0)
+        })
+    }
+
+    /** Landscape: height is scarce and width is not. Screens then put their destinations on a rail at the left
+     *  ([bottomNav] with vertical = true), shrink their titles and lay cards out in columns ([twoColumns]). */
+    val landscape: Boolean
+        get() = ctx.resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+
+    /** Width of the rail of destinations in landscape. */
+    val railWidth: Int get() = dp(82)
+
+    /**
+     * Rearranges the children of the vertical [col] from index [keepTop] on into two columns of about equal height
+     * (each child measured at half of [widthPx]; a child goes to the shorter column, so the reading order stays
+     * roughly top to bottom). For pages of cards in landscape.
+     */
+    fun twoColumns(col: LinearLayout, keepTop: Int, widthPx: Int) {
+        val kids = (keepTop until col.childCount).map { col.getChildAt(it) }
+        if (kids.size < 2 || widthPx <= 0) return
+        col.removeViews(keepTop, kids.size)
+        val gap = dp(12)
+        val colW = (widthPx - gap) / 2
+        val left = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+        val right = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+        var hl = 0
+        var hr = 0
+        for (k in kids) {
+            k.measure(View.MeasureSpec.makeMeasureSpec(colW, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+            val lp = k.layoutParams as? android.view.ViewGroup.MarginLayoutParams
+            val h = (if (k.visibility == View.GONE) 0 else k.measuredHeight) + (lp?.topMargin ?: 0) + (lp?.bottomMargin ?: 0)
+            if (hl <= hr) { left.addView(k); hl += h } else { right.addView(k); hr += h }
+        }
+        col.addView(LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(left, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(right, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = gap })
         })
     }
 
@@ -584,9 +625,11 @@ class UiKit(private val ctx: Context) {
 
     /**
      * The bar of destinations at the bottom of a screen: an icon over a label, the current one on an accent pill.
-     * Returns the bar and a function that marks destination i as current.
+     * [vertical]: the same destinations as a rail for the left edge (landscape), with [top] (a back button) above
+     * them. Returns the bar and a function that marks destination i as current.
      */
-    fun bottomNav(items: List<Pair<Icon, String>>, onSelect: (Int) -> Unit): Pair<LinearLayout, (Int) -> Unit> {
+    fun bottomNav(items: List<Pair<Icon, String>>, vertical: Boolean = false, top: View? = null,
+                  onSelect: (Int) -> Unit): Pair<LinearLayout, (Int) -> Unit> {
         val cells = ArrayList<LinearLayout>()
         val icons = ArrayList<IconDrawable>()
         fun paint(sel: Int) = cells.forEachIndexed { i, cell ->
@@ -599,8 +642,12 @@ class UiKit(private val ctx: Context) {
             }
         }
         val bar = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
+            orientation = if (vertical) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
             setBackgroundColor(Ui.BG_DEEP)
+            if (vertical) gravity = Gravity.CENTER_HORIZONTAL
+        }
+        if (vertical && top != null) {
+            bar.addView(top, LinearLayout.LayoutParams(dp(42), dp(42)).apply { topMargin = dp(2) })
         }
         items.forEachIndexed { i, (icon, label) ->
             val drawable = IconDrawable(icon, Ui.DIM)
@@ -608,22 +655,23 @@ class UiKit(private val ctx: Context) {
             val cell = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
-                setPadding(0, dp(8), 0, dp(6))
+                setPadding(0, if (vertical) dp(3) else dp(8), 0, if (vertical) dp(3) else dp(6))
                 addView(android.widget.ImageView(ctx).apply {
                     setImageDrawable(drawable)
-                    setPadding(dp(19), dp(5), dp(19), dp(5))
-                }, LinearLayout.LayoutParams(dp(62), dp(32)))
+                    if (vertical) setPadding(dp(19), dp(4), dp(19), dp(4)) else setPadding(dp(19), dp(5), dp(19), dp(5))
+                }, LinearLayout.LayoutParams(dp(62), if (vertical) dp(28) else dp(32)))
                 addView(TextView(ctx).apply {
                     text = label
-                    textSize = 11.5f
+                    textSize = if (vertical) 11f else 11.5f
                     gravity = Gravity.CENTER
                     maxLines = 1
-                    setPadding(0, dp(4), 0, 0)
+                    setPadding(0, if (vertical) dp(1) else dp(4), 0, 0)
                 })
                 setOnClickListener { onSelect(i) }
             }
             cells += cell
-            bar.addView(cell, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            bar.addView(cell, if (vertical) LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT) else LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         }
         return bar to { sel: Int -> paint(sel) }
     }
