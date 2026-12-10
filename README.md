@@ -58,6 +58,9 @@ Other arm64 Mac games may or may not start: there is no general compatibility ye
   launcher reads the bundle, icon, engine and store by itself.
 - **Stores (experimental).** Sign in to **Steam**, **Epic Games** or **GOG** and download the Mac builds of games your
   account owns.
+- **Games on a USB SSD or a memory card (experimental).** Download store games to an external drive, or add a game that
+  is already on it. FAT, exFAT and NTFS drives are recognised, as far as the phone itself can mount them. If the drive
+  is unplugged during a download, plug it back in and continue.
 - **Steam for games.** Games that talk to Steam use Valve's own Steam client for Android arm64, downloaded on your
   phone from Valve's servers (never shipped in the APK).
 - **Saves.** Export and import a game's saves as a `.zip`, and browse them in the system **Files** app (the
@@ -81,7 +84,8 @@ Other arm64 Mac games may or may not start: there is no general compatibility ye
   tested GPU. Mali, Xclipse and PowerVR have not been tried and are not expected to work.
 - RAM: 12 GB is the only tested size. 8 GB phones may run lighter games; big games can be closed by the system for
   lack of memory.
-- Free storage for the games, plus room for the shader cache (several GB for large games).
+- Free storage for the games, plus room for the shader cache (several GB for large games). The games can be on a USB
+  drive or a memory card; the shader cache stays in the phone's own storage.
 
 **GPU driver**
 
@@ -104,7 +108,9 @@ Other arm64 Mac games may or may not start: there is no general compatibility ye
 4. Tap the game, then **Start**. The first start compiles a large number of shaders and can take several minutes. Later
    starts reuse the cache.
 
-**Updating:** install the new APK over the old one. Your games, saves and settings stay. Every release is signed with
+**Updating:** since 0.3.18 the launcher can do it: **Settings → Version and updates** checks this repository's latest
+release, downloads the APK, verifies it and hands it to Android to install. Or install the new APK over the old one by
+hand. Your games, saves and settings stay. Every release is signed with
 the same key; if Android refuses to update (a build from somewhere else), back up your saves before uninstalling.
 
 ## Logs and bug reports
