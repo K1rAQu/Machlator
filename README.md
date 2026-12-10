@@ -145,26 +145,3 @@ Games, GOG, Qualcomm, AMD, Google, or the developers and publishers of any game.
   your own risk. Passwords are typed only into the stores' own sign-in; the launcher keeps only the token the store
   issues, until you sign out.
 - Use at your own risk: games can make the phone very hot, and custom GPU drivers can be unstable.
-
----
-
-## По-русски
-
-Machlator запускает **нативные macOS-игры для Apple silicon (arm64)** на Android-смартфонах со Snapdragon. Код с обеих
-сторон arm64, поэтому эмуляции процессора нет, Wine и виртуальной машины тоже. Рантайм загружает Mach-O игры и даёт ту
-часть macOS, которой игра реально пользуется: Darwin, Objective-C, нужные фреймворки и Metal поверх Vulkan со своим
-переводчиком шейдеров. Игры только под Intel не запустятся.
-
-- **Игры.** Поддерживаются Cyberpunk 2077, Lies of P, Control и Sid Meier's Civilization VI (версия Steam, одиночная
-  игра; сетевая пока не работает: сервер 2K отклоняет вход). Экспериментально: Stray (тестируется), Palworld (не
-  рисуются ближние объекты; сетевая игра требует Game Center и не работает), Frostpunk 2 (виден только интерфейс).
-- **Требования.** Android 12+, Snapdragon с Adreno 7xx/8xx и Vulkan 1.3, root не нужен. Проверено на одном телефоне:
-  OPPO K13 Turbo Pro (Snapdragon 8s Gen 4, Adreno 825, Android 16, 12 ГБ).
-- **Установка.** APK со страницы Releases, доступ ко всем файлам, игра из папки, образа `.dmg` или магазина (Steam,
-  Epic, GOG — экспериментально). Обновление — новый APK поверх старого, игры и сохранения остаются.
-- **Ошибки.** Создайте issue: игра, что произошло и **файл лога** `machlator_<дата>.log` из папки `logs` рядом с
-  игрой. Версия приложения, телефон, процессор, GPU и драйвер в логе уже записаны.
-- **Игры должны быть ваши.** Файлов игр в проекте нет, защита от копирования и проверки владения не обходятся.
-  Проект неофициальный и не связан с Apple, Valve, Epic, GOG и издателями игр.
-- **Как это сделано.** Большую часть кода пишет ИИ-ассистент (Claude от Anthropic) под руководством автора; каждая
-  сборка проверяется на реальном телефоне.
