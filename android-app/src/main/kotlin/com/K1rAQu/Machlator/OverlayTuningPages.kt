@@ -340,20 +340,16 @@ internal object PicturePage {
 
     private fun widescreen(h: OverlayHost, item: OverlayItem) {
         val live = h.live
-        lateinit var sel: OverlaySelect
-        sel = h.selectRow(tr("Aspect ratio", "Соотношение сторон", "Співвідношення сторін"),
-            tr("The height stays, the width follows. Screen: the phone's own shape, no black bars.",
-                "Высота остаётся, ширина следует соотношению. «Экран»: пропорции телефона, без чёрных полос.",
-                "Висота залишається, ширина йде за співвідношенням. «Екран»: пропорції телефона, без чорних смуг."),
+        h.selectRow(tr("Aspect ratio", "Соотношение сторон", "Співвідношення сторін"),
+            tr("The height stays, the width follows. Screen: the phone's or tablet's own shape, no black bars.",
+                "Высота остаётся, ширина следует соотношению. «Экран»: пропорции телефона или планшета, без чёрных полос.",
+                "Висота залишається, ширина йде за співвідношенням. «Екран»: пропорції телефона чи планшета, без чорних смуг."),
             LiveSettings.ASPECT_LABELS, live.aspectMode, tag = h.tagOf(item)) { i ->
-            if (h.onAspect(i)) {
-                live.aspectMode = i
-                h.save()
-                // The spatial upscaler's sizes follow the new shape.
-                if (OverlayModel.spatialUpscalers(h.facts)) h.rebuild()
-            } else {
-                sel.set(live.aspectMode)
-            }
+            h.onAspect(i)
+            live.aspectMode = i
+            h.save()
+            // The spatial upscaler's sizes follow the new shape.
+            if (OverlayModel.spatialUpscalers(h.facts)) h.rebuild()
         }
     }
 }

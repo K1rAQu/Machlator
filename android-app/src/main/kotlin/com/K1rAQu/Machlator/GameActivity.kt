@@ -92,9 +92,16 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         const val EXTRA_DISCORD_STUB = "discord_stub"         // a bundled Discord SDK replaced by the runtime's stub
         const val EXTRA_FILES_CHECK = "files_check"           // the launcher's game file check of this start, for the log
 
-        /** Render width for `height` at the screen's aspect ratio (a multiple of 8). */
-        fun wideWidth(height: Int, aspect: Double): Int =
-            (Math.round(height * aspect / 8.0).toInt() * 8).coerceAtLeast(16)
+        /**
+         * Render width for `height` in an aspect mode (LiveSettings.ASPECT_*), a multiple of 8; `screen` is the screen's
+         * long side / short side, any shape: wider than 16:9 (phones) or narrower (tablets, foldables). At 16:9 it is
+         * `width16x9`, the launcher's own width for that height.
+         */
+        fun renderWidth(mode: Int, height: Int, width16x9: Int, screen: Double): Int {
+            val aspect = LiveSettings.aspectRatio(mode, screen)
+            if (Math.abs(aspect - 16.0 / 9.0) <= 0.01) return width16x9
+            return (Math.round(height * aspect / 8.0).toInt() * 8).coerceAtLeast(16)
+        }
         /** How long the game may take to save and end when the player quits (quitGame). */
         private const val QUIT_GAME_MS = 6000L
         private const val LOG_ROWS = 3
@@ -152,6 +159,12 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             if (vh > h) {
                 vh = h
                 vw = (h.toLong() * aw / ah).toInt()
+            }
+            // The render width is rounded to a multiple of 8, so a picture of the screen's own shape misses it by a few
+            // pixels: up to 1 % is filled instead of leaving a thin bar.
+            if (w - vw <= w / 100 && h - vh <= h / 100) {
+                vw = w
+                vh = h
             }
             setMeasuredDimension(vw, vh)
         }
@@ -1060,9 +1073,9 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // extra copy.
         gameWidth = intent.getIntExtra(EXTRA_RENDER_WIDTH, 1920).coerceIn(160, 7680)
         gameHeight = intent.getIntExtra(EXTRA_RENDER_HEIGHT, 1080).coerceIn(90, 4320)
-        // Widescreen: the game gets a screen with the phone's own aspect ratio (about 20:9) instead of 16:9, so its
-        // picture fills the whole width. It is a real wider view (the game supports ultrawide), not a stretch; the
-        // height stays what the launcher chose, the width grows.
+        // ASPECT_SCREEN: the game gets a screen with the device's own aspect ratio (a phone's 20:9, a tablet's 16:10 or
+        // 3:2) instead of 16:9, so its picture fills the whole screen. It is a real view of that shape, not a stretch;
+        // the height stays what the launcher chose, the width follows.
         baseGameWidth = gameWidth
         if (!psoWarmupOnly && live.aspectMode != LiveSettings.ASPECT_16_9) setAspectSize(live.aspectMode)
         surfaceView = AspectSurfaceView(this, gameWidth, gameHeight)
@@ -1202,31 +1215,18 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var surfaceView: AspectSurfaceView
     private lateinit var textInput: GameTextInput
     private lateinit var overlayFacts: OverlayFacts
-    /** Widescreen: the screen's aspect ratio the game renders at (0 = off, 16:9 sizes). */
-    private var screenAspect = 0.0
     private var lastSurfaceW = 0
     private var lastSurfaceH = 0
 
-    /** The launcher's 16:9 width for the chosen render height (gameWidth is wider with widescreen on). */
+    /** The launcher's 16:9 width for the chosen render height (gameWidth differs in another aspect mode). */
     private var baseGameWidth = 1920
 
-    /**
-     * Sets gameWidth / screenAspect for an aspect mode (LiveSettings.ASPECT_*): the height stays, the width follows the
-     * ratio (16:9 = the launcher's own width). False only for ASPECT_SCREEN on a screen that is not wider than 16:9.
-     */
-    private fun setAspectSize(mode: Int): Boolean {
-        if (mode == LiveSettings.ASPECT_16_9) {
-            screenAspect = 0.0
-            gameWidth = baseGameWidth
-            return true
-        }
+    /** Sets gameWidth for an aspect mode (LiveSettings.ASPECT_*): the height stays, the width follows the ratio. */
+    private fun setAspectSize(mode: Int) {
         val b = windowManager.currentWindowMetrics.bounds
         val screen = maxOf(b.width(), b.height()).toDouble() / minOf(b.width(), b.height()).coerceAtLeast(1)
-        if (mode == LiveSettings.ASPECT_SCREEN && screen <= 16.0 / 9.0 + 0.01) return false
-        val aspect = LiveSettings.aspectRatio(mode, screen)
-        screenAspect = aspect
-        gameWidth = wideWidth(gameHeight, aspect)
-        return true
+        gameWidth = renderWidth(mode, gameHeight, baseGameWidth, screen)
+        android.util.Log.i("MLR_UI", "aspect mode $mode: window ${b.width()}x${b.height()}, the game gets ${gameWidth}x$gameHeight")
     }
 
     /**
@@ -1234,17 +1234,12 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
      * tells the game that its screen changed size (as macOS does on a window resize). A game that does not follow
      * keeps rendering the old size, fitted into the new surface with bars; the setting then applies at the next start.
      */
-    private fun applyAspect(mode: Int): Boolean {
-        if (!setAspectSize(mode)) {
-            Toast.makeText(this, tr("The screen is not wider than 16:9: nothing to change", "Экран не шире 16:9: менять нечего",
-                "Екран не ширший за 16:9: змінювати нічого"), Toast.LENGTH_SHORT).show()
-            return false
-        }
+    private fun applyAspect(mode: Int) {
+        setAspectSize(mode)
         surfaceView.setAspect(gameWidth, gameHeight)
         overlayFacts.renderWidth = gameWidth
         applySurfaceSize()
         MachlatorJni.nativeSetDisplaySize(gameWidth, gameHeight)
-        return true
     }
 
     /** The spatial upscaler that runs: the player's choice, for a game without a MetalFX upscaler (it has its own). */

@@ -136,11 +136,11 @@ class LiveSettings {
     var compileMode = COMPILE_BALANCED
     /**
      * The shape of the screen the game gets (user, 2026-12-09): ASPECT_16_9 (the launcher's sizes), ASPECT_SCREEN (the
-     * phone's own, full width), ASPECT_21_9, ASPECT_16_10, ASPECT_4_3. The height is the chosen render height; the
+     * device's own, wider or narrower than 16:9: no bars), ASPECT_21_9, ASPECT_16_10, ASPECT_4_3. The height is the chosen render height; the
      * width follows the ratio. Up to 0.2.44 only 16:9 or the screen's ([widescreen]).
      */
     var aspectMode = ASPECT_16_9
-    /** The game renders at the screen's own aspect ratio (full width) instead of 16:9 (= aspectMode ASPECT_SCREEN). */
+    /** The game renders at the screen's own aspect ratio instead of 16:9 (= aspectMode ASPECT_SCREEN). */
     var widescreen: Boolean
         get() = aspectMode == ASPECT_SCREEN
         set(v) { aspectMode = if (v) ASPECT_SCREEN else ASPECT_16_9 }
@@ -296,7 +296,7 @@ class LiveSettings {
         /** The choices in the order shown (index = aspectMode). */
         val ASPECT_LABELS get() = listOf("16:9", tr("Screen", "Экран", "Екран"), "21:9", "16:10", "4:3")
 
-        /** Width / height of [mode]; [screen] is the phone's own (long side / short side). */
+        /** Width / height of [mode]; [screen] is the device's own (long side / short side). */
         fun aspectRatio(mode: Int, screen: Double): Double = when (mode) {
             ASPECT_SCREEN -> screen
             ASPECT_21_9 -> 21.0 / 9.0

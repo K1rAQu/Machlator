@@ -29,8 +29,8 @@ class OverlayHost(
     val state: OverlayState,
     /** The game's control layouts (GameActivity holds and saves them). */
     val controls: () -> ControlProfiles,
-    /** Switches the screen's shape (LiveSettings.ASPECT_*). False = not possible here (Screen on a screen not wider than 16:9). */
-    val onAspect: (Int) -> Boolean,
+    /** Switches the screen's shape (LiveSettings.ASPECT_*). */
+    val onAspect: (Int) -> Unit,
     val onPadChanged: () -> Unit,
     /** Opens the editor of the layout on screen (the panel closes). */
     val onEditLayout: () -> Unit,
@@ -82,8 +82,8 @@ class GameSettingsPanel(
     private val activity: Activity,
     private val live: LiveSettings,
     private val facts: OverlayFacts,
-    onAspect: (Int) -> Boolean,
-    controls: () -> ControlProfiles,
+    onAspect: (Int) -> Unit,
+controls: () -> ControlProfiles,
     onPadChanged: () -> Unit,
     onEditLayout: () -> Unit,
     onSwitchLayout: () -> Unit,
