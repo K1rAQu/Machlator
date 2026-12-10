@@ -42,6 +42,8 @@ class LibraryActivity : Activity() {
         const val EXTRA_TAB = "tab"
         /** Set by the download's notification: the window of downloads is opened. */
         const val EXTRA_DOWNLOADS = "downloads"
+        /** Set by a Steam game's page: the add-ons and language window of that app id is opened (with [TAB_STORE]). */
+        const val EXTRA_STEAM_PARTS = "steam_parts"
         const val TAB_GAMES = 0
         const val TAB_STORE = 1
         const val TAB_COMPONENTS = 2
@@ -61,7 +63,6 @@ class LibraryActivity : Activity() {
 
     private lateinit var ui: UiKit
     private lateinit var dmgUi: DmgInstallUi
-    private var dmgCardHost: FrameLayout? = null
     /** Folders of the games roots holding a game the library does not list; looked for on each return. */
     private var leftovers: List<GameRemoval.Leftover> = emptyList()
     /** Who asked for a folder through the system picker (an installation, or the default-folder setting). */
@@ -237,11 +238,10 @@ class LibraryActivity : Activity() {
         StoreJob.onLibraryChanged = null
     }
 
-    /** The installation card alone (it changes several times a second while a game is unpacked). */
-    private fun refreshDmgCard() {
-        val host = dmgCardHost ?: return
-        host.removeAllViews()
-        dmgUi.card()?.let { host.addView(it) }
+    /** An installation from a disk image changed (several times a second while a game is unpacked): its card among the games. */
+    private fun refreshDmg() {
+        dmgUi.settle()
+        refreshPending()
     }
 
     /**
@@ -270,6 +270,10 @@ class LibraryActivity : Activity() {
     private class Pending(
         val key: String, val name: String, val remove: Boolean, val icon: android.graphics.Bitmap?,
         val job: StoreJob.Job?, val removal: GameRemoval.Job?,
+        /** A cancelled download whose files are being deleted. */
+        val cleanup: StoreJob.Cleanup? = null,
+        /** An installation from a disk image. */
+        val dmg: DmgInstallUi.Item? = null,
     )
 
     /** The bar and the status line of each pending card shown, by key: moved in place between rebuilds. */
@@ -284,14 +288,17 @@ class LibraryActivity : Activity() {
         for (j in StoreJob.jobs) {
             // A record of a download whose folder holds a game of the library: the game's own card stands for it.
             if (StoreDownload.holdsInstalled(j.dest, dirs)) continue
-            out += Pending("dl:${j.store}_${j.id}", j.name, false, null, j, null)
+            // A cancelled download turns red at once, like a deletion: that is what it is from this moment on.
+            out += Pending("dl:${j.store}_${j.id}", j.name, j.discarding, null, j, null)
         }
+        for (c in StoreJob.cleanups) out += Pending("clean:" + c.key, c.name, true, null, null, null, c)
+        dmgUi.item()?.let { out += Pending(it.key, it.name, it.removing, null, null, null, null, it) }
         return out
     }
 
     /** What decides the cards' layout: which pending items there are and in which state. */
     private fun pendingSignature(items: List<Pending>): String =
-        items.joinToString("|") { it.key + ":" + (it.job?.let { j -> "${j.state}:${j.stopping}:${j.discarding}" } ?: "") }
+        items.joinToString("|") { it.key + ":" + (it.job?.let { j -> "${j.state}:${j.stopping}:${j.discarding}" } ?: it.dmg?.let { d -> dmgUi.signature(d) } ?: "") }
 
     private fun pendingStatus(p: Pending): String {
         p.removal?.let { j ->
@@ -299,10 +306,15 @@ class LibraryActivity : Activity() {
             return tr("Deleting · ", "Удаление · ") +
                 if (j.total > 0) "${sizeText(j.done)} / ${sizeText(j.total)} · $pct%" else "$pct%"
         }
+        p.dmg?.let { return dmgUi.status(it) }
+        p.cleanup?.let { c ->
+            return tr("Deleting the downloaded files", "Удаление загруженных файлов", "Видалення завантажених файлів") +
+                if (c.total > 0) " · ${(c.share * 100).toInt()}%" else "…"
+        }
         return p.job?.let { downloads.shortStatus(it) } ?: ""
     }
 
-    private fun pendingShare(p: Pending): Float = p.removal?.share ?: p.job?.share ?: 0f
+    private fun pendingShare(p: Pending): Float = p.removal?.share ?: p.cleanup?.share ?: p.dmg?.let { dmgUi.share(it) } ?: p.job?.share ?: 0f
 
     /** Cards came or went (or changed state): the list again; otherwise only the bars and the lines move. */
     private fun refreshPending() {
@@ -374,7 +386,15 @@ class LibraryActivity : Activity() {
 
     /** The round button of a pending installation's card: cancel (asks first). Deletions cannot be stopped halfway. */
     private fun pendingCancel(p: Pending): View? {
+        p.dmg?.let { d ->
+            if (d.removing) return null
+            return ui.iconButton(Icon.CLOSE, Ui.TEXT) { dmgUi.cancel(d) }.apply {
+                background = RoundDrawable(Ui.alpha(Ui.BG, 0xCC), Ui.LINE, dp(1).toFloat(), dp(22).toFloat())
+                contentDescription = tr("Cancel the installation", "Отменить установку", "Скасувати встановлення")
+            }
+        }
         val job = p.job ?: return null
+        if (job.discarding) return null  // cancelled already
         return ui.iconButton(Icon.CLOSE, Ui.TEXT) { downloads.cancel(job) }.apply {
             background = RoundDrawable(Ui.alpha(Ui.BG, 0xCC), Ui.LINE, dp(1).toFloat(), dp(22).toFloat())
             contentDescription = tr("Cancel the installation", "Отменить установку")
@@ -391,6 +411,7 @@ class LibraryActivity : Activity() {
     }
 
     private fun pendingTapped(p: Pending) {
+        p.dmg?.let { dmgUi.tapped(it); return }
         val job = p.job
         if (job == null) {
             Toast.makeText(this, tr("${p.name} is being deleted.", "${p.name} удаляется."), Toast.LENGTH_SHORT).show()
@@ -493,7 +514,8 @@ class LibraryActivity : Activity() {
     override fun onResume() {
         super.onResume()
         hideLaunchSplash()
-        DmgInstallJob.listener = { runOnUiThread { if (!isFinishing && !isDestroyed) refreshDmgCard() } }
+        DmgInstallJob.listener = { runOnUiThread { if (!isFinishing && !isDestroyed) refreshDmg() } }
+        dmgUi.settle()
         GameRemoval.listener = { runOnUiThread { if (!isFinishing && !isDestroyed) refreshRemoveCard() } }
         welcome.visibility = if (!hasAccess() && !prefs().getBoolean(KEY_WELCOME_DONE, false)) View.VISIBLE else View.GONE
         games = GameLibrary.load(this)
@@ -502,6 +524,12 @@ class LibraryActivity : Activity() {
         showSettings()
         downloads.attach()
         storeTab.attach()
+        intent.getIntExtra(EXTRA_STEAM_PARTS, 0).let { appId ->
+            if (appId > 0) {
+                intent.removeExtra(EXTRA_STEAM_PARTS)
+                storeTab.openParts(appId)
+            }
+        }
         // Downloads that made way for a game go on now that the player is back and the game is gone.
         if (!gameRunning()) StoreJob.resumeAfterGame(this)
         if (intent.getBooleanExtra(EXTRA_DOWNLOADS, false)) {
@@ -713,13 +741,7 @@ class LibraryActivity : Activity() {
         }
         col.addView(head)
         col.addView(spacer(if (wide) 10 else 18))
-        // An installation from a disk image: running, interrupted or failed.
-        dmgCardHost = FrameLayout(this).also {
-            col.addView(it, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-                .apply { bottomMargin = dp(12) })
-        }
-        refreshDmgCard()
-        // Installations from a store and deletions at work: cards of their own among the games (pendingCard).
+        // Installations (from a store, from a disk image) and deletions at work: cards of their own among the games (pendingCard).
         val pending = if (::downloads.isInitialized) pendingItems() else emptyList()
         pendingViews.clear()
         pendingShown = pendingSignature(pending)
@@ -1232,7 +1254,7 @@ class LibraryActivity : Activity() {
         val checked = BooleanArray(bundles.size) { true }
         val labels = bundles.map { b ->
             "${b.name}${if (b.version.isNotEmpty()) " " + b.version else ""}\n${b.appDir.absolutePath}" +
-                ((if (L10n.russian) b.problemRu ?: b.problem else b.problem)?.let { "\n$it" } ?: "")
+                ((when { L10n.russian -> b.problemRu; L10n.ukrainian -> b.problemUk; else -> null } ?: b.problem)?.let { "\n$it" } ?: "")
         }.toTypedArray()
         AlertDialog.Builder(this)
             .setTitle(tr("Found ${bundles.size} games", "Найдено игр: ${bundles.size}"))
@@ -1370,10 +1392,11 @@ class LibraryActivity : Activity() {
 
         val lang = ui.panel()
         lang.addView(ui.header("", tr("Language", "Язык")))
-        lang.addView(ui.segmented(listOf("English", "Русский"), if (L10n.russian) 1 else 0) { i ->
-            val ru = i == 1
-            if (L10n.russian != ru) {
-                L10n.setRussian(this, ru)
+        // A drop-down (user, 2026-12-10): the row of cells had no room for a third language.
+        lang.addView(ui.select(L10n.LANGUAGES.map { it.second }, L10n.LANGUAGES.indexOfFirst { it.first == L10n.language }.coerceAtLeast(0)) { i ->
+            val code = L10n.LANGUAGES[i].first
+            if (L10n.language != code) {
+                L10n.set(this, code)
                 recreate()
             }
         }.first)

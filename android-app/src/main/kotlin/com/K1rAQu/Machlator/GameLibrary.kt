@@ -63,14 +63,18 @@ class GameEntry(
     val launchCwd: String = "",
     /** [problem] in Russian ("" when there is none, or for an entry read before 0.2.91: English then shows). */
     val problemRu: String = "",
+    /** [problem] in Ukrainian, the same way. */
+    val problemUk: String = "",
 ) {
     val isNet: Boolean get() = netHost.isNotEmpty()
 
     /** [problem] for the player, in the interface language. */
     fun shownProblem(): String = when {
         wrapper.isNotEmpty() -> tr("A Windows game in a $wrapper wrapper (eON, Cider or Wine): Machlator will not run it.",
-            "Windows-игра в обёртке $wrapper (eON, Cider или Wine): Machlator её не запустит.")
+            "Windows-игра в обёртке $wrapper (eON, Cider или Wine): Machlator её не запустит.",
+            "Windows-гра в обгортці $wrapper (eON, Cider або Wine): Machlator її не запустить.")
         L10n.russian && problemRu.isNotEmpty() -> problemRu
+        L10n.ukrainian && problemUk.isNotEmpty() -> problemUk
         else -> problem
     }
 
@@ -95,21 +99,21 @@ class GameEntry(
         .put("installedBy", installedBy).put("installDir", installDir)
         .put("netHost", netHost).put("netRoot", netRoot).put("netBase", netBase).put("storeTitle", storeTitle)
         .put("storeAppId", storeAppId).put("launchArgs", JSONArray(launchArgs)).put("launchEnv", JSONArray(launchEnv))
-        .put("launchCwd", launchCwd).put("problemRu", problemRu)
+        .put("launchCwd", launchCwd).put("problemRu", problemRu).put("problemUk", problemUk)
 
     fun copy(updated: Boolean): GameEntry = GameEntry(id, name, version, appDir, exePath, dataRoot, engine, store, arch,
         problem, profileId, exeSize, exeMtime, plistMtime, updated, wrapper, checks, installedBy, installDir,
-        netHost, netRoot, netBase, storeTitle, storeAppId, launchArgs, launchEnv, launchCwd, problemRu)
+        netHost, netRoot, netBase, storeTitle, storeAppId, launchArgs, launchEnv, launchCwd, problemRu, problemUk)
 
     /** The entry with the store's id of the game ([storeAppId]). */
     fun withStoreAppId(appId: String): GameEntry = GameEntry(id, name, version, appDir, exePath, dataRoot, engine, store,
         arch, problem, profileId, exeSize, exeMtime, plistMtime, updated, wrapper, checks, installedBy, installDir,
-        netHost, netRoot, netBase, storeTitle, appId, launchArgs, launchEnv, launchCwd, problemRu)
+        netHost, netRoot, netBase, storeTitle, appId, launchArgs, launchEnv, launchCwd, problemRu, problemUk)
 
     /** The entry named as the store names the game ([storeTitle]). */
     fun withStoreTitle(title: String): GameEntry = GameEntry(id, title, version, appDir, exePath, dataRoot, engine, store,
         arch, problem, profileId, exeSize, exeMtime, plistMtime, updated, wrapper, checks, installedBy, installDir,
-        netHost, netRoot, netBase, title, storeAppId, launchArgs, launchEnv, launchCwd, problemRu)
+        netHost, netRoot, netBase, title, storeAppId, launchArgs, launchEnv, launchCwd, problemRu, problemUk)
 
     companion object {
         fun fromJson(o: JSONObject): GameEntry = GameEntry(
@@ -122,7 +126,7 @@ class GameEntry(
             o.optString("storeTitle"),
             o.optString("storeAppId"),
             strings(o.optJSONArray("launchArgs")), strings(o.optJSONArray("launchEnv")), o.optString("launchCwd"),
-            o.optString("problemRu"),
+            o.optString("problemRu"), o.optString("problemUk"),
         )
 
         private fun strings(a: JSONArray?): List<String> = if (a == null) emptyList() else (0 until a.length()).map { a.optString(it) }
@@ -146,6 +150,7 @@ class GameEntry(
                 launchEnv = b.launch?.env?.map { (k, v) -> "$k=$v" } ?: emptyList(),
                 launchCwd = b.launch?.workDir ?: "",
                 problemRu = b.problemRu ?: "",
+                problemUk = b.problemUk ?: "",
             )
         }
     }
@@ -169,9 +174,9 @@ object GameLibrary {
     /**
      * 1: the wrapper check (eON, Cider, Wine) was added to the reading of a bundle. 2: launch scripts (0.2.17).
      * 3: Aspyr Game Guide launchers: the executable is the one GameGuide names (Civilization VI, 2026-12-10).
-     * 4: the reason a bundle cannot run is also kept in Russian (0.2.91).
+     * 4: the reason a bundle cannot run is also kept in Russian (0.2.91). 5: and in Ukrainian (0.2.95).
      */
-    const val CHECKS = 4
+    const val CHECKS = 5
 
     @Volatile
     var current: GameEntry? = null

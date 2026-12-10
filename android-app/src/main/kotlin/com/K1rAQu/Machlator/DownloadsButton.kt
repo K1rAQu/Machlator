@@ -191,7 +191,7 @@ class DownloadsButton(private val activity: Activity, private val ui: UiKit, pri
         view.visibility = if (jobs.isNotEmpty() || StoreJob.notice != null) View.VISIBLE else View.GONE
         view.invalidate()
         // The screen stays on while a download runs and the launcher is in front.
-        if (StoreJob.active != null) activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (StoreJob.active != null || DmgInstallJob.running) activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         else activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 

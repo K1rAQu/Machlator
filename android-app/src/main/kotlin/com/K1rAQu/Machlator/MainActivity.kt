@@ -606,6 +606,15 @@ class MainActivity : Activity() {
         steamToggle()?.let { hero.addView(it) }
         startButton = ui.primary(tr("Start", "Запустить")) { launchGame() }
         hero.addView(startButton, ui.full(View(this), 12))
+        // A game installed from Steam: its add-ons and language pack are chosen in the Steam tab's window, which this
+        // opens (user, 2026-12-10: an installed game had no way to its add-ons).
+        if (isSteamInstall()) hero.addView(ui.ghost(tr("Add-ons and language (Steam)", "Дополнения и язык (Steam)", "Доповнення і мова (Steam)"), Ui.MUTED) {
+            startActivity(Intent(this, LibraryActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra(LibraryActivity.EXTRA_TAB, LibraryActivity.TAB_STORE)
+                .putExtra(LibraryActivity.EXTRA_STEAM_PARTS, steamAppId()))
+            finish()
+        }, ui.full(View(this), 8))
         // A bundle with more than one thing to start (the game and its own launcher, say): which one "Start" opens.
         val targets = runCatching { MacBundles.launchTargets(File(game.appDir)) }.getOrDefault(emptyList())
         if (targets.size > 1) {

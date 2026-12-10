@@ -42,14 +42,13 @@ class StoreTab(
     private var store = 0  // 0 Steam, 1 GOG, 2 Epic
 
     private var query = ""
-    /** All the account's games are listed, those that cannot run here greyed out; else only those that may run. */
-    private var showAll = false
 
-    /** Listed: arm64, still being checked, or checked without a readable executable; with [showAll], every game. */
-    private fun listed(l: SteamStore.Listing) = showAll || l == SteamStore.Listing.ARM || l == SteamStore.Listing.PENDING || l == SteamStore.Listing.UNKNOWN
-
-    /** Greyed out in the list: cannot run here. */
-    private fun greyed(l: SteamStore.Listing) = l == SteamStore.Listing.HIDDEN || l == SteamStore.Listing.NO_MAC
+    /**
+     * Listed: only a game found to have an arm64 build (user, 2026-12-10: the stores show what can run here and
+     * nothing else). A game still being checked joins the list when its check says arm64; Intel-only games, games
+     * without a Mac build and Windows games in a wrapper are not shown.
+     */
+    private fun listed(l: SteamStore.Listing, wrapper: String?) = l == SteamStore.Listing.ARM && wrapper == null
     private var listHost: LinearLayout? = null
     private var preparing = ""  // the game (store and id) whose file lists are being read for the install dialog
     private var gogWeb: android.webkit.WebView? = null  // GOG's sign-in page, kept while the tab is redrawn
@@ -278,8 +277,6 @@ class StoreTab(
     // ---------------------------------------------------------------- the library of the store
 
     private fun renderLibrary() {
-        val games = SteamStore.games
-        val arm = games.count { SteamStore.processorOf(it) == SteamSession.MAC_ARM }
         if (SteamStore.updatedAt == 0L) {
             if (!SteamStore.refreshing && SteamStore.error == null) SteamStore.refresh(activity)
             val wait = ui.panel()
@@ -303,9 +300,6 @@ class StoreTab(
             })
         }
         list.addView(search)
-        list.addView(ui.body(tr("With a Mac build: ${games.size} of ${SteamStore.gamesOnAccount} games · marked for Apple silicon: $arm · updated ",
-            "Со сборкой для Mac: ${games.size} из ${SteamStore.gamesOnAccount} игр · помечены под Apple silicon: $arm · обновлено ") +
-            SimpleDateFormat("d MMM, HH:mm", Locale.getDefault()).format(Date(SteamStore.updatedAt)), Ui.DIM, 12f).apply { setPadding(0, dp(10), 0, 0) })
         checkHost = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         list.addView(checkHost)
         listHost = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
@@ -318,55 +312,28 @@ class StoreTab(
     private var checkHost: LinearLayout? = null
 
     /**
-     * Only games that can run here are listed: those marked for Apple silicon and those whose executable was found to
-     * hold arm64; games not checked yet are listed with "checking…" until the background check (which reads each
-     * game's file list and the start of its executable) says; Intel-only ones are hidden. This line says how many of
-     * each, and how far the check is.
+     * Only games found to have an arm64 build are listed; the others are looked at in the background (each game's
+     * file list and the start of its executable) and join the list when they turn out to fit. While that look runs,
+     * one quiet line says how far it is. Up to 0.2.94 this place held two lines of counts and three buttons (show all,
+     * check now, stop): the player asked for the list alone (2026-12-10).
      */
     private fun renderCheckLine() {
         val host = checkHost ?: return
         host.removeAllViews()
-        val steam = store == 0
-        val listings = when (store) {
-            0 -> SteamStore.games.map { SteamStore.listingOf(it) }
-            1 -> GogStore.games.map { GogStore.listingOf(it) }
-            else -> EpicStore.games.map { EpicStore.listingOf(it) }
-        }
-        val shown = listings.count { it == SteamStore.Listing.ARM }
-        val pending = listings.count { it == SteamStore.Listing.PENDING }
-        val unknown = listings.count { it == SteamStore.Listing.UNKNOWN }
-        val intel = listings.count { it == SteamStore.Listing.HIDDEN }
-        // Steam and GOG keep only games marked for Mac: the others are the rest of the account.
-        val noMac = when (store) {
-            0 -> (SteamStore.gamesOnAccount - SteamStore.games.size).coerceAtLeast(0)
-            1 -> (GogStore.gamesOnAccount - GogStore.games.size).coerceAtLeast(0)
-            else -> listings.count { it == SteamStore.Listing.NO_MAC }
-        }
-        val mac = listings.size - listings.count { it == SteamStore.Listing.NO_MAC }
-        host.addView(ui.body(tr("Mac: $mac · no Mac: $noMac · Intel-only: $intel", "Mac: $mac · без Mac: $noMac · только Intel: $intel"), Ui.TEXT, 12.5f)
-            .apply { setPadding(0, dp(6), 0, 0) })
-        host.addView(ui.body(tr("arm64: $shown · being checked: $pending · processor not known: $unknown",
-            "arm64: $shown · проверяются: $pending · архитектура неизвестна: $unknown"), Ui.DIM, 12f)
-            .apply { setPadding(0, dp(2), 0, 0) })
-        // Everything the account has, the games that cannot run here greyed out with why.
-        host.addView(ui.ghost(if (showAll) tr("Only games that can run", "Только подходящие игры") else tr("Show all games", "Показать все игры"), Ui.MUTED) {
-            showAll = !showAll
-            renderCheckLine()
-            when (store) { 0 -> renderRows(); 1 -> renderGogRows(); else -> renderEpicRows() }
-        }, full(8))
         val running = when (store) { 0 -> SteamStore.archRunning; 1 -> GogStore.archRunning; else -> EpicStore.archRunning }
-        when {
-            running -> {
-                val done = when (store) { 0 -> SteamStore.archDone; 1 -> GogStore.archDone; else -> EpicStore.archDone }
-                val total = when (store) { 0 -> SteamStore.archTotal; 1 -> GogStore.archTotal; else -> EpicStore.archTotal }
-                host.addView(ui.body(tr("Checking which games have an arm64 build: $done of $total…",
-                    "Проверяю, у каких игр есть версия для arm64: $done из $total…"), Ui.TEXT, 12.5f).apply { setPadding(0, dp(8), 0, 0) })
-                host.addView(ui.ghost(tr("Stop", "Остановить"), Ui.MUTED) { when (store) { 0 -> SteamStore.stopProcessorCheck(); 1 -> GogStore.stopProcessorCheck(); else -> EpicStore.stopProcessorCheck() } }, full(8))
-            }
-            pending > 0 -> host.addView(ui.ghost(tr("Check $pending games now", "Проверить $pending игр сейчас"), Ui.MUTED) {
-                when (store) { 0 -> SteamStore.checkProcessors(activity); 1 -> GogStore.checkProcessors(activity); else -> EpicStore.checkProcessors(activity) }
-            }, full(8))
-        }
+        if (!running) return
+        val done = when (store) { 0 -> SteamStore.archDone; 1 -> GogStore.archDone; else -> EpicStore.archDone }
+        val total = when (store) { 0 -> SteamStore.archTotal; 1 -> GogStore.archTotal; else -> EpicStore.archTotal }
+        host.addView(ui.body(tr("Looking for games that run here: $done of $total…", "Ищу игры, которые здесь запустятся: $done из $total…",
+            "Шукаю ігри, які тут запустяться: $done із $total…"), Ui.DIM, 12f).apply { setPadding(0, dp(8), 0, 0) })
+    }
+
+    /** What an empty list says: the look is still running, nothing was found for the search, or there is nothing to show. */
+    private fun emptyText(running: Boolean): String = when {
+        query.isNotBlank() -> tr("Nothing found for “$query”.", "По запросу «$query» ничего не найдено.", "За запитом «$query» нічого не знайдено.")
+        running -> tr("No game found yet.", "Пока ни одной игры не найдено.", "Поки жодної гри не знайдено.")
+        else -> tr("The account has no games with an arm64 Mac build.", "На аккаунте нет игр со сборкой для Mac под arm64.",
+            "В обліковому записі немає ігор зі збіркою для Mac під arm64.")
     }
 
     /**
@@ -381,33 +348,25 @@ class StoreTab(
         val host = listHost ?: return
         host.removeAllViews()
         val q = query.trim().lowercase()
-        val all = SteamStore.games.filter { listed(SteamStore.listingOf(it)) && (q.isEmpty() || it.name.lowercase().contains(q)) }
+        val all = SteamStore.games.filter { listed(SteamStore.listingOf(it), SteamStore.wrapperOf(it)) && (q.isEmpty() || it.name.lowercase().contains(q)) }
         if (all.isEmpty()) {
-            host.addView(ui.body(if (q.isEmpty()) tr("No such games on the account.", "Таких игр на аккаунте нет.")
-                else tr("Nothing found for “$query”.", "По запросу «$query» ничего не найдено."), Ui.MUTED, 13f).apply { setPadding(0, dp(14), 0, dp(4)) })
+            host.addView(ui.body(emptyText(SteamStore.archRunning), Ui.MUTED, 13f).apply { setPadding(0, dp(14), 0, dp(4)) })
             return
         }
         val installDir = DmgInstallUi.defaultInstallDir(activity)
         val installed = installedRecs("steam", SteamStore.games.map { it.appId.toString() to StoreJob.folderFor(installDir, it.name, "Steam ${it.appId}").absolutePath })
         for (g in all.take(MAX_ROWS)) {
-            // What the game's own executable says wins over the publisher's declaration, and is marked as checked.
-            val checked = SteamStore.verifiedProcessor(g)
-            val wrapper = SteamStore.wrapperOf(g)
-            val listing = SteamStore.listingOf(g)
-            val processor = when {
-                wrapper != null -> wrapperMark(wrapper)
-                checked == SteamSession.MAC_ARM -> tr("arm64 · checked", "arm64 · проверено")
-                listing == SteamStore.Listing.HIDDEN -> tr("Intel only", "только Intel")
-                listing == SteamStore.Listing.UNKNOWN -> tr("Mac (processor not known)", "Mac (архитектура неизвестна)")
-                g.macProcessor == SteamSession.MAC_ARM -> "Apple silicon"
-                SteamStore.archRunning -> tr("Mac, checking…", "Mac, проверка…")
-                else -> tr("processor not checked yet", "процессор ещё не проверен")
-            }
+            // Every game listed runs here, so the line under the name says only what differs: the size, and the
+            // add-ons the account has for it.
+            val addOns = SteamStore.addOnsOf(g).size
+            val sub = listOfNotNull(
+                if (g.macBytes > 0) gb(g.macBytes) else null,
+                if (addOns > 0) countText(addOns, "add-on", "add-ons", "дополнение", "дополнения", "дополнений", "доповнення", "доповнення", "доповнень") else null,
+            ).joinToString(" · ")
             host.addView(ui.divider(), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)).apply { topMargin = dp(10) })
-            host.addView(row("steam", g.appId.toString(), g.name, "$processor · " + (if (g.macBytes > 0) gb(g.macBytes) else tr("size not known", "размер неизвестен")),
-                wrapper == null && listing == SteamStore.Listing.ARM, listOfNotNull(g.pictureUrl),
-                StoreJob.folderFor(installDir, g.name, "Steam ${g.appId}"), installed, greyed = greyed(listing),
-                manage = if (SteamStore.addOnsOf(g).any { it.second > 0 } || SteamStore.languagesOf(g).isNotEmpty()) ({ chooseParts(g, null) }) else null) { chooseParts(g, null) })
+            host.addView(row("steam", g.appId.toString(), g.name, sub, true, listOfNotNull(g.pictureUrl),
+                StoreJob.folderFor(installDir, g.name, "Steam ${g.appId}"), installed,
+                manage = if (addOns > 0 || SteamStore.languagesOf(g).isNotEmpty()) ({ chooseParts(g, null) }) else null) { chooseParts(g, null) })
         }
         if (all.size > MAX_ROWS) host.addView(ui.body(tr("${all.size - MAX_ROWS} more: narrow the search to see them.",
             "Ещё ${all.size - MAX_ROWS}: уточните поиск, чтобы увидеть."), Ui.DIM, 12f).apply { setPadding(0, dp(12), 0, 0) })
@@ -423,7 +382,7 @@ class StoreTab(
             textSize = 15f
             typeface = Ui.MEDIUM
         })
-        texts.addView(ui.body(sub, if (bright) Ui.MUTED else Ui.DIM, 12.5f).apply { setPadding(0, dp(2), 0, 0) })
+        if (sub.isNotEmpty()) texts.addView(ui.body(sub, if (bright) Ui.MUTED else Ui.DIM, 12.5f).apply { setPadding(0, dp(2), 0, 0) })
         val key = "${shop}_$id"
         // Installed by this store only: the same game installed from another store is not this tab's (StoreInstalls).
         val here = StoreInstalls.isInstalled(installed, shop, id, folder.absolutePath)
@@ -434,10 +393,15 @@ class StoreTab(
                 background = RoundDrawable(Ui.ACCENT_SOFT, Ui.ACCENT, dp(1).toFloat(), dp(22).toFloat())
                 contentDescription = tr("In downloads", "В загрузках")
             }
-            // Installed. Where the game has add-ons or language packs, a touch opens their choice (what is missing is downloaded).
-            here -> ui.iconButton(Icon.CHECK, Ui.OK, filled = manage != null) { manage?.invoke() }.apply {
-                isClickable = manage != null
-                contentDescription = if (manage != null) tr("Installed; add-ons and language", "Установлена; дополнения и язык") else tr("Installed", "Установлена")
+            // Installed. Where the game has add-ons or language packs, the button opens their choice (what is missing
+            // is downloaded); up to 0.2.94 that was a touch on the tick, which nobody took for a button.
+            here && manage != null -> ui.iconButton(Icon.COMPONENTS, Ui.OK) { manage() }.apply {
+                background = RoundDrawable(Ui.alpha(Ui.OK, 0x26), Ui.OK, dp(1).toFloat(), dp(22).toFloat())
+                contentDescription = tr("Installed; add-ons and language", "Установлена; дополнения и язык", "Встановлено; доповнення і мова")
+            }
+            here -> ui.iconButton(Icon.CHECK, Ui.OK, filled = false) {}.apply {
+                isClickable = false
+                contentDescription = tr("Installed", "Установлена", "Встановлено")
             }
             else -> ui.iconButton(Icon.DOWNLOAD, if (preparing == key) Ui.DIM else Ui.TEXT) { install() }.apply {
                 // A game that cannot run here is not offered for installing.
@@ -611,7 +575,7 @@ class StoreTab(
     private fun chooseParts(game: SteamSession.Game, into: File?) {
         val addOns = SteamStore.addOnsOf(game)
         val languages = SteamStore.languagesOf(game)
-        if (addOns.none { it.second > 0 } && languages.isEmpty()) { askInstall(game, into); return }
+        if (addOns.isEmpty() && languages.isEmpty()) { askInstall(game, into); return }
         val saved = activity.getSharedPreferences("machlator_steam", android.content.Context.MODE_PRIVATE).contains("choice_${game.appId}")
         val before = SteamStore.choiceFor(activity, game)
         val picked = HashSet<Int>(if (saved) before.addOns.map { it.appId } else addOns.filter { it.second > 0 }.map { it.first.appId })
@@ -620,30 +584,78 @@ class StoreTab(
             orientation = LinearLayout.VERTICAL
             setPadding(dp(22), dp(6), dp(22), 0)
         }
-        val withFiles = addOns.filter { it.second > 0 }
-        if (withFiles.isNotEmpty()) {
-            content.addView(ui.label(tr("Add-ons you own", "Ваши дополнения"), top = 4))
-            for ((a, bytes) in withFiles) content.addView(ui.check(a.name, gb(bytes), a.appId in picked) { on -> if (on) picked += a.appId else picked -= a.appId })
+        // Every add-on the account owns, by name, with its tick (user, 2026-12-10; up to 0.2.94 only add-ons with files
+        // of their own had one, the rest were a line of names). One with files of its own is downloaded when ticked.
+        // One without is part of the game's files and is unlocked by owning it: its tick is set and cannot be taken off.
+        if (addOns.isNotEmpty()) {
+            content.addView(ui.label(tr("Add-ons", "Дополнения", "Доповнення"), top = 4))
+            for ((a, bytes) in addOns.sortedBy { it.first.name.lowercase() }) {
+                if (bytes > 0) {
+                    content.addView(ui.check(a.name, gb(bytes), a.appId in picked) { on -> if (on) picked += a.appId else picked -= a.appId })
+                } else {
+                    content.addView(ui.check(a.name, tr("in the game's own files", "в файлах самой игры", "у файлах самої гри"), true) {}.apply {
+                        isEnabled = false
+                        alpha = 0.6f
+                    })
+                }
+            }
         }
-        val inside = addOns.filter { it.second == 0L }
-        if (inside.isNotEmpty()) content.addView(ui.body(tr("Part of the game itself (no files of their own for Mac): ", "Входят в саму игру (своих файлов под Mac нет): ") +
-            inside.joinToString(", ") { it.first.name }, Ui.DIM, 12f))
         if (languages.isNotEmpty()) {
-            content.addView(ui.label(tr("Language pack", "Языковой пакет")))
-            val options = listOf(tr("English only", "Только английский")) + languages
+            content.addView(ui.label(tr("Language pack", "Языковой пакет", "Мовний пакет")))
+            val options = listOf(tr("English only", "Только английский", "Лише англійська")) + languages
             content.addView(ui.select(options, (languages.indexOf(language) + 1).coerceAtLeast(0)) { i -> language = if (i == 0) "" else languages[i - 1] }.first)
         }
-        content.addView(ui.body(tr("What you add later is downloaded on top of the installed game. Files of an add-on you untick are not deleted.",
-            "То, что добавите позже, докачается поверх установленной игры. Файлы дополнения, с которого сняли галочку, не удаляются."), Ui.DIM, 12f))
-        AlertDialog.Builder(activity)
+        val changes = addOns.any { it.second > 0 } || languages.isNotEmpty()
+        val b = AlertDialog.Builder(activity)
             .setTitle(game.name)
             .setView(android.widget.ScrollView(activity).apply { addView(content) })
-            .setNegativeButton(tr("Cancel", "Отмена"), null)
-            .setPositiveButton(tr("Next", "Далее")) { _, _ ->
+        if (changes) {
+            b.setNegativeButton(tr("Cancel", "Отмена", "Скасувати"), null)
+            b.setPositiveButton(tr("Next", "Далее", "Далі")) { _, _ ->
                 SteamStore.saveChoice(activity, game, SteamDownload.Choice(addOns.map { it.first }.filter { it.appId in picked }, language))
                 askInstall(game, into)
             }
-            .show()
+        } else {
+            // Nothing to choose: for a game not installed yet the window is one step of the installation, for an
+            // installed one it only shows what the game has.
+            if (installedHere(game)) b.setPositiveButton(tr("Close", "Закрыть", "Закрити"), null)
+            else {
+                b.setNegativeButton(tr("Cancel", "Отмена", "Скасувати"), null)
+                b.setPositiveButton(tr("Next", "Далее", "Далі")) { _, _ -> askInstall(game, into) }
+            }
+        }
+        b.show()
+    }
+
+    private fun installedHere(game: SteamSession.Game): Boolean {
+        val installDir = DmgInstallUi.defaultInstallDir(activity)
+        val installed = installedRecs("steam", SteamStore.games.map { it.appId.toString() to StoreJob.folderFor(installDir, it.name, "Steam ${it.appId}").absolutePath })
+        return StoreInstalls.isInstalled(installed, "steam", game.appId.toString(), StoreJob.folderFor(installDir, game.name, "Steam ${game.appId}").absolutePath)
+    }
+
+    /**
+     * The add-ons and language window of an installed Steam game, asked for from the game's own page (the Steam tab
+     * is shown under it). Says why when it cannot be shown.
+     */
+    fun openParts(appId: Int) {
+        store = 0
+        render()
+        val game = SteamStore.games.firstOrNull { it.appId == appId }
+        val why = when {
+            SteamStore.auth != SteamStore.Auth.SIGNED_IN -> tr("Sign in to Steam first.", "Сначала войдите в Steam.", "Спочатку увійдіть у Steam.")
+            game == null -> tr("Steam's list does not have this game: read the list again.", "В списке Steam этой игры нет: обновите список.",
+                "У списку Steam цієї гри немає: оновіть список.")
+            SteamStore.addOnsOf(game).isEmpty() && SteamStore.languagesOf(game).isEmpty() ->
+                tr("The account has no add-ons for this game, and the game has no language packs.",
+                    "На аккаунте нет дополнений для этой игры, языковых пакетов у неё тоже нет.",
+                    "В обліковому записі немає доповнень для цієї гри, мовних пакетів у неї теж немає.")
+            else -> null
+        }
+        if (why != null) {
+            android.widget.Toast.makeText(activity, why, android.widget.Toast.LENGTH_LONG).show()
+            return
+        }
+        if (game != null) chooseParts(game, null)
     }
 
     /** Reads the game's file lists, looks at its executable, then asks before anything is downloaded. */
@@ -713,27 +725,27 @@ class StoreTab(
             exe == null -> line(tr("The game's executable was not found among its files, so its processor could not be checked.",
                 "Исполняемый файл игры среди её файлов не найден: проверить процессор не удалось."), Ui.WARN)
             !exe.info.isMachO -> line(tr("The main executable is not a Mac program (${exe.path}).", "Главный исполняемый файл — не программа для Mac (${exe.path})."), Ui.WARN)
-            // Only arm64 matters here: what else the file holds is in the log, not on the screen (the player's remark).
-            arm -> line(tr("Processor: arm64 — fits.", "Процессор: arm64 — подходит."), Ui.TEXT)
+            // arm64 is what every listed game is: nothing to say (the player's remark: too much text here).
+            arm -> {}
             else -> line(tr("This build is for ${exe.info.describe()} only: it will NOT run here. Downloading it makes no sense.",
                 "Эта сборка только под ${exe.info.describe()}: здесь она НЕ запустится. Загружать её нет смысла."), Ui.DANGER)
         }
-        line(tr("Size: ", "Размер: ") + gb(plan.bytes) + tr(", ${plan.files.size} files", ", файлов: ${plan.files.size}"))
-        if (remaining < plan.bytes) line(tr("Already downloaded: ", "Уже загружено: ") + gb(plan.bytes - remaining))
-        line(tr("Into: ", "Куда: ") + plan.dest.absolutePath)
+        line(tr("Size: ", "Размер: ", "Розмір: ") + gb(plan.bytes) +
+            (if (remaining < plan.bytes) tr(" · already downloaded: ", " · уже загружено: ", " · уже завантажено: ") + gb(plan.bytes - remaining) else ""), Ui.TEXT)
+        line(tr("Into: ", "Куда: ", "Куди: ") + plan.dest.absolutePath)
         val enough = remaining == 0L || free >= room
-        line(tr("Room needed: ", "Нужно места: ") + gb(room) + tr(", free: ", ", свободно: ") + gb(free), if (enough) Ui.MUTED else Ui.DANGER)
+        line(tr("Room needed: ", "Нужно места: ", "Потрібно місця: ") + gb(room) + tr(" · free: ", " · свободно: ", " · вільно: ") + gb(free),
+            if (enough) Ui.MUTED else Ui.DANGER)
         if (!enough) line(tr("Not enough room: free ${gb(room - free)} more, or choose another folder.",
-            "Места не хватает: освободите ещё ${gb(room - free)} или выберите другую папку."), Ui.DANGER)
-        if (plan.leftOut.isNotEmpty()) line(tr("Not downloaded (language packs, add-ons, parts not owned): ",
-            "Не загружается (языковые пакеты, дополнения, части без лицензии): ") + plan.leftOut.joinToString("; "), Ui.DIM)
-        if (plan.links.isNotEmpty()) line(tr("Links inside the game made as copies: ${plan.links.size} (${mb(plan.linkBytes)}).",
-            "Ссылок внутри игры, которые станут копиями: ${plan.links.size} (${mb(plan.linkBytes)})."), Ui.DIM)
-        if (plan.skippedLinks.isNotEmpty()) line(tr("Links that cannot be followed and are left out: ", "Ссылки, которые пройти нельзя, пропускаются: ") +
-            plan.skippedLinks.take(4).joinToString("; "), Ui.WARN)
-        line(tr("Keep the launcher open while it downloads: the download is paused when the app is closed and continues from " +
-            "where it stopped.", "Загрузка идёт и при свёрнутом лаунчере (уведомление показывает ход); если приложение закрыть совсем, " +
-            "она встаёт на паузу и продолжается с того же места.") + (if (storeNote.isEmpty()) "" else " $storeNote"), Ui.DIM)
+            "Места не хватает: освободите ещё ${gb(room - free)} или выберите другую папку.",
+            "Місця не вистачає: звільніть ще ${gb(room - free)} або виберіть іншу теку."), Ui.DANGER)
+        // What is left out (depots of other platforms' languages, add-ons not chosen) and the links made as copies are
+        // the store log's matter: the window used to print them as a paragraph of depot numbers.
+        if (plan.leftOut.isNotEmpty()) StoreLog.i("MLR_STORE", "install $title: left out: ${plan.leftOut.joinToString("; ")}")
+        if (plan.links.isNotEmpty()) StoreLog.i("MLR_STORE", "install $title: ${plan.links.size} links made as copies (${mb(plan.linkBytes)})")
+        if (plan.skippedLinks.isNotEmpty()) line(tr("Links that cannot be followed and are left out: ", "Ссылки, которые пройти нельзя, пропускаются: ",
+            "Посилання, якими пройти не можна, пропускаються: ") + plan.skippedLinks.take(4).joinToString("; "), Ui.WARN)
+        if (storeNote.isNotEmpty()) line(storeNote, Ui.DIM)
         val b = AlertDialog.Builder(activity)
             .setTitle(title)
             .setView(android.widget.ScrollView(activity).apply { addView(content) })
@@ -761,8 +773,8 @@ class StoreTab(
         body.addView(ui.header("", tr("Steam settings", "Настройки Steam")))
         body.addView(ui.label(tr("Download region", "Регион загрузки"), top = 0))
         val logon = SteamStore.logonRegion(activity)
-        val named = SteamRegions.sorted(SteamStore.namedRegions(activity), L10n.russian)
-        val nameOf = named.associate { it.cell to it.name(L10n.russian) }
+        val named = SteamRegions.sortedIn(SteamStore.namedRegions(activity), L10n.language)
+        val nameOf = named.associate { it.cell to it.nameIn(L10n.language) }
         fun label(cell: Int) = nameOf[cell] ?: tr("Region $cell", "Регион $cell")
         val chosen = SteamStore.region(activity)
         val options = ArrayList<String>()
@@ -771,7 +783,7 @@ class StoreTab(
         cells += 0
         if (named.isNotEmpty()) {
             for (r in named) {
-                options += r.name(L10n.russian) + if (r.cell == logon) tr(" · Steam's choice", " · выбор Steam") else ""
+                options += r.nameIn(L10n.language) + if (r.cell == logon) tr(" · Steam's choice", " · выбор Steam") else ""
                 cells += r.cell
             }
         } else {
@@ -960,12 +972,6 @@ class StoreTab(
                 }
             })
         })
-        list.addView(ui.body(tr("Marked for Mac: ${GogStore.games.size} of ${GogStore.gamesOnAccount} games · updated ",
-            "Помечены для Mac: ${GogStore.games.size} из ${GogStore.gamesOnAccount} игр · обновлено ") +
-            SimpleDateFormat("d MMM, HH:mm", Locale.getDefault()).format(Date(GogStore.updatedAt)) +
-            tr(". GOG does not say which processor a build is for: it is read from each game's executable in the background.",
-                ". GOG не сообщает, под какой процессор сборка: это читается из исполняемого файла каждой игры в фоне."), Ui.DIM, 12f)
-            .apply { setPadding(0, dp(10), 0, 0) })
         checkHost = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         list.addView(checkHost)
         gogListHost = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
@@ -980,28 +986,17 @@ class StoreTab(
         if (store != 1) return
         host.removeAllViews()
         val q = query.trim().lowercase()
-        val all = GogStore.games.filter { listed(GogStore.listingOf(it)) && (q.isEmpty() || it.title.lowercase().contains(q)) }
+        val all = GogStore.games.filter { listed(GogStore.listingOf(it), GogStore.wrapperOf(it)) && (q.isEmpty() || it.title.lowercase().contains(q)) }
         if (all.isEmpty()) {
-            host.addView(ui.body(if (q.isEmpty()) tr("No games marked for Mac on the account.", "Игр с пометкой Mac на аккаунте нет.")
-                else tr("Nothing found for “$query”.", "По запросу «$query» ничего не найдено."), Ui.MUTED, 13f).apply { setPadding(0, dp(14), 0, dp(4)) })
+            host.addView(ui.body(emptyText(GogStore.archRunning), Ui.MUTED, 13f).apply { setPadding(0, dp(14), 0, dp(4)) })
             return
         }
         val installDir = DmgInstallUi.defaultInstallDir(activity)
         val installed = installedRecs("gog", GogStore.games.map { it.id to StoreJob.folderFor(installDir, it.title, "GOG ${it.id}").absolutePath })
         for (g in all.take(MAX_ROWS)) {
             host.addView(ui.divider(), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)).apply { topMargin = dp(10) })
-            val wrapper = GogStore.wrapperOf(g)
-            val listing = GogStore.listingOf(g)
-            val sub = when {
-                wrapper != null -> wrapperMark(wrapper)
-                listing == SteamStore.Listing.ARM -> tr("Mac · arm64 · checked", "Mac · arm64 · проверено")
-                listing == SteamStore.Listing.HIDDEN -> tr("Mac · Intel only", "Mac · только Intel")
-                listing == SteamStore.Listing.UNKNOWN -> tr("Mac (processor not known)", "Mac (архитектура неизвестна)")
-                GogStore.archRunning -> tr("Mac, checking…", "Mac, проверка…")
-                else -> tr("Mac · processor not checked yet", "Mac · процессор ещё не проверен")
-            }
-            host.addView(row("gog", g.id, g.title, sub, wrapper == null && listing == SteamStore.Listing.ARM, listOfNotNull(g.pictureUrl),
-                StoreJob.folderFor(installDir, g.title, "GOG ${g.id}"), installed, greyed = greyed(listing)) { askInstallGog(g, null) })
+            host.addView(row("gog", g.id, g.title, "", true, listOfNotNull(g.pictureUrl),
+                StoreJob.folderFor(installDir, g.title, "GOG ${g.id}"), installed) { askInstallGog(g, null) })
         }
         if (all.size > MAX_ROWS) host.addView(ui.body(tr("${all.size - MAX_ROWS} more: narrow the search to see them.",
             "Ещё ${all.size - MAX_ROWS}: уточните поиск, чтобы увидеть."), Ui.DIM, 12f).apply { setPadding(0, dp(12), 0, 0) })
@@ -1099,12 +1094,6 @@ class StoreTab(
                 }
             })
         })
-        list.addView(ui.body(tr("Games on the account: ${EpicStore.games.size} · updated ",
-            "Игр на аккаунте: ${EpicStore.games.size} · обновлено ") +
-            SimpleDateFormat("d MMM, HH:mm", Locale.getDefault()).format(Date(EpicStore.updatedAt)) +
-            tr(". Epic does not say which processor a build is for: it is read from each game's executable in the background.",
-                ". Epic не сообщает, под какой процессор сборка: это читается из исполняемого файла каждой игры в фоне."), Ui.DIM, 12f)
-            .apply { setPadding(0, dp(10), 0, 0) })
         checkHost = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         list.addView(checkHost)
         epicListHost = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
@@ -1119,32 +1108,17 @@ class StoreTab(
         if (store != 2) return
         host.removeAllViews()
         val q = query.trim().lowercase()
-        // Games that may run first (arm64, then those still being checked or not known), the rest after them.
-        val all = EpicStore.games.filter { listed(EpicStore.listingOf(it)) && (q.isEmpty() || it.title.lowercase().contains(q)) }
-            .sortedBy { EpicStore.listingOf(it).ordinal }
+        val all = EpicStore.games.filter { listed(EpicStore.listingOf(it), EpicStore.wrapperOf(it)) && (q.isEmpty() || it.title.lowercase().contains(q)) }
         if (all.isEmpty()) {
-            host.addView(ui.body(if (q.isEmpty()) tr("No games with a Mac build on the account.", "Игр со сборкой для Mac на аккаунте нет.")
-                else tr("Nothing found for “$query”.", "По запросу «$query» ничего не найдено."), Ui.MUTED, 13f).apply { setPadding(0, dp(14), 0, dp(4)) })
+            host.addView(ui.body(emptyText(EpicStore.archRunning), Ui.MUTED, 13f).apply { setPadding(0, dp(14), 0, dp(4)) })
             return
         }
         val installDir = DmgInstallUi.defaultInstallDir(activity)
         val installed = installedRecs("epic", EpicStore.games.map { it.appName to StoreJob.folderFor(installDir, it.title, "Epic ${it.appName}").absolutePath })
         for (g in all.take(MAX_ROWS)) {
             host.addView(ui.divider(), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)).apply { topMargin = dp(10) })
-            val wrapper = EpicStore.wrapperOf(g)
-            val listing = EpicStore.listingOf(g)
-            val unsure = g.mac == EpicSession.MAC_UNKNOWN
-            val sub = when {
-                wrapper != null -> wrapperMark(wrapper)
-                listing == SteamStore.Listing.ARM -> tr("Mac · arm64 · checked", "Mac · arm64 · проверено")
-                listing == SteamStore.Listing.HIDDEN -> tr("Mac · Intel only", "Mac · только Intel")
-                listing == SteamStore.Listing.NO_MAC -> tr("No Mac version", "Нет версии для Mac")
-                listing == SteamStore.Listing.UNKNOWN -> tr("Mac (processor not known)", "Mac (архитектура неизвестна)")
-                EpicStore.archRunning -> if (unsure) tr("Mac? checking…", "Mac? проверка…") else tr("Mac, checking…", "Mac, проверка…")
-                else -> if (unsure) tr("Mac build not checked yet", "Сборка для Mac ещё не проверена") else tr("Mac · processor not checked yet", "Mac · процессор ещё не проверен")
-            }
-            host.addView(row("epic", g.appName, g.title, sub, wrapper == null && listing == SteamStore.Listing.ARM, g.pictureUrls,
-                StoreJob.folderFor(installDir, g.title, "Epic ${g.appName}"), installed, greyed = greyed(listing)) { askInstallEpic(g, null) })
+            host.addView(row("epic", g.appName, g.title, "", true, g.pictureUrls,
+                StoreJob.folderFor(installDir, g.title, "Epic ${g.appName}"), installed) { askInstallEpic(g, null) })
         }
         if (all.size > MAX_ROWS) host.addView(ui.body(tr("${all.size - MAX_ROWS} more: narrow the search to see them.",
             "Ещё ${all.size - MAX_ROWS}: уточните поиск, чтобы увидеть."), Ui.DIM, 12f).apply { setPadding(0, dp(12), 0, 0) })

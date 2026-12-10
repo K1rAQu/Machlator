@@ -640,9 +640,12 @@ object SteamStore {
         else worker("resume") {
             try {
                 val dest = File(job.dest)
-                val p = prepareNow(ctx.applicationContext, game, dest.parentFile ?: dest, null, adopt = false)
+                val p = prepareNow(ctx.applicationContext, game, dest.parentFile ?: dest, job.prep, adopt = false)
                 if (p.remaining > 0 && p.free < p.room) done(null, null, tr("Not enough room to continue", "Не хватает места, чтобы продолжить"))
                 else done(p.plan, p.steam, null)
+            } catch (e: StorePrep.Cancelled) {
+                log("resume: stopped by the player")
+                done(null, null, "stopped")
             } catch (e: Throwable) {
                 log("resume: $e")
                 done(null, null, e.message ?: e.toString())

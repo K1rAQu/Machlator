@@ -15,6 +15,9 @@ object SteamRegions {
     class Region(val cell: Int, val token: String) {
         /** "Germany – Frankfurt", "Россия – Moscow", "Iceland". */
         fun name(russian: Boolean): String = display(token, russian)
+
+        /** The same in the language [lang] ("en", "ru", "uk"). */
+        fun nameIn(lang: String): String = display(token, lang)
     }
 
     /** Reads "client_cell_list" out of app 7's description as text (VDF). Empty when it is not there. */
@@ -50,10 +53,12 @@ object SteamRegions {
     }
 
     /** The list as the picker shows it: by name, the cell the logon gave marked by the caller. */
-    fun sorted(list: List<Region>, russian: Boolean): List<Region> =
-        list.sortedWith(compareBy({ it.name(russian).lowercase(if (russian) RU else Locale.ENGLISH) }, { it.cell }))
+    fun sorted(list: List<Region>, russian: Boolean): List<Region> = sortedIn(list, if (russian) "ru" else "en")
 
-    private val RU: Locale = Locale.forLanguageTag("ru")
+    fun sortedIn(list: List<Region>, lang: String): List<Region> =
+        list.sortedWith(compareBy({ it.nameIn(lang).lowercase(locale(lang)) }, { it.cell }))
+
+    private fun locale(lang: String): Locale = if (lang == "ru" || lang == "uk") Locale.forLanguageTag(lang) else Locale.ENGLISH
 
     // Country codes in the tokens that are not ISO 3166 ones, or tokens whose country Valve wrote wrongly.
     private val COUNTRY_FIX = mapOf("uk" to "GB", "ua_dubai" to "AE", "in_jakarta" to "ID")
@@ -66,11 +71,12 @@ object SteamRegions {
         "bulgaria" to "BG", "croatia" to "HR", "lithuania" to "LT", "kuwait" to "KW", "maritius" to "MU", "mauritius" to "MU",
         "reunion" to "RE", "guam" to "GU", "tw_taiwan" to "TW")
 
+    // English, Russian, Ukrainian.
     private val AREAS = mapOf(
-        "caucasus" to ("Caucasus" to "Кавказ"),
-        "central_asia" to ("Central Asia" to "Центральная Азия"),
-        "pacific_islands" to ("Pacific Islands" to "Острова Тихого океана"),
-        "canary_islands" to ("Spain – Canary Islands" to "Испания – Канарские острова"))
+        "caucasus" to Triple("Caucasus", "Кавказ", "Кавказ"),
+        "central_asia" to Triple("Central Asia", "Центральная Азия", "Центральна Азія"),
+        "pacific_islands" to Triple("Pacific Islands", "Острова Тихого океана", "Острови Тихого океану"),
+        "canary_islands" to Triple("Spain – Canary Islands", "Испания – Канарские острова", "Іспанія – Канарські острови"))
 
     private val CITY = mapOf(
         "newyork" to "New York", "sanjose" to "San Jose", "sao_paulo" to "São Paulo", "hongkong" to "Hong Kong",
@@ -80,11 +86,11 @@ object SteamRegions {
         "belohorizonte" to "Belo Horizonte", "campogrande" to "Campo Grande", "xian" to "Xi'an", "goteborg" to "Göteborg",
         "kiev" to "Kyiv", "dusseldorf" to "Düsseldorf", "malmo" to "Malmö", "zurich" to "Zürich")
 
-    private fun country(code: String, russian: Boolean): String {
-        if (code == "US") return if (russian) "США" else "US"
-        if (code == "GB") return if (russian) "Великобритания" else "UK"
+    private fun country(code: String, lang: String): String {
+        if (code == "US") return if (lang == "en") "US" else "США"
+        if (code == "GB") return when (lang) { "ru" -> "Великобритания"; "uk" -> "Велика Британія"; else -> "UK" }
         // A code that is not a well-formed region ("XX1") has no name: it shows as it is.
-        val name = runCatching { Locale.Builder().setRegion(code).build().getDisplayCountry(if (russian) RU else Locale.ENGLISH) }
+        val name = runCatching { Locale.Builder().setRegion(code).build().getDisplayCountry(locale(lang)) }
             .getOrDefault("")
         return if (name.isEmpty() || name == code) code else name
     }
@@ -92,12 +98,14 @@ object SteamRegions {
     private fun titled(s: String) = s.split('_').filter { it.isNotEmpty() }
         .joinToString(" ") { w -> w.replaceFirstChar { it.uppercaseChar() } }
 
-    fun display(token: String, russian: Boolean): String {
-        AREAS[token]?.let { return if (russian) it.second else it.first }
-        WHOLE[token]?.let { return country(it, russian) }
+    fun display(token: String, russian: Boolean): String = display(token, if (russian) "ru" else "en")
+
+    fun display(token: String, lang: String): String {
+        AREAS[token]?.let { return when (lang) { "ru" -> it.second; "uk" -> it.third; else -> it.first } }
+        WHOLE[token]?.let { return country(it, lang) }
         val m = Regex("^([a-z]{2})_(.+)$").find(token) ?: return titled(token)
         val code = COUNTRY_FIX[token] ?: COUNTRY_FIX[m.groupValues[1]] ?: m.groupValues[1].uppercase()
         val city = CITY[m.groupValues[2]] ?: titled(m.groupValues[2])
-        return "${country(code, russian)} – $city"
+        return "${country(code, lang)} – $city"
     }
 }

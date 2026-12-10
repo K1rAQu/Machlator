@@ -39,9 +39,16 @@ object DmgInstallJob {
     /** The game's folder of the last run that finished, until the library has taken it in. */
     @Volatile var finished: File? = null
     @Volatile private var stopRequested = false
+    /** A pause was asked and the worker has not stopped yet. */
+    val pausing: Boolean get() = running && stopRequested
     /** The .app the current (or last) run unpacks into. */
     @Volatile var dest: File? = null
         private set
+    /** What the current (or last) run installs. */
+    @Volatile var plan: DmgInstaller.Plan? = null
+        private set
+    /** The name of a cancelled installation while what it unpacked is being deleted; null otherwise. */
+    @Volatile var discarding: String? = null
 
     /** Folders an installation from a disk image works on now or will continue in (a paused one's journal). */
     fun busyFolders(ctx: Context): List<File> {
@@ -69,6 +76,7 @@ object DmgInstallJob {
         notice = null
         name = plan.dest.name.removeSuffix(".app")
         dest = plan.dest
+        this.plan = plan
         done = 0
         total = 0
         Thread({
@@ -424,95 +432,172 @@ class DmgInstallUi(
                     problem(tr("This image cannot be installed", "Этот образ установить нельзя"), plan.exceptionOrNull()?.message ?: "?")
                 } else {
                     DmgInstallJob.start(activity, p)
+                    // No service keeps this work alive: said once, where the card used to say it all the time.
+                    Toast.makeText(activity, tr("Keep the app open while it installs: closed, the installation pauses and continues later.",
+                        "Не закрывайте приложение, пока идёт установка: иначе она встанет на паузу и продолжится позже.",
+                        "Не закривайте застосунок, доки триває встановлення: інакше воно стане на паузу й продовжиться пізніше."),
+                        Toast.LENGTH_LONG).show()
                     onLibraryChanged()
                 }
             }
         }.start()
     }
 
+    // ---------------------------------------------------------------- the installation among the library's games
+
     /**
-     * The card of the installation for the top of the library: its progress while it runs, "continue / cancel" for
-     * one that was interrupted, the reason when it failed. Null when there is nothing to show.
+     * The installation as the library lists it (user, 2026-12-10: a card among the games, like an installation from a
+     * store or a deletion; up to 0.2.95 it was a panel of its own above the list). [running]: at work now; otherwise it
+     * waits to be continued ([failed]: it stopped on an error). [removing]: cancelled, its files are being deleted.
      */
-    fun card(): View? {
+    class Item(val key: String, val name: String, val running: Boolean, val failed: Boolean, val removing: Boolean,
+               val plan: DmgInstaller.Plan?, val done: Long, val total: Long)
+
+    // The journal of a paused installation lists every file of the game: it is read once, not at every repaint.
+    private var pausedStamp = -1L
+    private var pausedItem: Item? = null
+
+    /** The installation at work, waiting or being cancelled; null when there is none. */
+    fun item(): Item? {
         val job = DmgInstallJob
-        // Keep the screen on while unpacking: a sleeping phone may end the app's work.
-        if (job.running) activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        job.discarding?.let { return Item("dmg:discard", it, running = false, failed = false, removing = true, plan = null, done = 0, total = 0) }
+        if (job.running) {
+            pausedStamp = -1L
+            return Item("dmg:" + (job.dest?.path ?: job.name), job.name, running = true, failed = false, removing = false,
+                plan = job.plan, done = job.done, total = job.total)
+        }
+        val dir = DmgInstallJob.journalDir(activity)
+        val stamp = if (dir.isDirectory) dir.lastModified() * 31 + (dir.list()?.size ?: 0) else 0L
+        if (stamp != pausedStamp) {
+            pausedStamp = stamp
+            val p = runCatching { installer().pending() }.getOrNull()
+            pausedItem = if (p == null) null else {
+                val (d, t) = runCatching { installer().imageProgress(p) }.getOrDefault(0L to 0L)
+                Item("dmg:" + p.dest.path, p.dest.name.removeSuffix(".app"), running = false, failed = false, removing = false, plan = p, done = d, total = t)
+            }
+        }
+        val paused = pausedItem ?: return null
+        return if (job.error == null) paused
+        else Item(paused.key, paused.name, running = false, failed = true, removing = false, plan = paused.plan, done = paused.done, total = paused.total)
+    }
+
+    /** What decides how the card looks (the library rebuilds its list when this changes). */
+    fun signature(i: Item): String = "${i.key}:${i.running}:${i.failed}:${i.removing}:${DmgInstallJob.pausing}"
+
+    fun share(i: Item): Float {
+        val d = if (i.running) DmgInstallJob.done else i.done
+        val t = if (i.running) DmgInstallJob.total else i.total
+        return if (t > 0) (d.toDouble() / t).coerceIn(0.0, 1.0).toFloat() else 0f
+    }
+
+    /** The line under the name: what is being done and how far it is. */
+    fun status(i: Item): String {
+        val job = DmgInstallJob
+        val d = if (i.running) job.done else i.done
+        val t = if (i.running) job.total else i.total
+        val percent = if (t > 0) " · ${d * 100 / t}%" else ""
+        return when {
+            i.removing -> tr("Cancelling: deleting what was unpacked…", "Отмена: удаление распакованного…", "Скасування: видалення розпакованого…")
+            job.pausing -> tr("Pausing…", "Ставится на паузу…", "Ставиться на паузу…")
+            i.running && job.phase == DmgInstaller.PHASE_VERIFY -> tr("Checking the image", "Проверка образа", "Перевірка образу") + percent
+            i.running -> tr("Installing", "Установка", "Встановлення") + if (t > 0) " · ${mib(d)} / ${mib(t)}$percent" else ""
+            i.failed -> tr("Stopped: tap for details", "Остановлена: нажмите", "Зупинено: натисніть")
+            else -> tr("Paused", "На паузе", "На паузі") + percent
+        }
+    }
+
+    /** A tap on the card: pause what runs, continue what waits, show why what stopped did. */
+    fun tapped(i: Item) {
+        val plan = i.plan
+        when {
+            i.removing || DmgInstallJob.pausing -> {}
+            i.running -> {
+                DmgInstallJob.requestPause()
+                onLibraryChanged()
+            }
+            i.failed && plan != null -> showStopped(plan)
+            plan != null -> resume(plan)
+        }
+    }
+
+    private fun resume(plan: DmgInstaller.Plan) {
+        DmgInstallJob.error = null
+        DmgInstallJob.start(activity, plan)
+        onLibraryChanged()
+    }
+
+    private fun showStopped(plan: DmgInstaller.Plan) {
+        AlertDialog.Builder(activity)
+            .setTitle(tr("The installation stopped", "Установка остановилась", "Встановлення зупинилося"))
+            .setMessage((DmgInstallJob.error ?: "") + "\n\n" + plan.dest.absolutePath)
+            .setPositiveButton(tr("Continue", "Продолжить", "Продовжити")) { _, _ -> resume(plan) }
+            .setNeutralButton(tr("Cancel the installation", "Отменить установку", "Скасувати встановлення")) { _, _ -> cancel(plan) }
+            .setNegativeButton(tr("Close", "Закрыть", "Закрити"), null)
+            .show()
+    }
+
+    /** The cross on the card: asks, then stops the installation (if it runs) and deletes what it unpacked. */
+    fun cancel(i: Item) {
+        i.plan?.let { cancel(it) }
+    }
+
+    private fun cancel(plan: DmgInstaller.Plan) {
+        val cut = runCatching { installer().readState().cutStarted }.getOrDefault(false) && !plan.keepImage
+        val name = plan.dest.name.removeSuffix(".app")
+        AlertDialog.Builder(activity)
+            .setTitle(tr("Cancel the installation?", "Отменить установку?", "Скасувати встановлення?"))
+            .setMessage(if (cut) tr("The unpacked part of the game AND what is left of ${plan.image.name} will be deleted: " +
+                "the image is already cut and cannot be used again.",
+                "Будут удалены и распакованная часть игры, И остаток ${plan.image.name}: образ уже укорочен, использовать его снова нельзя.",
+                "Буде видалено і розпаковану частину гри, І залишок ${plan.image.name}: образ уже вкорочено, використати його знову не можна.")
+            else tr("The unpacked part of the game will be deleted. ${plan.image.name} stays as it is.",
+                "Распакованная часть игры будет удалена. ${plan.image.name} останется как есть.",
+                "Розпаковану частину гри буде видалено. ${plan.image.name} залишиться як є."))
+            .setPositiveButton(tr("Cancel and delete", "Отменить и удалить", "Скасувати й видалити")) { _, _ ->
+                // Red at once: the card says what is happening while the worker stops and the files go.
+                DmgInstallJob.discarding = name
+                DmgInstallJob.requestPause()
+                onLibraryChanged()
+                val app = activity.applicationContext
+                Thread({
+                    try {
+                        while (DmgInstallJob.running) Thread.sleep(100)
+                        DmgInstaller(DmgInstallJob.journalDir(app)).abandon()
+                        DmgInstallJob.error = null
+                    } finally {
+                        DmgInstallJob.discarding = null
+                        DmgInstallJob.listener?.invoke()
+                    }
+                }, "mlr-dmg-cancel").start()
+            }
+            .setNegativeButton(tr("Keep installing", "Продолжить установку", "Продовжити встановлення"), null)
+            .show()
+    }
+
+    /**
+     * Called at every change of the installation: the screen stays on while it works, a finished one is taken into the
+     * library, and an end that leaves no card to say it on (a failure with nothing to continue, a remark about a
+     * finished installation) is said in a window, once.
+     */
+    fun settle() {
+        val job = DmgInstallJob
+        if (job.running || StoreJob.active != null) activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         else activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         job.finished?.let {
             job.finished = null
-            Toast.makeText(activity, tr("${it.name.removeSuffix(".app")} installed", "${it.name.removeSuffix(".app")} установлена"), Toast.LENGTH_LONG).show()
+            val name = it.name.removeSuffix(".app")
+            Toast.makeText(activity, tr("$name installed", "$name установлена", "$name встановлено"), Toast.LENGTH_LONG).show()
             activity.window.decorView.post { onLibraryChanged() }
         }
-        val pending = if (job.running) null else installer().pending()
-        if (!job.running && pending == null && job.error == null && job.notice == null) return null
-
-        val panel = ui.panel()
-        val title = when {
-            job.running -> tr("Installing ${job.name}", "Устанавливается ${job.name}")
-            pending != null -> tr("Unfinished installation: ${pending.dest.name.removeSuffix(".app")}",
-                "Незавершённая установка: ${pending.dest.name.removeSuffix(".app")}")
-            job.error != null -> tr("Installation failed", "Установка не удалась")
-            else -> tr("Installed with a remark", "Установлено с замечанием")
+        if (job.running || job.discarding != null || activity.isFinishing || activity.isDestroyed) return
+        val error = job.error
+        val notice = job.notice
+        if (error != null && item() == null) {
+            job.error = null
+            problem(tr("Installation failed", "Установка не удалась", "Встановлення не вдалося"), error)
+        } else if (error == null && notice != null) {
+            job.notice = null
+            problem(tr("Installed with a remark", "Установлено с замечанием", "Встановлено із зауваженням"), notice)
         }
-        panel.addView(ui.header("", title))
-        job.error?.let { panel.addView(ui.body(it, Ui.DANGER, 13f)) }
-        if (job.error == null) job.notice?.let { panel.addView(ui.body(it, Ui.WARN, 13f)) }
-        val (d, t) = when {
-            job.running -> job.done to job.total
-            pending != null -> runCatching { installer().imageProgress(pending) }.getOrDefault(0L to 0L)
-            else -> 0L to 0L
-        }
-        if (t > 0) {
-            panel.addView(ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
-                max = 1000
-                progress = (d * 1000 / t).toInt()
-                progressTintList = android.content.res.ColorStateList.valueOf(Ui.ACCENT)
-                progressBackgroundTintList = android.content.res.ColorStateList.valueOf(Ui.LINE)
-            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(6)).apply { topMargin = dp(6) })
-            val what = if (job.running && job.phase == DmgInstaller.PHASE_VERIFY)
-                tr("checking the image (nothing is changed yet)", "проверка образа (пока ничего не меняется)")
-            else tr("unpacking", "распаковка")
-            panel.addView(ui.body(tr("$what · ${d * 100 / t} % · ${mib(d)} of ${mib(t)}", "$what · ${d * 100 / t} % · ${mib(d)} из ${mib(t)}"), Ui.MUTED, 12.5f))
-        }
-        if (job.running) {
-            panel.addView(ui.body(tr("Keep this screen open: the installation may stop if the app is closed. It then continues from here.",
-                "Не закрывайте этот экран: при закрытии приложения установка может остановиться. Тогда она продолжится с этого места."), Ui.DIM, 12f))
-            panel.addView(ui.ghost(tr("Pause", "Пауза"), Ui.TEXT) { DmgInstallJob.requestPause() }, ui.full(View(activity), 10))
-        } else if (pending != null) {
-            val cut = installer().readState().cutStarted && !pending.keepImage
-            panel.addView(ui.row(
-                ui.ghost(tr("Continue", "Продолжить"), Ui.ACCENT) {
-                    job.error = null
-                    DmgInstallJob.start(activity, pending)
-                    onLibraryChanged()
-                },
-                ui.ghost(tr("Cancel it", "Отменить"), Ui.DANGER) {
-                    AlertDialog.Builder(activity)
-                        .setTitle(tr("Cancel the installation?", "Отменить установку?"))
-                        .setMessage(if (cut) tr("The unpacked part of the game AND what is left of ${pending.image.name} will be deleted: " +
-                            "the image is already cut and cannot be used again.",
-                            "Будут удалены и распакованная часть игры, И остаток ${pending.image.name}: образ уже укорочен, использовать его снова нельзя.")
-                        else tr("The unpacked part of the game will be deleted. ${pending.image.name} stays as it is.",
-                            "Распакованная часть игры будет удалена. ${pending.image.name} останется как есть."))
-                        .setPositiveButton(tr("Delete", "Удалить")) { _, _ ->
-                            Thread {
-                                installer().abandon()
-                                job.error = null
-                                activity.runOnUiThread { onLibraryChanged() }
-                            }.start()
-                        }
-                        .setNegativeButton(tr("Keep", "Оставить"), null)
-                        .show()
-                },
-            ))
-        } else {
-            panel.addView(ui.ghost("OK", Ui.TEXT) {
-                job.error = null
-                job.notice = null
-                onLibraryChanged()
-            }, ui.full(View(activity), 10))
-        }
-        return panel
     }
 }

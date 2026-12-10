@@ -44,6 +44,8 @@ object StoreJob {
         // What the store prepared for this download; gone after a restart of the app, then asked for again.
         internal var plan: StoreDownload.Plan? = null
         internal var source: StoreDownload.Source? = null
+        /** While the store reads the file lists again (PREPARING): what a pause or a cancel stops that reading with. */
+        @Volatile internal var prep: StorePrep? = null
         val share: Float get() = if (total > 0) (done.toDouble() / total).coerceIn(0.0, 1.0).toFloat() else 0f
     }
 
@@ -53,6 +55,18 @@ object StoreJob {
     }
 
     @Volatile var jobs: List<Job> = emptyList(); private set
+
+    /**
+     * A cancelled download whose files are being deleted: the download itself is forgotten at once (so that it cannot
+     * come back), but deleting gigabytes takes a while, and until 0.2.95 nothing on the screen said it was happening
+     * (user, 2026-12-10). The library shows these as cards "Deleting…" until [done] of [total] files are gone.
+     */
+    class Cleanup(val key: String, val name: String, val dest: String) {
+        @Volatile var done = 0; internal set
+        @Volatile var total = 0; internal set
+        val share: Float get() = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else 0f
+    }
+    @Volatile var cleanups: List<Cleanup> = emptyList(); private set
     /** What the player should read after a download ended (installed, or installed with a remark). */
     @Volatile var notice: String? = null
 
@@ -198,6 +212,7 @@ object StoreJob {
                 DownloadControl.Cross.STOP_THEN_DISCARD -> { job.discarding = true; job.stop = true; now = false }
             }
         }
+        job.prep?.cancel()  // a download whose file lists are being read: that reading ends at its next step
         log("download: ${job.store} ${job.id}: cancel asked (${job.state}${if (now) ", removed now" else ", removed when its worker ends"})")
         if (now) discard(app, job, deleteFiles = true) else onChange?.invoke()
     }
@@ -207,7 +222,7 @@ object StoreJob {
         synchronized(this) {
             if (job.pauseNote == null) { job.waitWifi = false; job.retryAt = 0L }  // the player's own pause
             when (job.state) {
-                State.RUNNING, State.PREPARING -> job.stop = true  // the worker ends it as PAUSED
+                State.RUNNING, State.PREPARING -> { job.stop = true; job.prep?.cancel() }  // the worker ends it as PAUSED
                 State.QUEUED -> job.state = State.PAUSED
                 // The player pauses one that waits to go on by itself (for Wi-Fi, for the servers): it no longer does.
                 State.PAUSED -> if (job.waitWifi || job.retryAt != 0L) { job.waitWifi = false; job.retryAt = 0L; job.pauseNote = null } else return
@@ -264,19 +279,39 @@ object StoreJob {
         val folders = job.plan?.folders.orEmpty()
         journalDir(app, job.store, job.id).deleteRecursively()
         job.discarding = false
+        val cleanup = if (delete) Cleanup("${job.store}_${job.id}", job.name, job.dest) else null
+        if (cleanup != null) synchronized(this) { cleanups = cleanups + cleanup }
         onChange?.invoke()
-        if (delete) Thread({
-            val dest = File(job.dest)
-            if (which == null) {
-                dest.deleteRecursively()
-                log("download: removed ${job.dest}")
-            } else {
-                var n = 0
-                for (p in which) if (File(dest, p).delete()) n++
-                // Folders the download made that are now empty, deepest first; then the folder itself if empty.
-                for (d in folders.sortedByDescending { it.count { c -> c == '/' } }) File(dest, d).delete()
-                dest.list()?.let { if (it.isEmpty()) dest.delete() }
-                log("download: removed $n downloaded files of ${job.dest}; nothing else in the folder was touched")
+        if (cleanup != null) Thread({
+            try {
+                val dest = File(job.dest)
+                var last = 0L
+                fun tick() {
+                    val now = System.nanoTime()
+                    if (now - last > 300_000_000L) { last = now; onProgress?.invoke() }
+                }
+                if (which == null) {
+                    // The folder is the download's own: everything in it goes, files first (they are what takes the
+                    // time), counted so that the card's bar moves.
+                    val files = dest.walkBottomUp().filter { it.isFile }.toList()
+                    cleanup.total = files.size
+                    for (f in files) { f.delete(); cleanup.done++; tick() }
+                    dest.deleteRecursively()
+                    log("download: removed ${job.dest}")
+                } else {
+                    cleanup.total = which.size
+                    var n = 0
+                    for (p in which) { if (File(dest, p).delete()) n++; cleanup.done++; tick() }
+                    // Folders the download made that are now empty, deepest first; then the folder itself if empty.
+                    for (d in folders.sortedByDescending { it.count { c -> c == '/' } }) File(dest, d).delete()
+                    dest.list()?.let { if (it.isEmpty()) dest.delete() }
+                    log("download: removed $n downloaded files of ${job.dest}; nothing else in the folder was touched")
+                }
+            } catch (e: Throwable) {
+                log("download: removing the files of ${job.dest}: $e")
+            } finally {
+                synchronized(this) { cleanups = cleanups.filter { it !== cleanup } }
+                onChange?.invoke()
             }
         }, "mlr-store-discard").start()
         pump(app)
@@ -366,11 +401,15 @@ object StoreJob {
         if (plan != null && source != null) { run(app, job, plan, source); return }
         val preparer = synchronized(preparers) { preparers[job.store] }
         if (preparer == null) { end(app, job, State.FAILED, "no store \"${job.store}\" to continue this download"); return }
+        // A pause or a cancel ends the reading of the file lists at its next step (job.prep); until 0.2.95 both waited
+        // for the whole of it.
+        job.prep = StorePrep { log(it) }
         preparer.prepare(app, job) { p, s, why ->
+            job.prep = null
             when {
+                job.stop -> end(app, job, State.PAUSED, null)  // paused or cancelled meanwhile: not a failure
                 p == null || s == null -> end(app, job, State.FAILED, why ?: "?")
                 p.dest.absolutePath != job.dest -> end(app, job, State.FAILED, "the folder changed: ${p.dest} / ${job.dest}")
-                job.stop -> end(app, job, State.PAUSED, null)
                 else -> { job.plan = p; job.source = s; run(app, job, p, s) }
             }
         }
@@ -421,6 +460,7 @@ object StoreJob {
             var error: String? = null
             try {
                 val down = StoreDownload(source, ::log)
+                down.hurry = { job.discarding }
                 down.onStatus = { s ->
                     job.note = s?.let {
                         val shop = storeName(job)

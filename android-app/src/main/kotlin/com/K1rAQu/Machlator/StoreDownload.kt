@@ -270,6 +270,9 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
      * chunk; throws with the reason when the download cannot go on (no room, a chunk refused for good, data that does
      * not match after a second attempt).
      */
+    /** True when a stop means "throw the download away": [run] then ends at once instead of finishing the chunks under way. */
+    @Volatile var hurry: () -> Boolean = { false }
+
     fun run(plan: Plan, threads: Int, progress: (Long, Long, Int) -> Unit, stop: () -> Boolean): Outcome {
         if (source.servers < 1) throw IllegalStateException("no content server")
         val journal = readJournal(plan)
@@ -476,6 +479,7 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
             }
         }
 
+        var hurried = false
         val pool = Executors.newFixedThreadPool(workers) { r -> Thread(r, "mlr-store-dl").apply { isDaemon = true } }
         val futures = (1..workers).map {
             pool.submit {
@@ -502,6 +506,8 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
                     } catch (e: Throwable) {
                         busy.decrementAndGet()
                         if (e is Error) { failure.compareAndSet(null, e); continue }
+                        // Stopped meanwhile (a cancelled download interrupts its chunks, see [hurry]): not a server's failure.
+                        if (stop()) continue
                         val why = trouble(e)
                         val streak = failStreak.incrementAndGet()
                         lastTrouble.set(why.reason)
@@ -566,7 +572,14 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         }
         pool.shutdown()
         try {
-            while (!pool.awaitTermination(COMMIT_MS, TimeUnit.MILLISECONDS)) {
+            while (!pool.awaitTermination(if (hurried) 200L else COMMIT_MS, TimeUnit.MILLISECONDS)) {
+                // A download that is being thrown away does not wait for the chunks on their way (each may take up to
+                // two minutes on a stalled connection): their threads are interrupted.
+                if (!hurried && hurry()) {
+                    hurried = true
+                    pool.shutdownNow()
+                    continue
+                }
                 commit()
                 progress(onDisk.get(), total, PHASE_DOWNLOAD)
                 // While no chunk came for a while and chunks wait out failures, the player reads why, not a speed of 0.
