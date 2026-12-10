@@ -1023,6 +1023,9 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         front = this
+        // This screen comes up on the picture the launcher already shows (the same LoadingView): no animation of its
+        // coming up, whoever starts it, or that picture is seen appearing a second time over itself.
+        if (Build.VERSION.SDK_INT >= 34) overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
         // Which way the screen stands (the manifest fixes none). The launcher standing upright: the loading picture
         // stays upright, as the launcher's own picture of the start was, and the screen turns on its side only when the
         // game has a frame to show (user, 2026-12-10: turned at the start, in the middle of the heaviest work, it
@@ -1030,9 +1033,11 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         turnWhenReady = !launched &&
             resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT
         // Upright is not locked: a player who turns the phone while the game loads gets the loading picture on its
-        // side at once (user, 2026-12-10), as far as the phone's own auto-rotate setting lets the screen turn
-        // (SCREEN_ORIENTATION_USER); onConfigurationChanged then keeps it on its side.
-        requestedOrientation = if (turnWhenReady) android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER
+        // side at once (user, 2026-12-10), by the phone's sensor alone (SCREEN_ORIENTATION_SENSOR). With
+        // SCREEN_ORIENTATION_USER (0.3.7 to 0.3.10) a phone with auto-rotate switched off only offered the system's
+        // "rotate" button, one more tap (the user again); the game itself has always turned by the sensor.
+        // onConfigurationChanged then keeps the screen on its side.
+        requestedOrientation = if (turnWhenReady) android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR
                                else android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         L10n.load(this)  // the ":game" process: the language the launcher had when the game was started
         // Which game: before any setting is read (live settings and the control layout are filed per game).

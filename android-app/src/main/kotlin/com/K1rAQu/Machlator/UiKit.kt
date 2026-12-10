@@ -729,12 +729,23 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
      * whole screen, bar included, read as leaving the app (the player's remark). Called from onCreate of each screen.
      */
     fun fadeBetweenScreens(activity: android.app.Activity) {
+        // The launcher's own animations (res/anim), 120 ms: the system's fade_in lasts half a second, and with it a
+        // game's screen opened slowly however fast it was built (user, 2026-12-10). The screen that comes up fades in
+        // over the one that stays; on the way back the one that leaves fades out over the one under it. There is no
+        // generated R class in this build, so the three are looked up by name.
+        fun anim(name: String): Int = activity.resources.getIdentifier(name, "anim", activity.packageName)
+        val fadeIn = anim("screen_in")
+        val fadeOut = anim("screen_out")
+        val hold = anim("screen_hold")
+        val own = fadeIn != 0 && fadeOut != 0 && hold != 0
         if (android.os.Build.VERSION.SDK_INT >= 34) {
-            activity.overrideActivityTransition(android.app.Activity.OVERRIDE_TRANSITION_OPEN, android.R.anim.fade_in, android.R.anim.fade_out)
-            activity.overrideActivityTransition(android.app.Activity.OVERRIDE_TRANSITION_CLOSE, android.R.anim.fade_in, android.R.anim.fade_out)
+            activity.overrideActivityTransition(android.app.Activity.OVERRIDE_TRANSITION_OPEN,
+                if (own) fadeIn else android.R.anim.fade_in, if (own) hold else android.R.anim.fade_out)
+            activity.overrideActivityTransition(android.app.Activity.OVERRIDE_TRANSITION_CLOSE,
+                if (own) hold else android.R.anim.fade_in, if (own) fadeOut else android.R.anim.fade_out)
         } else {
             @Suppress("DEPRECATION")
-            activity.overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
+            activity.overridePendingTransition(if (own) fadeIn else android.R.anim.fade_in, if (own) hold else android.R.anim.fade_out)
         }
     }
 

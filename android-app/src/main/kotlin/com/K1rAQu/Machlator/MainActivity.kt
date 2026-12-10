@@ -137,7 +137,46 @@ class MainActivity : Activity() {
         set(v) { live.widescreen = v }
 
     // Views
-    private val pages = mutableListOf<View>()
+    /**
+     * The pages by tab, each built when it is first opened (user, 2026-12-10: opening a game's screen was slow). Up to
+     * 0.3.10 all five were built before the screen's first frame, though it shows one; only the start page is needed
+     * to show the screen and to start the game.
+     */
+    private val pages = arrayOfNulls<View>(5)
+    private lateinit var pageHost: FrameLayout
+    private var pageWidth = 0
+    private var wideLayout = false
+    /** A page is being put together: what its controls report while they are made is not a change to save or show. */
+    private var buildingPage = false
+
+    private fun page(index: Int): View {
+        pages[index]?.let { return it }
+        buildingPage = true
+        val content = try {
+            when (index) {
+                TAB_PLAY -> buildPlayPage()
+                TAB_GFX -> buildGraphicsPage()
+                TAB_SYSTEM -> buildSystemPage()
+                TAB_DEBUG -> buildDebugPage()
+                else -> buildLogsPage()
+            }
+        } finally {
+            buildingPage = false
+        }
+        if (wideLayout) {
+            if (index == TAB_PLAY || index == TAB_GFX || index == TAB_SYSTEM) (content as? LinearLayout)?.let { ui.twoColumns(it, 0, pageWidth) }
+            if (index == TAB_DEBUG && ::debugBody.isInitialized) ui.twoColumns(debugBody, 0, pageWidth)
+        }
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            isVerticalScrollBarEnabled = false
+            addView(content)
+            visibility = View.GONE
+        }
+        pages[index] = scroll
+        pageHost.addView(scroll, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        return scroll
+    }
     private var markTab: (Int) -> Unit = {}
     private lateinit var playStatusBox: LinearLayout
     private lateinit var saves: SavesUi
@@ -153,8 +192,6 @@ class MainActivity : Activity() {
     private lateinit var debugBody: LinearLayout
     private lateinit var permStatusText: TextView
     private lateinit var permButton: Button
-    private lateinit var pathEdit: EditText
-    private lateinit var gameStatusText: TextView
     /**
      * What the game's files say about MetalFX (MetalFxProbe; user, 2026-12-09: the upscaler choice and FSR 3.1 frame
      * generation only for games that have it). null until known: those choices stay hidden. [mfxSync] repaints the
@@ -232,22 +269,13 @@ class MainActivity : Activity() {
         val main = if (wide) LinearLayout(this).apply { orientation = LinearLayout.VERTICAL } else root
         main.addView(buildTopBar(wide))
 
-        val pageHost = FrameLayout(this)
-        val pageWidth = resources.displayMetrics.widthPixels - ui.railWidth - dp(32) - dp(40)  // rail, padding, cut-out allowance
-        val built = listOf(buildPlayPage(), buildGraphicsPage(), buildSystemPage(), buildDebugPage(), buildLogsPage())
-        if (wide) {
-            for (i in listOf(TAB_PLAY, TAB_GFX, TAB_SYSTEM)) (built[i] as? LinearLayout)?.let { ui.twoColumns(it, 0, pageWidth) }
-            if (::debugBody.isInitialized) ui.twoColumns(debugBody, 0, pageWidth)
-        }
-        built.forEach { content ->
-            val scroll = ScrollView(this).apply {
-                isFillViewport = true
-                isVerticalScrollBarEnabled = false
-                addView(content)
-            }
-            pages += scroll
-            pageHost.addView(scroll, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-        }
+        pageHost = FrameLayout(this)
+        pageWidth = resources.displayMetrics.widthPixels - ui.railWidth - dp(32) - dp(40)  // rail, padding, cut-out allowance
+        wideLayout = wide
+        // The start page now; the others when their tab is first opened (page).
+        page(TAB_PLAY)
+        // What the game's files say about MetalFX: the start page's summary reads it, the graphics page shows it.
+        startMfxProbe()
         main.addView(pageHost, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         val nav = buildNavBar(wide)
         if (wide) {
@@ -402,7 +430,7 @@ class MainActivity : Activity() {
     }
 
     private fun savePrefs() {
-        if (!::pathEdit.isInitialized || !::tuDebugExtra.isInitialized) return
+        if (buildingPage) return
         prefs().edit()
             .remove(LogStorage.KEY_LOG_DIR)
             .putInt(LogStorage.KEY_ALARM_SEC, alarmSec)
@@ -421,14 +449,22 @@ class MainActivity : Activity() {
             .putBoolean(LogStorage.KEY_DISCORD_STUB, discordStub)
             .putBoolean(KEY_STEAM_MODE, steamMode)
             .putString(LogStorage.KEY_TU_DEBUG, TuDebugFlags.ALL.map { it.name }.filter { it in tuFlags }.joinToString(","))
-            .putString(LogStorage.KEY_TU_DEBUG_EXTRA, tuDebugExtra.text.toString().trim())
+            .putString(LogStorage.KEY_TU_DEBUG_EXTRA, tuDebugExtraText().trim())
             .putString(LogStorage.KEY_TU_AUTOTUNE, tuAutotune)
             .putString(LogStorage.KEY_IR3_DEBUG, ir3Debug)
             .apply()
         live.save(this)
     }
 
-    private fun tuDebugString(): String = TuDebugFlags.join(tuFlags, tuDebugExtra.text.toString())
+    /** The extra TU_DEBUG flags: the debug page's field once that page exists, the stored text until then. */
+    private fun tuDebugExtraText(): String =
+        if (::tuDebugExtra.isInitialized) tuDebugExtra.text.toString()
+        else prefs().getString(LogStorage.KEY_TU_DEBUG_EXTRA, "") ?: ""
+
+    private fun tuDebugString(): String = TuDebugFlags.join(tuFlags, tuDebugExtraText())
+
+    /** The game's folder: the library entry's (another folder = add the game again in the library). */
+    private fun gameRootPath(): String = game.dataRoot.trim()
 
     private fun autotuneButtonLabel(): String = "TU_AUTOTUNE_ALGO: ${TuDebugFlags.autotuneLabel(tuAutotune)}"
 
@@ -576,8 +612,16 @@ class MainActivity : Activity() {
 
     private fun selectTab(index: Int) {
         currentTab = index
-        pages.forEachIndexed { i, v -> v.visibility = if (i == index) View.VISIBLE else View.GONE }
+        val fresh = pages[index] == null
+        val shown = page(index)
+        pages.forEach { it?.visibility = if (it === shown) View.VISIBLE else View.GONE }
         markTab(index)
+        if (fresh && index != TAB_PLAY) {
+            // A page made just now: filled the way onResume fills the pages that exist.
+            refreshStatus()
+            refreshDrivers()
+            refreshLsfg()
+        }
         if (index == TAB_LOGS) loadLatestOrSelectedLog(forceLatest = false)
     }
 
@@ -1208,6 +1252,7 @@ class MainActivity : Activity() {
             driverId = DriverStore.SYSTEM_ID
             savePrefs()
         }
+        if (!::driversBox.isInitialized) return  // the graphics page is not made yet: its list is filled when it is
         driversBox.removeAllViews()
         driversBox.addView(driverRow(null))
         drivers.forEach { driversBox.addView(driverRow(it)) }
@@ -1287,11 +1332,6 @@ class MainActivity : Activity() {
         access.addView(permButton, ui.full(View(this), 10))
         // Shown only while access is missing (the launcher's Settings page has the switch too).
         if (!Environment.isExternalStorageManager()) col.addView(access, ui.panelLp())
-
-        // The game's folder is the library entry's (another folder = add the game again in the library). The field
-        // and the status line are not on screen: the start page shows what is wrong with the files, if anything.
-        pathEdit = ui.input(this.game.dataRoot)
-        gameStatusText = TextView(this)
 
         // A game from a PC: where it comes from and the phone's cache of it (the same setting as in "Games from a PC").
         if (this.game.isNet) {
@@ -1949,41 +1989,25 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------- status
 
     private fun refreshStatus() {
-        if (!::pathEdit.isInitialized || !::playStatusBox.isInitialized || !::tuDebugExtra.isInitialized) return
+        // Not while a page is being made (its controls report as they are set up), nor before the start page exists.
+        if (buildingPage || !::playStatusBox.isInitialized || !::startButton.isInitialized || !::startBlockBox.isInitialized) return
         val hasAllFiles = Environment.isExternalStorageManager()
-        permStatusText.text = if (hasAllFiles) tr("All-files access: granted", "Доступ ко всем файлам: выдан", "Доступ до всіх файлів: надано") else
-            tr("All-files access is not granted: it is needed to read the game and write logs.",
-                "Доступ ко всем файлам не выдан — он нужен для чтения игры и записи логов.",
-                "Доступ до всіх файлів не надано — він потрібен для читання гри й запису логів.")
-        permStatusText.setTextColor(if (hasAllFiles) Ui.OK else Ui.DANGER)
-        permButton.visibility = if (hasAllFiles) View.GONE else View.VISIBLE
+        // The settings page, once it exists.
+        if (::permStatusText.isInitialized && ::permButton.isInitialized) {
+            permStatusText.text = if (hasAllFiles) tr("All-files access: granted", "Доступ ко всем файлам: выдан", "Доступ до всіх файлів: надано") else
+                tr("All-files access is not granted: it is needed to read the game and write logs.",
+                    "Доступ ко всем файлам не выдан — он нужен для чтения игры и записи логов.",
+                    "Доступ до всіх файлів не надано — він потрібен для читання гри й запису логів.")
+            permStatusText.setTextColor(if (hasAllFiles) Ui.OK else Ui.DANGER)
+            permButton.visibility = if (hasAllFiles) View.GONE else View.VISIBLE
+        }
 
-        val rootPath = pathEdit.text.toString().trim()
-        val root = File(rootPath)
+        val rootPath = gameRootPath()
         val exe = gameExe()
         val exeOk = exe.isFile && exe.canRead()
         // The file check of this folder: started here when there is none yet (onResume and Check redo it).
         val files = filesCheck?.takeIf { filesCheckRoot == rootPath }
         if (checksFiles && hasAllFiles && exeOk && files == null && !filesCheckRunning) checkGameFiles()
-        val exeStatus = when {
-            !root.exists() -> tr("Folder not found: ${root.absolutePath}", "Папка не найдена: ${root.absolutePath}",
-                "Папку не знайдено: ${root.absolutePath}")
-            !exe.exists() -> tr("Binary not found: ${exe.absolutePath}", "Бинарник не найден: ${exe.absolutePath}",
-                "Бінарник не знайдено: ${exe.absolutePath}")
-            !exe.canRead() -> tr("No read permission: ${exe.absolutePath}", "Нет прав чтения: ${exe.absolutePath}",
-                "Немає прав читання: ${exe.absolutePath}")
-            else -> tr("Binary OK: ", "Бинарник OK: ", "Бінарник OK: ") + sizeText(exe.length())
-        }
-        val filesStatus = when {
-            !exeOk || !checksFiles -> null
-            files == null -> tr("Game files: checking…", "Файлы игры: проверка…", "Файли гри: перевірка…")
-            files.ok -> tr("Game files: OK (${files.checkedFiles})", "Файлы игры: OK (${files.checkedFiles})", "Файли гри: OK (${files.checkedFiles})")
-            else -> tr("Game files: ${filesSummary(files)}", "Файлы игры: ${filesSummary(files)}", "Файли гри: ${filesSummary(files)}")
-        }
-        gameStatusText.text = listOfNotNull(exeStatus, filesStatus,
-            tr("Log folder: ${logsDir().absolutePath}", "Папка логов: ${logsDir().absolutePath}", "Папка логів: ${logsDir().absolutePath}")).joinToString("\n")
-        gameStatusText.setTextColor(if (!exeOk || (files != null && !files.ok)) Ui.WARN else Ui.OK)
-
         // Above the start button: why the game cannot start; the button stays tappable and says the same.
         val blocker = startBlocker(rootPath, files)
         startBlockBox.removeAllViews()
@@ -2108,8 +2132,8 @@ class MainActivity : Activity() {
      * on the UI thread. Without [force], a result for the same folder is reused. A newer check drops an older one.
      */
     private fun checkGameFiles(force: Boolean = false, then: ((GameFiles.Result) -> Unit)? = null) {
-        if (!::pathEdit.isInitialized || !checksFiles) return
-        val rootPath = pathEdit.text.toString().trim()
+        if (!checksFiles) return
+        val rootPath = gameRootPath()
         val cached = filesCheck
         if (!force && cached != null && filesCheckRoot == rootPath) { then?.invoke(cached); return }
         val gen = ++filesCheckGen
@@ -2222,7 +2246,7 @@ class MainActivity : Activity() {
             return
         }
         if (!launchTargetChosen { launchGame(psoWarmupOnly, freshCheck) }) return
-        val gameRoot = pathEdit.text.toString().trim()
+        val gameRoot = gameRootPath()
         val exe = launchOverride?.let { File(it) } ?: gameExe()
         if (!psoWarmupOnly && !checksFiles) {
             // A game without a file list: only what the library found out about the bundle.
@@ -2335,12 +2359,16 @@ class MainActivity : Activity() {
         startingGame = true
         launchSplash.visibility = View.VISIBLE
         startActivity(intent)
+        // No animation between this screen and the game's: the game screen opens on the same picture this one shows
+        // now (its own LoadingView). With the system's animation, which only a start from the library's "Play" switched
+        // off, a start from this page showed the loading picture coming up a second time, over itself (user,
+        // 2026-12-10).
+        @Suppress("DEPRECATION")  // acts on the start just made, on every Android version
+        overridePendingTransition(0, 0)
         if (autostart) {
             // Started from the library's "Play": this page was never shown and is not kept behind the game. It goes
             // once the game screen covers it (onStop): until then it is what is on screen, with the start's picture.
             finishWhenCovered = true
-            @Suppress("DEPRECATION")  // acts on the start just made, on every Android version
-            overridePendingTransition(0, 0)
         }
     }
 
@@ -2349,6 +2377,9 @@ class MainActivity : Activity() {
     override fun onStop() {
         super.onStop()
         if (finishWhenCovered && !isFinishing) finish()
+        // The game screen covers this page: the start's picture has done its work. Left on, it would be the first
+        // thing seen on the way back from the game, before onResume takes it away.
+        else if (startingGame && ::launchSplash.isInitialized) launchSplash.visibility = View.GONE
     }
 
     /** Opened by the library's "Play" to start the game at once (EXTRA_AUTOSTART). */
