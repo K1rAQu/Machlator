@@ -586,7 +586,10 @@ MlrMTLLibrary* msl_library_from_source(const char* src, void* options, void** er
     std::string err;
     std::string failed_entry;
     bool ok = msl::list_msl_entry_points(source, opts, entries, err);
-    if (ok && entries.empty()) {
+    // A source without any text is a valid one to Metal: a library with no functions (Unity compiles "" for a shader
+    // variant without code; Valheim, log 20261210_212527).
+    const bool blank = source.find_first_not_of(" \t\r\n") == std::string::npos;
+    if (ok && entries.empty() && !blank) {
         ok = false;
         err = "1:1: the source has no vertex / fragment / kernel function";
     }
@@ -634,6 +637,14 @@ MlrMTLLibrary* msl_library_from_source(const char* src, void* options, void** er
         return nullptr;
     }
     auto* lib = alloc_mtl_library();
+    if (entries.empty()) {
+        static std::atomic<uint32_t> s_blank{0};
+        if (s_blank.fetch_add(1, std::memory_order_relaxed) < 4) {
+            MLR_LOGI(kTag, "newLibraryWithSource: a source without text (len=%zu): a library with no functions (first 4 "
+                     "logged)", source.size());
+        }
+        return lib;
+    }
     for (const auto& e : entries) {
         MetallibFunction fn;
         msl::make_msl_function(source, opts, e, fn);

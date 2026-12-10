@@ -980,6 +980,46 @@ TEST(MslFunctionConstants, OutputRemapFollowsTheMask) {
     }
 }
 
+// A clear shader as UnityPlayer builds it: each color output exists only when its bit of the mask constant is set.
+TEST(MslFunctionConstants, ConditionalOutputExistsOnlyWhenTheConstantIsTrue) {
+    const std::string src = std::string(kPrelude) + R"(
+constant uint mask [[function_constant(120)]];
+constant const bool on0 = mask & 1;
+constant const bool on1 = mask & 2;
+constant const bool on2 = mask & 4;
+struct Out
+{
+    float4 c0 [[color(0), function_constant(on0)]];
+    float4 c1 [[color(1), function_constant(on1)]];
+    float4 c2 [[color(2), function_constant(on2)]];
+};
+fragment Out clear_fs(float4 p [[position]])
+{
+    Out o;
+    if (on0) o.c0 = p;
+    if (on1) o.c1 = p;
+    if (on2) o.c2 = p;
+    return o;
+}
+)";
+    MetallibFunction fn;
+    std::string err;
+    MslOptions some;
+    some.constants = {fcv<uint32_t>(120, 33 /* MTLDataTypeUInt */, 5u)};
+    air::AirModule m;
+    ASSERT_TRUE(compile_msl_to_air(src, "", some, m, fn, err)) << err;
+    ASSERT_EQ(m.output_meta.size(), 2u);
+    EXPECT_EQ(m.output_meta[0].render_target, 0u);
+    EXPECT_EQ(m.output_meta[1].render_target, 2u);
+    EXPECT_EQ(m.output_meta[1].field_idx, 2u);
+    EXPECT_EQ(spirv("fc_outputs_0_2", src, nullptr, some), "");
+    // No value (how a library is checked when it is made) and mask 0: no color output at all.
+    air::AirModule none;
+    ASSERT_TRUE(compile_msl_to_air(src, "", MslOptions{}, none, fn, err)) << err;
+    for (const auto& om : none.output_meta) EXPECT_NE(om.semantic, "air.render_target");
+    EXPECT_EQ(spirv("fc_outputs_none", src), "");
+}
+
 TEST(MslFunctionConstants, IsDefinedNeedsAFunctionConstant) {
     const std::string src = std::string(kPrelude) + R"(
 constant float k = 1.0;

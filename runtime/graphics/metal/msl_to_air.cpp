@@ -1481,6 +1481,7 @@ private:
     int const_int(const Expr& e, const char* what);
     void function_constant_decl(const Stmt& s, const Declarator& d, int base);
     bool function_constant_defined(const Expr& arg);
+    bool function_constant_present(const Attr& a, const char* of);
     void finish_blocks(SrcLoc end);
 };
 
@@ -1930,6 +1931,20 @@ bool Compiler::function_constant_defined(const Expr& arg) {
         fail(arg.loc, "is_function_constant_defined() takes the name of a function constant");
     }
     return globals_[static_cast<size_t>(s->global)].fc_defined;
+}
+
+// [[function_constant(c)]] on a parameter or an output member (`of`): it exists only when c, a constant bool, is true.
+bool Compiler::function_constant_present(const Attr& a, const char* of) {
+    if (a.args.size() != 1) fail(a.loc, "function_constant() takes one function constant");
+    const bool saved = const_only_;
+    const_only_ = true;
+    const RVal c = rv(*a.args[0]);
+    const_only_ = saved;
+    if (!is_num(c.t) || width(c.t) != 1 || !is_const(c.v)) {
+        fail(a.loc, std::string("function_constant() of ") + of + " takes a constant bool");
+    }
+    const CNum x = cnum(c.v, sk(c.t));
+    return is_float_sk(sk(c.t)) ? x.f != 0.0 : x.i != 0;
 }
 
 void Compiler::init_memory(uint32_t ptr, int t, const Expr& init) {
@@ -3598,8 +3613,13 @@ void Compiler::compile(const FunctionDecl& f, ShaderStage stage) {
             om.field_idx = static_cast<uint32_t>(i);
             om.type_name = type_str(si.members[i].type);
             om.arg_name = mb.name;
+            bool present = true;
             for (const Attr& a : mb.attrs) {
-                if (a.name == "position" && stage == ShaderStage::Vertex) {
+                if (a.name == "function_constant") {
+                    // UnityPlayer's clear shader: `float4 col1 [[color(1), function_constant(clearTarget1)]];`. Without
+                    // the constant the member is an ordinary variable and the shader has no such output.
+                    present = function_constant_present(a, "an output member");
+                } else if (a.name == "position" && stage == ShaderStage::Vertex) {
                     om.semantic = "air.position";
                 } else if (a.name == "invariant") {
                     om.invariant = true;
@@ -3643,7 +3663,13 @@ void Compiler::compile(const FunctionDecl& f, ShaderStage stage) {
                 om.user_name = varying_link_name(mb.name);
             }
             if (om.semantic.empty()) fail(mb.loc, "output member '" + mb.name + "' has no [[position]] / [[user]] / [[color]] attribute");
-            m_.output_meta.push_back(om);
+            if (present) m_.output_meta.push_back(om);
+        }
+        if (m_.output_meta.empty() && stage == ShaderStage::Fragment && !si.members.empty()) {
+            // Every output is switched off: named, because an empty list means "one color output" to the lowering.
+            AirOutputMeta none;
+            none.semantic = "air.no_output";
+            m_.output_meta.push_back(none);
         }
     } else if (stage == ShaderStage::Fragment && is_num(ret_t_)) {
         // `fragment half4 f(...)`: the value is color(0).
@@ -3687,7 +3713,6 @@ void Compiler::compile(const FunctionDecl& f, ShaderStage stage) {
             if (a.name == "function_constant") {
                 // Conditional parameter (Unity 6: `uint mtl_BaseVertex [[base_vertex, function_constant(
                 // has_base_vertex_instance)]]`): it exists only when the bool function constant is true.
-                if (a.args.size() != 1) fail(a.loc, "function_constant() takes one function constant");
                 fc_attr = &a;
                 continue;
             }
@@ -3717,18 +3742,7 @@ void Compiler::compile(const FunctionDecl& f, ShaderStage stage) {
             role_attr = &a;
         }
         if (role.empty()) fail(p.loc, "parameter '" + p.name + "' has no binding attribute");
-        bool fc_present = true;
-        if (fc_attr) {
-            const bool saved = const_only_;
-            const_only_ = true;
-            const RVal c = rv(*fc_attr->args[0]);
-            const_only_ = saved;
-            if (!is_num(c.t) || width(c.t) != 1 || !is_const(c.v)) {
-                fail(fc_attr->loc, "function_constant() of a parameter takes a constant bool");
-            }
-            const CNum x = cnum(c.v, sk(c.t));
-            fc_present = is_float_sk(sk(c.t)) ? x.f != 0.0 : x.i != 0;
-        }
+        bool fc_present = !fc_attr || function_constant_present(*fc_attr, "a parameter");
         if (fc_present &&
             !used_slots.insert(role + ":" + std::to_string(slot) + (slot < 0 ? p.name : "")).second && slot >= 0) {
             fail(role_attr->loc, "two parameters bound to " + role + "(" + std::to_string(slot) + ")");
