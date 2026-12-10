@@ -20,6 +20,12 @@ import android.widget.TextView
  * its choices when it fails), the shader and pipeline warm-up with a real progress bar, loading the game. One line says
  * which, no row of steps. In the launcher's look; it covers the black surface until the game presents, then fades away.
  *
+ * The launcher shows the same view the moment "Start" or "Play" is pressed ([starting]), so the way into the game is
+ * one still picture: the icon and the name stay where they are while the launcher's screen, the game's page and the
+ * game's own process take over from one another (user, 2026-12-10: a grey screen for a couple of seconds came first).
+ * For the same reason nothing here moves once it is shown: the icon and the name sit above the middle of the screen,
+ * the lines below it, each with its room kept whether it has text or not.
+ *
  * [store]: the name of the store signed in to first ("Steam", "Epic Games"), "" = none.
  */
 class LoadingView(ctx: Context, gameName: String, iconFile: java.io.File?, store: String = "") : LinearLayout(ctx) {
@@ -69,18 +75,23 @@ class LoadingView(ctx: Context, gameName: String, iconFile: java.io.File?, store
         textSize = 16f
         typeface = Ui.MEDIUM
         gravity = Gravity.CENTER
+        setLines(1)
+        ellipsize = android.text.TextUtils.TruncateAt.END
     }
     private val detailText = TextView(ctx).apply {
         setTextColor(Ui.MUTED)
         textSize = 13f
         gravity = Gravity.CENTER
-        setPadding(0, dp(8), 0, 0)
+        setLines(1)  // its room is kept while it is empty: the lines under it do not jump when the seconds appear
+        ellipsize = android.text.TextUtils.TruncateAt.END
+        setPadding(dp(24), dp(8), dp(24), 0)
     }
     private val hintText = TextView(ctx).apply {
         setTextColor(Ui.DIM)
         textSize = 12.5f
         gravity = Gravity.CENTER
         setLineSpacing(0f, 1.15f)
+        minLines = 2  // room for a hint from the start: the buttons under it stay where they are
         setPadding(dp(24), dp(18), dp(24), 0)
     }
     private val bar = Bar(ctx)
@@ -95,13 +106,22 @@ class LoadingView(ctx: Context, gameName: String, iconFile: java.io.File?, store
 
     init {
         orientation = VERTICAL
-        gravity = Gravity.CENTER
         setBackgroundColor(Ui.BG)
         isClickable = true  // touches do not reach the controls while the game is not on screen
+        // Two halves: the icon and the name stand on the line between them, the stage lines hang under it. What
+        // changes below (a hint, the buttons of a choice) cannot move what is above.
+        val top = LinearLayout(ctx).apply {
+            orientation = VERTICAL
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+        }
+        val bottom = LinearLayout(ctx).apply {
+            orientation = VERTICAL
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+        }
         val bmp = iconFile?.takeIf { it.isFile }?.let { runCatching { BitmapFactory.decodeFile(it.absolutePath) }.getOrNull() }
         val radius = dp(22).toFloat()
         if (bmp != null) {
-            addView(ImageView(ctx).apply {
+            top.addView(ImageView(ctx).apply {
                 setImageBitmap(bmp)
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 outlineProvider = object : ViewOutlineProvider() {
@@ -110,7 +130,7 @@ class LoadingView(ctx: Context, gameName: String, iconFile: java.io.File?, store
                 clipToOutline = true
             }, LayoutParams(dp(84), dp(84)))
         } else {
-            addView(TextView(ctx).apply {
+            top.addView(TextView(ctx).apply {
                 text = gameName.trim().take(1).uppercase()
                 setTextColor(Ui.ACCENT)
                 textSize = 38f
@@ -119,7 +139,7 @@ class LoadingView(ctx: Context, gameName: String, iconFile: java.io.File?, store
                 background = RoundDrawable(Ui.SURFACE_HI, 0, 0f, radius)
             }, LayoutParams(dp(84), dp(84)))
         }
-        addView(TextView(ctx).apply {
+        top.addView(TextView(ctx).apply {
             text = gameName
             setTextColor(Ui.TEXT)
             textSize = 22f
@@ -129,11 +149,13 @@ class LoadingView(ctx: Context, gameName: String, iconFile: java.io.File?, store
             ellipsize = android.text.TextUtils.TruncateAt.END
             setPadding(dp(24), dp(14), dp(24), dp(14))
         })
-        addView(stageText)
-        addView(bar, LayoutParams(dp(300), dp(6)).apply { topMargin = dp(12) })
-        addView(detailText)
-        addView(hintText)
-        addView(actions)
+        bottom.addView(stageText)
+        bottom.addView(bar, LayoutParams(dp(300), dp(6)).apply { topMargin = dp(12) })
+        bottom.addView(detailText)
+        bottom.addView(hintText)
+        bottom.addView(actions)
+        addView(top, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+        addView(bottom, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1.2f))
         set(0, 0, 0, 0)
         if (store.isNotEmpty()) signIn(signInTitle(store), "")
     }
@@ -205,7 +227,8 @@ class LoadingView(ctx: Context, gameName: String, iconFile: java.io.File?, store
         }
         bar.fraction = if (counted) done.toFloat() / total else -1f
         val time = if (secs >= 60) tr("${secs / 60} min ${secs % 60} s", "${secs / 60} мин ${secs % 60} с") else tr("$secs s", "$secs с")
-        detailText.text = if (counted) "${done * 100L / total} % · $done / $total · $time" else time
+        // No "0 s": the first second looks exactly like the launcher's own picture of the start ([starting]).
+        detailText.text = if (counted) "${done * 100L / total} % · $done / $total · $time" else if (secs > 0) time else ""
         hintText.text = when (stage) {
             // heat: the compile governor's level (compile_gov): 2+ = fewer compile threads and rests between jobs.
             1, 2 -> if (heat >= 2) tr("The phone is hot: compiling slower so it can cool down (setting: Game → Shaders).",
@@ -216,6 +239,9 @@ class LoadingView(ctx: Context, gameName: String, iconFile: java.io.File?, store
             else -> ""
         }
     }
+
+    /** The launcher's picture of a start that has just been asked for: the stage line and the running bar, no numbers. */
+    fun starting() = set(0, 0, 0, 0)
 
     /** The game has presented its first frame: fade out and stay gone. */
     fun finish() {

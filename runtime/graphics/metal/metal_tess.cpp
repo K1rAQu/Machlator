@@ -11,9 +11,9 @@ namespace machlator::gfx::metal {
 namespace {
 
 // SPIR-V numbers used here.
-constexpr uint32_t kInput = 1, kOutput = 3, kPushConstant = 9, kFunction = 7, kPsb = 5349;
+constexpr uint32_t kInput = 1, kOutput = 3, kPushConstant = 9, kPsb = 5349;
 constexpr uint32_t kDecBlock = 2, kDecBuiltIn = 11, kDecPatch = 15, kDecLocation = 30, kDecOffset = 35;
-constexpr uint32_t kOpLoad = 61, kOpStore = 62, kOpAccessChain = 65, kOpLabel = 248, kOpBranch = 249,
+constexpr uint32_t kOpLoad = 61, kOpStore = 62, kOpAccessChain = 65, kOpBranch = 249,
                    kOpBranchConditional = 250, kOpSelectionMerge = 247, kOpReturn = 253, kOpExtInst = 12,
                    kOpIAdd = 128, kOpISub = 130, kOpIMul = 132, kOpUConvert = 113, kOpShiftLeft = 196,
                    kOpBitwiseOr = 197, kOpIEqual = 170, kOpSelect = 169, kOpConvertUToPtr = 120,

@@ -2378,9 +2378,6 @@ int32_t ue4_cv_texture_from_image(void*, void*, void*, void*, int, size_t, size_
     return -6668;
 }
 void* ue4_cv_null1(void*) { return nullptr; }
-size_t ue4_cv_zero1(void*) { return 0; }
-size_t ue4_cv_zero2(void*, size_t) { return 0; }
-bool ue4_cv_false1(void*) { return false; }
 void ue4_cv_release(void* obj) { objc::release_object(static_cast<objc::ObjcObject*>(obj)); }
 
 // =====================================================================================================================
@@ -2620,7 +2617,6 @@ double ue4_cm_time_get_seconds(CMTimeD t) {
     return t.timescale ? static_cast<double>(t.value) / t.timescale : 0.0;
 }
 void* ue4_cm_null1(void*) { return nullptr; }
-uint32_t ue4_cm_zero1(void*) { return 0; }
 int32_t ue4_mt_tap_create(void*, void*, uint32_t, void** out) {
     if (out) *out = nullptr;
     UE4_ONCE("MTAudioProcessingTapCreate", "not supported (error)");

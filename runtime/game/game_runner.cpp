@@ -822,7 +822,15 @@ void stall_sampler_main() {
     int dumps = 0;
     bool in_stall = false;
     int64_t stall_from = 0;  // last_present_ns when the stall was detected
-    while (dumps < kMaxStallDumps || in_stall) {
+    // A slow stretch is sampled too: frames still come, but at 3 a second or fewer for 30 s (Civilization VI 1.4.6
+    // loads a map for many minutes at an even 2 fps while one thread spins in TBB, 0.2.90). Up to 3 such samples.
+    constexpr int64_t kSlowWindowNs = 30'000'000'000LL;
+    constexpr uint64_t kSlowMaxFrames = 90;
+    int slow_dumps = 0;
+    int64_t window_from = 0;
+    uint64_t window_frames = 0;
+    int64_t next_slow_ok = 0;
+    while (dumps < kMaxStallDumps || in_stall || slow_dumps < 3) {
         usleep(250 * 1000);
         gfx::metal::MetalPerfStats ps;
         gfx::metal::get_perf_stats(ps);
@@ -830,6 +838,21 @@ void stall_sampler_main() {
         const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 std::chrono::steady_clock::now().time_since_epoch())
                                 .count();
+        if (window_from == 0) {
+            window_from = now;
+            window_frames = ps.total_frames;
+        } else if (now - window_from >= kSlowWindowNs) {
+            const uint64_t made = ps.total_frames - window_frames;
+            if (made > 0 && made <= kSlowMaxFrames && slow_dumps < 3 && now >= next_slow_ok && !ps.surface_lost) {
+                ++slow_dumps;
+                MLR_LOGW(kTag, "Slow frames: %llu frames in %.0f s -- what the threads are doing (sample %d of 3):",
+                         static_cast<unsigned long long>(made), static_cast<double>(now - window_from) * 1e-9, slow_dumps);
+                dump_all_thread_stacks(0.0, ps.total_frames, ps.compiling_pipeline);
+                next_slow_ok = now + 60'000'000'000LL;  // a long slow stretch: the next sample a minute later
+            }
+            window_from = now;
+            window_frames = ps.total_frames;
+        }
         const int64_t gap = now - ps.last_present_ns;
         if (!in_stall && gap >= kStallNs && !ps.surface_lost) {
             in_stall = true;

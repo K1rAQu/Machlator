@@ -105,7 +105,12 @@ class RoundDrawable(
  * [touch]: the screen is used with a thumb over a running game (the in-game overlay): every control that takes a
  * touch is at least about 48 dp high. The launcher's screens, read at arm's length and scrolled, keep the denser sizes.
  */
-class UiKit(private val ctx: Context, private val touch: Boolean = false) {
+class UiKit(private val ctx: Context, private val touch: Boolean = false, private val oncePerPress: Boolean = false) {
+    private companion object {
+        /** How long a launcher button ignores further taps after it acted (see [once]). */
+        const val ONCE_MS = 500L
+    }
+
     private fun dp(v: Int) = (v * ctx.resources.displayMetrics.density).toInt()
     private fun dpf(v: Float) = v * ctx.resources.displayMetrics.density
 
@@ -162,6 +167,28 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false) {
         addState(intArrayOf(), normal)
     }
 
+    /**
+     * A button's action, once per press. In the launcher a button opens a window, starts a game or an installation:
+     * a second tap that lands before the first one shows its result (a double tap, a slow phone) used to do the
+     * thing twice (two windows, the game started twice). With [oncePerPress] (the launcher's screens) the same button
+     * is deaf for [ONCE_MS] after it acted. Over the game (the panel, the layout editor) taps are deliberate and often
+     * repeated (a size stepped up, undo, a switch tried): nothing is dropped there.
+     */
+    fun once(v: View, onClick: () -> Unit) {
+        if (!oncePerPress) {
+            v.setOnClickListener { onClick() }
+            return
+        }
+        var last = 0L
+        v.setOnClickListener {
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (now - last >= ONCE_MS) {
+                last = now
+                onClick()
+            }
+        }
+    }
+
     /** The main action of a screen: filled with the accent (or [color]). */
     fun primary(text: String, color: Int = Ui.ACCENT, onClick: () -> Unit): Button = Button(ctx).apply {
         this.text = text
@@ -176,7 +203,7 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false) {
             dpf(18f),
         )
         setPadding(dp(18), dp(16), dp(18), dp(16))
-        setOnClickListener { onClick() }
+        once(this, onClick)
     }
 
     /** A secondary action: a tonal button whose label carries [color]. */
@@ -195,7 +222,7 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false) {
             dpf(14f),
         )
         setPadding(dp(12), pad(12, 15), dp(12), pad(12, 15))
-        setOnClickListener { onClick() }
+        once(this, onClick)
     }
 
     /**
@@ -767,7 +794,7 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false) {
             )
             layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
             isClickable = true
-            setOnClickListener { onClick() }
+            once(this, onClick)
         }
 
     /**

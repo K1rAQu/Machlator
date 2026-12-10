@@ -112,8 +112,8 @@ void pso_pool_worker(uint32_t index) {
     for (;;) {
         PsoCompileJob* job = nullptr;
         {
-            std::unique_lock lock(g_pso_pool_mtx);
-            g_pso_pool_work_cv.wait(lock, [] { return g_pso_pool_stopped || !g_pso_pool_queue.empty(); });
+            UniqueLock lock(g_pso_pool_mtx);
+            g_pso_pool_work_cv.wait(lock.std_lock(), []() MLR_NO_THREAD_SAFETY_ANALYSIS { return g_pso_pool_stopped || !g_pso_pool_queue.empty(); });
             if (g_pso_pool_stopped) return;
             job = g_pso_pool_queue.front();
             g_pso_pool_queue.pop_front(); g_hud_q_pool.store(static_cast<uint32_t>(g_pso_pool_queue.size()), std::memory_order_relaxed);
@@ -179,7 +179,7 @@ VkPipeline render_pso_main_pipeline(MlrMTLRenderPipelineState* pso) {
     PsoCompileJob* job = pso->compile_job.load(std::memory_order_acquire);
     if (!job) return pso->pipeline;
     {
-        std::unique_lock lock(g_pso_pool_mtx);
+        UniqueLock lock(g_pso_pool_mtx);
         job = pso->compile_job.load(std::memory_order_acquire);
         if (!job) return pso->pipeline;
         if (job->state == 0) {
@@ -188,7 +188,7 @@ VkPipeline render_pso_main_pipeline(MlrMTLRenderPipelineState* pso) {
             ++g_pso_pool_running;
         } else {
             const int64_t t0 = steady_now_ns();
-            g_pso_pool_done_cv.wait(lock, [pso] { return pso->compile_job.load(std::memory_order_acquire) == nullptr; });
+            g_pso_pool_done_cv.wait(lock.std_lock(), [pso] { return pso->compile_job.load(std::memory_order_acquire) == nullptr; });
             g_pso_pool_waits.fetch_add(1, std::memory_order_relaxed);
             g_pso_pool_wait_ns.fetch_add(static_cast<uint64_t>(steady_now_ns() - t0), std::memory_order_relaxed);
             return pso->pipeline;
@@ -228,7 +228,7 @@ VkPipeline render_pso_pipeline_nowait(MlrMTLRenderPipelineState* pso) {
 // render_pso_dtor: the PSO goes away; no job may touch it afterwards.
 void render_pso_cancel_compile(MlrMTLRenderPipelineState* pso) {
     if (!pso->compile_job.load(std::memory_order_acquire)) return;
-    std::unique_lock lock(g_pso_pool_mtx);
+    UniqueLock lock(g_pso_pool_mtx);
     PsoCompileJob* job = pso->compile_job.load(std::memory_order_acquire);
     if (!job) return;
     if (job->state == 0) {
@@ -237,13 +237,13 @@ void render_pso_cancel_compile(MlrMTLRenderPipelineState* pso) {
         delete job;
         return;
     }
-    g_pso_pool_done_cv.wait(lock, [pso] { return pso->compile_job.load(std::memory_order_acquire) == nullptr; });
+    g_pso_pool_done_cv.wait(lock.std_lock(), [pso] { return pso->compile_job.load(std::memory_order_acquire) == nullptr; });
 }
 
 // shutdown_flush: no new jobs; queued ones are dropped (their PSOs keep a null pipeline, as a failed compile), running
 // ones are waited for, so no pool thread is inside the driver when the device goes away.
 void pso_pool_stop() {
-    std::unique_lock lock(g_pso_pool_mtx);
+    UniqueLock lock(g_pso_pool_mtx);
     if (g_pso_pool_stopped) return;
     g_pso_pool_stopped = true;
     const size_t dropped = g_pso_pool_queue.size();
@@ -257,7 +257,7 @@ void pso_pool_stop() {
     // Jobs in state 1 still hold their PSO's compile_job; they finish on their own thread. Wait at most 5 s: the Vulkan
     // context is never destroyed (game_runner keeps it until the process ends), and the launcher kills the process 6 s
     // after nativeShutdown, so a longer wait would only lose the pipeline cache save below.
-    g_pso_pool_done_cv.wait_for(lock, std::chrono::seconds(5), [] { return g_pso_pool_running == 0; });
+    g_pso_pool_done_cv.wait_for(lock.std_lock(), std::chrono::seconds(5), []() MLR_NO_THREAD_SAFETY_ANALYSIS { return g_pso_pool_running == 0; });
     if (g_pso_pool_started) {
         MLR_LOGI(kTag, "PSO compile pool stopped: %llu jobs, %llu compiled by the pool, %llu by the draw that needed "
                  "them, %llu draws waited (%.0f ms in all), %zu queued jobs dropped",

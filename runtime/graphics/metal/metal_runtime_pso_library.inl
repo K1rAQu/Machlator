@@ -1387,11 +1387,11 @@ VkPipeline compute_variant(MlrMTLComputePipelineState* pso, MTLSize tg) {
         return true;
     };
     {
-        std::unique_lock lock(g_cs_variant_mtx);
+        UniqueLock lock(g_cs_variant_mtx);
         // A background thread compiling this very variant: wait for it rather than compile it twice (0.1.270).
         if (g_cs_inflight.count(key)) {
             if (no_wait && !overdue()) return skip_dispatch();
-            g_cs_compiled_cv.wait(lock, [&key] { return g_cs_inflight.count(key) == 0; });
+            g_cs_compiled_cv.wait(lock.std_lock(), [&key]() MLR_NO_THREAD_SAFETY_ANALYSIS { return g_cs_inflight.count(key) == 0; });
         }
         auto it = g_cs_variants.find(key);
         if (it != g_cs_variants.end()) {

@@ -22,12 +22,41 @@ import java.util.Properties
  * the page itself stays out of sight unless the start stops on it (user, 2026-12-10).
  * The page's own "Start" button does not ask.
  */
-class PlayConfirm(private val activity: Activity, private val ui: UiKit) {
+class PlayConfirm(
+    private val activity: Activity,
+    private val ui: UiKit,
+    /**
+     * Called when "Play" is pressed, with the start itself: the screen shows the start's picture first and then runs
+     * it (the game's page is built on the UI thread and would otherwise freeze this screen as it is for a second).
+     */
+    private val beforeStart: ((GameEntry, start: () -> Unit) -> Unit)? = null,
+) {
+    private companion object {
+        /**
+         * The window that is open (the launcher's UI thread only): a card's button makes a new PlayConfirm per press.
+         * Weak, and compared with its screen: a window lost with its screen (a rotation) must not block the next one.
+         */
+        var open: java.lang.ref.WeakReference<Dialog>? = null
+    }
+
     private fun dp(v: Int): Int = (v * activity.resources.displayMetrics.density).toInt()
 
     fun show(e: GameEntry) {
+        // One game at a time: with a game's process alive there is nothing to ask about.
+        if (GameRemoval.gameRunning(activity)) {
+            android.widget.Toast.makeText(activity, tr("A game is already running or still closing. Return to it from its notification, or try again in a few seconds.",
+                "Игра уже запущена или ещё закрывается. Вернитесь в неё через уведомление или повторите через несколько секунд."),
+                android.widget.Toast.LENGTH_LONG).show()
+            return
+        }
+        // The window is on screen once however often the round button was pressed.
+        open?.get()?.let { d -> if (d.ownerActivity === activity && d.isShowing) return }
+        var started = false
         val body = ui.panel()
         val dialog = Dialog(activity)
+        dialog.setOwnerActivity(activity)
+        open = java.lang.ref.WeakReference(dialog)
+        dialog.setOnDismissListener { open = null }
         body.addView(LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -65,14 +94,20 @@ class PlayConfirm(private val activity: Activity, private val ui: UiKit) {
             addView(ui.ghost(tr("Cancel", "Отмена"), Ui.MUTED) { dialog.dismiss() },
                 LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             addView(ui.primary(tr("Play", "Играть")) {
+                // Once: the window takes a moment to go, and a second press in that moment started the game again.
+                if (started) return@primary
+                started = true
                 dialog.dismiss()
-                activity.startActivity(Intent(activity, MainActivity::class.java)
-                    .putExtra(MainActivity.EXTRA_GAME_ID, e.id)
-                    .putExtra(MainActivity.EXTRA_AUTOSTART, true))
-                // The game's page is not shown on the way (it starts the game unseen): no slide in of an empty screen.
-                // The call that Android 14 deprecated is the one that acts on a start made just now, on every version.
-                @Suppress("DEPRECATION")
-                activity.overridePendingTransition(0, 0)
+                val start = {
+                    activity.startActivity(Intent(activity, MainActivity::class.java)
+                        .putExtra(MainActivity.EXTRA_GAME_ID, e.id)
+                        .putExtra(MainActivity.EXTRA_AUTOSTART, true))
+                    // The game's page is not shown on the way (it starts the game unseen): no slide in of an empty screen.
+                    // The call that Android 14 deprecated is the one that acts on a start made just now, on every version.
+                    @Suppress("DEPRECATION")
+                    activity.overridePendingTransition(0, 0)
+                }
+                if (beforeStart != null) beforeStart.invoke(e, start) else start()
             }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(10) })
         }, ui.full(View(activity), 18))
         dialog.apply {

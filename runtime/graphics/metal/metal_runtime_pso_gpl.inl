@@ -71,8 +71,8 @@ void bg_worker(uint32_t index) {
     for (;;) {
         BgJob job;
         {
-            std::unique_lock lock(g_bg_mtx);
-            g_bg_work_cv.wait(lock, [] {
+            UniqueLock lock(g_bg_mtx);
+            g_bg_work_cv.wait(lock.std_lock(), []() MLR_NO_THREAD_SAFETY_ANALYSIS {
                 return g_bg_stopped || !g_bg_urgent.empty() || !g_bg_high.empty() ||
                        (!g_bg_low.empty() && g_bg_running_low == 0);
             });
@@ -149,14 +149,15 @@ bool bg_submit(const void* owner, bool high, std::function<void()> run) {
 }
 
 // A compute pipeline a dispatch is skipping until it exists: ahead of every other queued job.
-bool bg_submit_urgent(const void* owner, std::function<void()> run) {
+// (The queue is only named here; bg_submit_to takes the lock before it touches it.)
+MLR_NO_THREAD_SAFETY_ANALYSIS bool bg_submit_urgent(const void* owner, std::function<void()> run) {
     return bg_submit_to(g_bg_urgent, owner, true, std::move(run));
 }
 
 // The owner goes away: its queued jobs are dropped, its running ones finish first. Free when it has none.
 void bg_cancel_owner(const void* owner) {
     if (!owner) return;
-    std::unique_lock lock(g_bg_mtx);
+    UniqueLock lock(g_bg_mtx);
     if (!g_bg_started) return;
     auto drop = [owner](std::deque<BgJob>& q) {
         const size_t before = q.size();
@@ -167,7 +168,7 @@ void bg_cancel_owner(const void* owner) {
     drop(g_bg_high);
     drop(g_bg_low);
     bg_publish_sizes_locked();
-    g_bg_done_cv.wait(lock, [owner] { return g_bg_running_owners.count(owner) == 0; });
+    g_bg_done_cv.wait(lock.std_lock(), [owner]() MLR_NO_THREAD_SAFETY_ANALYSIS { return g_bg_running_owners.count(owner) == 0; });
 }
 
 size_t bg_queued() {
@@ -178,7 +179,7 @@ size_t bg_queued() {
 // shutdown_flush: no new jobs, queued ones dropped, running ones waited for (at most 5 s), so no background thread is
 // inside the driver when the device goes away.
 void bg_stop() {
-    std::unique_lock lock(g_bg_mtx);
+    UniqueLock lock(g_bg_mtx);
     if (g_bg_stopped) return;
     g_bg_stopped = true;
     const size_t dropped = g_bg_urgent.size() + g_bg_high.size() + g_bg_low.size();
@@ -187,7 +188,7 @@ void bg_stop() {
     g_bg_low.clear();
     bg_publish_sizes_locked();
     g_bg_work_cv.notify_all();
-    g_bg_done_cv.wait_for(lock, std::chrono::seconds(5), [] { return g_bg_running == 0; });
+    g_bg_done_cv.wait_for(lock.std_lock(), std::chrono::seconds(5), []() MLR_NO_THREAD_SAFETY_ANALYSIS { return g_bg_running == 0; });
     if (g_bg_started) {
         MLR_LOGI(kTag, "Background pipeline compiles stopped: %llu compute + %llu full compiles done, %llu cancelled "
                  "with their PSO, %zu queued dropped, %.1f s busy in all",

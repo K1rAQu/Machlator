@@ -1991,7 +1991,7 @@ void on_draw(MlrMTLRenderCommandEncoder* enc, const char* what) {
     // (Frostpunk 2's tonemapper, 2026-12-09: the probe's own zero-output dumps had run out before it).
     static std::mutex s_dumped_mtx;
     static std::unordered_set<std::string> s_dumped;
-    for (const std::string tag : {trace_fn_tag(vs), trace_fn_tag(fs)}) {
+    for (const std::string& tag : {trace_fn_tag(vs), trace_fn_tag(fs)}) {
         if (tag.size() < 4) continue;
         {
             std::lock_guard dl(s_dumped_mtx);

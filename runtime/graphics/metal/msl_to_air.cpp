@@ -1991,7 +1991,7 @@ RVal Compiler::arith(const std::string& op, RVal a, RVal b, SrcLoc l) {
     const bool bitwise = op == "&" || op == "|" || op == "^";
     const bool shift = op == "<<" || op == ">>";
     if (shift) {
-        if (!is_num(a.t) || !is_num(b.t) || !is_int_sk(sk(a.t)) && sk(a.t) != SK::Bool) {
+        if (!is_num(a.t) || !is_num(b.t) || (!is_int_sk(sk(a.t)) && sk(a.t) != SK::Bool)) {
             fail(l, "operator " + op + " on " + type_str(a.t));
         }
         if (sk(a.t) == SK::Bool || is_short_sk(sk(a.t))) a = convert(a, t_vec(SK::Int, width(a.t)), l);

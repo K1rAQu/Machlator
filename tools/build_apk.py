@@ -460,6 +460,9 @@ def main() -> int:
         *ARCH_FLAGS,  # LSE atomics inline (see ARCH_FLAGS); libmlr_vkhook.so shares these flags
         "-Wall",
         "-Wextra",
+        # Vulkan structures are written the usual way, VkFoo x{VK_STRUCTURE_TYPE_FOO}: the type first, every other
+        # field zero. -Wextra reports each one (about 380), which buried the warnings worth reading.
+        "-Wno-missing-field-initializers",
         "-fPIC",
         # Line tables only: enough for llvm-addr2line on a crash address, cheap to produce, stripped from the APK.
         "-gline-tables-only",
@@ -558,9 +561,13 @@ def main() -> int:
     # versions, each file checked against its SHA-256). The class path goes through an argument file, because the
     # compiler's .bat wrapper splits a command line at ";".
     steam_jars = steam_libs.for_apk(download=not args.no_download)
+    # The sources go through the same file: on Windows a command line of the .bat wrapper ends at 8191 characters, and
+    # about a hundred source paths reach that as soon as the repository lies a few folders deep (0.2.92: the build
+    # worked in D:\Ports\Machlator and failed in a longer path).
     kotlinc_args = WORK / "kotlinc.args"
     kotlinc_args.write_text(
-        '-classpath "' + os.pathsep.join([str(PLATFORM_JAR), *map(str, steam_jars)]).replace("\\", "\\\\") + '"\n',
+        '-classpath "' + os.pathsep.join([str(PLATFORM_JAR), *map(str, steam_jars)]).replace("\\", "\\\\") + '"\n' +
+        "".join('"' + str(k).replace("\\", "\\\\") + '"\n' for k in kt_sources),
         encoding="utf-8")
     run([
         KOTLINC,
@@ -569,7 +576,6 @@ def main() -> int:
         f"@{kotlinc_args}",
         "-d",
         str(classes_jar),
-        *[str(k) for k in kt_sources],
     ])
 
     # 3. Dex classes + kotlin-stdlib

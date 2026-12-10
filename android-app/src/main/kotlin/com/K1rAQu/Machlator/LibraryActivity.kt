@@ -96,7 +96,7 @@ class LibraryActivity : Activity() {
         L10n.load(this)
         // Steam signs in with the app (unless switched off in the Steam settings): only on a fresh start of the screen.
         if (savedInstanceState == null) SteamHost.startWithApp(this)
-        ui = UiKit(this)
+        ui = UiKit(this, oncePerPress = true)
         dmgUi = DmgInstallUi(this, ui, pickFolder = { onPicked -> pickInstallFolder(onPicked) }) {
             games = GameLibrary.load(this)
             showGames()
@@ -145,6 +145,7 @@ class LibraryActivity : Activity() {
 
         welcome = buildWelcome()
         val frame = FrameLayout(this)
+        rootFrame = frame
         frame.addView(root)
         // EXPERIMENTAL (branch experimental/steam): the downloads button floats over every tab, clear of the bar of destinations.
         downloads = DownloadsButton(this, ui) { storeTab.render() }
@@ -192,6 +193,39 @@ class LibraryActivity : Activity() {
         // Until 2026-12-09 the store sign-in WebViews outlived the window (Activity and renderer leaked).
         if (::storeTab.isInitialized) storeTab.destroy()
         super.onDestroy()
+    }
+
+    /** The whole window: the picture of a start is laid over all of it ([showLaunchSplash]). */
+    private lateinit var rootFrame: FrameLayout
+    private var launchSplash: View? = null
+
+    /**
+     * "Play" was pressed: the picture of the start (the game's icon and name, "Starting": the same view the game
+     * screen opens with) over the whole window at once, then [start]. The game's page that carries the start takes
+     * most of a second to build on this thread, and its process another: up to 0.2.92 the library stood frozen and
+     * then an empty screen showed for a couple of seconds (user, 2026-12-10). The picture is drawn before [start]
+     * runs (two frames), and goes when another screen covers this one, or on the way back.
+     */
+    private fun showLaunchSplash(e: GameEntry, start: () -> Unit) {
+        hideLaunchSplash()
+        val v = LoadingView(this, e.name, GameLibrary.iconFile(this, e.id)).apply {
+            starting()
+            translationZ = dp(64).toFloat()  // above the floating downloads button
+        }
+        rootFrame.addView(v, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        launchSplash = v
+        val frames = android.view.Choreographer.getInstance()
+        frames.postFrameCallback { frames.postFrameCallback { if (!isFinishing && !isDestroyed) start() } }
+    }
+
+    private fun hideLaunchSplash() {
+        launchSplash?.let { rootFrame.removeView(it) }
+        launchSplash = null
+    }
+
+    override fun onStop() {
+        super.onStop()
+        hideLaunchSplash()
     }
 
     override fun onPause() {
@@ -458,6 +492,7 @@ class LibraryActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        hideLaunchSplash()
         DmgInstallJob.listener = { runOnUiThread { if (!isFinishing && !isDestroyed) refreshDmgCard() } }
         GameRemoval.listener = { runOnUiThread { if (!isFinishing && !isDestroyed) refreshRemoveCard() } }
         welcome.visibility = if (!hasAccess() && !prefs().getBoolean(KEY_WELCOME_DONE, false)) View.VISIBLE else View.GONE
@@ -673,7 +708,7 @@ class LibraryActivity : Activity() {
                 setPadding(dp(11), dp(11), dp(11), dp(11))
                 background = RoundDrawable(Ui.ACCENT, 0, 0f, dp(24).toFloat())
                 contentDescription = tr("Add game", "Добавить игру")
-                setOnClickListener { addGame() }
+                ui.once(this) { addGame() }
             }, if (wide) LinearLayout.LayoutParams(dp(44), dp(44)) else LinearLayout.LayoutParams(dp(48), dp(48)))
         }
         col.addView(head)
@@ -869,7 +904,7 @@ class LibraryActivity : Activity() {
                     setPadding(dp(7), 0, 0, 0)
                 })
             })
-            setOnClickListener { openGame(e) }
+            ui.once(this) { openGame(e) }
             setOnLongClickListener { cardMenu(e); true }
         }
     }
@@ -920,7 +955,7 @@ class LibraryActivity : Activity() {
                 })
             }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             addView(playButton(e), LinearLayout.LayoutParams(dp(44), dp(44)).apply { leftMargin = dp(8) })
-            setOnClickListener { openGame(e) }
+            ui.once(this) { openGame(e) }
             setOnLongClickListener { cardMenu(e); true }
         }
     }
@@ -963,7 +998,9 @@ class LibraryActivity : Activity() {
     }
 
     /** The round Play button of a card or row; a press asks first (the card is easy to touch by accident). */
-    private fun playButton(e: GameEntry): View = ui.iconButton(Icon.PLAY, Ui.TEXT) { PlayConfirm(this, ui).show(e) }.apply {
+    private fun playButton(e: GameEntry): View = ui.iconButton(Icon.PLAY, Ui.TEXT) {
+        PlayConfirm(this, ui) { game, start -> showLaunchSplash(game, start) }.show(e)
+    }.apply {
         background = RoundDrawable(Ui.ACCENT, 0, 0f, dp(22).toFloat())
         contentDescription = tr("Play", "Играть")
     }

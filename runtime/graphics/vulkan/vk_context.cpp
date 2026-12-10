@@ -22,6 +22,7 @@
 
 #include "../../core/device_info.hpp"
 #include "../../core/logger.hpp"
+#include "../../core/thread_annotations.hpp"
 #include "gpu_allocator.hpp"
 #include "gpu_turbo.hpp"
 #include "mali_counters.hpp"
@@ -2592,7 +2593,9 @@ void VkContext::destroy_image(VkAllocatedImage& img) {
 
 // command_pool_ is shared: a command pool and the buffers recorded from it need external synchronisation from the
 // allocation to the free, so one one-time command buffer exists at a time (one_time_mtx_, held from begin to end).
-VkCommandBuffer VkContext::begin_one_time_commands() {
+// one_time_mtx_ is taken here and given back in end_one_time_commands: a pair the lock analysis cannot follow across
+// the two functions (it reported the lock as "still held" here and "not held" there).
+MLR_NO_THREAD_SAFETY_ANALYSIS VkCommandBuffer VkContext::begin_one_time_commands() {
     one_time_mtx_.lock();  // released by end_one_time_commands
     VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     cbai.commandPool = command_pool_;
@@ -2606,7 +2609,7 @@ VkCommandBuffer VkContext::begin_one_time_commands() {
     return cmd;
 }
 
-void VkContext::end_one_time_commands(VkCommandBuffer cmd) {
+MLR_NO_THREAD_SAFETY_ANALYSIS void VkContext::end_one_time_commands(VkCommandBuffer cmd) {
     vkEndCommandBuffer(cmd);
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;

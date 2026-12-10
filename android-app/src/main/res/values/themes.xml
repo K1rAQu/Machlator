@@ -10,4 +10,12 @@
         <item name="android:windowSplashScreenBackground">@color/splash_bg</item>
         <item name="android:windowSplashScreenAnimatedIcon">@drawable/splash_blank</item>
     </style>
+
+    <!-- The game screen. It lives in a process of its own, and while that process came up the system showed its
+         empty starting window: a blank screen for a second or two between "Start" and the game's loading picture.
+         Without the preview the launcher's screen, which already shows that picture, stays until the game screen has
+         drawn its first frame. -->
+    <style name="Theme.Machlator.Game">
+        <item name="android:windowDisablePreview">true</item>
+    </style>
 </resources>

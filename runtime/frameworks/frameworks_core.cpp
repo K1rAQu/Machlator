@@ -41,6 +41,7 @@
 #include "../audio/audio_shim.hpp"
 #include "../core/device_info.hpp"
 #include "../core/logger.hpp"
+#include "../core/thread_annotations.hpp"
 #include "../darwin/darwin_abi.hpp"
 #include "../darwin/darwin_libsystem_ext.hpp"
 #include "../darwin/thread_policy.hpp"

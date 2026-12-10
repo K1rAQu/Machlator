@@ -2103,8 +2103,9 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     // --- NSCondition / NSLock ------------------------------------------------------------------------------------
     for (const char* name : {"NSCondition", "NSLock"}) {
         ObjcClass* c = cls_or_new(name, nsobj);
-        M(c, "lock", +[](void* self, SEL) { cond_of(self).m.lock(); });
-        M(c, "unlock", +[](void* self, SEL) { cond_of(self).m.unlock(); });
+        // The game takes and gives back the lock in two calls of its own: nothing for the lock analysis to pair up.
+        M(c, "lock", +[](void* self, SEL) MLR_NO_THREAD_SAFETY_ANALYSIS { cond_of(self).m.lock(); });
+        M(c, "unlock", +[](void* self, SEL) MLR_NO_THREAD_SAFETY_ANALYSIS { cond_of(self).m.unlock(); });
         M(c, "tryLock", +[](void* self, SEL) -> bool { return cond_of(self).m.try_lock(); });
     }
     {

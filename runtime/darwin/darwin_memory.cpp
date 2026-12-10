@@ -133,6 +133,10 @@ static bool in_art_low_range(const void* addr, size_t len) {
     return a < kLow && len > 0;
 }
 
+// The caller of the refused call, one frame up: the runtime is built with frame pointers (-fno-omit-frame-pointer), which
+// is what makes a level above 0 usable here.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wframe-address"
 static void log_low_range_refused(const char* fn, const void* addr, size_t len) {
     static std::atomic<uint32_t> s_n{0};
     if (s_n.fetch_add(1, std::memory_order_relaxed) < 16) {
@@ -140,6 +144,7 @@ static void log_low_range_refused(const char* fn, const void* addr, size_t len) 
                  "process), caller=%p", fn, addr, len, __builtin_return_address(1));
     }
 }
+#pragma clang diagnostic pop
 
 // --- MAP_JIT memory ------------------------------------------------------------------------------------------------
 // On macOS arm64 a MAP_JIT mapping is RWX in the page tables, and pthread_jit_write_protect_np switches, per THREAD,

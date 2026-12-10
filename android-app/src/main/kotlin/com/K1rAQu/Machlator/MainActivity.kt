@@ -217,7 +217,7 @@ class MainActivity : Activity() {
         }
         game = entry
         GameLibrary.clearUpdated(this, entry.id)
-        ui = UiKit(this)
+        ui = UiKit(this, oncePerPress = true)
         ui.fullScreen(window)
         ui.fadeBetweenScreens(this)
         loadPrefs()
@@ -266,7 +266,17 @@ class MainActivity : Activity() {
             if (wide) pageHost.setPadding(0, 0, 0, bars.bottom) else nav.setPadding(dp(4), 0, dp(4), bars.bottom)
             insets
         }
-        setContentView(root)
+        // Over the page: the picture of a start (LoadingView, the one the game screen opens with). It is shown the
+        // moment a start goes to the game screen and stays until that screen has drawn, so the way into the game is
+        // one still picture instead of this page, then an empty screen, then the loading screen.
+        launchSplash = LoadingView(this, game.name, GameLibrary.iconFile(this, game.id)).apply {
+            starting()
+            visibility = View.GONE
+        }
+        setContentView(FrameLayout(this).apply {
+            addView(root)
+            addView(launchSplash, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        })
         // A game opened from the library always starts on its main page (the player's wish, 0.1.58); only a screen the system
         // rebuilt (rotation, the process brought back) returns to the page it showed.
         selectTab((savedInstanceState?.getInt(KEY_UI_TAB, TAB_PLAY) ?: TAB_PLAY).coerceIn(0, TABS.size - 1))
@@ -277,11 +287,19 @@ class MainActivity : Activity() {
             // goes away once the game screen is up, so the way back leads to the library. It shows only when the start
             // stops here (missing files, a choice to make): the player then needs it.
             autostart = true
-            root.visibility = View.INVISIBLE
-            root.post { launchGame() }
-            root.postDelayed({ if (!isFinishing && !isDestroyed) root.visibility = View.VISIBLE }, 1500L)
+            // The start's picture from the first frame (the library showed the same one when "Play" was pressed; up to
+            // 0.2.92 this was an empty screen until the game's own appeared). It goes away, and the page shows, only when
+            // the start stops here.
+            launchSplash.visibility = View.VISIBLE
+            root.post {
+                launchGame()
+                if (!startingGame && !filesCheckRunning) launchSplash.visibility = View.GONE
+            }
+            root.postDelayed({ if (!isFinishing && !isDestroyed && !startingGame) launchSplash.visibility = View.GONE }, 1500L)
         }
     }
+
+    private lateinit var launchSplash: LoadingView
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
@@ -291,6 +309,12 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         if (!::game.isInitialized) return
+        // Back on this screen: "Start" works again, and the picture of the start that led away goes.
+        if (startingGame) {
+            startingGame = false
+            finishWhenCovered = false  // the game screen never covered this page: it stays
+            if (::launchSplash.isInitialized) launchSplash.visibility = View.GONE
+        }
         // Another screen of this process may have selected another game meanwhile.
         GameLibrary.select(this, game.id)
         // The in-game panel may have changed these while the launcher was in the background.
@@ -2010,7 +2034,24 @@ class MainActivity : Activity() {
         return false
     }
 
+    /**
+     * A start is on its way to the game screen. Until the player is back on this screen further presses of "Start"
+     * do nothing: up to 0.2.92 each press opened a game screen of its own (the page stays under the finger for a
+     * moment while the game's process comes up), and the game then started once per press, one after another.
+     */
+    private var startingGame = false
+
+    /** True (with a word to the player) when the game process is alive: one game at a time. */
+    private fun anotherGameRuns(): Boolean {
+        if (!GameRemoval.gameRunning(this)) return false
+        Toast.makeText(this, tr("A game is already running or still closing. Return to it from its notification, or try again in a few seconds.",
+            "Игра уже запущена или ещё закрывается. Вернитесь в неё через уведомление или повторите через несколько секунд."),
+            Toast.LENGTH_LONG).show()
+        return true
+    }
+
     private fun launchGame(psoWarmupOnly: Boolean = false, freshCheck: Boolean = false) {
+        if (startingGame || anotherGameRuns()) return
         savePrefs()
         // A game from a PC: Wi-Fi and the PC answering first (NetHosts); the game process connects again by itself.
         if (game.isNet && !NetHosts.recentlyReady(game.id)) {
@@ -2130,13 +2171,23 @@ class MainActivity : Activity() {
                 filesCheck?.takeIf { filesCheckRoot == gameRoot }?.let { GameFiles.logLine(it) } ?: "")
         }
         launchOverride = null  // the next start asks again unless a choice is kept
+        startingGame = true
+        launchSplash.visibility = View.VISIBLE
         startActivity(intent)
         if (autostart) {
-            // Started from the library's "Play": this page was never shown and is not kept behind the game.
-            finish()
-            @Suppress("DEPRECATION")  // acts on the finish just made, on every Android version
+            // Started from the library's "Play": this page was never shown and is not kept behind the game. It goes
+            // once the game screen covers it (onStop): until then it is what is on screen, with the start's picture.
+            finishWhenCovered = true
+            @Suppress("DEPRECATION")  // acts on the start just made, on every Android version
             overridePendingTransition(0, 0)
         }
+    }
+
+    private var finishWhenCovered = false
+
+    override fun onStop() {
+        super.onStop()
+        if (finishWhenCovered && !isFinishing) finish()
     }
 
     /** Opened by the library's "Play" to start the game at once (EXTRA_AUTOSTART). */
