@@ -76,7 +76,8 @@ class StoreTab(
         if (!checkStarted) {
             checkStarted = true
             if (SteamStore.updatedAt != 0L) SteamStore.checkProcessors(activity)
-            if (GogStore.updatedAt != 0L) GogStore.checkProcessors(activity)
+            if (GogStore.outdated) GogStore.refresh(activity)
+            else if (GogStore.updatedAt != 0L) GogStore.checkProcessors(activity)
             if (EpicStore.updatedAt != 0L) EpicStore.checkProcessors(activity)
         }
     }
@@ -1036,7 +1037,7 @@ class StoreTab(
             return
         }
         val installDir = DmgInstallUi.defaultInstallDir(activity)
-        val installed = installedRecs("gog", GogStore.games.map { it.id to StoreJob.folderFor(installDir, it.title, "GOG ${it.id}").absolutePath })
+        val installed = installedRecs("gog", GogStore.games.filter { GogStore.listingOf(it) == SteamStore.Listing.ARM }.map { it.id to StoreJob.folderFor(installDir, it.title, "GOG ${it.id}").absolutePath })
         for (g in all.take(MAX_ROWS)) {
             host.addView(ui.divider(), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)).apply { topMargin = dp(10) })
             host.addView(row("gog", g.id, g.title, "", true, listOfNotNull(g.pictureUrl),

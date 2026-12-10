@@ -50,6 +50,14 @@ fun main(args: Array<String>) {
         check("$id: an .app with an executable is in the plan", exe.isNotEmpty())
         check("$id: nothing was written", !File(work, id).exists())
     }
+    // Cyberpunk 2077: GOG marks the game (1423049311) Windows only and the pack it is sold in (2093619782) for Mac;
+    // the Mac build belongs to the game. The launcher up to 0.3.18 went by the mark and did not list it.
+    val game = GogSession.Game("1423049311", "Cyberpunk 2077", false, "")
+    val pack = GogSession.Game("2093619782", "Cyberpunk 2077", true, "")
+    check("a game not marked for Mac is found to have a Mac build", gog.installable(game, setOf(game.id)).let { it.product == game.id && it.build != null })
+    check("a pack leads to its game's Mac build", gog.installable(pack, setOf(pack.id)).let { it.product == game.id && it.build != null })
+    check("... but not when the game is listed itself", gog.installable(pack, setOf(pack.id, game.id)).build == null)
+    check("a Windows-only game has no Mac build", gog.installable(GogSession.Game("1597316373", "REDmod", false, ""), emptySet()).build == null)
     val none = gog.builds("999999999999")
     check("a product GOG does not know gives no builds", none.isEmpty(), "${none.size}: ${none.firstOrNull()?.version}")
     println(if (failures == 0) "gog: OK" else "gog: FAILED $failures")

@@ -5,7 +5,7 @@ import java.io.File
 
 /**
  * EXPERIMENTAL (branch experimental/steam): everything of the GOG store that outlives a screen - the tokens, the
- * cached list of the account's Mac games - and its part of installing a game. The Store tab draws this state.
+ * cached list of the account's games - and its part of installing a game. The Store tab draws this state.
  *
  * NOT run against an account by the author: the parts that need one (signing in, the list, the chunks) follow the
  * community's description of GOG's API. What was checked on a PC is in tests/test_steam (GogTest.kt).
@@ -24,7 +24,10 @@ object GogStore {
     @Volatile var auth = Auth.SIGNED_OUT; private set
     @Volatile var error: String? = null
     @Volatile var account: String? = null; private set
+    /** Every game of the account; which of them have a Mac build that runs here says [listingOf]. */
     @Volatile var games: List<GogSession.Game> = emptyList(); private set
+    /** The kept list is of a launcher up to 0.3.18, which left out the games GOG does not mark for Mac: read again. */
+    @Volatile var outdated = false; private set
     @Volatile var gamesOnAccount = 0; private set
     @Volatile var updatedAt = 0L; private set
     @Volatile var refreshing = false; private set
@@ -65,8 +68,9 @@ object GogStore {
             if (!f.isFile) return
             val lines = f.readLines()
             val head = lines.firstOrNull()?.split('\t') ?: return
-            if (head.size < 4 || head[0] != "machlator-gog-library 1" || head[1] != (tokens?.userId ?: "")) return
-            games = lines.drop(1).mapNotNull { val q = it.split('\t'); if (q.size < 3) null else GogSession.Game(q[0], q[1], true, q[2]) }
+            if (head.size < 4 || head[0] !in setOf(LIBRARY_HEAD, LIBRARY_HEAD_MAC_ONLY) || head[1] != (tokens?.userId ?: "")) return
+            outdated = head[0] == LIBRARY_HEAD_MAC_ONLY
+            games = lines.drop(1).mapNotNull { val q = it.split('\t'); if (q.size < 3) null else GogSession.Game(q[0], q[1], q.getOrNull(3) != "0", q[2]) }
             updatedAt = head[2].toLongOrNull() ?: 0L
             gamesOnAccount = head[3].toIntOrNull() ?: 0
         }.onFailure { log("library cache: $it") }
@@ -160,11 +164,12 @@ object GogStore {
                 }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { account = it; prefs(app).edit().putString("name", it).apply() }
                 val all = session.library(t)
                 owned = runCatching { session.owned(t) }.onFailure { log("owned: $it") }.getOrDefault(emptySet())
-                games = all.filter { it.mac }.sortedBy { it.title.lowercase() }
+                games = all.sortedBy { it.title.lowercase() }
+                outdated = false
                 gamesOnAccount = all.size
                 updatedAt = System.currentTimeMillis()
-                val sb = StringBuilder("machlator-gog-library 1\t${t.userId}\t$updatedAt\t$gamesOnAccount\n")
-                for (g in games) sb.append(clean(g.id)).append('\t').append(clean(g.title)).append('\t').append(clean(g.image)).append('\n')
+                val sb = StringBuilder("$LIBRARY_HEAD\t${t.userId}\t$updatedAt\t$gamesOnAccount\n")
+                for (g in games) sb.append(clean(g.id)).append('\t').append(clean(g.title)).append('\t').append(clean(g.image)).append(if (g.mac) "\t1\n" else "\t0\n")
                 val tmp = File(libraryFile(app).path + ".tmp")
                 tmp.writeText(sb.toString())
                 tmp.renameTo(libraryFile(app))
@@ -177,7 +182,7 @@ object GogStore {
                 refreshing = false
                 changed()
             }
-            checkProcessors(app)
+            checkProcessors(app, askAgain = true)
         }
     }
 
@@ -239,18 +244,19 @@ object GogStore {
         else -> SteamSession.MAC_INTEL
     }
 
-    /** The build a look is keyed by: the newest public build of generation 2, "none" when there is none. */
-    private fun buildKey(g: GogSession.Game): String =
-        session.builds(g.id).firstOrNull { it.branch == null && it.generation == 2 }?.id ?: "none"
+    private fun installable(g: GogSession.Game): GogSession.Installable = session.installable(g, games.mapTo(HashSet()) { it.id })
 
     /**
      * For every game of the list: the id of its current Mac build is read (one small request), and where it differs
      * from the kept one, the build's file lists and the first chunk of the executable Info.plist names. A few games at
      * a time; nothing is written to the games' folders; a failure of the network is not kept.
+     *
+     * GOG's own mark for Mac is not trusted ([GogSession.Game]): every game is asked about, the marked ones first. A
+     * game not marked and found without a Mac build is asked about again only with [askAgain] (the list was read anew).
      */
-    fun checkProcessors(ctx: Context) {
+    fun checkProcessors(ctx: Context, askAgain: Boolean = false) {
         val app = ctx.applicationContext
-        val todo = games.toList()
+        val todo = games.filter { it.mac || askAgain || verified[it.id]?.key != "none" }.sortedBy { !it.mac }
         if (archRunning || todo.isEmpty() || auth != Auth.SIGNED_IN) return
         archRunning = true; archStop = false; archTotal = todo.size; archDone = 0
         onArch?.invoke()
@@ -259,6 +265,7 @@ object GogStore {
             val next = java.util.concurrent.atomic.AtomicInteger(0)
             val failed = java.util.concurrent.atomic.AtomicInteger(0)
             val looked = java.util.concurrent.atomic.AtomicInteger(0)
+            val shownAt = java.util.concurrent.atomic.AtomicLong(0)
             try {
                 if (owned.isEmpty()) owned = runCatching { session.owned(valid(app)) }.getOrDefault(emptySet())
                 val threads = (1..PARALLEL).map { n ->
@@ -266,14 +273,16 @@ object GogStore {
                         while (!archStop) {
                             val g = todo.getOrNull(next.getAndIncrement()) ?: break
                             try {
-                                val key = buildKey(g)
+                                val from = installable(g)
+                                val key = from.build?.id ?: "none"
                                 if (verified[g.id]?.key != key) {
                                     looked.incrementAndGet()
                                     if (key == "none") {
                                         remember(app, g, key, SteamStore.NO_EXECUTABLE, null)
-                                        log("processor: ${g.id} ${g.title}: no Mac build GOG's client installs")
+                                        if (g.mac) log("processor: ${g.id} ${g.title}: no Mac build GOG's client installs")
                                     } else {
-                                        val gog = session.plan(g.id, g.title, File(app.cacheDir, "gog_probe"), File(app.cacheDir, "gog_probe.journal"), owned) { valid(app) }
+                                        if (!g.mac) log("processor: ${g.id} ${g.title}: GOG does not mark it for Mac, but has the Mac build ${from.build?.version}")
+                                        val gog = session.plan(from.product, g.title, File(app.cacheDir, "gog_probe"), File(app.cacheDir, "gog_probe.journal"), owned) { valid(app) }
                                         val exe = StoreDownload(gog, ::log).mainExecutable(gog.plan)
                                         val wrapper = gog.plan.wrapper
                                         remember(app, g, key, resultOf(exe), wrapper)
@@ -286,7 +295,10 @@ object GogStore {
                                 log("processor: ${g.id} ${g.title}: could not be read: ${e.message ?: e}")
                             }
                             synchronized(verified) { archDone++ }
-                            onArch?.invoke()
+                            // The whole list is drawn anew at each call: a few times a second is enough.
+                            val now = System.nanoTime() / 1_000_000
+                            val last = shownAt.get()
+                            if (now - last >= 300 && shownAt.compareAndSet(last, now)) onArch?.invoke()
                         }
                     }, "mlr-gog-processor-$n").apply { start() }
                 }
@@ -316,7 +328,7 @@ object GogStore {
             // installed without them: a failure here ends the preparation with its reason.
             if (owned.isEmpty()) owned = session.owned(valid(app))
             prep?.stage(StorePrep.Stage.FILE_LISTS)
-            val gog = session.plan(game.id, game.title, dest,
+            val gog = session.plan(installable(game).product, game.title, dest,
                 StoreJob.journalDir(app, "gog", game.id), owned, prep) { valid(app) }
             prep?.stage(StorePrep.Stage.PROCESSOR)
             val down = StoreDownload(gog, ::log)
@@ -374,4 +386,6 @@ object GogStore {
     }
 
     private const val PARALLEL = 3
+    private const val LIBRARY_HEAD = "machlator-gog-library 2"
+    private const val LIBRARY_HEAD_MAC_ONLY = "machlator-gog-library 1"
 }

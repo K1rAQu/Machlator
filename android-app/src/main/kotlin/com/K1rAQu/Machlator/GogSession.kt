@@ -28,6 +28,11 @@ class GogSession(private val log: (String) -> Unit = {}) {
 
     class Tokens(val access: String, val refresh: String, val expiresAt: Long, val userId: String)
 
+    /**
+     * A game of the account. [mac]: GOG's list marks it as working on a Mac. Only a hint: Cyberpunk 2077 (1423049311)
+     * is marked Windows only, while GOG has five Mac builds of it (2026-12-11; the mark is on the pack it is sold in).
+     * Whether there is a Mac build is asked of [builds].
+     */
     class Game(val id: String, val title: String, val mac: Boolean, val image: String) {
         /** GOG's small cover of the game; null when the list gave none. */
         val pictureUrl: String? get() = if (image.isEmpty()) null else (if (image.startsWith("//")) "https:$image" else image) + "_196.jpg"
@@ -218,6 +223,37 @@ class GogSession(private val log: (String) -> Unit = {}) {
         }
     }
 
+    /** The build the store gives by default: the newest public one of generation 2 (a build on a branch is a beta). */
+    fun publicBuild(all: List<Build>): Build? = all.firstOrNull { it.branch == null && it.generation == 2 }
+
+    /** The product whose files are installed for a game of the list, and its Mac build; [build] is null when there is none. */
+    class Installable(val product: String, val build: Build?)
+
+    /**
+     * Where the Mac build of [g] is: its own, or, for a pack GOG marks for Mac that has no files of its own
+     * ("Cyberpunk 2077", 2093619782), that of the one game in it that has a Mac build. A pack with several such games,
+     * or whose game is in the account's list itself ([listed]), is left without one.
+     */
+    fun installable(g: Game, listed: Set<String>): Installable {
+        publicBuild(builds(g.id))?.let { return Installable(g.id, it) }
+        if (!g.mac) return Installable(g.id, null)
+        val found = includedGames(g.id).mapNotNull { id -> publicBuild(builds(id))?.let { Installable(id, it) } }
+        val one = found.singleOrNull()?.takeIf { it.product !in listed } ?: return Installable(g.id, null)
+        log("gog: ${g.id} ${g.title} is a pack: its game ${one.product} has the Mac build ${one.build?.version}")
+        return one
+    }
+
+    /** The products a pack is made of (public); empty for a game. */
+    fun includedGames(product: String): List<String> {
+        val o = try {
+            json(http("https://api.gog.com/v2/games/$product", null))
+        } catch (e: HttpError) {
+            if (e.code == 404) return emptyList() else throw e
+        }
+        return ((o["_links"] as? JsonObject)?.get("includesGames") as? JsonArray).orEmpty()
+            .mapNotNull { (it as? JsonObject)?.str("href")?.let { h -> Regex("/games/(\\d+)").find(h)?.groupValues?.get(1) } }.distinct()
+    }
+
     /**
      * Lays out the newest public Mac build of [product]: its English and all-language parts, and those of add-ons the
      * account owns ([owned]). Needs no account itself. Throws with the reason when the game cannot be installed so.
@@ -226,8 +262,7 @@ class GogSession(private val log: (String) -> Unit = {}) {
              tokens: () -> Tokens): Prepared {
         val all = builds(product)
         prep?.check()
-        // A build on a branch (a beta) is not what the store gives by default.
-        val build = all.firstOrNull { it.branch == null && it.generation == 2 }
+        val build = publicBuild(all)
             ?: throw IllegalStateException(if (all.isEmpty()) "GOG has no Mac build of this game in the form its client installs (only an installer package, or none)"
             else "GOG has no public Mac build of generation 2 of this game (${all.size} other builds)")
         val m = meta(build.link)
