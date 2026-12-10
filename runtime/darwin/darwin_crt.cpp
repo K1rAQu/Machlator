@@ -1,20 +1,30 @@
 #include "darwin_crt.hpp"
 #include "darwin_abi.hpp"
+#include "darwin_tsd.hpp"
 #include "thread_policy.hpp"
 
 #include <arpa/inet.h>
+#include <algorithm>
 #include <atomic>
+#include <string>
+#include <string_view>
+#include <mutex>
+#include <unordered_set>
+#include <unordered_map>
 #include <cmath>
 #include <csetjmp>
 #include <csignal>
 #include <cstdarg>
 #include <cstdio>
+#include <cinttypes>
 #include <cstdlib>
+#include <cwchar>
 #include <cstring>
 #include <ctime>
 #include <dlfcn.h>
 #include <fenv.h>
 #include <fnmatch.h>
+#include <iconv.h>
 #include <ifaddrs.h>
 #include <libgen.h>
 #include <locale.h>
@@ -24,16 +34,20 @@
 #include <pthread.h>
 #include <sched.h>
 #include <strings.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <unwind.h>
 #include <utime.h>
 #include <wchar.h>
 
 #include "../core/logger.hpp"
 #include "../loader/tls_manager.hpp"
+#include "../objc/objc_runtime.hpp"
+#include "../vfs/net_vfs.hpp"
 
 namespace machlator::darwin {
 
@@ -55,6 +69,7 @@ off_t darwin_lseek(int, off_t, int);
 int darwin_stat(const char*, DarwinStat*);
 int darwin_lstat(const char*, DarwinStat*);
 int darwin_fstat(int, DarwinStat*);
+int darwin_fstatat(int, const char*, DarwinStat*, int);
 int darwin_access(const char*, int);
 int darwin_mkdir(const char*, mode_t);
 int darwin_unlink(const char*);
@@ -70,6 +85,7 @@ void* darwin_opendir(const char*);
 DarwinDirent* darwin_readdir(void*);
 int darwin_readdir_r(void*, DarwinDirent*, DarwinDirent**);
 int darwin_closedir(void*);
+int darwin_dirfd(void*);
 int darwin_statvfs(const char*, DarwinStatvfs*);
 const char* darwin_strerror(int);
 int darwin_strerror_r(int, char*, size_t);
@@ -128,6 +144,7 @@ int darwin_os_sync_wake_by_address_all(void*, size_t, uint32_t);
 uint64_t darwin_mach_absolute_time();
 int darwin_mach_timebase_info(DarwinMachTimebaseInfo*);
 int darwin_clock_gettime(int, DarwinTimespec*);
+int darwin_clock_getres(int, DarwinTimespec*);
 int darwin_mach_semaphore_create(uint32_t, uint32_t*, int, int);
 int darwin_mach_semaphore_destroy(uint32_t, uint32_t);
 int darwin_mach_semaphore_signal(uint32_t);
@@ -147,16 +164,44 @@ void* darwin_dispatch_get_global_queue(long, unsigned long);
 void* darwin_dispatch_queue_create(const char*, void*);
 void darwin_dispatch_set_target_queue(void*, void*);
 void darwin_dispatch_async(void*, void*);
+void darwin_dispatch_async_f(void*, void*, void (*)(void*));
+void darwin_dispatch_after(uint64_t, void*, void*);
+void darwin_dispatch_after_f(uint64_t, void*, void*, void (*)(void*));
+void* darwin_dispatch_queue_create(const char*, void*);
+extern uint64_t darwin_dispatch_source_type_timer[4];
+void* darwin_dispatch_source_create(const void*, uintptr_t, unsigned long, void*);
+void darwin_dispatch_source_set_timer(void*, uint64_t, uint64_t, uint64_t);
+void darwin_dispatch_source_set_event_handler(void*, void*);
+void darwin_dispatch_source_set_event_handler_f(void*, void (*)(void*));
+void darwin_dispatch_source_set_cancel_handler(void*, void*);
+void darwin_dispatch_source_cancel(void*);
+long darwin_dispatch_source_testcancel(void*);
+uintptr_t darwin_dispatch_source_get_data(void*);
+void darwin_dispatch_resume(void*);
+void darwin_dispatch_suspend(void*);
+int darwin_mach_semaphore_timedwait(uint32_t, uint64_t);
+int darwin_mach_semaphore_signal_all(uint32_t);
+int darwin_pthread_rwlock_tryrdlock(void*);
+int darwin_pthread_rwlock_trywrlock(void*);
 void darwin_dispatch_release(void*);
 void* darwin_dispatch_semaphore_create(long);
 long darwin_dispatch_semaphore_signal(void*);
 long darwin_dispatch_semaphore_wait(void*, uint64_t);
 void* darwin_dispatch_data_create(const void*, size_t, void*, void*);
+size_t darwin_dispatch_data_get_size(void*);
+bool darwin_dispatch_data_apply(void*, void*);
+void darwin_dispatch_sync(void*, void*);
+void darwin_dispatch_sync_f(void*, void*, void (*)(void*));
+void darwin_dispatch_apply(size_t, void*, void*);
+void darwin_dispatch_apply_f(size_t, void*, void*, void (*)(void*, size_t));
 
 int darwin_sysctlbyname(const char*, void*, size_t*, const void*, size_t);
 int darwin_sysctl(const int*, unsigned int, void*, size_t*, const void*, size_t);
 long darwin_sysconf(int);
 int darwin_NSGetExecutablePath(char*, uint32_t*);
+int* darwin_NSGetArgc();
+char*** darwin_NSGetArgv();
+char*** darwin_NSGetEnviron();
 bool darwin_availability_version_check(uint32_t, const void*);
 void* darwin_dlopen(const char*, int);
 void* darwin_dlsym(void*, const char*);
@@ -244,6 +289,71 @@ DarwinRuneLocale init_rune_locale() {
 
 DarwinRuneLocale g_default_rune_locale = init_rune_locale();
 
+// The game's own log files (macOS keeps them in ~/Library/Logs; Unity's Player.log is one) live in the app's private
+// data on the phone, where the user cannot read them. Lines written to a file opened for writing there are copied
+// into this log (tag MLR_GLOG, the file's name first) - up to kGameLogMaxLines lines in a run. Disco Elysium's
+// Player.log (0.1.92) held Unity's own account of the missing video material that the crash left unexplained.
+constexpr const char* kGameLogTag = "MLR_GLOG";
+constexpr uint32_t kGameLogMaxLines = 12000;
+struct GameLogFile {
+    std::string name;     // file name, for the line prefix
+    std::string pending;  // the text after the last newline
+    uint32_t lines = 0;   // copied from this file (each file at most kGameLogMaxLinesPerFile)
+};
+// Civilization VI writes a dozen logs at once (Database, Modding, Lua, Net, ...): a chatty one must not use up the
+// whole budget before the one that explains a failure.
+constexpr uint32_t kGameLogMaxLinesPerFile = 1500;
+std::atomic<int> g_game_log_count{0};  // open mirrored files: writes to other FILEs skip the lock while 0
+std::mutex g_game_log_mtx;
+std::unordered_map<FILE*, GameLogFile> g_game_logs;
+uint32_t g_game_log_lines = 0;  // under g_game_log_mtx
+
+void game_log_emit_locked(GameLogFile& g, std::string_view line) {
+    while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.remove_suffix(1);
+    if (line.empty()) return;
+    if (g.lines == kGameLogMaxLinesPerFile) {
+        MLR_LOGI(kGameLogTag, "%s: %u lines copied; the rest of this file is not copied", g.name.c_str(),
+                 kGameLogMaxLinesPerFile);
+    }
+    if (g.lines++ >= kGameLogMaxLinesPerFile) return;
+    if (g_game_log_lines == kGameLogMaxLines) {
+        MLR_LOGI(kGameLogTag, "%s: %u lines copied; the rest of the game's log is not copied", g.name.c_str(),
+                 kGameLogMaxLines);
+    }
+    if (g_game_log_lines++ >= kGameLogMaxLines) return;
+    MLR_LOGI(kGameLogTag, "%s: %.*s", g.name.c_str(), static_cast<int>(std::min<size_t>(line.size(), 1500)),
+             line.data());
+}
+
+void game_log_mirror(FILE* f, const void* data, size_t n) {
+    if (!f || !data || n == 0 || g_game_log_count.load(std::memory_order_acquire) == 0) return;
+    std::lock_guard lock(g_game_log_mtx);
+    auto it = g_game_logs.find(f);
+    if (it == g_game_logs.end()) return;
+    GameLogFile& g = it->second;
+    g.pending.append(static_cast<const char*>(data), n);
+    size_t start = 0;
+    for (size_t nl = g.pending.find('\n'); nl != std::string::npos; nl = g.pending.find('\n', start)) {
+        game_log_emit_locked(g, std::string_view(g.pending).substr(start, nl - start));
+        start = nl + 1;
+    }
+    g.pending.erase(0, start);
+    if (g.pending.size() > 4096) {  // a very long line without a newline: emit what is there
+        game_log_emit_locked(g, g.pending);
+        g.pending.clear();
+    }
+}
+
+void game_log_closed(FILE* f) {
+    if (!f || g_game_log_count.load(std::memory_order_acquire) == 0) return;
+    std::lock_guard lock(g_game_log_mtx);
+    auto it = g_game_logs.find(f);
+    if (it == g_game_logs.end()) return;
+    game_log_emit_locked(it->second, it->second.pending);
+    g_game_logs.erase(it);
+    g_game_log_count.fetch_sub(1, std::memory_order_release);
+}
+
 #if defined(__aarch64__)
 struct Aarch64VaList {
     void* stack;
@@ -263,7 +373,7 @@ static va_list make_stack_va(void* darwin_sp) {
 extern "C" {
 int mlr_vprintf_stk(const char* fmt, void* stk) {
     va_list ap = make_stack_va(stk);
-    char buf[1024];
+    char buf[1024] = {};  // vsnprintf < 0 may leave it untouched: printed as "" then, not stack garbage
     int r = std::vsnprintf(buf, sizeof(buf), fmt ? fmt : "", ap);
     MLR_LOGI("MLR_STDIO", "printf: %s", buf);
     std::fputs(buf, stdout);
@@ -272,11 +382,17 @@ int mlr_vprintf_stk(const char* fmt, void* stk) {
 int mlr_vfprintf_stk(FILE* fp, const char* fmt, void* stk) {
     va_list ap = make_stack_va(stk);
     if (fp == stdout || fp == stderr) {
-        char buf[1024];
+        char buf[1024] = {};
         int r = std::vsnprintf(buf, sizeof(buf), fmt ? fmt : "", ap);
         MLR_LOGI("MLR_STDIO", "fprintf(%s): %s", fp == stderr ? "stderr" : "stdout", buf);
         std::fputs(buf, fp);
         return r;
+    }
+    if (g_game_log_count.load(std::memory_order_acquire) != 0) {
+        char buf[2048];
+        va_list ap2 = make_stack_va(stk);
+        const int len = std::vsnprintf(buf, sizeof(buf), fmt ? fmt : "", ap2);
+        if (len > 0) game_log_mirror(fp, buf, std::min<size_t>(static_cast<size_t>(len), sizeof(buf) - 1));
     }
     return std::vfprintf(fp, fmt, ap);
 }
@@ -311,6 +427,26 @@ void mlr_vsyslog_stk(int /*pri*/, const char* fmt, void* stk) {
     std::vsnprintf(buf, sizeof(buf), fmt ? fmt : "", ap);
     MLR_LOGI("MLR_SYSLOG", "%s", buf);
 }
+// vasprintf(&out, fmt, va_list) / asprintf(&out, fmt, ...): the string is malloc'ed (the game frees it with free()).
+// On failure *out is NULL and -1 is returned, as in Apple's libc. Songs of Conquest (Unity Mono, 0.1.95):
+// libmonobdwgc-2.0.dylib resolves vasprintf flat (eglib g_strdup_vprintf); unresolved, the logging stub returned 0
+// and left *out uninitialised, and the next strlen on it crashed the game at start.
+int mlr_vasprintf_stk(char** out, const char* fmt, void* stk) {
+    va_list ap = make_stack_va(stk);
+    char* p = nullptr;
+    const int r = ::vasprintf(&p, fmt ? fmt : "", ap);
+    if (r < 0) {
+        if (out) *out = nullptr;
+        sync_darwin_errno_from_host();
+        return -1;
+    }
+    if (out) {
+        *out = p;
+    } else {
+        std::free(p);
+    }
+    return r;
+}
 
 int mlr_darwin_printf(const char*, ...);
 int mlr_darwin_fprintf(FILE*, const char*, ...);
@@ -320,6 +456,8 @@ int mlr_darwin_sscanf(const char*, const char*, ...);
 void mlr_darwin_syslog(int, const char*, ...);
 int mlr_darwin_sprintf_chk(char*, int, size_t, const char*, ...);
 int mlr_darwin_snprintf_chk(char*, size_t, int, size_t, const char*, ...);
+int mlr_darwin_swprintf(wchar_t*, size_t, const wchar_t*, ...);
+int mlr_darwin_asprintf(char**, const char*, ...);
 int mlr_darwin_open(const char*, int, ...);
 int mlr_darwin_fcntl(int, int, ...);
 }
@@ -359,6 +497,14 @@ __asm__(
     "mlr_darwin_snprintf_chk:\n"
     "  mov x5, sp\n"
     "  b mlr_vsnprintf_chk_stk\n"
+    ".global mlr_darwin_swprintf\n"
+    "mlr_darwin_swprintf:\n"
+    "  mov x3, sp\n"
+    "  b mlr_vswprintf_stk\n"
+    ".global mlr_darwin_asprintf\n"
+    "mlr_darwin_asprintf:\n"
+    "  mov x2, sp\n"
+    "  b mlr_vasprintf_stk\n"
     ".global mlr_darwin_open\n"
     "mlr_darwin_open:\n"
     "  ldr w2, [sp]\n"
@@ -504,6 +650,66 @@ size_t darwin_fwrite(const void* ptr, size_t size, size_t n, FILE* f) {
     errno = 0;
     size_t r = std::fwrite(ptr, size, n, f);
     if (r < n && errno != 0) sync_darwin_errno_from_host();
+    if (r > 0) game_log_mirror(f, ptr, r * size);
+    return r;
+}
+
+int darwin_fputs(const char* s, FILE* f) {
+    const int r = errno_synced<&std::fputs, Fails::kMinusOne>(s, f);
+    if (r >= 0 && s) game_log_mirror(f, s, std::strlen(s));
+    return r;
+}
+
+int darwin_fclose(FILE* f) {
+    game_log_closed(f);
+    return errno_synced<&std::fclose, Fails::kMinusOne>(f);
+}
+
+// dup2 / fdopen of a descriptor of a network game's file (runtime/vfs): the copy reads through the cache as well, and
+// stdio reads past that layer, so a FILE* gets the whole file first.
+// The target number is the game's afterwards (guest_fd_adopt); an open target the game does not hold is refused with
+// EBADF (logged) rather than closed under Android.
+int darwin_dup2(int from, int to) {
+    if (from != to && !guest_fd_check_replace(to, __builtin_return_address(0))) return -1;
+    errno = 0;
+    const int r = ::dup2(from, to);
+    if (r >= 0 && r != from) guest_fd_adopt(r);
+    if (r < 0) {
+        sync_darwin_errno_from_host();
+        return r;
+    }
+    if (r != from) vfs::dup_fd(from, r);
+    return r;
+}
+
+FILE* darwin_fdopen(int fd, const char* mode) {
+    if (!vfs::ensure_fd(fd)) {
+        errno = EIO;
+        sync_darwin_errno_from_host();
+        return nullptr;
+    }
+    errno = 0;
+    FILE* f = ::fdopen(fd, mode);
+    if (!f && errno != 0) sync_darwin_errno_from_host();
+    if (f) guest_fd_to_stdio(fd);  // fclose() closes it from now on
+    // A log of the game's opened with open() and written through stdio from now on: its copy follows the FILE.
+    if (f && g_game_log_count.load(std::memory_order_acquire) != 0) {
+        std::lock_guard lock(g_game_log_mtx);
+        auto it = g_game_logs.find(reinterpret_cast<FILE*>(~static_cast<uintptr_t>(static_cast<unsigned>(fd))));
+        if (it != g_game_logs.end()) {
+            GameLogFile g = std::move(it->second);
+            g_game_logs.erase(it);
+            g_game_logs[f] = std::move(g);
+        }
+    }
+    return f;
+}
+
+// The descriptor of a FILE the game holds is the game's to read, whatever an earlier close() of the number left in
+// the descriptor table (darwin_read refuses numbers the game closed).
+int darwin_fileno(FILE* f) {
+    const int r = errno_synced<&fileno, Fails::kMinusOne>(f);
+    if (r >= 0) guest_fd_stdio_seen(r);
     return r;
 }
 
@@ -527,20 +733,24 @@ int darwin_pthread_detach(pthread_t th) {
     return linux_errno_to_darwin(pthread_detach(th));
 }
 
-// Darwin's pthread_key_t is an unsigned long (8 bytes), bionic's an int: all 8 bytes of the game's key are written.
+// The game's pthread keys are slots of macOS's per-thread table (darwin_tsd.cpp), not Bionic keys: code that reads
+// the table through TPIDRRO_EL0 (Unity's player) and code that calls pthread_getspecific see the same values. Until
+// 0.1.88 they were Bionic's (0x8000001d), and Unity's direct table write went to 0x4000000e8. Darwin's pthread_key_t
+// is an unsigned long (8 bytes): all 8 bytes of the game's key are written.
 int darwin_pthread_key_create(unsigned long* key, void (*destructor)(void*)) {
-    pthread_key_t k{};
-    int r = pthread_key_create(&k, destructor);
-    if (r == 0 && key) *key = static_cast<unsigned long>(static_cast<uint32_t>(k));
-    return linux_errno_to_darwin(r);
+    return darwin::tsd_key_create(key, destructor);
 }
 
 int darwin_pthread_key_delete(unsigned long key) {
-    return linux_errno_to_darwin(pthread_key_delete(static_cast<pthread_key_t>(key)));
+    return darwin::tsd_key_delete(key);
+}
+
+void* darwin_pthread_getspecific(unsigned long key) {
+    return darwin::tsd_get(key);
 }
 
 int darwin_pthread_setspecific(unsigned long key, const void* value) {
-    return linux_errno_to_darwin(pthread_setspecific(static_cast<pthread_key_t>(key), value));
+    return darwin::tsd_set(key, value);
 }
 
 // --- thread scheduling requests (accepted, not applied yet; logged) ------------------------------------------------
@@ -608,6 +818,399 @@ int darwin_sched_get_priority_max(int policy) {
     return 47;
 }
 
+// --- Calls a flat-namespace image resolves by name (Songs of Conquest, Unity Mono: libmonobdwgc-2.0.dylib is linked
+// with -undefined dynamic_lookup; log 0.1.95 lists its 41 unresolved "<FLAT_LOOKUP>" names) -----------------------------
+
+// DISPATCH_QUEUE_CONCURRENT is &_dispatch_queue_attr_concurrent: any non-null attribute makes darwin_dispatch_queue_create
+// build a concurrent queue, so the object is only an address (UnityPlayer.dylib imports it).
+uint64_t g_dispatch_queue_attr_concurrent[8] = {};
+
+// sys_signame[NSIG]: Darwin's lower-case signal names by Darwin signal number.
+const char* g_sys_signame[32] = {
+    "Signal 0", "hup", "int", "quit", "ill", "trap", "abrt", "emt", "fpe", "kill", "bus", "segv", "sys", "pipe", "alrm",
+    "term", "urg", "stop", "tstp", "cont", "chld", "ttin", "ttou", "io", "xcpu", "xfsz", "vtalrm", "prof", "winch", "info",
+    "usr1", "usr2"};
+
+// nl_langinfo(item): Darwin's nl_item numbers (langinfo.h) differ from Bionic's, so the answer is Darwin's C locale
+// with a UTF-8 code set (what a Mac answers under LANG=*.UTF-8), item by item.
+const char* darwin_nl_langinfo(int item) {
+    static const char* const kDays[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+    static const char* const kAbDays[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    static const char* const kMonths[] = {"January", "February", "March",     "April",   "May",      "June",
+                                          "July",    "August",   "September", "October", "November", "December"};
+    static const char* const kAbMonths[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    switch (item) {
+        case 0: return "UTF-8";                 // CODESET
+        case 1: return "%a %b %e %H:%M:%S %Y";  // D_T_FMT
+        case 2: return "%m/%d/%y";              // D_FMT
+        case 3: return "%H:%M:%S";              // T_FMT
+        case 4: return "%I:%M:%S %p";           // T_FMT_AMPM
+        case 5: return "AM";
+        case 6: return "PM";
+        case 50: return ".";      // RADIXCHAR
+        case 51: return "";       // THOUSEP
+        case 52: return "^[yY]";  // YESEXPR
+        case 53: return "^[nN]";  // NOEXPR
+        case 54: return "yes";    // YESSTR
+        case 55: return "no";     // NOSTR
+        case 56: return "";       // CRNCYSTR
+        case 57: return "md";     // D_MD_ORDER
+        default: break;
+    }
+    if (item >= 7 && item <= 13) return kDays[item - 7];
+    if (item >= 14 && item <= 20) return kAbDays[item - 14];
+    if (item >= 21 && item <= 32) return kMonths[item - 21];
+    if (item >= 33 && item <= 44) return kAbMonths[item - 33];
+    if (item >= 45 && item <= 49) return "";  // ERA, ERA_D_FMT, ERA_D_T_FMT, ERA_T_FMT, ALT_DIGITS
+    static std::atomic<uint32_t> s_logged{0};
+    if (s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+        MLR_LOGW(kTag, "nl_langinfo(%d): not a Darwin nl_item, \"\" returned", item);
+    }
+    return "";
+}
+
+// UTF-8-MAC: Apple libiconv's name for UTF-8 in the decomposed form HFS+ kept file names in (NFD, Apple's variant).
+// Bionic does not know it. Civilization VI 1.4.6 converts every readdir name "UTF-8-MAC" -> "UTF-8"; up to 0.2.74
+// iconv_open failed, each name came out empty, the folder's own path was scanned again for every entry, and the
+// recursion ran the thread's stack out. Converting from it composes (NFC), converting to it decomposes (NFD), with
+// Android's ICU (libicu.so, public since API 31), opened on first use. The other side goes through Bionic as "UTF-8".
+struct Icu {
+    using GetInstance = const void* (*)(int*);
+    const void* nfc = nullptr;
+    const void* nfd = nullptr;
+    int32_t (*normalize)(const void*, const char16_t*, int32_t, char16_t*, int32_t, int*) = nullptr;
+    int8_t (*has_boundary_before)(const void*, int32_t) = nullptr;
+    char16_t* (*from_utf8)(char16_t*, int32_t, int32_t*, const char*, int32_t, int*) = nullptr;
+    char* (*to_utf8)(char*, int32_t, int32_t*, const char16_t*, int32_t, int*) = nullptr;
+    bool ok() const { return nfc && nfd && normalize && has_boundary_before && from_utf8 && to_utf8; }
+};
+const Icu& icu() {
+    static const Icu s_icu = [] {
+        Icu u;
+        void* h = ::dlopen("libicu.so", RTLD_NOW | RTLD_LOCAL);
+        if (!h) {
+            MLR_LOGW(kTag, "UTF-8-MAC: libicu.so did not open (%s): names pass through unnormalized", ::dlerror());
+            return u;
+        }
+        auto nfc = reinterpret_cast<Icu::GetInstance>(::dlsym(h, "unorm2_getNFCInstance"));
+        auto nfd = reinterpret_cast<Icu::GetInstance>(::dlsym(h, "unorm2_getNFDInstance"));
+        u.normalize = reinterpret_cast<decltype(u.normalize)>(::dlsym(h, "unorm2_normalize"));
+        u.has_boundary_before = reinterpret_cast<decltype(u.has_boundary_before)>(::dlsym(h, "unorm2_hasBoundaryBefore"));
+        u.from_utf8 = reinterpret_cast<decltype(u.from_utf8)>(::dlsym(h, "u_strFromUTF8"));
+        u.to_utf8 = reinterpret_cast<decltype(u.to_utf8)>(::dlsym(h, "u_strToUTF8"));
+        int e1 = 0, e2 = 0;
+        if (nfc) u.nfc = nfc(&e1);
+        if (nfd) u.nfd = nfd(&e2);
+        if (e1 > 0 || e2 > 0) u.nfc = u.nfd = nullptr;
+        if (!u.ok()) MLR_LOGW(kTag, "UTF-8-MAC: libicu.so lacks the normalizer: names pass through unnormalized");
+        return u;
+    }();
+    return s_icu;
+}
+
+// Normalizes one UTF-8 piece with ICU; false when ICU is missing or refuses (the caller passes the bytes unchanged).
+bool icu_normalize_utf8(const void* norm, std::string_view src, std::string& out) {
+    const Icu& u = icu();
+    if (!u.ok() || !norm || src.size() > 0x10000000) return false;
+    int err = 0;
+    int32_t n16 = 0;
+    std::u16string a(src.size() + 1, u'\0');
+    u.from_utf8(a.data(), static_cast<int32_t>(a.size()), &n16, src.data(), static_cast<int32_t>(src.size()), &err);
+    if (err > 0) return false;
+    std::u16string b(static_cast<size_t>(n16) * 4 + 8, u'\0');
+    err = 0;
+    const int32_t m = u.normalize(norm, a.data(), n16, b.data(), static_cast<int32_t>(b.size()), &err);
+    if (err > 0) return false;
+    out.assign(static_cast<size_t>(m) * 3 + 4, '\0');
+    int32_t n8 = 0;
+    err = 0;
+    u.to_utf8(out.data(), static_cast<int32_t>(out.size()), &n8, b.data(), m, &err);
+    if (err > 0) return false;
+    out.resize(static_cast<size_t>(n8));
+    return true;
+}
+
+bool is_utf8_mac(const char* name) {
+    return name && (strcasecmp(name, "UTF-8-MAC") == 0 || strcasecmp(name, "UTF8-MAC") == 0);
+}
+bool is_plain_utf8(const char* name) { return name && (strcasecmp(name, "UTF-8") == 0 || strcasecmp(name, "UTF8") == 0); }
+
+// A descriptor with UTF-8-MAC on one side. inner: Bionic's descriptor for the other side (null when that is UTF-8 too).
+struct MacIconv {
+    bool from_mac = false;     // true: UTF-8-MAC -> X (compose); false: X -> UTF-8-MAC (decompose)
+    iconv_t inner = nullptr;   // from_mac: UTF-8 -> X; else X -> UTF-8
+};
+std::mutex g_mac_iconv_mtx;
+std::unordered_set<void*> g_mac_iconv;
+MacIconv* find_mac_iconv(void* cd) {
+    std::lock_guard lock(g_mac_iconv_mtx);
+    return g_mac_iconv.count(cd) ? static_cast<MacIconv*>(cd) : nullptr;
+}
+
+// Length of the complete UTF-8 character at s (n bytes left): 0 = cut short (EINVAL), -1 = invalid (EILSEQ).
+int utf8_char_len(const unsigned char* s, size_t n, int32_t* cp) {
+    const unsigned char c = s[0];
+    int len;
+    int32_t v;
+    if (c < 0x80) { *cp = c; return 1; }
+    if (c >= 0xC2 && c <= 0xDF) { len = 2; v = c & 0x1F; }
+    else if (c >= 0xE0 && c <= 0xEF) { len = 3; v = c & 0x0F; }
+    else if (c >= 0xF0 && c <= 0xF4) { len = 4; v = c & 0x07; }
+    else return -1;
+    for (int i = 1; i < len; ++i) {
+        if (static_cast<size_t>(i) >= n) return 0;
+        if ((s[i] & 0xC0) != 0x80) return -1;
+        v = (v << 6) | (s[i] & 0x3F);
+    }
+    if ((len == 3 && (v < 0x800 || (v >= 0xD800 && v <= 0xDFFF))) || (len == 4 && (v < 0x10000 || v > 0x10FFFF))) return -1;
+    *cp = v;
+    return len;
+}
+
+// Writes bytes through Bionic's descriptor (or as they are) only if all of them fit: a piece is never half written.
+bool emit_piece(iconv_t inner, std::string_view bytes, char** out, size_t* outleft) {
+    std::string conv;
+    if (inner) {
+        conv.resize(bytes.size() * 4 + 16);
+        char* ip = const_cast<char*>(bytes.data());
+        size_t il = bytes.size();
+        char* op = conv.data();
+        size_t ol = conv.size();
+        if (::iconv(inner, &ip, &il, &op, &ol) == static_cast<size_t>(-1)) return false;  // errno from Bionic
+        conv.resize(conv.size() - ol);
+        bytes = conv;
+    }
+    if (bytes.size() > *outleft) {
+        errno = E2BIG;
+        return false;
+    }
+    std::memcpy(*out, bytes.data(), bytes.size());
+    *out += bytes.size();
+    *outleft -= bytes.size();
+    return true;
+}
+
+// UTF-8 in, normalized and written piece by piece: a piece runs up to the next character the normalizer starts afresh
+// at, so the input pointer always stops where the output does (E2BIG, a cut-short character, an invalid byte).
+size_t mac_convert_utf8(const MacIconv& m, char** in, size_t* inleft, char** out, size_t* outleft) {
+    const Icu& u = icu();
+    const void* norm = m.from_mac ? u.nfc : u.nfd;
+    iconv_t sink = m.from_mac ? m.inner : nullptr;
+    const auto* s = reinterpret_cast<const unsigned char*>(*in);
+    const size_t n = *inleft;
+    size_t pos = 0;
+    while (pos < n) {
+        size_t end = pos;
+        int32_t cp = 0;
+        int len = utf8_char_len(s + end, n - end, &cp);
+        if (len <= 0) {
+            errno = len == 0 ? EINVAL : EILSEQ;
+            return static_cast<size_t>(-1);
+        }
+        end += static_cast<size_t>(len);
+        while (end < n) {
+            len = utf8_char_len(s + end, n - end, &cp);
+            if (len <= 0) break;  // reported when the loop reaches it
+            if (!u.ok() || u.has_boundary_before(norm, cp)) break;
+            end += static_cast<size_t>(len);
+        }
+        const std::string_view piece(reinterpret_cast<const char*>(s + pos), end - pos);
+        std::string normalized;
+        const bool done = icu_normalize_utf8(norm, piece, normalized);
+        if (!emit_piece(sink, done ? std::string_view(normalized) : piece, out, outleft)) return static_cast<size_t>(-1);
+        pos = end;
+        *in += piece.size();
+        *inleft -= piece.size();
+    }
+    return 0;
+}
+
+size_t mac_iconv(MacIconv& m, char** in, size_t* inleft, char** out, size_t* outleft) {
+    if (!in || !*in) {  // reset / flush: only Bionic's side has a state
+        if (m.inner) return ::iconv(m.inner, in, inleft, out, outleft);
+        return 0;
+    }
+    if (m.from_mac || !m.inner) return mac_convert_utf8(m, in, inleft, out, outleft);
+    // X -> UTF-8-MAC: X to UTF-8 through Bionic as a whole, then decomposed; all of it or (E2BIG) none of it.
+    std::string utf8(*inleft * 4 + 16, '\0');
+    char* ip = *in;
+    size_t il = *inleft;
+    char* op = utf8.data();
+    size_t ol = utf8.size();
+    const size_t r = ::iconv(m.inner, &ip, &il, &op, &ol);
+    if (r == static_cast<size_t>(-1) && errno != EINVAL) return r;  // EILSEQ: nothing written
+    utf8.resize(utf8.size() - ol);
+    std::string nfd;
+    const std::string_view result = icu_normalize_utf8(icu().nfd, utf8, nfd) ? std::string_view(nfd) : std::string_view(utf8);
+    if (result.size() > *outleft) {
+        errno = E2BIG;
+        return static_cast<size_t>(-1);
+    }
+    std::memcpy(*out, result.data(), result.size());
+    *out += result.size();
+    *outleft -= result.size();
+    *in = ip;
+    *inleft = il;
+    if (r == static_cast<size_t>(-1)) errno = EINVAL;  // a cut-short character stays in the input
+    return r;
+}
+
+// iconv: Bionic's (UTF-8 / 16 / 32, UCS-2 / 4, ASCII, Latin-1) plus UTF-8-MAC above; iconv_t is an opaque pointer in
+// both. A code set Bionic does not know is logged with its pair; errno values (EILSEQ 84 -> 92) are translated.
+void* darwin_iconv_open(const char* to, const char* from) {
+    const bool to_mac = is_utf8_mac(to), from_mac = is_utf8_mac(from);
+    if (to_mac || from_mac) {
+        auto* m = new MacIconv();
+        m->from_mac = from_mac;
+        const char* other = from_mac ? to : from;
+        if (!is_plain_utf8(other) && !is_utf8_mac(other)) {
+            m->inner = from_mac ? ::iconv_open(other ? other : "", "UTF-8") : ::iconv_open("UTF-8", other ? other : "");
+            if (m->inner == reinterpret_cast<iconv_t>(-1)) {
+                const int err = errno;
+                MLR_LOGW(kTag, "iconv_open(to '%s', from '%s') failed (errno %d): Bionic does not convert '%s'",
+                         to ? to : "", from ? from : "", err, other ? other : "");
+                delete m;
+                errno = err;
+                sync_darwin_errno_from_host();
+                return reinterpret_cast<void*>(-1);
+            }
+        }
+        if (to_mac && from_mac) m->from_mac = true;  // UTF-8-MAC -> UTF-8-MAC: composed, as Apple's libiconv does
+        {
+            std::lock_guard lock(g_mac_iconv_mtx);
+            g_mac_iconv.insert(m);
+        }
+        static std::atomic<uint32_t> s_logged{0};
+        if (s_logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+            MLR_LOGI(kTag, "iconv_open(to '%s', from '%s'): %s with Android's ICU%s", to ? to : "", from ? from : "",
+                     m->from_mac ? "composed (NFC)" : "decomposed (NFD)", icu().ok() ? "" : " (missing: unnormalized)");
+        }
+        return m;
+    }
+    iconv_t cd = ::iconv_open(to ? to : "", from ? from : "");
+    if (cd == reinterpret_cast<iconv_t>(-1)) {
+        const int err = errno;
+        static std::atomic<uint32_t> s_logged{0};
+        if (s_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+            MLR_LOGW(kTag, "iconv_open(to '%s', from '%s') failed (errno %d): not a code set Bionic converts",
+                     to ? to : "", from ? from : "", err);
+        }
+        errno = err;
+        sync_darwin_errno_from_host();
+    }
+    return cd;
+}
+// Descriptors asked (iconvctl ICONV_SET_DISCARD_ILSEQ) to skip invalid input instead of stopping at it.
+std::mutex g_iconv_discard_mtx;
+std::unordered_set<void*> g_iconv_discard;
+bool iconv_discards(void* cd) {
+    std::lock_guard lock(g_iconv_discard_mtx);
+    return g_iconv_discard.count(cd) != 0;
+}
+
+size_t darwin_iconv(void* cd, char** in, size_t* inleft, char** out, size_t* outleft) {
+    MacIconv* m = find_mac_iconv(cd);
+    auto once = [&] {
+        return m ? mac_iconv(*m, in, inleft, out, outleft) : ::iconv(static_cast<iconv_t>(cd), in, inleft, out, outleft);
+    };
+    size_t r = once();
+    // Discarding: an invalid byte is dropped and the conversion goes on, as Apple's libiconv does; the call then
+    // succeeds unless something else stops it.
+    if (r == static_cast<size_t>(-1) && errno == EILSEQ && in && *in && inleft && *inleft > 0 && iconv_discards(cd)) {
+        size_t dropped = 0;
+        while (r == static_cast<size_t>(-1) && errno == EILSEQ && *inleft > 0 && dropped < (1u << 20)) {
+            ++*in;
+            --*inleft;
+            ++dropped;
+            r = *inleft > 0 ? once() : 0;
+        }
+    }
+    if (r == static_cast<size_t>(-1)) sync_darwin_errno_from_host();
+    return r;
+}
+
+// iconvctl(cd, request, argument) of GNU / Apple libiconv, which Bionic does not have. Requests: 0 ICONV_TRIVIALP,
+// 1/2 GET/SET_TRANSLITERATE, 3/4 GET/SET_DISCARD_ILSEQ. Transliteration is not available here: asking for it fails.
+int darwin_iconvctl(void* cd, int request, int* arg) {
+    if (!arg) { errno = EINVAL; sync_darwin_errno_from_host(); return -1; }
+    switch (request) {
+        case 0: *arg = 0; return 0;
+        case 1: *arg = 0; return 0;
+        case 2:
+            if (*arg == 0) return 0;
+            MLR_LOGW(kTag, "iconvctl(SET_TRANSLITERATE, 1): transliteration is not available here -> EINVAL");
+            errno = EINVAL;
+            sync_darwin_errno_from_host();
+            return -1;
+        case 3: *arg = iconv_discards(cd) ? 1 : 0; return 0;
+        case 4: {
+            std::lock_guard lock(g_iconv_discard_mtx);
+            if (*arg) g_iconv_discard.insert(cd);
+            else g_iconv_discard.erase(cd);
+            return 0;
+        }
+        default:
+            MLR_LOGW(kTag, "iconvctl request %d not known -> EINVAL", request);
+            errno = EINVAL;
+            sync_darwin_errno_from_host();
+            return -1;
+    }
+}
+int darwin_iconv_close(void* cd) {
+    {
+        std::lock_guard lock(g_iconv_discard_mtx);
+        g_iconv_discard.erase(cd);
+    }
+    if (MacIconv* m = find_mac_iconv(cd)) {
+        {
+            std::lock_guard lock(g_mac_iconv_mtx);
+            g_mac_iconv.erase(cd);
+        }
+        if (m->inner) ::iconv_close(m->inner);
+        delete m;
+        return 0;
+    }
+    const int r = ::iconv_close(static_cast<iconv_t>(cd));
+    if (r != 0) sync_darwin_errno_from_host();
+    return r;
+}
+
+// zlib: Android's libz.so (a public NDK library), opened on first use. z_stream has the same LP64 layout in both
+// (inflateInit2_ checks its size and the major version itself). Without libz.so: Z_VERSION_ERROR / Z_STREAM_ERROR.
+struct Zlib {
+    int (*inflate)(void*, int) = nullptr;
+    int (*inflate_init2)(void*, int, const char*, int) = nullptr;
+    int (*inflate_end)(void*) = nullptr;
+};
+const Zlib& zlib() {
+    static const Zlib s_z = [] {
+        Zlib z;
+        void* h = ::dlopen("libz.so", RTLD_NOW | RTLD_LOCAL);
+        if (h) {
+            z.inflate = reinterpret_cast<int (*)(void*, int)>(::dlsym(h, "inflate"));
+            z.inflate_init2 = reinterpret_cast<int (*)(void*, int, const char*, int)>(::dlsym(h, "inflateInit2_"));
+            z.inflate_end = reinterpret_cast<int (*)(void*)>(::dlsym(h, "inflateEnd"));
+        }
+        MLR_LOGI(kTag, "zlib for the game: %s (inflate %p)", h ? "Android's libz.so" : "libz.so not loadable",
+                 reinterpret_cast<void*>(z.inflate));
+        return z;
+    }();
+    return s_z;
+}
+int darwin_inflate_init2(void* strm, int window_bits, const char* version, int stream_size) {
+    const Zlib& z = zlib();
+    return z.inflate_init2 ? z.inflate_init2(strm, window_bits, version, stream_size) : -6 /* Z_VERSION_ERROR */;
+}
+int darwin_inflate(void* strm, int flush) {
+    const Zlib& z = zlib();
+    return z.inflate ? z.inflate(strm, flush) : -2 /* Z_STREAM_ERROR */;
+}
+int darwin_inflate_end(void* strm) {
+    const Zlib& z = zlib();
+    return z.inflate_end ? z.inflate_end(strm) : -2;
+}
+
 uintptr_t g_stack_chk_guard = 0x595A4D3244323037ULL;
 uint32_t g_mach_task_self = 0x103u;
 FILE* g_stdinp = nullptr;
@@ -615,9 +1218,53 @@ FILE* g_stdoutp = nullptr;
 FILE* g_stderrp = nullptr;
 fenv_t g_fe_dfl_env{};
 
+// write_file_io_report's lines into the log (without their newline).
+void log_io_report_line(const char* s) {
+    const size_t n = std::strlen(s);
+    MLR_LOGI("MLR_FS", "%.*s", static_cast<int>(n > 0 && s[n - 1] == '\n' ? n - 1 : n), s);
+}
+
 }  // namespace
 
 // For the periodic "Process memory" log line: how many malloc() calls took the zero-filled path and their total size.
+// darwin_fopen (darwin_errno_fs.cpp): a file opened for writing under a Library/Logs folder is the game's own log.
+extern "C" void darwin_note_opened_file(FILE* f, const char* host_path, const char* mode) {
+    if (!f || !host_path || !mode || (!std::strchr(mode, 'w') && !std::strchr(mode, 'a'))) return;
+    const std::string p = host_path;
+    // Also a Logs folder of the game's own under Application Support (Civilization VI 1.4.6:
+    // ".../Firaxis Games/Sid Meier's Civilization VI/Logs/Net.log", Lua.log, ...), which is in the app's private
+    // storage where the player cannot read it.
+    if (p.find("/Library/Logs/") == std::string::npos &&
+        (p.find("/Application Support/") == std::string::npos || p.find("/Logs/") == std::string::npos)) {
+        return;
+    }
+    const size_t slash = p.rfind('/');
+    std::lock_guard lock(g_game_log_mtx);
+    auto [it, added] = g_game_logs.try_emplace(f);
+    it->second.name = slash == std::string::npos ? p : p.substr(slash + 1);
+    it->second.pending.clear();
+    it->second.lines = 0;
+    if (added) g_game_log_count.fetch_add(1, std::memory_order_release);
+    MLR_LOGI(kGameLogTag, "%s: the game's own log; its lines follow with this tag (up to %u in a run)",
+             it->second.name.c_str(), kGameLogMaxLines);
+}
+
+// The same for a log the game writes through a descriptor (open + write: Civilization VI's Logs/*.log). The map's key
+// for a descriptor is a value no FILE* can have.
+namespace {
+FILE* fd_log_key(int fd) { return reinterpret_cast<FILE*>(~static_cast<uintptr_t>(static_cast<unsigned>(fd))); }
+}  // namespace
+extern "C" void darwin_note_opened_fd(int fd, const char* host_path, bool writing) {
+    if (fd < 0 || !writing) return;
+    darwin_note_opened_file(fd_log_key(fd), host_path, "w");
+}
+extern "C" void darwin_note_fd_written(int fd, const void* data, size_t n) {
+    if (fd >= 0 && g_game_log_count.load(std::memory_order_acquire) != 0) game_log_mirror(fd_log_key(fd), data, n);
+}
+extern "C" void darwin_note_fd_closed(int fd) {
+    if (fd >= 0) game_log_closed(fd_log_key(fd));
+}
+
 extern "C" void darwin_large_malloc_stats(uint64_t* count, uint64_t* bytes) {
     if (count) *count = g_large_malloc_count.load(std::memory_order_relaxed);
     if (bytes) *bytes = g_large_malloc_bytes.load(std::memory_order_relaxed);
@@ -626,6 +1273,25 @@ extern "C" void darwin_large_malloc_stats(uint64_t* count, uint64_t* bytes) {
 extern "C" uint32_t darwin_mach_host_self();                                               // darwin_mach_host.cpp
 extern "C" int darwin_host_statistics(uint32_t host, int flavor, uint32_t* info, uint32_t* count);
 extern "C" int darwin_task_info(uint32_t task, int flavor, uint32_t* info, uint32_t* count);
+struct DarwinMachTimespec {  // mach_timespec_t
+    uint32_t tv_sec;
+    int32_t tv_nsec;
+};
+extern "C" int darwin_host_statistics64(uint32_t host, int flavor, uint32_t* info, uint32_t* count);
+extern "C" int darwin_host_get_clock_service(uint32_t host, int clock_id, uint32_t* clock_serv);
+extern "C" int darwin_clock_get_time(uint32_t clock_serv, DarwinMachTimespec* out);
+extern "C" int darwin_clock_sleep(uint32_t clock_serv, int sleep_type, DarwinMachTimespec sleep_time,
+                                  DarwinMachTimespec* wakeup);
+extern "C" int darwin_task_for_pid(uint32_t target, int pid, uint32_t* task, uint32_t self_task);
+extern "C" void darwin_pthread_jit_write_protect_np(int enabled);                         // darwin_memory.cpp
+extern "C" int darwin_pthread_jit_write_protect_supported_np();
+extern "C" int darwin_pthread_attr_getstacksize(const DarwinPthreadAttr* attr, size_t* sz);  // darwin_threads.cpp
+extern "C" int darwin_pthread_attr_getdetachstate(const DarwinPthreadAttr* attr, int* state);
+extern "C" int darwin_pthread_getname_np(pthread_t thr, char* buf, size_t len);
+extern "C" void darwin_rewinddir(void* dir);  // darwin_errno_fs.cpp
+extern "C" char* darwin_mkdtemp(char* tmpl);
+extern "C" char* darwin_mktemp(char* tmpl);
+extern "C" char** darwin_backtrace_symbols(void* const* addrs, int n);  // darwin_sysctl_env.cpp
 
 void register_darwin_symbols(
     loader::SymbolResolver& resolver,
@@ -655,6 +1321,9 @@ void register_darwin_symbols(
     reg("___assert_rtn", &darwin_assert_rtn);
     reg("__availability_version_check", &darwin_availability_version_check);
     reg("__NSGetExecutablePath", &darwin_NSGetExecutablePath);
+    reg("__NSGetArgc", &darwin_NSGetArgc);
+    reg("__NSGetArgv", &darwin_NSGetArgv);
+    reg("__NSGetEnviron", &darwin_NSGetEnviron);
     reg("___stdinp", &g_stdinp);
     reg("___stdoutp", &g_stdoutp);
     reg("___stderrp", &g_stderrp);
@@ -708,6 +1377,7 @@ void register_darwin_symbols(
     reg("_stat", &darwin_stat);
     reg("_lstat", &darwin_lstat);
     reg("_fstat", &darwin_fstat);
+    reg("_fstatat", &darwin_fstatat);
     reg("_access", &darwin_access);
     reg("_mkdir", &darwin_mkdir);
     reg("_unlink", &darwin_unlink);
@@ -727,15 +1397,41 @@ void register_darwin_symbols(
     reg("_readdir", &darwin_readdir);
     reg("_readdir_r", &darwin_readdir_r);
     reg("_closedir", &darwin_closedir);
+    reg("_dirfd", &darwin_dirfd);
     reg("_statvfs", &darwin_statvfs);
     reg("_strerror", &darwin_strerror);
     reg("_strerror_r", &darwin_strerror_r);
     reg("_getcwd", errno_synced<&getcwd, Fails::kNull>);
-    reg("_chdir", errno_synced<&chdir, Fails::kMinusOne>);
+    // Logged: Unreal sets its working directory to its Binaries/Mac folder and then opens "../../../<Project>/..."
+    // relative to it (Frostpunk 2 log 195939: the relative Paks folder was not found).
+    reg("_chdir", +[](const char* path) -> int {
+        const int rc = errno_synced<&chdir, Fails::kMinusOne>(path);
+        const int e = errno;
+        char cwd[512];
+        // The caller as a game vm address (0 = outside the main executable): Frostpunk 2 changed to "/" (0.1.75).
+        MLR_LOGI("MLR_FS", "chdir('%s') -> %d (errno=%d), cwd now '%s', called from game vm 0x%llx (%p)",
+                 path ? path : "<null>", rc, rc ? e : 0, ::getcwd(cwd, sizeof(cwd)) ? cwd : "?",
+                 static_cast<unsigned long long>(objc::game_vm_address(__builtin_return_address(0))),
+                 __builtin_return_address(0));
+        errno = e;
+        return rc;
+    });
     reg("_getenv", +[](const char* name) -> char* {
         char* v = std::getenv(name);
         if (name) {
-            MLR_LOGI("MLR_CRT", "getenv('%s') -> '%s'", name, v ? v : "<null>");
+            // Once per variable name (games ask for the same ones every frame); verbose logs keep every call.
+            static std::mutex s_mtx;
+            static std::unordered_set<std::string> s_seen;
+            bool first = false;
+            {
+                std::lock_guard<std::mutex> lk(s_mtx);
+                first = s_seen.size() < 256 && s_seen.insert(name).second;
+            }
+            if (first) {
+                MLR_LOGI("MLR_CRT", "getenv('%s') -> '%s' (logged once per name)", name, v ? v : "<null>");
+            } else {
+                MLR_LOGD("MLR_CRT", "getenv('%s') -> '%s'", name, v ? v : "<null>");
+            }
         }
         return v;
     });
@@ -745,14 +1441,21 @@ void register_darwin_symbols(
     reg("_dirname", &dirname);
     reg("_basename", &basename);
     reg("_pathconf", errno_synced<&pathconf, Fails::kMinusOne>);
-    reg("_pipe", errno_synced<&pipe, Fails::kMinusOne>);
-    reg("_dup2", errno_synced<&dup2, Fails::kMinusOne>);
+    reg("_pipe", +[](int* fds) -> int {
+        const int r = errno_synced<&pipe, Fails::kMinusOne>(fds);
+        if (r == 0 && fds) {
+            guest_fd_adopt(fds[0]);
+            guest_fd_adopt(fds[1]);
+        }
+        return r;
+    });
+    reg("_dup2", &darwin_dup2);
 
     // Stdio
     reg("_fopen", &darwin_fopen);
     reg("_freopen", errno_synced<&std::freopen, Fails::kNull>);
-    reg("_fdopen", errno_synced<&fdopen, Fails::kNull>);
-    reg("_fclose", errno_synced<&std::fclose, Fails::kMinusOne>);
+    reg("_fdopen", &darwin_fdopen);
+    reg("_fclose", &darwin_fclose);
     reg("_fread", &darwin_fread);
     reg("_fwrite", &darwin_fwrite);
     reg("_fseek", errno_synced<&std::fseek, Fails::kMinusOne>);
@@ -769,7 +1472,7 @@ void register_darwin_symbols(
     reg("_ungetc", errno_synced<&std::ungetc, Fails::kMinusOne>);
     reg("_fgets", errno_synced<&std::fgets, Fails::kNull>);
     reg("_fputc", errno_synced<&std::fputc, Fails::kMinusOne>);
-    reg("_fputs", errno_synced<&std::fputs, Fails::kMinusOne>);
+    reg("_fputs", &darwin_fputs);
     reg("_fputws", errno_synced<&std::fputws, Fails::kMinusOne>);
     reg("_puts", errno_synced<&std::puts, Fails::kMinusOne>);
 #if defined(__aarch64__)
@@ -784,7 +1487,8 @@ void register_darwin_symbols(
     reg("_sscanf", &mlr_darwin_sscanf);
     reg("_vsscanf", &mlr_vsscanf_stk);
     reg("_vswprintf", &mlr_vswprintf_stk);
-    reg("_fileno", errno_synced<&fileno, Fails::kMinusOne>);
+    reg("_swprintf", &mlr_darwin_swprintf);  // Civilization VI 1.4.6 (unresolved until 0.2.89)
+    reg("_fileno", &darwin_fileno);
     reg("_perror", &darwin_perror);
     reg("_remove", errno_synced<static_cast<int (*)(const char*)>(&std::remove), Fails::kMinusOne>);
     reg("_setbuf", &std::setbuf);
@@ -793,6 +1497,8 @@ void register_darwin_symbols(
     reg("___vsprintf_chk", &mlr_vsprintf_chk_stk);
     reg("___snprintf_chk", &mlr_darwin_snprintf_chk);
     reg("___vsnprintf_chk", &mlr_vsnprintf_chk_stk);
+    reg("_asprintf", &mlr_darwin_asprintf);
+    reg("_vasprintf", &mlr_vasprintf_stk);
 #else
     reg("_printf", &std::printf);
     reg("_fprintf", &std::fprintf);
@@ -803,7 +1509,7 @@ void register_darwin_symbols(
     reg("_sscanf", &std::sscanf);
     reg("_vsscanf", &std::vsscanf);
     reg("_vswprintf", &std::vswprintf);
-    reg("_fileno", errno_synced<&fileno, Fails::kMinusOne>);
+    reg("_fileno", &darwin_fileno);
     reg("_perror", &darwin_perror);
     reg("_remove", errno_synced<static_cast<int (*)(const char*)>(&std::remove), Fails::kMinusOne>);
     reg("_setbuf", &std::setbuf);
@@ -850,9 +1556,34 @@ void register_darwin_symbols(
     reg("_qsort", &std::qsort);
     reg("_rand", &std::rand);
     reg("_arc4random", &arc4random);
+    // Plain C library functions a UE 5 game imports beside the ones here (Palworld, log 20261206_111717: each was an
+    // "UNRESOLVED import"). None takes or returns a structure whose layout differs between macOS and Android.
+    reg("_atoll", &std::atoll);
+    reg("_arc4random_buf", &arc4random_buf);
+    reg("_getentropy", +[](void* buf, size_t n) -> int {
+        if (n > 256) return -1;  // macOS refuses more than 256 bytes a call
+        arc4random_buf(buf, n);
+        return 0;
+    });
+    reg("_wmemchr", +[](const wchar_t* s, wchar_t c, size_t n) -> const wchar_t* { return std::wmemchr(s, c, n); });
+    reg("_getpagesize", +[]() -> int { return getpagesize(); });
+    reg("_getdtablesize", +[]() -> int { return static_cast<int>(sysconf(_SC_OPEN_MAX)); });
+    reg("_memset_s", +[](void* s, size_t smax, int c, size_t n) -> int {
+        if (!s || n > smax) return 22;  // EINVAL (the same number on both systems)
+        volatile unsigned char* p = static_cast<volatile unsigned char*>(s);
+        for (size_t i = 0; i < n; ++i) p[i] = static_cast<unsigned char>(c);
+        return 0;
+    });
+    reg("___strncat_chk", +[](char* dst, const char* src, size_t n, size_t) -> char* { return std::strncat(dst, src, n); });
+    reg("___powisf2", +[](float a, int b) -> float { return __builtin_powif(a, b); });
+    reg("_close$NOCANCEL", &darwin_close);
+    reg("_setenv", +[](const char* name, const char* value, int overwrite) -> int { return ::setenv(name, value, overwrite) == 0 ? 0 : -1; });
+    reg("_unsetenv", +[](const char* name) -> int { return ::unsetenv(name) == 0 ? 0 : -1; });
+    reg("_putenv", +[](char* s) -> int { return ::putenv(s) == 0 ? 0 : -1; });
     reg("_wcslen", &std::wcslen);
     reg("_wcstombs", &std::wcstombs);
     reg("_wmemset", &std::wmemset);
+    reg("_ldiv", +[](long a, long b) -> std::ldiv_t { return std::ldiv(a, b); });
     reg("_fnmatch", &fnmatch);
     reg("_setlocale", errno_synced<&setlocale, Fails::kNull>);
     reg("_newlocale", errno_synced<&newlocale, Fails::kNull>);
@@ -861,10 +1592,39 @@ void register_darwin_symbols(
     reg("_abort", &std::abort);
     reg("_exit", +[](int code) {
         MLR_LOGW("MLR_CRT", "Guest called exit(%d) from %p", code, __builtin_return_address(0));
+        {
+            // Who decided to quit: the frame-pointer chain above the call (return addresses as the game's own
+            // addresses, like the line above). Civilization VI 1.4.6 left a game it had just loaded through exit(0).
+            char chain[512];
+            size_t at = 0;
+            auto* fp = static_cast<uintptr_t*>(__builtin_frame_address(0));
+            const uintptr_t lo = reinterpret_cast<uintptr_t>(fp);
+            for (int k = 0; k < 16 && fp; ++k) {
+                const uintptr_t f = reinterpret_cast<uintptr_t>(fp);
+                if (f < lo || f >= lo + (1u << 20) || (f & 7) != 0) break;
+                const uintptr_t ret = fp[1];
+                if (!ret) break;
+                const int w = std::snprintf(chain + at, sizeof(chain) - at, " < 0x%llx", static_cast<unsigned long long>(ret));
+                if (w <= 0 || static_cast<size_t>(w) >= sizeof(chain) - at) break;
+                at += static_cast<size_t>(w);
+                if (fp[0] <= f) break;
+                fp = reinterpret_cast<uintptr_t*>(fp[0]);
+            }
+            chain[at] = '\0';
+            MLR_LOGW("MLR_CRT", "exit(%d) call chain:%s", code, chain);
+        }
+        write_file_io_report(&log_io_report_line, false);  // one line: read errors of this run
         // The logger writes from its own thread; without this the line (and the ones before it) can be lost when the
         // process ends, and a run that the game ended itself looks like a silent kill.
         machlator::flush_log();
         std::exit(code);
+    });
+    // _exit(code): ends the process at once, without atexit handlers or stdio flushing (Control imports it).
+    reg("__exit", +[](int code) {
+        MLR_LOGW("MLR_CRT", "Guest called _exit(%d) from %p", code, __builtin_return_address(0));
+        write_file_io_report(&log_io_report_line, false);
+        machlator::flush_log();
+        ::_exit(code);
     });
     reg("_atexit", &std::atexit);
     reg("_popen", +[](const char* cmd, const char*) -> FILE* {
@@ -934,6 +1694,12 @@ void register_darwin_symbols(
     reg("_log10f", &std::log10f);
     reg("_pow", static_cast<double (*)(double, double)>(&std::pow));
     reg("_powf", &std::powf);
+    reg("_expm1", static_cast<double (*)(double)>(&std::expm1));
+    reg("_hypotf", +[](float a, float b) -> float { return std::hypot(a, b); });
+    reg("_tanhf", +[](float a) -> float { return std::tanh(a); });
+    reg("_logbf", +[](float a) -> float { return std::logb(a); });
+    reg("_nextafterf", +[](float a, float b) -> float { return std::nextafter(a, b); });
+    reg("_nan", +[](const char* tag) -> double { return std::nan(tag ? tag : ""); });
     reg("_cbrtf", &std::cbrtf);
     reg("_fmod", static_cast<double (*)(double, double)>(&std::fmod));
     reg("_fmodf", &std::fmodf);
@@ -950,6 +1716,154 @@ void register_darwin_symbols(
 #endif
     reg("_fegetenv", &fegetenv);
     reg("_fesetenv", &fesetenv);
+    // Control (Northlight, 0.1.58 log 150033): libm and libc functions the UE games never imported (their compilers
+    // inline them). Same signatures and value layouts on both systems. The arm64 FPCR / FPSR bits behind FE_* rounding
+    // modes and exception flags are the architecture's, so Darwin's constants equal Bionic's.
+    reg("_ceil", static_cast<double (*)(double)>(&std::ceil));
+    reg("_ceilf", &std::ceilf);
+    reg("_floor", static_cast<double (*)(double)>(&std::floor));
+    reg("_floorf", &std::floorf);
+    reg("_sqrt", static_cast<double (*)(double)>(&std::sqrt));
+    reg("_sqrtf", &std::sqrtf);
+    reg("_fabs", static_cast<double (*)(double)>(&std::fabs));
+    reg("_trunc", static_cast<double (*)(double)>(&std::trunc));
+    reg("_round", static_cast<double (*)(double)>(&std::round));
+    reg("_roundf", &std::roundf);
+    reg("_nearbyint", static_cast<double (*)(double)>(&std::nearbyint));
+    reg("_nearbyintf", &std::nearbyintf);
+    reg("_remainder", static_cast<double (*)(double, double)>(&std::remainder));
+    reg("_hypot", static_cast<double (*)(double, double)>(&std::hypot));
+    reg("_cbrt", static_cast<double (*)(double)>(&std::cbrt));
+    reg("_log1p", static_cast<double (*)(double)>(&std::log1p));
+    reg("_acosh", static_cast<double (*)(double)>(&std::acosh));
+    reg("_asinh", static_cast<double (*)(double)>(&std::asinh));
+    reg("_atanh", static_cast<double (*)(double)>(&std::atanh));
+    reg("_cosh", static_cast<double (*)(double)>(&std::cosh));
+    reg("_coshf", &std::coshf);
+    reg("_sinh", static_cast<double (*)(double)>(&std::sinh));
+    reg("_sinhf", &std::sinhf);
+    reg("_tanh", static_cast<double (*)(double)>(&std::tanh));
+    reg("_nextafter", static_cast<double (*)(double, double)>(&std::nextafter));
+    reg("_frexpf", &std::frexpf);
+    reg("___isfinited", +[](double x) -> int { return std::isfinite(x) ? 1 : 0; });
+    reg("_feclearexcept", &feclearexcept);
+    reg("_fetestexcept", &fetestexcept);
+    reg("_fegetround", &fegetround);
+    reg("_fesetround", &fesetround);
+#if defined(__SIZEOF_INT128__)
+    reg("___divti3", +[](__int128 a, __int128 b) -> __int128 { return b ? (a / b) : 0; });
+#endif
+    reg("_bsearch", &std::bsearch);
+    reg("_rand_r", &rand_r);
+    reg("_random", &random);
+    reg("_srand", &std::srand);
+    reg("_srandomdev", +[]() { uint32_t s = arc4random(); srandom(s); });
+    reg("_putchar", &std::putchar);
+    // BSD index / rindex (strings.h) = strchr / strrchr. Bionic exports neither, and the name was found elsewhere:
+    // Valve's libsteam_api.dylib finds the client's folder with rindex(path, '/'), got NULL and refused its own path
+    // ("steam path (...) missing directory separator", Soulstone Survivors in Steam mode, 0.2.37 log 235452).
+    reg("_index", +[](const char* s, int c) -> const char* { return std::strchr(s, c); });
+    reg("_rindex", +[](const char* s, int c) -> const char* { return std::strrchr(s, c); });
+    reg("_strnstr", +[](const char* s, const char* find, size_t n) -> const char* {
+        const size_t fl = std::strlen(find);
+        if (fl == 0) return s;
+        for (size_t i = 0; i + fl <= n && s[i]; ++i) {
+            if (std::strncmp(s + i, find, fl) == 0) return s + i;
+        }
+        return nullptr;
+    });
+    reg("___strlcpy_chk", +[](char* d, const char* s, size_t n, size_t) -> size_t { return strlcpy(d, s, n); });
+    reg("___strlcat_chk", +[](char* d, const char* s, size_t n, size_t) -> size_t { return strlcat(d, s, n); });
+    reg("_wcscmp", &std::wcscmp);
+    reg("_wcsncmp", &std::wcsncmp);
+    reg("_wcscpy", &std::wcscpy);
+    reg("_wcsncpy", &std::wcsncpy);
+    // Civilization VI 1.4.6 (Aspyr): unresolved up to 0.2.72. wchar_t is 32-bit on both sides, the structs and the
+    // results are the same as Bionic's.
+    reg("_wcscat", +[](wchar_t* d, const wchar_t* s) -> wchar_t* { return std::wcscat(d, s); });
+    reg("_wcschr", +[](const wchar_t* s, wchar_t c) -> const wchar_t* { return std::wcschr(s, c); });
+    reg("_wcsrchr", +[](const wchar_t* s, wchar_t c) -> const wchar_t* { return std::wcsrchr(s, c); });
+    reg("_wcsstr", +[](const wchar_t* s, const wchar_t* f) -> const wchar_t* { return std::wcsstr(s, f); });
+    reg("_wcspbrk", +[](const wchar_t* s, const wchar_t* a) -> const wchar_t* { return std::wcspbrk(s, a); });
+    reg("_wcslcpy", +[](wchar_t* d, const wchar_t* s, size_t n) -> size_t { return wcslcpy(d, s, n); });
+    reg("_strlcat", +[](char* d, const char* s, size_t n) -> size_t { return strlcat(d, s, n); });
+    reg("_strcoll", +[](const char* a, const char* b) -> int { return std::strcoll(a, b); });
+    reg("_strtoumax", errno_synced<&std::strtoumax, Fails::kErrnoSet>);
+    reg("_lldiv", +[](long long a, long long b) -> std::lldiv_t { return std::lldiv(a, b); });
+    // memset_pattern4: fills len bytes with the 4-byte pattern, the last copy cut short.
+    reg("_memset_pattern4", +[](void* dst, const void* pattern, size_t len) {
+        auto* d = static_cast<uint8_t*>(dst);
+        const auto* p = static_cast<const uint8_t*>(pattern);
+        for (size_t i = 0; i < len; ++i) d[i] = p[i & 3];
+    });
+    reg("_wmemcmp", &std::wmemcmp);
+    reg("_wcstod", +[](const wchar_t* s, wchar_t** e) -> double { return std::wcstod(s, e); });
+    reg("_wcstol", +[](const wchar_t* s, wchar_t** e, int b) -> long { return std::wcstol(s, e, b); });
+    reg("_wctob", &std::wctob);
+    // mbstate_t is 128 bytes on Darwin and 8 on Bionic: the guest's larger object holds Bionic's at its start.
+    reg("_wctomb", &std::wctomb);
+    reg("_mbtowc", &std::mbtowc);
+    reg("_mbstowcs", &std::mbstowcs);
+    reg("_mbsrtowcs", +[](wchar_t* d, const char** s, size_t n, mbstate_t* ps) -> size_t { return std::mbsrtowcs(d, s, n, ps); });
+    reg("_wcsrtombs", +[](char* d, const wchar_t** s, size_t n, mbstate_t* ps) -> size_t { return std::wcsrtombs(d, s, n, ps); });
+    // Control (0.1.60 log 155322): called at start, each was a logging stub answering 0 without writing its result.
+    // The game's pthread_t is the host's (darwin_threads), so a thread's id is its kernel tid.
+    reg("_pthread_threadid_np", +[](pthread_t t, uint64_t* id) -> int {
+        if (!id) return 22;  // EINVAL
+        *id = static_cast<uint64_t>(t == 0 || pthread_equal(t, pthread_self()) ? gettid() : pthread_gettid_np(t));
+        return 0;
+    });
+    // Darwin clock ids, as darwin_clock_gettime; the value in nanoseconds, 0 on an unknown clock.
+    reg("_clock_gettime_nsec_np", +[](int clk) -> uint64_t {
+        DarwinTimespec ts{};
+        if (darwin_clock_gettime(clk, &ts) != 0) return 0;
+        return static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ULL + static_cast<uint64_t>(ts.tv_nsec);
+    });
+    // mkpath_np: mkdir -p; returns 0 or the error number (not -1 + errno), EEXIST when the whole path already existed.
+    reg("_mkpath_np", +[](const char* path, mode_t mode) -> int {
+        if (!path || !*path) return 2;  // ENOENT
+        std::string p(path);
+        bool made = false;
+        for (size_t i = 1; i <= p.size(); ++i) {
+            if (i != p.size() && p[i] != '/') continue;
+            const std::string part = p.substr(0, i);
+            if (darwin_mkdir(part.c_str(), mode) == 0) {
+                made = true;
+            } else if (*darwin_errno_ptr() != 17 /*EEXIST*/) {
+                return *darwin_errno_ptr();
+            }
+        }
+        return made ? 0 : 17;
+    });
+    reg("_realpath", &darwin_realpath);
+    reg("_umask", &umask);
+    reg("_getpwnam", +[](const char*) -> void* { return nullptr; });  // no user database
+    reg("_wait", +[](int*) -> int { *darwin_errno_ptr() = 10; return -1; });  // ECHILD: no child processes
+    reg("_wait4", +[](int, int*, int, void*) -> int { *darwin_errno_ptr() = 10; return -1; });
+    reg("_proc_pid_rusage", +[](int, int, void*) -> int { *darwin_errno_ptr() = 45; return -1; });  // ENOTSUP
+    // msync: MS_ASYNC 1 and MS_INVALIDATE 2 are the same; Darwin MS_SYNC is 0x10, Linux 4.
+    reg("_msync", +[](void* addr, size_t len, int flags) -> int {
+        int lf = flags & 3;
+        if (flags & 0x10) lf |= MS_SYNC;
+        if (::msync(addr, len, lf) == 0) return 0;
+        sync_darwin_errno_from_host();
+        return -1;
+    });
+    // posix_madvise: the five POSIX advice values are the same numbers; DONTNEED keeps the contents on Darwin.
+    reg("_posix_madvise", +[](void* addr, size_t len, int advice) -> int {
+        if (advice == 4) return 0;
+        return ::posix_madvise(addr, len, advice);
+    });
+    // The _l forms: locale_t differs between the systems; numbers are read in the C locale, as games ask for.
+    reg("_strtof_l", +[](const char* s, char** e, void*) -> float { return std::strtof(s, e); });
+    reg("_strtoll_l", +[](const char* s, char** e, int b, void*) -> long long { return std::strtoll(s, e, b); });
+    reg("_strtoull_l", +[](const char* s, char** e, int b, void*) -> unsigned long long { return std::strtoull(s, e, b); });
+    // strsignal: Darwin's signal numbers differ above 15; the text only names the number.
+    reg("_strsignal", +[](int sig) -> const char* {
+        static thread_local char buf[32];
+        std::snprintf(buf, sizeof(buf), "Signal %d", sig);
+        return buf;
+    });
 
     // Threads, Sync, Mach Time, Dispatch
     reg("_pthread_mutexattr_init", &darwin_pthread_mutexattr_init);
@@ -995,7 +1909,7 @@ void register_darwin_symbols(
     reg("_pthread_equal", &pthread_equal);
     reg("_pthread_key_create", &darwin_pthread_key_create);
     reg("_pthread_key_delete", &darwin_pthread_key_delete);
-    reg("_pthread_getspecific", &pthread_getspecific);
+    reg("_pthread_getspecific", &darwin_pthread_getspecific);
     reg("_pthread_setspecific", &darwin_pthread_setspecific);
     reg("_pthread_setname_np", &darwin_pthread_setname_np);
     reg("_pthread_set_qos_class_self_np", &darwin_pthread_set_qos_class_self_np);
@@ -1006,17 +1920,27 @@ void register_darwin_symbols(
     reg("_sched_get_priority_min", &darwin_sched_get_priority_min);
 
     reg("_os_unfair_lock_lock_with_flags", &darwin_os_unfair_lock_lock_with_flags);
+    // The public name of the same call (os/lock.h, macOS 15): the options are the same bits as the private "flags".
+    reg("_os_unfair_lock_lock_with_options", &darwin_os_unfair_lock_lock_with_flags);
     reg("_os_unfair_lock_trylock", &darwin_os_unfair_lock_trylock);
     reg("_os_unfair_lock_unlock", &darwin_os_unfair_lock_unlock);
     reg("_os_sync_wait_on_address", &darwin_os_sync_wait_on_address);
     reg("_os_sync_wake_by_address_any", &darwin_os_sync_wake_by_address_any);
     reg("_os_sync_wake_by_address_all", &darwin_os_sync_wake_by_address_all);
     reg("_mach_absolute_time", &darwin_mach_absolute_time);
+    // Palworld (0.1.60): looked up weakly, null. The same clock in this runtime (it also runs during sleep is the only
+    // difference on Darwin; the game is not running then).
+    reg("_mach_continuous_time", &darwin_mach_absolute_time);
     reg("_mach_timebase_info", &darwin_mach_timebase_info);
     reg("_clock_gettime", &darwin_clock_gettime);
+    reg("_clock_getres", &darwin_clock_getres);
     reg("_semaphore_create", &darwin_mach_semaphore_create);
     reg("_semaphore_destroy", &darwin_mach_semaphore_destroy);
     reg("_semaphore_signal", &darwin_mach_semaphore_signal);
+    reg("_semaphore_signal_all", &darwin_mach_semaphore_signal_all);
+    reg("_semaphore_timedwait", &darwin_mach_semaphore_timedwait);
+    reg("_pthread_rwlock_tryrdlock", &darwin_pthread_rwlock_tryrdlock);
+    reg("_pthread_rwlock_trywrlock", &darwin_pthread_rwlock_trywrlock);
     reg("_semaphore_wait", &darwin_mach_semaphore_wait);
     reg("_thread_policy_set", &darwin_thread_policy_set);
 
@@ -1026,11 +1950,57 @@ void register_darwin_symbols(
     reg("_dispatch_queue_create", &darwin_dispatch_queue_create);
     reg("_dispatch_set_target_queue", &darwin_dispatch_set_target_queue);
     reg("_dispatch_async", &darwin_dispatch_async);
+    reg("_dispatch_async_f", &darwin_dispatch_async_f);
+    // A dispatch object's context pointer: kept beside the object, by its address. The finalizer is the function
+    // libdispatch calls with that pointer when the object dies; queues never die here (darwin_dispatch.cpp), so it is
+    // taken and never called.
+    {
+        struct Contexts {
+            std::mutex mtx;
+            std::unordered_map<void*, void*> map;
+        };
+        static Contexts contexts;
+        reg("_dispatch_set_context", +[](void* obj, void* context) {
+            std::lock_guard lock(contexts.mtx);
+            contexts.map[obj] = context;
+        });
+        reg("_dispatch_get_context", +[](void* obj) -> void* {
+            std::lock_guard lock(contexts.mtx);
+            auto it = contexts.map.find(obj);
+            return it == contexts.map.end() ? nullptr : it->second;
+        });
+        reg("_dispatch_set_finalizer_f", +[](void*, void (*)(void*)) {});
+    }
+    reg("_dispatch_after", &darwin_dispatch_after);
+    reg("_dispatch_after_f", &darwin_dispatch_after_f);
+    // Timer sources (darwin_dispatch.cpp; Unity's player makes a 1 s timer). Other source types answer NULL.
+    reg("__dispatch_source_type_timer", darwin_dispatch_source_type_timer);
+    reg("_dispatch_source_create", &darwin_dispatch_source_create);
+    reg("_dispatch_source_set_timer", &darwin_dispatch_source_set_timer);
+    reg("_dispatch_source_set_event_handler", &darwin_dispatch_source_set_event_handler);
+    reg("_dispatch_source_set_event_handler_f", &darwin_dispatch_source_set_event_handler_f);
+    reg("_dispatch_source_set_cancel_handler", &darwin_dispatch_source_set_cancel_handler);
+    reg("_dispatch_source_cancel", &darwin_dispatch_source_cancel);
+    reg("_dispatch_source_testcancel", &darwin_dispatch_source_testcancel);
+    reg("_dispatch_source_get_data", &darwin_dispatch_source_get_data);
+    reg("_dispatch_resume", &darwin_dispatch_resume);
+    reg("_dispatch_suspend", &darwin_dispatch_suspend);
+    // dispatch_sync_f: on the calling thread, in the queue's order and excluded from its other work (darwin_dispatch.cpp).
+    reg("_dispatch_sync_f", &darwin_dispatch_sync_f);
+    // The target queue is not followed (as dispatch_set_target_queue): the queue runs on workers of its own.
+    reg("_dispatch_queue_create_with_target$V2", +[](const char* label, void* attr, void* /*target*/) -> void* {
+        return darwin_dispatch_queue_create(label, attr);
+    });
     reg("_dispatch_release", &darwin_dispatch_release);
     reg("_dispatch_semaphore_create", &darwin_dispatch_semaphore_create);
     reg("_dispatch_semaphore_signal", &darwin_dispatch_semaphore_signal);
     reg("_dispatch_semaphore_wait", &darwin_dispatch_semaphore_wait);
     reg("_dispatch_data_create", &darwin_dispatch_data_create);
+    reg("_dispatch_data_get_size", &darwin_dispatch_data_get_size);
+    reg("_dispatch_data_apply", &darwin_dispatch_data_apply);
+    reg("_dispatch_sync", &darwin_dispatch_sync);
+    reg("_dispatch_apply", &darwin_dispatch_apply);
+    reg("_dispatch_apply_f", &darwin_dispatch_apply_f);
 
     // Sysctl / Dyld / Kqueue / Network
     reg("_sysctlbyname", &darwin_sysctlbyname);
@@ -1038,7 +2008,40 @@ void register_darwin_symbols(
     reg("_vsyslog", &darwin_vsyslog);
 #if defined(__aarch64__)
     reg("_syslog", &mlr_darwin_syslog);
+    // The UNIX2003 / extended name of the same function (Unity's UnityPlayer.dylib imports this one).
+    reg("_syslog$DARWIN_EXTSN", &mlr_darwin_syslog);
 #endif
+    // What Unity's player (UnityPlayer.dylib 2020.3) imports from libSystem beyond the above. clock / difftime have the
+    // same ABI as Bionic (clock_t and time_t are 64-bit, CLOCKS_PER_SEC 1000000 on both).
+    reg("_clock", &clock);
+    reg("_difftime", &difftime);
+    // asl_log(client, msg, level, format, ...): the Apple System Log is gone; the format string goes to our log (the
+    // arguments are not formatted: Apple's variadic arguments are on the stack). First 32 calls.
+    reg("_asl_log", +[](void*, void*, int level, const char* fmt) -> int {
+        static std::atomic<uint32_t> s_logs{0};
+        if (s_logs.fetch_add(1, std::memory_order_relaxed) < 32) {
+            MLR_LOGI("MLR_SYS", "asl_log(level %d): %s", level, fmt ? fmt : "(null)");
+        }
+        return 0;
+    });
+    // chflags: BSD file flags (UF_HIDDEN, ...) have no equivalent on Android storage: accepted, nothing changes.
+    reg("_chflags", +[](const char* path, uint32_t flags) -> int {
+        MLR_LOGI("MLR_SYS", "chflags('%s', 0x%x): file flags are not kept on this file system (accepted)",
+                 path ? path : "(null)", flags);
+        return 0;
+    });
+    // system(): no shell is run for the game. 127 = "the shell could not be executed", as system(3) answers then.
+    reg("_system", +[](const char* cmd) -> int {
+        MLR_LOGW("MLR_SYS", "system('%s') from %p: no shell here, answered 127", cmd ? cmd : "(null)",
+                 __builtin_return_address(0));
+        return cmd ? 127 : 0;  // system(NULL) asks whether a shell exists: no
+    });
+    // wait3: this process never has children of its own (fork / posix_spawn are refused): ECHILD.
+    reg("_wait3", +[](int*, int, void*) -> int {
+        *darwin_errno_ptr() = 10;  // Darwin ECHILD
+        return -1;
+    });
+    reg("_herror", +[](const char* s) { MLR_LOGW("MLR_SYS", "herror: %s: host lookup failed", s ? s : ""); });
     reg("_closelog", &darwin_closelog);
     reg("_sysctl", &darwin_sysctl);
     reg("_sysconf", &darwin_sysconf);
@@ -1050,13 +2053,25 @@ void register_darwin_symbols(
     reg("_kqueue", &darwin_kqueue);
     reg("_kevent", &darwin_kevent);
     reg("_kevent64", &darwin_kevent64);
-    reg("_socket", errno_synced<&socket, Fails::kMinusOne>);
-    reg("_socketpair", errno_synced<&socketpair, Fails::kMinusOne>);
+    // Descriptors handed to the game are marked as its own (guest_fd_adopt): its close() closes only those.
+    reg("_socket", +[](int domain, int type, int protocol) -> int {
+        return guest_fd_adopt(errno_synced<&socket, Fails::kMinusOne>(domain, type, protocol));
+    });
+    reg("_socketpair", +[](int domain, int type, int protocol, int* sv) -> int {
+        const int r = errno_synced<&socketpair, Fails::kMinusOne>(domain, type, protocol, sv);
+        if (r == 0 && sv) {
+            guest_fd_adopt(sv[0]);
+            guest_fd_adopt(sv[1]);
+        }
+        return r;
+    });
     reg("_select", errno_synced<&select, Fails::kMinusOne>);
     reg("_connect", errno_synced<&connect, Fails::kMinusOne>);
     reg("_bind", errno_synced<&bind, Fails::kMinusOne>);
     reg("_listen", errno_synced<&listen, Fails::kMinusOne>);
-    reg("_accept", errno_synced<&accept, Fails::kMinusOne>);
+    reg("_accept", +[](int fd, sockaddr* addr, socklen_t* len) -> int {
+        return guest_fd_adopt(errno_synced<&accept, Fails::kMinusOne>(fd, addr, len));
+    });
     reg("_send", errno_synced<&send, Fails::kMinusOne>);
     reg("_sendto", errno_synced<&sendto, Fails::kMinusOne>);
     reg("_recv", errno_synced<&recv, Fails::kMinusOne>);
@@ -1081,6 +2096,54 @@ void register_darwin_symbols(
     reg("__longjmp", &darwin_longjmp);
     reg("_sigsetjmp", &darwin_sigsetjmp);
     reg("_siglongjmp", &darwin_siglongjmp);
+
+    // --- What Unity's Mono (libmonobdwgc-2.0.dylib, resolved flat) calls beyond the above: Songs of Conquest, 0.1.95 ---
+    // JIT memory (darwin_memory.cpp): MAP_JIT is RWX as on a Mac, the per-thread write switch is recorded.
+    reg("_pthread_jit_write_protect_np", &darwin_pthread_jit_write_protect_np);
+    reg("_pthread_jit_write_protect_supported_np", &darwin_pthread_jit_write_protect_supported_np);
+    // Mach clocks, statistics, task port (darwin_mach_host.cpp).
+    reg("_host_get_clock_service", &darwin_host_get_clock_service);
+    reg("_clock_get_time", &darwin_clock_get_time);
+    reg("_clock_sleep", &darwin_clock_sleep);
+    reg("_host_statistics64", &darwin_host_statistics64);
+    reg("_task_for_pid", +[](uint32_t target, int pid, uint32_t* task) -> int {
+        return darwin_task_for_pid(target, pid, task, g_mach_task_self);
+    });
+    // Threads (darwin_threads.cpp): Darwin pthread_attr_t / detach-state numbers converted.
+    reg("_pthread_attr_getstacksize", &darwin_pthread_attr_getstacksize);
+    reg("_pthread_attr_getdetachstate", &darwin_pthread_attr_getdetachstate);
+    reg("_pthread_getname_np", &darwin_pthread_getname_np);
+    // Files (darwin_errno_fs.cpp): game paths remapped.
+    reg("_rewinddir", &darwin_rewinddir);
+    reg("_mkdtemp", &darwin_mkdtemp);
+    reg("_mktemp", &darwin_mktemp);
+    // Locale, strings, conversion.
+    reg("_nl_langinfo", &darwin_nl_langinfo);
+    reg("_sys_signame", &g_sys_signame);  // data: the array itself
+    reg("__dispatch_queue_attr_concurrent", &g_dispatch_queue_attr_concurrent);  // data
+    reg("_stpcpy", static_cast<char* (*)(char*, const char*)>(&::stpcpy));
+    reg("_iconv_open", &darwin_iconv_open);
+    reg("_iconv", &darwin_iconv);
+    reg("_iconv_close", &darwin_iconv_close);
+    reg("_iconvctl", &darwin_iconvctl);  // Civilization VI 1.4.6 (unresolved until 0.2.89)
+    reg("_inflateInit2_", &darwin_inflate_init2);
+    reg("_inflate", &darwin_inflate);
+    reg("_inflateEnd", &darwin_inflate_end);
+    // Math: the same IEEE functions and ABI.
+    reg("_acoshf", static_cast<float (*)(float)>(&::acoshf));
+    reg("_asinhf", static_cast<float (*)(float)>(&::asinhf));
+    reg("_atanhf", static_cast<float (*)(float)>(&::atanhf));
+    reg("_ilogb", static_cast<int (*)(double)>(&::ilogb));
+    reg("_ilogbf", static_cast<int (*)(float)>(&::ilogbf));
+    reg("_scalbnf", static_cast<float (*)(float, int)>(&::scalbnf));
+    // Processes.
+    reg("_setpgid", errno_synced<&::setpgid, Fails::kMinusOne>);
+    reg("_getloadavg", +[](double* loads, int n) -> int { return ::getloadavg(loads, n); });
+    // Unwinding (a guest frame is described by the frame descriptions the loader registered for its image):
+    // _Unwind_Context is only passed back to _Unwind_GetIP, both the host's.
+    reg("__Unwind_Backtrace", &_Unwind_Backtrace);
+    reg("__Unwind_GetIP", &_Unwind_GetIP);
+    reg("_backtrace_symbols", &darwin_backtrace_symbols);
 }
 
 }  // namespace machlator::darwin

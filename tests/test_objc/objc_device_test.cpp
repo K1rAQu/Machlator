@@ -30,7 +30,7 @@ int main(int argc, char** argv) {
     machlator::frameworks::register_framework_shims(resolver);
 
     if (audit_only) {
-        resolver.set_unresolved_handler([](const std::string&, const std::string&) -> void* {
+        resolver.set_unresolved_handler([](const std::string&, const std::string&, machlator::loader::ImportUse) -> void* {
             return reinterpret_cast<void*>(0xDEAD0001ULL);
         });
     }

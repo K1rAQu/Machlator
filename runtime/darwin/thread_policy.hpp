@@ -53,6 +53,23 @@ void apply_runtime_thread_policy(const char* role);
 // affinity experiment, drops a big-core binding inherited from the thread that created them. No-op otherwise.
 void reset_inherited_affinity();
 
+// Pipeline / shader compile threads (the runtime's own background work) call this at their start: they are bound to
+// the middle core classes - every class except the slowest and the fastest one (8s Gen 4: cores 2-6, 2.8 and 3.0 GHz;
+// not core 7 at 3.2 GHz, not cores 0-1 at 2.0 GHz) - intersected with the cores the process may use, and get `nice`.
+// A compile is a fixed amount of work: on a core one class below the top it costs less energy (heat) for a few per
+// cent more time, and the fastest core stays free for the game's render thread. With fewer than three classes, or
+// when the intersection is empty, the thread stays unbound (logged once). Returns the cores as text ("2-6").
+const char* apply_compile_thread_policy(const char* role, int nice);
+// Middle-class cores the process may use (0 when there are none): the useful number of compile threads.
+int compile_core_count();
+
+// Bulk compiles before the game starts (the PSO warm-up): every core the process may use except a small fastest class
+// (8s Gen 4: cores 0-6, not the 3.2 GHz core 7, which heats up the most per unit of work), and `nice`. How many of
+// them work at once is decided by gfx::metal::compile_gov (temperature). Returns the cores as text.
+const char* apply_bulk_compile_thread_policy(const char* role, int nice);
+// The cores apply_bulk_compile_thread_policy binds to (at least 1).
+int bulk_compile_core_count();
+
 // The CPU count the game is told (the override, or the cores the process may use: device::usable_cpu_count()).
 int reported_cpu_count();
 // true while the launcher's experiment override decides that count.

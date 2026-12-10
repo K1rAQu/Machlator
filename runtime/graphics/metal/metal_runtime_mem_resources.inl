@@ -45,7 +45,11 @@ struct DeferredRelease {
 std::mutex g_release_mtx;  // guards everything below
 std::unordered_map<VkImage, ImageOwner> g_image_owners;
 std::vector<DeferredRelease> g_releases;
+size_t g_release_armed = 0;  // entries at the head of g_releases whose ticket has its number (reap_released_resources)
 std::vector<uint64_t> g_free_tex_ids;
+// machlator_slot_quarantine: freed slots with the present count they were freed at, oldest first.
+std::deque<std::pair<uint64_t, uint64_t>> g_quarantined_tex_ids;
+std::atomic<uint32_t> g_slot_quarantine_frames{0};
 std::atomic<uint64_t> g_next_tex_id{0x10000002ULL};
 std::atomic<uint64_t> g_stat_freed_buffers{0}, g_stat_freed_buffer_bytes{0}, g_stat_freed_images{0},
     g_stat_recycled_slots{0}, g_stat_pipelines_retired{0};
@@ -67,6 +71,24 @@ void retire_pipelines(std::vector<VkPipeline> pipes) {
 uint64_t alloc_texture_id() {
     {
         std::lock_guard lock(g_release_mtx);
+        if (g_slot_quarantine_frames.load(std::memory_order_relaxed) != 0) {
+            // Diagnostic (machlator_slot_quarantine): only slots that waited long enough; otherwise a fresh id.
+            const uint64_t now = g_present_count.load(std::memory_order_relaxed);
+            if (!g_quarantined_tex_ids.empty() &&
+                g_quarantined_tex_ids.front().second + g_slot_quarantine_frames.load(std::memory_order_relaxed) <= now) {
+                const uint64_t id = g_quarantined_tex_ids.front().first;
+                g_quarantined_tex_ids.pop_front();
+                return id;
+            }
+            if (g_next_tex_id.load(std::memory_order_relaxed) - 0x10000001ULL < kMaxBindlessTextures - 1024 ||
+                g_quarantined_tex_ids.empty()) {
+                return g_next_tex_id.fetch_add(1, std::memory_order_relaxed);
+            }
+            // The table is nearly full: the oldest waiting slot is used anyway.
+            const uint64_t id = g_quarantined_tex_ids.front().first;
+            g_quarantined_tex_ids.pop_front();
+            return id;
+        }
         if (!g_free_tex_ids.empty()) {
             const uint64_t id = g_free_tex_ids.back();
             g_free_tex_ids.pop_back();
@@ -123,6 +145,14 @@ void mtl_buffer_dtor(objc::ObjcObject* obj) {
     auto* b = static_cast<MlrMTLBuffer*>(obj);
     stage0::resource_gone(b);
     if (b->vk_buf.buffer == VK_NULL_HANDLE) return;
+    {
+        // The range stays registered until the memory goes (reap_released_resources), but its pointer to this object's
+        // VkAllocatedBuffer dies with the object now: a DEVICE_LOST report (describe_index_range) would map through it.
+        // Under the range lock, and before the copy below, so a lazy mapping made up to here is carried into d.buf.
+        std::lock_guard rlock(g_buf_range_mtx);
+        auto it = g_buf_ranges.find(b->vk_buf.device_address);
+        if (it != g_buf_ranges.end() && it->second.vkb == &b->vk_buf) it->second.vkb = nullptr;
+    }
     DeferredRelease d;
     d.ticket = make_retire_ticket();
     d.buf = b->vk_buf;
@@ -144,6 +174,11 @@ void mtl_texture_dtor(objc::ObjcObject* obj) {
         t->tbuf_backing = nullptr;
         objc::release_object(b);
     }
+    if (t->cpu_shadow) {  // CPU copy of a Shared texture (getBytes:): its buffer defers its memory like any MTLBuffer
+        MlrMTLBuffer* b = t->cpu_shadow;
+        t->cpu_shadow = nullptr;
+        objc::release_object(b);
+    }
     if (t->own_mask == 0) return;
     DeferredRelease d;
     d.ticket = make_retire_ticket();
@@ -153,6 +188,7 @@ void mtl_texture_dtor(objc::ObjcObject* obj) {
         std::lock_guard dlock(g_bindless_mtx);
         if (SlotDiag* sd = slot_diag_locked(t->gpu_id)) {
             sd->state = 2;
+            sd->obj = nullptr;
             sd->released_frame = g_present_count.load(std::memory_order_relaxed);
         }
     }
@@ -221,6 +257,7 @@ void reset_bindless_slot(uint32_t slot) {
     }
     if (SlotDiag* d = slot_diag_locked(0x10000001ULL + slot)) {
         d->state = 3;
+        d->obj = nullptr;
         d->depth_view = 0;
     }
     if (g_tbuf_table.mapped && slot < kMaxBindlessTextures) {
@@ -266,6 +303,7 @@ void purge_fb_cache_views(const std::vector<VkImageView>& views) {
     };
     for (auto it = g_fb_cache.begin(); it != g_fb_cache.end();) {
         if (uses_view(it->first)) {
+            release_fetch_set(it->second);  // framebuffer fetch: its input attachment set (if it had one)
             vkDestroyFramebuffer(g_vk->device(), it->second, nullptr);
             it = g_fb_cache.erase(it);
         } else {
@@ -297,6 +335,11 @@ void unregister_buffer_range(uint64_t base, uint64_t released_frame) {
     }
 }
 
+// metal_runtime_rec_render_encoder.inl: the 2D-array shadow image of a 3D render target, taken out of its maps.
+namespace shadow3d {
+bool take(VkImage image3d, vk::VkAllocatedImage& shadow, std::vector<VkImageView>& views);
+}
+
 // Destroys released resources whose GPU work has completed. Called by cb_commit after its locks are dropped (M4,
 // since 2026-11-30; inside the exclusive commit in legacy lock mode, as up to then). It needs no recording lock: each
 // ready entry is taken out under g_release_mtx by exactly one thread, the bindless slot reset has g_bindless_mtx, the
@@ -307,17 +350,32 @@ void reap_released_resources() MLR_EXCLUDES(g_init_mtx, g_submit_mtx) {
     if (!g_vk || g_vk->device() == VK_NULL_HANDLE) return;
     std::vector<DeferredRelease> ready;
     {
+        // The list is in ticket order (entries are appended as resources are released, and a ticket's present /
+        // submission numbers only grow), so both steps of a ticket walk a prefix. Until 2026-12-08 every call (one per
+        // commit, ~48 a frame) checked the whole list under the lock. Two threads may append slightly out of order; such
+        // an entry is then freed one call later, never earlier.
+        //   1. Arming (retire_ticket_arm): every entry that is old enough takes the last submitted number NOW, from
+        //      g_release_armed on to the first one that is not old enough.
+        //   2. Freeing: the head entries whose number has completed.
+        // 0.2.32-0.2.33 did both in one walk that stopped at the first entry not ready: an entry was armed only when it
+        // reached the head, with the number of a command buffer submitted a moment ago, so it could not be ready in
+        // that call - one entry was freed per call while the GPU had work. In a level load of Lies of P the game
+        // released ~450 buffers a second and ~30 were freed (logs of 2026-12-08, 22:54 / 22:58: "releases pending"
+        // 23347 and 34430, live MTLBuffers 1.7-2.0 GiB, the process killed by the low memory killer both times).
         std::lock_guard lock(g_release_mtx);
-        size_t write = 0;
-        for (size_t i = 0; i < g_releases.size(); ++i) {
-            if (retire_ticket_ready(g_releases[i].ticket)) {
-                ready.push_back(std::move(g_releases[i]));
-            } else {
-                if (write != i) g_releases[write] = std::move(g_releases[i]);
-                ++write;
-            }
+        g_release_armed = std::min(g_release_armed, g_releases.size());
+        while (g_release_armed < g_releases.size() && retire_ticket_arm(g_releases[g_release_armed].ticket)) {
+            ++g_release_armed;
         }
-        g_releases.resize(write);
+        const uint64_t done = g_completed_seq.load(std::memory_order_acquire);
+        size_t n = 0;
+        while (n < g_release_armed && done >= g_releases[n].ticket.seq_target) ++n;
+        if (n != 0) {
+            ready.reserve(n);
+            for (size_t i = 0; i < n; ++i) ready.push_back(std::move(g_releases[i]));
+            g_releases.erase(g_releases.begin(), g_releases.begin() + static_cast<std::ptrdiff_t>(n));
+            g_release_armed -= n;
+        }
     }
     if (ready.empty()) return;
     VkDevice dev = g_vk->device();
@@ -355,6 +413,17 @@ void reap_released_resources() MLR_EXCLUDES(g_init_mtx, g_submit_mtx) {
                 g_img_bytes_by_kind[d.owner.kind].fetch_sub(d.owner.alloc_bytes, std::memory_order_relaxed);
                 g_img_count_by_kind[d.owner.kind].fetch_sub(1, std::memory_order_relaxed);
             }
+            {
+                // A 3D render target's 2D-array shadow image goes with it (shadow3d::take says why).
+                vk::VkAllocatedImage shadow{};
+                std::vector<VkImageView> shadow_views;
+                if (shadow3d::take(d.image, shadow, shadow_views)) {
+                    std::sort(shadow_views.begin(), shadow_views.end());
+                    purge_fb_cache_views(shadow_views);  // framebuffers first: they reference the views
+                    for (VkImageView v : shadow_views) vkDestroyImageView(dev, v, nullptr);
+                    if (shadow.image != VK_NULL_HANDLE) g_vk->destroy_image(shadow);
+                }
+            }
             heapmem::Placed placed = heapmem::take(heapmem::handle_of(d.image));  // before the handle can be reused
             const texmem::Placed pooled = texmem::take(heapmem::handle_of(d.image));
             g_vk->destroy_image(gone);
@@ -376,7 +445,12 @@ void reap_released_resources() MLR_EXCLUDES(g_init_mtx, g_submit_mtx) {
     if (!freed_ids.empty()) {
         g_stat_recycled_slots.fetch_add(freed_ids.size(), std::memory_order_relaxed);
         std::lock_guard lock(g_release_mtx);
-        g_free_tex_ids.insert(g_free_tex_ids.end(), freed_ids.begin(), freed_ids.end());
+        if (g_slot_quarantine_frames.load(std::memory_order_relaxed) != 0) {
+            const uint64_t now = g_present_count.load(std::memory_order_relaxed);
+            for (uint64_t id : freed_ids) g_quarantined_tex_ids.emplace_back(id, now);
+        } else {
+            g_free_tex_ids.insert(g_free_tex_ids.end(), freed_ids.begin(), freed_ids.end());
+        }
     }
 }
 
@@ -466,6 +540,7 @@ void vk_format_block_info(VkFormat fmt, uint32_t& out_block_bytes, uint32_t& out
         case VK_FORMAT_BC5_UNORM_BLOCK: case VK_FORMAT_BC5_SNORM_BLOCK:
         case VK_FORMAT_BC6H_UFLOAT_BLOCK: case VK_FORMAT_BC6H_SFLOAT_BLOCK:
         case VK_FORMAT_BC7_UNORM_BLOCK: case VK_FORMAT_BC7_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_4x4_UNORM_BLOCK: case VK_FORMAT_ASTC_4x4_SRGB_BLOCK:  // BC stored as ASTC (bcn::Kind::astc)
             out_block_dim = 4; out_block_bytes = 16; return;
         default: {
             static std::atomic<uint32_t> s_warn{0};
@@ -491,16 +566,27 @@ void* dev_new_command_queue(MlrMTLDevice*, objc::SEL) {
     return objc::alloc_object(g_cls_queue, sizeof(MlrMTLCommandQueue));
 }
 
+// machlator_rt_family (set_rt_gpu_family): Apple8 / Apple9 are reported only together with ray queries. Control's
+// d3d.dylib enables its ray tracing menu items when the device is Apple9 (renderer.dylib AAPLFillPerformancePreferences
+// 0x1f4060: "unavailable" = cpu cores < 9 && !Apple9) and then compiles every shader with Apple9 as the minimum GPU
+// family of Metal Shader Converter (IRCompilerSetMinimumGPUFamily, d3d.dylib NativeDevice::init 0x2e674).
+std::atomic<bool> g_rt_gpu_family{false};
+
 bool dev_supports_family(MlrMTLDevice*, objc::SEL, int64_t family) {
     // Support Mac2 (2002), Common1..3 (3001..3003), Apple1..7 (1001..1007); reject Metal3 (5001) / Apple8+
     bool ok = (family >= 1001 && family <= 1007) || (family >= 2001 && family <= 2002) ||
               (family >= 3001 && family <= 3003);
+    bool rt_family = false;
+    if (!ok && (family == 1008 || family == 1009) && g_rt_gpu_family.load(std::memory_order_relaxed) && g_vk &&
+        g_vk->supports_ray_query()) {
+        ok = rt_family = true;
+    }
     // The game asks every frame (~45 calls/s): each family is logged once.
     char key[48];
     std::snprintf(key, sizeof(key), "supportsFamily:%lld", static_cast<long long>(family));
     if (log_first_time(key)) {
-        MLR_LOGI(kTag, "MTLDevice supportsFamily:%lld -> %d (logged once per family)", static_cast<long long>(family),
-                 ok ? 1 : 0);
+        MLR_LOGI(kTag, "MTLDevice supportsFamily:%lld -> %d (logged once per family)%s", static_cast<long long>(family),
+                 ok ? 1 : 0, rt_family ? " [machlator_rt_family: ray query family]" : "");
     }
     return ok;
 }
@@ -765,8 +851,101 @@ void* dev_new_buffer_bytes(MlrMTLDevice* self, objc::SEL, const void* bytes, uin
     return buf;
 }
 
+// --- GPU copies the CPU reads back: wait for them before reading (0.2.15) -------------------------------------------
+// 0.2.14 gave getBytes: whatever its CPU copy held. Palworld (UE5) reads its HZB occlusion results with getBytes: one
+// frame after the copy, without waiting for that frame's command buffer (waitUntilCompleted 0 x in every window), and
+// our GPU runs about a frame behind the CPU (submit -> done up to ~120 ms): it got the results of two frames back. UE
+// hands out the test slots anew each frame, so once the camera moved a primitive read another primitive's result, or
+// an untested slot that reads as occluded: objects blinked out and back. On a Mac the copy has long finished by then.
+// Now a CPU read of such a copy first waits (at most kHostReadWaitNs) for the last committed command buffer that writes
+// it; a copy recorded but not committed yet cannot be waited for (the reader may be the thread that commits it), that
+// is counted and logged. MTLBuffer.contents of a copyFromTexture:toBuffer: destination is only counted (it returns a
+// pointer; the read comes later).
+constexpr int64_t kHostReadWaitNs = 500'000'000;
+bool host_read_wait_gpu(uint64_t seq, int64_t max_ns);  // metal_runtime_submit_completion.inl
+std::atomic<uint64_t> g_stat_hr_reads{0}, g_stat_hr_late{0}, g_stat_hr_wait_ns{0}, g_stat_hr_wait_max_ns{0},
+    g_stat_hr_frames_behind{0}, g_stat_hr_timeouts{0}, g_stat_hr_uncommitted{0}, g_stat_hr_contents{0},
+    g_stat_hr_contents_early{0};
+
+// A GPU copy into `b` that the CPU will read back, recorded into `cb` (its recording lock held; the caller keeps `b`
+// alive until the command buffer completed).
+void host_read_note_write(MlrMTLCommandBuffer* cb, MlrMTLBuffer* b) {
+    if (!cb || !b || cb->committed) return;
+    for (const MlrMTLBuffer* x : cb->host_read_writes) {
+        if (x == b) return;
+    }
+    b->gpu_writes_uncommitted.fetch_add(1, std::memory_order_acq_rel);
+    cb->host_read_writes.push_back(b);
+}
+
+// Commit (cb_number_locked, submission number assigned; g_submit_mtx held).
+void host_read_on_commit(MlrMTLCommandBuffer* cb) {
+    if (cb->host_read_writes.empty()) return;
+    const uint64_t frame = g_present_count.load(std::memory_order_relaxed);
+    for (MlrMTLBuffer* b : cb->host_read_writes) {
+        if (b->gpu_write_seq.load(std::memory_order_relaxed) < cb->submit_seq) {
+            b->gpu_write_seq.store(cb->submit_seq, std::memory_order_release);
+        }
+        b->gpu_write_frame.store(frame, std::memory_order_relaxed);
+        b->gpu_writes_uncommitted.fetch_sub(1, std::memory_order_acq_rel);  // after the number: a reader seeing 0 sees it
+    }
+    cb->host_read_writes.clear();
+}
+
+// A command buffer released without a commit: its copies never happen.
+void host_read_drop(MlrMTLCommandBuffer* cb) {
+    for (MlrMTLBuffer* b : cb->host_read_writes) b->gpu_writes_uncommitted.fetch_sub(1, std::memory_order_acq_rel);
+    cb->host_read_writes.clear();
+}
+
+// Before the CPU reads `b` (getBytes: of a texture's CPU copy): waits for the last committed GPU copy into it.
+void host_read_before_cpu_read(MlrMTLBuffer* b, uint64_t tex_id) {
+    g_stat_hr_reads.fetch_add(1, std::memory_order_relaxed);
+    if (b->gpu_writes_uncommitted.load(std::memory_order_acquire) > 0) {
+        const uint64_t n = g_stat_hr_uncommitted.fetch_add(1, std::memory_order_relaxed);
+        if (n < 8) {
+            MLR_LOGW(kTag, "getBytes: texture id=0x%llx: a GPU copy into its CPU copy is recorded but its command buffer "
+                     "is not committed yet: nothing to wait for, read as it is (thread %d)",
+                     static_cast<unsigned long long>(tex_id), static_cast<int>(gettid()));
+        }
+    }
+    const uint64_t seq = b->gpu_write_seq.load(std::memory_order_acquire);
+    const uint64_t done = g_completed_seq.load(std::memory_order_acquire);
+    if (seq == 0 || done >= seq) return;
+    const uint64_t now_frame = g_present_count.load(std::memory_order_relaxed);
+    const uint64_t copy_frame = b->gpu_write_frame.load(std::memory_order_relaxed);
+    const uint64_t behind = now_frame > copy_frame ? now_frame - copy_frame : 0;
+    const uint64_t n = g_stat_hr_late.fetch_add(1, std::memory_order_relaxed);
+    g_stat_hr_frames_behind.fetch_add(behind, std::memory_order_relaxed);
+    const int64_t t0 = mono_now_ns();
+    const bool ok = host_read_wait_gpu(seq, kHostReadWaitNs);
+    const uint64_t ns = static_cast<uint64_t>(mono_now_ns() - t0);
+    g_stat_hr_wait_ns.fetch_add(ns, std::memory_order_relaxed);
+    uint64_t mx = g_stat_hr_wait_max_ns.load(std::memory_order_relaxed);
+    while (ns > mx && !g_stat_hr_wait_max_ns.compare_exchange_weak(mx, ns, std::memory_order_relaxed)) {
+    }
+    if (!ok) g_stat_hr_timeouts.fetch_add(1, std::memory_order_relaxed);
+    if (n < 8 || !ok) {
+        static std::atomic<uint32_t> s_log{0};
+        if (s_log.fetch_add(1, std::memory_order_relaxed) < 24) {
+            MLR_LOGI(kTag, "getBytes: texture id=0x%llx: its GPU copy (submission #%llu, committed %llu frame(s) ago) had not "
+                     "finished (completed #%llu): %s after %.1f ms", static_cast<unsigned long long>(tex_id),
+                     static_cast<unsigned long long>(seq), static_cast<unsigned long long>(behind),
+                     static_cast<unsigned long long>(done), ok ? "read once it finished" : "TIMED OUT, read as it is",
+                     static_cast<double>(ns) / 1e6);
+        }
+    }
+}
+
 void* buf_contents(MlrMTLBuffer* self, objc::SEL) {
     if (!self) return nullptr;
+    if (const uint64_t s = self->gpu_write_seq.load(std::memory_order_relaxed)) {  // a copyFromTexture:toBuffer: target
+        g_stat_hr_contents.fetch_add(1, std::memory_order_relaxed);
+        if (g_completed_seq.load(std::memory_order_acquire) < s ||
+            self->gpu_writes_uncommitted.load(std::memory_order_relaxed) > 0) {
+            g_stat_hr_contents_early.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     if (((self->options >> 4) & 0xF) == 2) {
         // Private: Metal returns nil (M2); the legacy switch returns the mapping as up to 0.1.226.
         const bool legacy = g_legacy_private_mapped.load(std::memory_order_relaxed);
@@ -994,22 +1173,59 @@ inline void note(MlrMTLCommandBuffer* cb, const MlrMTLBuffer* src, uint64_t soff
     c.layer = layer;
     c.w = w;
     c.h = h;
+    c.soff = soff;
+    c.present_encode = g_present_count.load(std::memory_order_relaxed);
     cb->staging_checks.push_back(c);
 }
 inline void report(const char* when, const MlrMTLCommandBuffer::StagingCheck& c, uint64_t seq, uint64_t before,
                    uint64_t now) {
     if (g_logs.fetch_add(1, std::memory_order_relaxed) >= kMaxLogs) return;
-    MLR_LOGW(kTag, "StagingCheck: source bytes changed %s (cb #%llu): buffer %p vk=0x%llx %llu bytes -> id=0x%llx img=%p "
-             "level %u layer %u (cube %u face %u) %ux%u, hash %016llx -> %016llx", when,
+    // Frames: encode -> commit -> now. A copy that waited several frames for its commit points at a command buffer the
+    // engine keeps open (its async upload buffer), not at the GPU.
+    const uint64_t pnow = g_present_count.load(std::memory_order_relaxed);
+    MLR_LOGW(kTag, "StagingCheck: source bytes changed %s (cb #%llu): buffer %p vk=0x%llx +%llu, %llu bytes -> id=0x%llx "
+             "img=%p level %u layer %u (cube %u face %u) %ux%u, hash %016llx -> %016llx; frames encode->commit %llu, "
+             "commit->now %llu", when,
              static_cast<unsigned long long>(seq), c.buf, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(c.vk_buf)),
-             static_cast<unsigned long long>(c.len), static_cast<unsigned long long>(c.tex_id),
+             static_cast<unsigned long long>(c.soff), static_cast<unsigned long long>(c.len),
+             static_cast<unsigned long long>(c.tex_id),
              reinterpret_cast<void*>(c.img), c.level, c.layer, c.layer / 6, c.layer % 6, c.w, c.h,
-             static_cast<unsigned long long>(before), static_cast<unsigned long long>(now));
+             static_cast<unsigned long long>(before), static_cast<unsigned long long>(now),
+             static_cast<unsigned long long>(c.present_commit - c.present_encode),
+             static_cast<unsigned long long>(pnow - c.present_commit));
+}
+// Textures whose upload sources were seen changing while the GPU copy was pending (Stray 0.1.64 log 165926: the 544x544
+// texture 0x1000039b, sub-ranges of one pooled MTLBuffer, rewritten in the same frame; keeping the MTLBuffer object alive
+// does not protect a range the engine's own sub-allocator hands out again). From the first such change on, every
+// upload into that texture copies its source bytes at encode time into a buffer of the command buffer's own (the bytes
+// the engine had written when it encoded the copy; between encode and commit no change was ever seen).
+std::mutex g_snap_mtx;
+std::unordered_set<VkImage> g_snap_images;  // guarded by g_snap_mtx
+std::atomic<uint32_t> g_snap_n{0};
+std::atomic<uint64_t> g_stat_snap{0}, g_stat_snap_bytes{0};
+inline bool snapshot_wanted(VkImage img) {
+    if (g_snap_n.load(std::memory_order_relaxed) == 0) return false;
+    std::lock_guard lock(g_snap_mtx);
+    return g_snap_images.count(img) != 0;
+}
+inline void want_snapshot(const MlrMTLCommandBuffer::StagingCheck& c) {
+    {
+        std::lock_guard lock(g_snap_mtx);
+        if (!g_snap_images.insert(c.img).second) return;
+    }
+    const uint32_t n = g_snap_n.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 32) {
+        MLR_LOGW(kTag, "StagingCheck: uploads into texture id=0x%llx img=%p (%ux%u) copy their source bytes when encoded "
+                 "from now on (%u textures so)", static_cast<unsigned long long>(c.tex_id), reinterpret_cast<void*>(c.img),
+                 c.w, c.h, n);
+    }
 }
 // At commit (cb_number_locked): bytes written between encoding and commit are legal in Metal (the GPU reads them when
 // it runs), so the commit hash is the reference for the GPU-side check; a change here is logged as information.
 inline void on_commit(MlrMTLCommandBuffer* cb) {
+    const uint64_t present = g_present_count.load(std::memory_order_relaxed);
     for (auto& c : cb->staging_checks) {
+        c.present_commit = present;
         c.hash_commit = hash(c.bytes, c.len);
         if (c.hash_commit != c.hash_encode) {
             g_changed_commit.fetch_add(1, std::memory_order_relaxed);
@@ -1027,6 +1243,7 @@ inline void on_complete(MlrMTLCommandBuffer* cb) {
         if (now != c.hash_commit) {
             g_changed_gpu.fetch_add(1, std::memory_order_relaxed);
             report("while the GPU copy was pending", c, cb->submit_seq, c.hash_commit, now);
+            want_snapshot(c);
         }
     }
     cb->staging_checks.clear();
@@ -1036,9 +1253,13 @@ inline void on_complete(MlrMTLCommandBuffer* cb) {
     uint64_t next = s_next_summary.load(std::memory_order_relaxed);
     if (n >= next && s_next_summary.compare_exchange_strong(next, next * 2)) {
         MLR_LOGI(kTag, "StagingCheck: %llu uploads checked, %llu changed while pending on the GPU, %llu changed "
-                 "between encode and commit", static_cast<unsigned long long>(n),
+                 "between encode and commit | sources copied at encode: %llu uploads, %llu KiB, into %u textures",
+                 static_cast<unsigned long long>(n),
                  static_cast<unsigned long long>(g_changed_gpu.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(g_changed_commit.load(std::memory_order_relaxed)));
+                 static_cast<unsigned long long>(g_changed_commit.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_stat_snap.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_stat_snap_bytes.load(std::memory_order_relaxed) >> 10),
+                 g_snap_n.load(std::memory_order_relaxed));
     }
 }
 }  // namespace staging_check
@@ -1051,7 +1272,11 @@ void* texdesc_2d(objc::ObjcClass*, objc::SEL, uint64_t fmt, uint64_t w, uint64_t
     d->width = w;
     d->height = h;
     d->depth = 1;
-    d->mipmap_level_count = mipmapped ? 4 : 1;
+    // Metal: mipmapped:YES = the full chain down to 1x1 (MetalDebugOptions::full_mip_chain; 4 levels until 2026-12-07,
+    // marker machlator_mipmapped_4 keeps that).
+    uint64_t chain = 1;
+    for (uint64_t s = std::max<uint64_t>({w, h, 1}); s > 1; s >>= 1) ++chain;
+    d->mipmap_level_count = !mipmapped ? 1 : g_debug_opts.full_mip_chain ? chain : 4;
     d->array_length = 1;
     d->sample_count = 1;
     d->usage = 1;
@@ -1076,6 +1301,12 @@ void texdesc_set_usage(MlrMTLTextureDescriptor* d, objc::SEL, uint64_t u) { if (
 // texture buffer aliases the given buffer memory instead of owning its own.
 thread_local MlrMTLBuffer* t_tbuf_backing = nullptr;
 thread_local uint64_t t_tbuf_backing_off = 0;
+thread_local uint64_t t_tbuf_backing_bpr = 0;  // bytesPerRow of a 2D texture over the buffer
+// MetalDebugOptions::linear_alias (off: marker machlator_no_linear_alias): a 2D texture over a buffer is a LINEAR image
+// bound to the buffer's own memory (VkContext::create_linear_alias_image), so writes through either are seen by the
+// other. Up to 0.2.13 it was an image of its own (Palworld: R32Uint 128x1 ShaderWrite views of an 8 KiB buffer whose
+// GPU writes never reached the buffer). Where the device cannot, the reason is logged and it keeps an image of its own.
+std::atomic<bool> g_linear_alias{true};
 
 void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* desc) {
     auto* tex = static_cast<MlrMTLTexture*>(objc::alloc_object(g_cls_texture, sizeof(MlrMTLTexture)));
@@ -1175,7 +1406,10 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* des
             const VkFormatFeatureFlags need =
                 is_depth ? VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
             if (feat & need) {
-                u |= is_depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+                // Color attachments are also input attachments: framebuffer fetch (kFetchSet) reads them in the pass,
+                // and which textures a fetch shader will read is not known when they are created.
+                u |= is_depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+                              : (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
             } else if (desc->usage & 0x4) {
                 static std::mutex s_mtx;
                 static std::unordered_set<uint64_t> s_warned;
@@ -1272,7 +1506,69 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* des
         const bool pooled = !heapmem::t_heap && !g_vk->suballocation_enabled() &&
                             texmem::g_on.load(std::memory_order_relaxed) && desc->usage != 0 &&
                             (desc->usage & 0x26) == 0 && !is_depth && ((desc->resource_options >> 4) & 0xF) != 3;
-        if (g_vk->create_image(
+        // A 2D texture over a buffer: a linear image over the buffer's own memory where the device allows it.
+        MlrMTLBuffer* const alias_buf = t_tbuf_backing;
+        bool aliased = false;
+        if (alias_buf && g_linear_alias.load(std::memory_order_relaxed) && tex->texture_type == 2 && !is_3d &&
+            !cube_type && !is_depth && tex->mipmap_level_count == 1 && tex->array_length == 1 &&
+            tex->sample_count <= 1 && !heapmem::t_heap) {
+            const char* why = nullptr;
+            // Attachment usage only where linear tiling allows it with the rest (Metal renders into such textures rarely).
+            for (const VkImageUsageFlags try_u :
+                 {u, static_cast<VkImageUsageFlags>(u & ~(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                                          VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT))}) {
+                if (g_vk->create_linear_alias_image(alias_buf->vk_buf, t_tbuf_backing_off, t_tbuf_backing_bpr,
+                                                    static_cast<uint32_t>(tex->width),
+                                                    static_cast<uint32_t>(tex->height), vk_fmt, try_u, view_aspect,
+                                                    img_flags, own_view_usage & try_u, reinterpret, tex->vk_img, why)) {
+                    u = try_u;
+                    tex->vk_usage = u;
+                    aliased = true;
+                    break;
+                }
+                if (try_u == u && !(u & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) break;
+            }
+            static std::atomic<uint32_t> s_alias_log{0};
+            if (s_alias_log.fetch_add(1, std::memory_order_relaxed) < 40) {
+                if (aliased) {
+                    MLR_LOGI(kTag, "MTLBuffer(len=%llu) newTextureWithDescriptor: %s %llux%llu at +0x%llx bytesPerRow=%llu "
+                             "usage=0x%llx -> linear image over the buffer's memory%s",
+                             static_cast<unsigned long long>(alias_buf->vk_buf.size), mtl_pixel_format_name(desc->pixel_format),
+                             static_cast<unsigned long long>(tex->width), static_cast<unsigned long long>(tex->height),
+                             static_cast<unsigned long long>(t_tbuf_backing_off),
+                             static_cast<unsigned long long>(t_tbuf_backing_bpr), static_cast<unsigned long long>(desc->usage),
+                             (u & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ? "" : " (no attachment usage)");
+                } else {
+                    MLR_LOGW(kTag, "MTLBuffer(len=%llu) newTextureWithDescriptor: %s %llux%llu at +0x%llx bytesPerRow=%llu "
+                             "usage=0x%llx: NOT aliased (%s): an image of its own, later buffer writes are not seen",
+                             static_cast<unsigned long long>(alias_buf->vk_buf.size), mtl_pixel_format_name(desc->pixel_format),
+                             static_cast<unsigned long long>(tex->width), static_cast<unsigned long long>(tex->height),
+                             static_cast<unsigned long long>(t_tbuf_backing_off),
+                             static_cast<unsigned long long>(t_tbuf_backing_bpr), static_cast<unsigned long long>(desc->usage),
+                             why ? why : "?");
+                }
+            }
+        } else if (alias_buf) {
+            static std::atomic<uint32_t> s_noalias_log{0};
+            if (s_noalias_log.fetch_add(1, std::memory_order_relaxed) < 40) {
+                MLR_LOGW(kTag, "MTLBuffer(len=%llu) newTextureWithDescriptor: type=%llu %s %llux%llu mips=%llu layers=%llu "
+                         "at +0x%llx: NOT aliased (%s): an image of its own, later buffer writes are not seen",
+                         static_cast<unsigned long long>(alias_buf->vk_buf.size),
+                         static_cast<unsigned long long>(tex->texture_type), mtl_pixel_format_name(desc->pixel_format),
+                         static_cast<unsigned long long>(tex->width), static_cast<unsigned long long>(tex->height),
+                         static_cast<unsigned long long>(tex->mipmap_level_count),
+                         static_cast<unsigned long long>(tex->array_length),
+                         static_cast<unsigned long long>(t_tbuf_backing_off),
+                         !g_linear_alias.load(std::memory_order_relaxed) ? "marker machlator_no_linear_alias"
+                                                                         : "only single-level 2D colour textures are");
+            }
+        }
+        if (aliased) {
+            tex->tbuf_backing = alias_buf;  // Metal's texture.buffer: a strong reference, dropped in mtl_texture_dtor
+            objc::retain_object(alias_buf);
+            tex->own_mask |= kTexOwnTbufBacking;
+        }
+        if (aliased || g_vk->create_image(
                 static_cast<uint32_t>(tex->width),
                 static_cast<uint32_t>(tex->height),
                 static_cast<uint32_t>(tex->mipmap_level_count),
@@ -1329,13 +1625,16 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* des
                 }
                 // machlator_clear_new_cubes (A/B, 0.1.69): colour cube textures get defined (zero) contents.
                 bool clear = false;
-                if (g_clear_new_cubes && is_cube && !is_depth && bar_aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
+                if (!aliased && (g_clear_new_textures || (g_clear_new_cubes && is_cube)) && !is_depth &&
+                    bar_aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
                     uint32_t blk_bytes = 4, blk_dim = 1;
                     vk_format_block_info(vk_fmt, blk_bytes, blk_dim);
                     clear = blk_dim == 1;  // no vkCmdClearColorImage for block-compressed formats
                 }
+                // An image over a buffer's bytes leaves PREINITIALIZED: its texels are kept.
                 init_image_create_locked(tex->vk_img.image, bar_aspect, tex->vk_img.mip_levels,
-                                         tex->vk_img.array_layers, home, clear);
+                                         tex->vk_img.array_layers, home, clear,
+                                         aliased ? VK_IMAGE_LAYOUT_PREINITIALIZED : VK_IMAGE_LAYOUT_UNDEFINED);
                 if (clear) g_stat_cleared_cubes.fetch_add(1, std::memory_order_relaxed);
             }
             tex->vk_img.current_layout = home;
@@ -1353,6 +1652,18 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* des
                 }
                 if (tex->cube_view) register_bindless_texture_id(tex->gpu_id, tex->cube_view, home, VK_NULL_HANDLE, 4);
             }
+            // 3D textures have a budget of their own (0.2.17): Frostpunk 2's colour-grading LUT (32^3, made after the
+            // first dozen 3D / cube textures) never reached the log, so which usage / storage view it got was unknown.
+            static std::atomic<uint32_t> s_3d_logs{0};
+            if (is_3d && s_3d_logs.fetch_add(1, std::memory_order_relaxed) < 64) {
+                MLR_LOGI(kTag, "3D texture id=0x%llx %ux%ux%u mips=%u %s (VkFormat %d) usage 0x%llx: storage view %s, "
+                         "render-target slices %s",
+                         static_cast<unsigned long long>(tex->gpu_id), tex->vk_img.width, tex->vk_img.height,
+                         tex->vk_img.depth, tex->vk_img.mip_levels, mtl_pixel_format_name(desc->pixel_format),
+                         static_cast<int>(vk_fmt), static_cast<unsigned long long>(desc->usage),
+                         tex->storage_view ? "yes" : ((desc->usage & 0x22) ? "NO (format)" : "no"),
+                         tex->rt_slices_3d ? "yes" : ((desc->usage & 0x4) ? "NO" : "no"));
+            }
             static std::atomic<uint32_t> s_special_logs{0};
             if ((is_3d || cube_type) && s_special_logs.fetch_add(1, std::memory_order_relaxed) < 12) {
                 MLR_LOGI(kTag, "Texture id=0x%llx type=%llu %ux%ux%u layers=%u mips=%u fmt=%d -> binding %u%s",
@@ -1360,6 +1671,22 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* des
                          tex->vk_img.width, tex->vk_img.height, tex->vk_img.depth, tex->vk_img.array_layers,
                          tex->vk_img.mip_levels, static_cast<int>(vk_fmt), is_3d ? 3u : 0u,
                          tex->cube_view ? " + 4 (cube)" : "");
+            }
+            {
+                // Virtual-texture check (0.1.78): textures whose sides fit UE's tile pools (tile + border = 136 / 132)
+                // or are a power of two page table with uint texels, as created.
+                const auto vt_side = [](uint32_t s) { return s >= 132 && (s % 136 == 0 || s % 132 == 0); };
+                if (vt_side(tex->vk_img.width) && vt_side(tex->vk_img.height)) {
+                    static std::atomic<uint32_t> s_vt_logs{0};
+                    if (s_vt_logs.fetch_add(1, std::memory_order_relaxed) < 20) {
+                        MLR_LOGI(kTag, "VT pool candidate: id=0x%llx %ux%u layers=%u mips=%u fmt=%d (MTL %llu) usage 0x%llx "
+                                 "options 0x%llx", static_cast<unsigned long long>(tex->gpu_id), tex->vk_img.width,
+                                 tex->vk_img.height, tex->vk_img.array_layers, tex->vk_img.mip_levels,
+                                 static_cast<int>(vk_fmt), static_cast<unsigned long long>(tex->mtl_pixel_format),
+                                 static_cast<unsigned long long>(tex->usage),
+                                 static_cast<unsigned long long>(tex->resource_options));
+                    }
+                }
             }
             if (cube_type && tex->vk_img.width > 1) {
                 tex->cube_traced = true;
@@ -1435,7 +1762,98 @@ uint64_t tex_allocated_size(MlrMTLTexture* t, objc::SEL) {
     }
     return bytes * std::max(1u, t->vk_img.array_layers);
 }
+// --- CPU copies of Shared textures (getBytes:, 0.2.14) ---------------------------------------------------------------
+// A Shared / Managed MTLTexture is readable by the CPU (-getBytes:...); its Vulkan twin is an optimal-tiling image that
+// is not. Until 0.2.13 getBytes: of an image left the caller's memory unchanged: Palworld (UE5) copies its HZB occlusion
+// results (512x512 BGRA8) into a Shared texture every frame and reads them back with getBytes:, so it read zeros and
+// treated nearly everything it tested as occluded (the player and distant scenery missing; with
+// r.AllowOcclusionQueries=0 they were there). Now every blit copy into level 0 / layer 0 of such a texture also copies
+// the written region into a host buffer of the texture's own (cpu_shadow), in the same command buffer; getBytes: reads
+// that buffer, after waiting for the last committed copy into it (0.2.15, host_read_*: UE reads without waiting for
+// the command buffer, which a Mac's GPU has long finished by then; ours runs a frame behind). What reaches the
+// texture other ways (render passes, compute writes) is not in the copy: getBytes: of a texture without one logs it.
+std::mutex g_cpu_shadow_mtx;  // a leaf: creation of cpu_shadow
+std::atomic<uint64_t> g_stat_cpu_shadow_copies{0}, g_stat_get_bytes_ok{0}, g_stat_get_bytes_miss{0};
+MlrMTLBuffer* tex_cpu_shadow(MlrMTLTexture* t) {
+    if (!t || t->is_swapchain_image || t->vk_img.image == VK_NULL_HANDLE || t->view_base_mip || t->view_base_layer ||
+        t->view_levels || t->view_layers || t->img_3d) {
+        return nullptr;
+    }
+    if (((t->resource_options >> 4) & 0xF) > 1) return nullptr;  // Private / Memoryless: no CPU access in Metal either
+    const VkFormat f = t->vk_img.format;
+    if (vk_format_is_depth(f)) return nullptr;
+    uint32_t bb = 4, bd = 1;
+    vk_format_block_info(f, bb, bd);
+    if (bd != 1 || bb == 0) return nullptr;
+    std::lock_guard lock(g_cpu_shadow_mtx);
+    if (t->cpu_shadow) return t->cpu_shadow;
+    const uint64_t bytes = static_cast<uint64_t>(t->vk_img.width) * t->vk_img.height * bb;
+    if (bytes == 0 || bytes > (64ull << 20)) return nullptr;
+    auto* b = static_cast<MlrMTLBuffer*>(dev_new_buffer_len(t->device ? t->device : g_default_device, nullptr, bytes, 0));
+    if (!b || !b->vk_buf.mapped || b->vk_buf.buffer == VK_NULL_HANDLE) {
+        if (b) objc::release_object(b);
+        return nullptr;
+    }
+    t->cpu_shadow_bpp = bb;
+    t->cpu_shadow = b;
+    static std::atomic<uint32_t> s_log{0};
+    if (s_log.fetch_add(1, std::memory_order_relaxed) < 16) {
+        MLR_LOGI(kTag, "CPU copy for getBytes: of %s texture id=0x%llx %s %ux%u (%llu KiB): blit copies into it also fill "
+                 "a host buffer", ((t->resource_options >> 4) & 0xF) == 0 ? "Shared" : "Managed",
+                 static_cast<unsigned long long>(t->gpu_id), mtl_pixel_format_name(t->mtl_pixel_format),
+                 t->vk_img.width, t->vk_img.height, static_cast<unsigned long long>(bytes >> 10));
+    }
+    return b;
+}
+// -getBytes:bytesPerRow:(bytesPerImage:)fromRegion:mipmapLevel:(slice:) of a texture with an image.
+void tex_get_bytes_image(MlrMTLTexture* t, void* out, uint64_t bpr, MTLRegion r, uint64_t level, uint64_t slice) {
+    MlrMTLBuffer* sh = nullptr;
+    {
+        std::lock_guard lock(g_cpu_shadow_mtx);
+        sh = t ? t->cpu_shadow : nullptr;
+    }
+    const uint32_t bpp = t ? t->cpu_shadow_bpp : 0;
+    if (!sh || !out || !bpp || level != 0 || slice != 0 || r.origin.x + r.size.width > t->vk_img.width ||
+        r.origin.y + r.size.height > t->vk_img.height) {
+        const uint64_t n = g_stat_get_bytes_miss.fetch_add(1, std::memory_order_relaxed);
+        if (n < 8) {
+            MLR_LOGW(kTag, "getBytes: from texture id=0x%llx %s %ux%u storage %llu level %llu slice %llu region %llu,%llu "
+                     "%llux%llu: %s (output left unchanged)", static_cast<unsigned long long>(t ? t->gpu_id : 0),
+                     t ? mtl_pixel_format_name(t->mtl_pixel_format) : "?", t ? t->vk_img.width : 0,
+                     t ? t->vk_img.height : 0, static_cast<unsigned long long>(t ? (t->resource_options >> 4) & 0xF : 0),
+                     static_cast<unsigned long long>(level), static_cast<unsigned long long>(slice),
+                     static_cast<unsigned long long>(r.origin.x), static_cast<unsigned long long>(r.origin.y),
+                     static_cast<unsigned long long>(r.size.width), static_cast<unsigned long long>(r.size.height),
+                     !sh ? "no CPU copy (only blit copies into level 0 / layer 0 of a Shared or Managed texture make one)"
+                         : "outside the CPU copy (level 0 / layer 0 only)");
+        }
+        return;
+    }
+    host_read_before_cpu_read(sh, t->gpu_id);  // 0.2.15: the last committed copy into it first (see host_read_*)
+    const uint64_t row = r.size.width * bpp;
+    const uint64_t pitch = bpr ? bpr : row;
+    const auto* src = static_cast<const uint8_t*>(sh->vk_buf.mapped);
+    for (uint64_t y = 0; y < r.size.height; ++y) {
+        std::memcpy(static_cast<uint8_t*>(out) + y * pitch,
+                    src + ((r.origin.y + y) * t->vk_img.width + r.origin.x) * bpp, static_cast<size_t>(row));
+    }
+    const uint64_t n = g_stat_get_bytes_ok.fetch_add(1, std::memory_order_relaxed);
+    if (n < 4 || (n & (n - 1)) == 0) {
+        MLR_LOGI(kTag, "getBytes: #%llu from the CPU copy of texture id=0x%llx %s %llux%llu at %llu,%llu (%llu blit copies "
+                 "into CPU copies so far)", static_cast<unsigned long long>(n + 1),
+                 static_cast<unsigned long long>(t->gpu_id), mtl_pixel_format_name(t->mtl_pixel_format),
+                 static_cast<unsigned long long>(r.size.width), static_cast<unsigned long long>(r.size.height),
+                 static_cast<unsigned long long>(r.origin.x), static_cast<unsigned long long>(r.origin.y),
+                 static_cast<unsigned long long>(g_stat_cpu_shadow_copies.load(std::memory_order_relaxed)));
+    }
+}
+
+// MTLTextureSwizzleChannels of -newTextureViewWithPixelFormat:textureType:levels:slices:swizzle: for the sampled views
+// tex_new_view creates on this thread (storage views stay identity, as Vulkan requires). nullptr = identity.
+thread_local const VkComponentMapping* t_view_swizzle = nullptr;
 void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSRange levels, NSRange slices) {
+    const VkComponentMapping* swz = t_view_swizzle;
+    t_view_swizzle = nullptr;
     auto* v = static_cast<MlrMTLTexture*>(objc::alloc_object(g_cls_texture, sizeof(MlrMTLTexture)));
     if (fmt) audit_format_use(fmt, 8u | 1u, "newTextureView");
     if (t) {
@@ -1444,6 +1862,8 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
         v->texture_type = type ? type : t->texture_type;
         v->pending_acquire_sem = VK_NULL_HANDLE;  // owned by the parent swapchain texture
         v->own_mask = 0;  // copied from the parent: ownership is recomputed below
+        v->cpu_shadow = nullptr;  // the parent's
+        v->cpu_shadow_bpp = 0;
     }
     v->gpu_id = alloc_texture_id();
     objc::set_object_dtor(v, &mtl_texture_dtor);
@@ -1528,7 +1948,7 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
         if (t->vk_img.depth > 1 || t->img_3d) {
             // View of a 3D texture: only a 3D view of the same image is valid (no 2D-array aliasing).
             VkImageView v3d = create_2d_array_view(t->vk_img.image, vk_fmt, aspect, mips, 1, base_mip, 0,
-                                                   VK_IMAGE_VIEW_TYPE_3D, vusage);
+                                                   VK_IMAGE_VIEW_TYPE_3D, vusage, false, swz);
             v->array_view = VK_NULL_HANDLE;
             v->vk_img.view = v3d ? v3d : t->vk_img.view;
             if (t->storage && format_supports_storage(storage_fmt)) {
@@ -1539,7 +1959,7 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
         } else {
             VkImageView new_arr = create_2d_array_view(t->vk_img.image, vk_fmt, aspect, mips, layers, base_mip, base_layer,
                                                        VK_IMAGE_VIEW_TYPE_2D_ARRAY, vusage,
-                                                       v->mtl_pixel_format == 1 /* A8Unorm */);
+                                                       v->mtl_pixel_format == 1 /* A8Unorm */, swz);
             v->array_view = new_arr ? new_arr : t->array_view;
             if (t->storage && !is_depth && format_supports_storage(storage_fmt)) {
                 v->storage_view = create_2d_array_view(t->vk_img.image, storage_fmt, aspect, 1, layers, base_mip, base_layer);
@@ -1548,7 +1968,7 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
             if (new_arr) register_bindless_depth_texture_id(v->gpu_id, new_arr, vk_fmt, aspect, home);
             if (t->cube_view && (v->texture_type == 5 || v->texture_type == 6) && layers >= 6 && (layers % 6) == 0) {
                 v->cube_view = create_2d_array_view(t->vk_img.image, vk_fmt, aspect, mips, layers, base_mip, base_layer,
-                                                    VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, vusage);
+                                                    VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, vusage, false, swz);
                 if (v->cube_view) register_bindless_texture_id(v->gpu_id, v->cube_view, home, VK_NULL_HANDLE, 4);
             }
         }
@@ -1576,6 +1996,29 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
 }
 void* tex_new_view_fmt(MlrMTLTexture* t, objc::SEL, uint64_t fmt) {
     return tex_new_view(t, nullptr, fmt, t ? t->texture_type : 2, {}, {});
+}
+// MTLTextureSwizzleChannels: four bytes (red, green, blue, alpha) of MTLTextureSwizzle (Zero 0, One 1, Red 2, Green 3,
+// Blue 4, Alpha 5); VkComponentSwizzle is the same order shifted by one (Identity 0, Zero 1, One 2, R 3 ... A 6).
+void* tex_new_view_swizzle(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSRange levels, NSRange slices,
+                           uint32_t swizzle) {
+    VkComponentMapping m{};
+    VkComponentSwizzle* c[4] = {&m.r, &m.g, &m.b, &m.a};
+    bool identity = true;
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t s = (swizzle >> (8 * i)) & 0xFF;
+        *c[i] = s <= 5 ? static_cast<VkComponentSwizzle>(s + 1) : VK_COMPONENT_SWIZZLE_IDENTITY;
+        if (s != static_cast<uint32_t>(2 + i)) identity = false;
+    }
+    static std::atomic<int> s_logged{0};
+    if (s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+        MLR_LOGI(kTag, "newTextureViewWithPixelFormat:...swizzle: fmt %llu type %llu swizzle %02x %02x %02x %02x%s",
+                 static_cast<unsigned long long>(fmt), static_cast<unsigned long long>(type), swizzle & 0xFF,
+                 (swizzle >> 8) & 0xFF, (swizzle >> 16) & 0xFF, swizzle >> 24, identity ? " (identity)" : "");
+    }
+    t_view_swizzle = identity ? nullptr : &m;
+    void* v = tex_new_view(t, nullptr, fmt, type, levels, slices);
+    t_view_swizzle = nullptr;
+    return v;
 }
 
 // Memory census (once a minute from the perf log): the largest live images and buffers, and how the images split by

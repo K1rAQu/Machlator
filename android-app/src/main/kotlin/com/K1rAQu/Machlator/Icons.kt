@@ -14,7 +14,8 @@ import android.graphics.drawable.Drawable
  * fills except small dots.
  */
 enum class Icon {
-    GAMES, COMPONENTS, SETTINGS, PLAY, DISPLAY, CHIP, BUG, LOG, PLUS, BACK, FOLDER, TRASH, INFO, CHECK, DOWNLOAD, LIST
+    GAMES, COMPONENTS, SETTINGS, PLAY, DISPLAY, CHIP, BUG, LOG, PLUS, BACK, FOLDER, TRASH, INFO, CHECK, DOWNLOAD, LIST, STORE, REFRESH, LOGOUT, PAUSE,
+    NETWORK, GAMEPAD, GAUGE, CLOSE
 }
 
 class IconDrawable(private val icon: Icon, color: Int, private val sizePx: Int = -1) : Drawable() {
@@ -138,12 +139,73 @@ class IconDrawable(private val icon: Icon, color: Int, private val sizePx: Int =
                     canvas.drawLine(9.5f, y, 20f, y, stroke)
                 }
             }
+            Icon.REFRESH -> {
+                // Most of a circle, clockwise from the right to the upper right, with an arrowhead at that end pointing
+                // along the turn (the earlier glyph put the head at the arc's start, pointing nowhere).
+                rect.set(5f, 5f, 19f, 19f)
+                canvas.drawArc(rect, 20f, 290f, false, stroke)
+                path.reset()
+                path.moveTo(16.8f, 3.0f); path.lineTo(17.2f, 7.2f); path.lineTo(13.0f, 7.6f)
+                canvas.drawPath(path, stroke)
+            }
+            Icon.LOGOUT -> {
+                // A door frame and an arrow leaving it.
+                path.reset()
+                path.moveTo(10.5f, 4.5f); path.lineTo(5.5f, 4.5f); path.lineTo(5.5f, 19.5f); path.lineTo(10.5f, 19.5f)
+                canvas.drawPath(path, stroke)
+                canvas.drawLine(10.5f, 12f, 19.5f, 12f, stroke)
+                path.reset()
+                path.moveTo(16f, 8.5f); path.lineTo(19.5f, 12f); path.lineTo(16f, 15.5f)
+                canvas.drawPath(path, stroke)
+            }
+            Icon.PAUSE -> {
+                canvas.drawLine(9f, 6f, 9f, 18f, stroke)
+                canvas.drawLine(15f, 6f, 15f, 18f, stroke)
+            }
+            Icon.STORE -> {
+                // A shopping bag.
+                round(canvas, 5f, 8.5f, 19f, 20.5f, 2.2f)
+                path.reset()
+                path.moveTo(9f, 11.5f); path.lineTo(9f, 7f); path.cubicTo(9f, 2.8f, 15f, 2.8f, 15f, 7f); path.lineTo(15f, 11.5f)
+                canvas.drawPath(path, stroke)
+            }
             Icon.DOWNLOAD -> {
                 canvas.drawLine(12f, 4f, 12f, 15f, stroke)
                 path.reset()
                 path.moveTo(7.5f, 11f); path.lineTo(12f, 15.5f); path.lineTo(16.5f, 11f)
                 canvas.drawPath(path, stroke)
                 canvas.drawLine(5f, 19.5f, 19f, 19.5f, stroke)
+            }
+            Icon.NETWORK -> {
+                // A computer screen and two radio waves above its corner: a game that lives on a PC.
+                round(canvas, 3f, 9.5f, 15f, 17.5f, 1.6f)
+                canvas.drawLine(9f, 17.5f, 9f, 20.5f, stroke)
+                canvas.drawLine(6f, 20.5f, 12f, 20.5f, stroke)
+                canvas.drawCircle(18f, 9f, 1.2f, fill)
+                rect.set(14.5f, 5.5f, 21.5f, 12.5f)
+                canvas.drawArc(rect, 225f, 90f, false, stroke)
+                rect.set(11.5f, 2.5f, 24.5f, 15.5f)
+                canvas.drawArc(rect, 225f, 90f, false, stroke)
+            }
+            Icon.GAMEPAD -> {
+                // A controller: a rounded body, a d-pad cross on the left, two buttons on the right.
+                round(canvas, 2.5f, 7f, 21.5f, 17f, 5f)
+                canvas.drawLine(6.2f, 12f, 10.2f, 12f, stroke)
+                canvas.drawLine(8.2f, 10f, 8.2f, 14f, stroke)
+                canvas.drawCircle(15f, 13.2f, 1.2f, fill)
+                canvas.drawCircle(18f, 10.8f, 1.2f, fill)
+            }
+            Icon.CLOSE -> {
+                canvas.drawLine(6.5f, 6.5f, 17.5f, 17.5f, stroke)
+                canvas.drawLine(17.5f, 6.5f, 6.5f, 17.5f, stroke)
+            }
+            Icon.GAUGE -> {
+                // A dial with its needle: the HUD's numbers.
+                rect.set(3.5f, 5.5f, 20.5f, 22.5f)
+                canvas.drawArc(rect, 180f, 180f, false, stroke)
+                canvas.drawLine(3.5f, 14f, 20.5f, 14f, stroke)
+                canvas.drawLine(12f, 14f, 15.8f, 8.8f, stroke)
+                canvas.drawCircle(12f, 14f, 1.3f, fill)
             }
         }
         canvas.restore()

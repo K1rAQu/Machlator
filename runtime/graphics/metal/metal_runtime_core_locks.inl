@@ -81,6 +81,11 @@ enum HotStat : uint32_t {
     kHotUboSkipped,            // draws whose UBO bindings equal the encoder's last push: nothing pushed
     kHotRbufBinds,             // render-stage buffer binds with a read-only view word ("Read-only buffer views")
     kHotRbufFar,               // ... of a buffer with a view at an offset the word cannot carry (device address)
+    kHotSplitDraws,            // indexed draws cut into chunks ("Indexed draw split", Mesa issue 17166)
+    kHotSplitChunks,           // vkCmdDrawIndexed calls they became
+    kHotSplitBarriers,         // barriers recorded between chunks
+    kHotSplitKept,             // draws above the threshold left whole (primitive restart / patch list)
+    kHotSplitInstanced,        // split draws with more than one instance (chunk-major order, see the draw)
     kHotBarrier0,             // + BarrierSite ("Barriers")
     kHotTgDirect0 = kHotBarrier0 + kHotBarrierSites,  // + bucket: direct dispatches ("Compute threadgroups")
     kHotTgIndirect0 = kHotTgDirect0 + kHotTgBuckets,  // + bucket: indirect dispatches
@@ -197,7 +202,7 @@ inline bool legacy_recording_lock() { return g_legacy_recording_lock.load(std::m
 //   -> g_submit_mtx -> texmem::g_mtx -> g_init_mtx -> g_ctx_pool_mtx -> g_swapchain_op_mtx -> the queue mutex
 //   (VkContext::queue_mutex) -> leaf locks, which take no other lock of this list: g_cmd_book_mtx, g_cmd_pool_mtx,
 //   g_staging_mtx, g_cbsync_mtx, g_cq_mtx, g_trace_mtx, g_ts_mtx, g_release_mtx, g_rt_view_mtx, g_rp_fb_mtx,
-//   g_bindless_mtx, frame_probe::g_mtx.
+//   g_bindless_mtx, frame_probe::g_mtx, tex_dump::g_mtx.
 // So g_vk_cmd_mtx is never requested while a lock after it is held: present_image_now, the completion thread, the
 // reaping after a commit, frame generation's pacer and LSFG take no recording lock at all; the swapchain sites,
 // MetalFX, ray tracing and the texture pool take the recording lock (if any) before their own.

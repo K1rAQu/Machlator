@@ -349,10 +349,54 @@ void AirLowering::declare_stage_interface() {
     declare_ubo_blocks();
     declare_rbuf_views();
     if (fn.stage == ShaderStage::Vertex) {
-        in_vid = spv.add_variable(spv.type_pointer(kSpvStorageInput, t_u32), kSpvStorageInput);
-        spv.add_decorate(in_vid, kSpvDecBuiltIn, {kSpvBuiltInVertexIndex});
-        in_iid = spv.add_variable(spv.type_pointer(kSpvStorageInput, t_u32), kSpvStorageInput);
-        spv.add_decorate(in_iid, kSpvDecBuiltIn, {kSpvBuiltInInstanceIndex});
+        tess_eval = mod.patch_type != 0;
+        if (!tess_eval) {
+            in_vid = spv.add_variable(spv.type_pointer(kSpvStorageInput, t_u32), kSpvStorageInput);
+            spv.add_decorate(in_vid, kSpvDecBuiltIn, {kSpvBuiltInVertexIndex});
+            in_iid = spv.add_variable(spv.type_pointer(kSpvStorageInput, t_u32), kSpvStorageInput);
+            spv.add_decorate(in_iid, kSpvDecBuiltIn, {kSpvBuiltInInstanceIndex});
+            iface_vars.push_back(in_vid);
+            iface_vars.push_back(in_iid);
+        } else {
+            // Post-tessellation vertex function -> TessellationEvaluation. The generated pass-through vertex and
+            // control stages (metal_tess.cpp) carry each control-point field at its Location as a vec4; here every
+            // field is an Input array of patch_cps of them.
+            spv.add_capability(3 /* Tessellation */);
+            const uint32_t n = std::clamp<uint32_t>(mod.patch_cps, 1, 32);
+            for (const auto& ci : mod.patch_cp_inputs) {
+                VertexInputVar vin;
+                const std::string& tn = ci.type_name;
+                vin.is_int = tn.rfind("uint", 0) == 0 || tn.rfind("int", 0) == 0 || tn.rfind("ushort", 0) == 0 ||
+                             tn.rfind("short", 0) == 0 || tn.rfind("uchar", 0) == 0 || tn.rfind("char", 0) == 0 ||
+                             tn.rfind("bool", 0) == 0;
+                vin.is_signed = vin.is_int && tn[0] != 'u' && tn[0] != 'b';
+                vin.type = vin.is_int ? spv.type_vector(vin.is_signed ? t_i32 : t_u32, 4) : t_v4f32;
+                if (ci.location >= 32) {
+                    MLR_LOGW("AIR2SPV", "%s: control-point field at Location %u beyond 31: reads as 0", fn.name.c_str(),
+                             ci.location);
+                    tess_cp_inputs.push_back(vin);  // var 0: reads as 0
+                    continue;
+                }
+                vin.var = spv.add_variable(
+                    spv.type_pointer(kSpvStorageInput, spv.type_array(vin.type, spv.const_u32(n))), kSpvStorageInput);
+                spv.add_decorate(vin.var, kSpvDecLocation, {ci.location});
+                iface_vars.push_back(vin.var);
+                tess_cp_inputs.push_back(vin);
+            }
+            in_tess_coord = spv.add_variable(spv.type_pointer(kSpvStorageInput, t_v3f32), kSpvStorageInput);
+            spv.add_decorate(in_tess_coord, kSpvDecBuiltIn, {13 /* TessCoord */});
+            iface_vars.push_back(in_tess_coord);
+            in_patch_id = spv.add_variable(spv.type_pointer(kSpvStorageInput, t_u32), kSpvStorageInput);
+            spv.add_decorate(in_patch_id, kSpvDecBuiltIn, {7 /* PrimitiveId */});
+            iface_vars.push_back(in_patch_id);
+            for (const auto& m : mod.param_meta) {
+                if (!m.unused && (m.semantic == "air.vertex_id" || m.semantic == "air.instance_id" ||
+                                  m.semantic == "air.base_vertex" || m.semantic == "air.base_instance" ||
+                                  m.semantic == "air.vertex_input")) {
+                    fail_reason = "Post-tessellation vertex function reads " + m.semantic + " (not translated)";
+                }
+            }
+        }
         out_pos = spv.add_variable(spv.type_pointer(kSpvStorageOutput, t_v4f32), kSpvStorageOutput);
         spv.add_decorate(out_pos, kSpvDecBuiltIn, {kSpvBuiltInPosition});
         for (const auto& om : mod.output_meta) {
@@ -362,8 +406,6 @@ void AirLowering::declare_stage_interface() {
                 break;
             }
         }
-        iface_vars.push_back(in_vid);
-        iface_vars.push_back(in_iid);
         iface_vars.push_back(out_pos);
         // [[base_vertex]] / [[base_instance]] (UE4 manual vertex fetch subtracts them from vertex_id / instance_id):
         // BuiltIn BaseVertex / BaseInstance, DrawParameters capability (VkPhysicalDeviceVulkan11Features
@@ -393,8 +435,13 @@ void AirLowering::declare_stage_interface() {
         // [[user(name)]] outputs -> Location from the name (see varying_location); integer ones as uvec4 so the
         // fragment side can read them flat and bit-exact. [[clip_distance]] -> BuiltIn ClipDistance: until v32 it
         // was a vec4 at the next Location (written as 0), so the game's clip planes never clipped anything.
-        uint32_t used_locs = 0;
-        uint32_t next_fallback = kVaryingFallbackBase;
+        std::vector<std::string> out_names;
+        for (const auto& om : mod.output_meta) {
+            if (om.semantic == "air.vertex_output") out_names.push_back(om.user_name);
+        }
+        std::vector<bool> out_clashed;
+        const std::vector<uint32_t> out_locs = assign_varying_locations(out_names, &out_clashed);
+        size_t out_name_idx = 0;
         clip_emul = clip_distance_emulated();
         if (clip_emul) {
             // Every vertex shader writes the vec4 (1.0 where it has no clip distance): every fragment shader reads it.
@@ -452,15 +499,18 @@ void AirLowering::declare_stage_interface() {
                          om.field_idx, om.semantic.empty() ? "?" : om.semantic.c_str());
                 continue;
             }
-            uint32_t loc = varying_location(om.user_name);
-            if (loc > kVaryingMaxLocation || (used_locs & (1u << loc))) {
-                while (next_fallback <= kVaryingMaxLocation && (used_locs & (1u << next_fallback))) ++next_fallback;
-                MLR_LOGW("AIR2SPV", "%s: vertex output user(%s) has no known Location: using %u (fragment side may differ)",
-                         fn.name.c_str(), om.user_name.c_str(), next_fallback);
-                if (next_fallback > kVaryingMaxLocation) continue;
-                loc = next_fallback;
+            const uint32_t loc = out_locs[out_name_idx];
+            const bool out_clash = out_clashed[out_name_idx];
+            ++out_name_idx;
+            if (loc == UINT32_MAX) {
+                MLR_LOGW("AIR2SPV", "%s: vertex output user(%s): no Location left, dropped", fn.name.c_str(),
+                         om.user_name.c_str());
+                continue;
             }
-            used_locs |= 1u << loc;
+            if (out_clash) {
+                MLR_LOGW("AIR2SPV", "%s: vertex output user(%s): its Location is taken, using %u (fragment side may differ)",
+                         fn.name.c_str(), om.user_name.c_str(), loc);
+            }
             const bool is_int = varying_is_int(om.type_name);
             uint32_t loc_var = spv.add_variable(spv.type_pointer(kSpvStorageOutput, is_int ? t_v4u32 : t_v4f32),
                                                 kSpvStorageOutput);
@@ -602,26 +652,39 @@ void AirLowering::declare_stage_interface() {
         // index: inputs after a skipped name read the wrong output, [[flat]] values were interpolated, [[centroid]]
         // ones sampled at the pixel center, and integer inputs (bit-cast to float by the vertex side) came out
         // as interpolated denormals or 0 -- scalar uint/bool inputs were even replaced by a constant 0.
-        uint32_t used_in_locs = 0;
-        uint32_t next_in_fallback = kVaryingFallbackBase;
+        std::vector<std::string> in_names;
+        for (const auto& pm : mod.param_meta) {
+            if (pm.semantic == "air.fragment_input") in_names.push_back(pm.user_name);
+        }
+        std::vector<bool> in_clashed;
+        const std::vector<uint32_t> in_locs = assign_varying_locations(in_names, &in_clashed);
+        size_t in_name_idx = 0;
+        collect_pull_interpolants();
         for (const auto& pm : mod.param_meta) {
             if (pm.semantic == "air.fragment_input") {
-                uint32_t loc = varying_location(pm.user_name);
-                if (loc > kVaryingMaxLocation || (used_in_locs & (1u << loc))) {
-                    while (next_in_fallback <= kVaryingMaxLocation && (used_in_locs & (1u << next_in_fallback))) {
-                        ++next_in_fallback;
-                    }
-                    MLR_LOGW("AIR2SPV", "%s: fragment input user(%s) has no known Location: using %u (vertex side may differ)",
-                             fn.name.c_str(), pm.user_name.c_str(), next_in_fallback);
-                    if (next_in_fallback > kVaryingMaxLocation) continue;  // param falls back to 0 below
-                    loc = next_in_fallback;
+                const uint32_t loc = in_locs[in_name_idx];
+                const bool in_clash = in_clashed[in_name_idx];
+                ++in_name_idx;
+                if (loc == UINT32_MAX) {
+                    MLR_LOGW("AIR2SPV", "%s: fragment input user(%s): no Location left, reads 0", fn.name.c_str(),
+                             pm.user_name.c_str());
+                    continue;  // param falls back to 0 below
                 }
-                used_in_locs |= 1u << loc;
-                const bool is_int = varying_is_int(pm.type_name);
+                if (in_clash) {
+                    MLR_LOGW("AIR2SPV", "%s: fragment input user(%s): its Location is taken, using %u (vertex side may differ)",
+                             fn.name.c_str(), pm.user_name.c_str(), loc);
+                }
+                // An interpolant<T, P> parameter is read only through air.interpolate_* calls (call_interpolate):
+                // a float input, no-perspective when every call reading it is.
+                const auto pull = pull_interp_params.find(pm.arg_idx);
+                const bool is_pull = pull != pull_interp_params.end();
+                const bool is_int = !is_pull && varying_is_int(pm.type_name);
                 uint32_t iv = spv.add_variable(spv.type_pointer(kSpvStorageInput, is_int ? t_v4u32 : t_v4f32),
                                                kSpvStorageInput);
                 spv.add_decorate(iv, kSpvDecLocation, {loc});
-                if (is_int || pm.interp_flat) {
+                if (is_pull) {
+                    if (pull->second == 2) spv.add_decorate(iv, 13 /* NoPerspective */);
+                } else if (is_int || pm.interp_flat) {
                     spv.add_decorate(iv, 14 /* Flat */);
                 } else {
                     if (pm.interp_no_perspective) spv.add_decorate(iv, 13 /* NoPerspective */);
@@ -634,10 +697,45 @@ void AirLowering::declare_stage_interface() {
                 }
                 iface_vars.push_back(iv);
                 frag_in_locs[pm.arg_idx] = FragInputVar{iv, is_int};
+            } else if (pm.semantic == "air.render_target" && !pm.unused) {
+                // Framebuffer fetch ([[color(n)]] parameter): the pixel's current value of color attachment n, read
+                // from the subpass input at InputAttachmentIndex n (the runtime lists every color attachment of the
+                // subpass as its input attachment at the same index). The image's sampled type follows the
+                // parameter's numeric type, which matches the attachment's format class.
+                if (pm.location_idx >= 8) {
+                    MLR_LOGW("AIR2SPV", "%s: framebuffer fetch of color(%u): no such attachment, reads as 0",
+                             fn.name.c_str(), pm.location_idx);
+                    continue;
+                }
+                const std::string& tn = pm.type_name;
+                const bool is_uint = tn.rfind("uint", 0) == 0 || tn.rfind("ushort", 0) == 0 || tn.rfind("uchar", 0) == 0;
+                const bool is_sint = !is_uint && (tn.rfind("int", 0) == 0 || tn.rfind("short", 0) == 0 ||
+                                                  tn.rfind("char", 0) == 0);
+                FetchInputVar fi;
+                fi.comp_t = is_uint ? t_u32 : is_sint ? t_i32 : t_f32;
+                fi.texel_t = spv.type_vector(fi.comp_t, 4);
+                spv.add_capability(40 /* InputAttachment */);
+                fi.img_t = spv.type_image(fi.comp_t, 6 /* SubpassData */, 0, 0, 0, 2, 0 /* Unknown */);
+                fi.var = spv.add_variable(spv.type_pointer(kSpvStorageUniformConstant, fi.img_t),
+                                          kSpvStorageUniformConstant);
+                spv.add_decorate(fi.var, kSpvDecDescriptorSet, {kFetchSet});
+                spv.add_decorate(fi.var, kSpvDecBinding, {pm.location_idx});
+                spv.add_decorate(fi.var, 43 /* InputAttachmentIndex */, {pm.location_idx});
+                iface_vars.push_back(fi.var);
+                fetch_inputs[pm.arg_idx] = fi;
             } else if (pm.semantic == "air.front_facing" && !pm.unused && in_front_facing == 0) {
                 in_front_facing = spv.add_variable(spv.type_pointer(kSpvStorageInput, t_bool), kSpvStorageInput);
                 spv.add_decorate(in_front_facing, kSpvDecBuiltIn, {17 /* FrontFacing */});
                 iface_vars.push_back(in_front_facing);
+            } else if (pm.semantic == "air.sample_mask_in" && !pm.unused && in_sample_mask == 0 &&
+                       !(translator_ab() & kTranslatorAbLegacySampleMaskIn)) {
+                // [[sample_mask]] input -> BuiltIn SampleMask (uint[1]). Reading it does not make the shader run per
+                // sample (SampleId / SamplePosition would). Up to 0.1.95 it read as 0: Metal gives 1 for a covered
+                // single-sampled pixel, and a shader that masks its output coverage with it wrote nothing.
+                in_sample_mask = spv.add_variable(
+                    spv.type_pointer(kSpvStorageInput, spv.type_array(t_u32, spv.const_u32(1))), kSpvStorageInput);
+                spv.add_decorate(in_sample_mask, kSpvDecBuiltIn, {20 /* SampleMask */});
+                iface_vars.push_back(in_sample_mask);
             } else if ((pm.semantic == "air.render_target_array_index" || pm.semantic == "air.viewport_array_index") &&
                        !pm.unused) {
                 // Layered passes: the layer / viewport the primitive went to (BuiltIn Layer 9 / ViewportIndex 10).
@@ -844,6 +942,321 @@ uint32_t AirLowering::rbuf_view_word(uint32_t loc, bool fragment) {
     return emit_stage_args_load(t_u32, 4, addr);
 }
 
+uint32_t AirLowering::shape_stage_input(uint32_t raw, const VertexInputVar& vin, uint32_t air_t) {
+    const uint32_t spv_t = map_type(air_t);
+    const AirType* at = air_t < mod.types.size() ? &mod.types[air_t] : nullptr;
+    const bool is_vec = at && at->kind == AirType::Vector;
+    const uint32_t cnt = is_vec ? std::clamp<uint32_t>(at->count, 1, 4) : 1;
+    uint32_t et = (is_vec && !at->elems.empty()) ? at->elems[0] : air_t;
+    const bool half = et < mod.types.size() && mod.types[et].kind == AirType::Half;
+    const uint32_t ebits = (et < mod.types.size() && mod.types[et].kind == AirType::Int) ? mod.types[et].bits : 32;
+    // 32-bit view: floats stay float, ints become uint (AIR ints carry no signedness).
+    uint32_t c32 = vin.is_int ? t_u32 : t_f32;
+    uint32_t v4 = raw;
+    if (vin.is_signed) {
+        v4 = spv.alloc_id();
+        spv.emit_op(124 /* OpBitcast */, {t_v4u32, v4, raw});
+    }
+    uint32_t shaped = v4;
+    if (cnt == 1) {
+        shaped = spv.alloc_id();
+        spv.emit_op(81 /* OpCompositeExtract */, {c32, shaped, v4, 0});
+    } else if (cnt < 4) {
+        shaped = spv.alloc_id();
+        std::vector<uint32_t> ops{spv.type_vector(c32, cnt), shaped, v4, v4};
+        for (uint32_t k = 0; k < cnt; ++k) ops.push_back(k);
+        spv.emit_op(79 /* OpVectorShuffle */, ops);
+    }
+    const uint32_t shaped_t = cnt == 1 ? c32 : spv.type_vector(c32, cnt);
+    if (shaped_t == spv_t) return shaped;
+    uint32_t r = 0;
+    if (!vin.is_int && half) {
+        r = spv.alloc_id();
+        spv.emit_op(115 /* OpFConvert */, {spv_t, r, shaped});
+    } else if (vin.is_int && ebits != 32 && ebits > 1) {
+        r = spv.alloc_id();
+        spv.emit_op(vin.is_signed ? 114 /* OpSConvert */ : 113 /* OpUConvert */, {spv_t, r, shaped});
+    }
+    return r;
+}
+
+// Pull-model interpolation (MSL interpolant<T, P>; the Metal Shader Converter emits it for HLSL
+// EvaluateAttributeAtSample / SV_SampleIndex inputs: Control's materialPS / OpaqueDefault, 0.1.86 log, 176 of 209
+// fallbacks "Unsupported call air.interpolate_sample_perspective.v2f32"). The fragment function takes a
+// %struct._interpolant_t parameter per such input and reads it with
+//   air.interpolate_{center,centroid,sample,offset}_{perspective,no_perspective}.<T>(interpolant[, sample | offset]).
+// Each parameter is the fragment input its metadata names (a float vec4 at its Location); a call reads it.
+
+// The entry parameter an interpolant value comes from (through casts), ~0u if it is not one.
+uint32_t AirLowering::pull_interpolant_param(uint32_t vid) {
+    for (int depth = 0; depth < 8 && vid < mod.values.size(); ++depth) {
+        const AirValue& v = mod.values[vid];
+        if (v.kind == AirValue::Param) return v.param_idx;
+        const AirInst* d = def_of(vid);
+        if (!d || d->rec_code != 3 /* CAST */ || d->args.empty()) break;
+        vid = d->args[0];
+    }
+    return ~0u;
+}
+
+void AirLowering::collect_pull_interpolants() {
+    pull_interp_params.clear();
+    // Own value -> instruction map: def_of's cache is built on first use and the lowering must not see it early.
+    std::vector<int32_t> inst_of(mod.values.size(), -1);
+    for (size_t i = 0; i < mod.insts.size(); ++i) {
+        const uint32_t d = mod.insts[i].val_idx;
+        if (d != ~0u && d < inst_of.size()) inst_of[d] = static_cast<int32_t>(i);
+    }
+    for (const AirInst& inst : mod.insts) {
+        if (inst.callee_val_idx >= mod.values.size() || inst.args.empty()) continue;
+        const std::string& n = mod.values[inst.callee_val_idx].name;
+        if (n.rfind("air.interpolate_", 0) != 0) continue;
+        uint32_t vid = inst.args[0];
+        for (int depth = 0; depth < 8 && vid < mod.values.size(); ++depth) {
+            if (mod.values[vid].kind == AirValue::Param) {
+                const bool np = n.find("_no_perspective") != std::string::npos;
+                pull_interp_params[mod.values[vid].param_idx] |= np ? 2u : 1u;
+                break;
+            }
+            const int32_t di = vid < inst_of.size() ? inst_of[vid] : -1;
+            if (di < 0 || mod.insts[di].rec_code != 3 /* CAST */ || mod.insts[di].args.empty()) break;
+            vid = mod.insts[di].args[0];
+        }
+    }
+}
+
+bool AirLowering::call_interpolate(const AirInst& inst, const std::string& cname) {
+    if (cname.rfind("air.interpolate_", 0) != 0) return false;
+    if (fn.stage != ShaderStage::Fragment || inst.args.empty() || inst.val_idx == ~0u) {
+        fail_reason = "Unsupported call " + cname + " (argc=" + std::to_string(inst.args.size()) + ")";
+        return true;
+    }
+    const uint32_t param = pull_interpolant_param(inst.args[0]);
+    const auto it = param != ~0u ? frag_in_locs.find(param) : frag_in_locs.end();
+    if (it == frag_in_locs.end() || it->second.is_int) {
+        fail_reason = "Unsupported call " + cname + " (interpolant is not a declared fragment input)";
+        return true;
+    }
+    const uint32_t var = it->second.var;
+    uint32_t raw = 0;
+    const bool offset = cname.rfind("air.interpolate_offset_", 0) == 0;
+    if (offset && inst.args.size() >= 2) {
+        // Offset from the pixel center: InterpolateAtOffset with a float2 offset (half2 widened).
+        uint32_t off = get_val(inst.args[1]);
+        const uint32_t ot = inst.args[1] < mod.values.size() ? mod.values[inst.args[1]].type_id : ~0u;
+        const AirType* at = ot < mod.types.size() ? &mod.types[ot] : nullptr;
+        const uint32_t et = (at && at->kind == AirType::Vector && !at->elems.empty()) ? at->elems[0] : ~0u;
+        if (et < mod.types.size() && mod.types[et].kind == AirType::Half) {
+            const uint32_t w = spv.alloc_id();
+            spv.emit_op(115 /* OpFConvert */, {spv.type_vector(t_f32, 2), w, off});
+            off = w;
+        }
+        spv.add_capability(52 /* InterpolationFunction */);
+        raw = spv.alloc_id();
+        spv.emit_op(12 /* OpExtInst */, {t_v4f32, raw, glsl_ext, 78 /* InterpolateAtOffset */, var, off});
+    } else {
+        // Center, centroid and sample: the runtime renders single-sampled (MSAA textures are created with one
+        // sample), where all three are the pixel center.
+        raw = spv.alloc_id();
+        spv.emit_op(61 /* OpLoad */, {t_v4f32, raw, var});
+    }
+    VertexInputVar vin;
+    vin.var = var;
+    vin.type = t_v4f32;
+    const uint32_t res_t = mod.values[inst.val_idx].type_id;
+    const uint32_t r = shape_stage_input(raw, vin, res_t);
+    if (r == 0) {
+        fail_reason = "Unsupported call " + cname + " (result type)";
+        return true;
+    }
+    mod.values[inst.val_idx].spv_id = r;
+    mod.values[inst.val_idx].spv_type = map_type(res_t);
+    return true;
+}
+
+// MTL_CONTROL_POINT_FN(i32 i, ptr patch): the struct of control point i's fields (post-tessellation vertex
+// function), each from its Input array at [i].
+bool AirLowering::call_patch_control_point(const AirInst& inst, const std::string& cname) {
+    const std::string kSuffix = ".MTL_CONTROL_POINT_FN";
+    if (cname.size() < kSuffix.size() || cname.compare(cname.size() - kSuffix.size(), kSuffix.size(), kSuffix) != 0) {
+        return false;
+    }
+    if (!tess_eval || inst.args.empty() || inst.val_idx == ~0u) {
+        fail_reason = "Unsupported call " + cname + " (not in a post-tessellation vertex function)";
+        return true;
+    }
+    const uint32_t rt = mod.values[inst.val_idx].type_id;
+    const AirType* st = rt < mod.types.size() ? &mod.types[rt] : nullptr;
+    if (!st || st->kind != AirType::Struct || st->elems.size() != tess_cp_inputs.size()) {
+        fail_reason = "Unsupported call " + cname + " (return struct does not match the control-point field list)";
+        return true;
+    }
+    const uint32_t idx = get_val(inst.args[0]);
+    std::vector<uint32_t> ops{map_type(rt), spv.alloc_id()};
+    const uint32_t res = ops[1];
+    for (size_t f = 0; f < st->elems.size(); ++f) {
+        const VertexInputVar& vin = tess_cp_inputs[f];
+        uint32_t fv = 0;
+        if (vin.var != 0) {
+            uint32_t p = spv.alloc_id();
+            spv.emit_op(65 /* OpAccessChain */, {spv.type_pointer(kSpvStorageInput, vin.type), p, vin.var, idx});
+            uint32_t raw = spv.alloc_id();
+            spv.emit_op(61 /* OpLoad */, {vin.type, raw, p});
+            fv = shape_stage_input(raw, vin, st->elems[f]);
+        }
+        if (fv == 0) {
+            if (vin.var != 0) {
+                MLR_LOGW("AIR2SPV", "%s: control-point field %zu type '%s' not handled: reads as 0", fn.name.c_str(), f,
+                         mod.patch_cp_inputs[f].type_name.c_str());
+            }
+            fv = spv.const_null(map_type(st->elems[f]));
+        }
+        ops.push_back(fv);
+    }
+    spv.emit_op(80 /* OpCompositeConstruct */, ops);
+    mod.values[inst.val_idx].spv_id = res;
+    mod.values[inst.val_idx].spv_type = ops[0];
+    return true;
+}
+
+uint32_t AirLowering::fetch_stage_in(uint32_t loc, uint32_t air_t) {
+    auto op = [&](uint16_t opc, uint32_t type, std::vector<uint32_t> args) {
+        const uint32_t id = spv.alloc_id();
+        args.insert(args.begin(), {type, id});
+        spv.emit_op(opc, args);
+        return id;
+    };
+    auto u64 = [&](uint32_t v) { return op(113 /* OpUConvert */, t_u64, {v}); };
+    auto ieq = [&](uint32_t a, uint32_t c) { return op(170 /* OpIEqual */, t_bool, {a, spv.const_u32(c)}); };
+    auto sel = [&](uint32_t type, uint32_t c, uint32_t a, uint32_t b) { return op(169 /* OpSelect */, type, {c, a, b}); };
+    auto bits = [&](uint32_t v, uint32_t shift, uint32_t mask) {
+        const uint32_t s = shift ? op(194 /* OpShiftRightLogical */, t_u32, {v, spv.const_u32(shift)}) : v;
+        return op(199 /* OpBitwiseAnd */, t_u32, {s, spv.const_u32(mask)});
+    };
+    // Address of buffer index `slot` of the compute stage: push-constant copy for 0..7, the StageArgs table above.
+    auto buffer_at = [&](uint32_t slot) {
+        const uint32_t clamped = op(12 /* OpExtInst */, t_u32, {glsl_ext, 38 /* UMin */, slot, spv.const_u32(31)});
+        const uint32_t a = op(128 /* OpIAdd */, t_u64,
+                              {stage_args_bda, op(132 /* OpIMul */, t_u64, {u64(clamped), spv.const_u64(8)})});
+        uint32_t r = emit_stage_args_load(t_u64, 8, a);
+        for (uint32_t k = 0; k < kPcInlineBufs; ++k) {
+            const uint32_t p = op(65 /* OpAccessChain */, spv.type_pointer(kSpvStoragePushConstant, t_u64),
+                                  {var_pc, spv.const_u32(kPcFirstInlineBuf + k)});
+            r = sel(t_u64, ieq(slot, k), op(61 /* OpLoad */, t_u64, {p}), r);
+        }
+        return r;
+    };
+    const uint32_t pty = spv.type_pointer(kSpvStoragePhysicalStorageBuffer, t_u32);
+    auto load_word = [&](uint32_t addr) {
+        const uint32_t p = op(120 /* OpConvertUToPtr */, pty, {guard_addr(addr, nullptr)});
+        const uint32_t v = spv.alloc_id();
+        spv.emit_op(61 /* OpLoad */, {t_u32, v, p, 0x2 /* Aligned */, 4});
+        return v;
+    };
+    const uint32_t fmt = spv.spec_const_u32(t_u32, 0, kStageInSpecBase + loc * 4);
+    const uint32_t off = spv.spec_const_u32(t_u32, 0, kStageInSpecBase + loc * 4 + 1);
+    const uint32_t bsr = spv.spec_const_u32(t_u32, 0, kStageInSpecBase + loc * 4 + 2);
+    const uint32_t stride = spv.spec_const_u32(t_u32, 0, kStageInSpecBase + loc * 4 + 3);
+    if (stage_in_index_spec == 0) stage_in_index_spec = spv.spec_const_u32(t_u32, 0, kStageInIndexSpec);
+
+    // Element index by the layout's step function (MTLStepFunction): 0 constant, 5 / 6 thread position in grid x / y,
+    // 7 / 8 the same through the index buffer; divided by the step rate.
+    const uint32_t gid = load_compute_builtin_u3("air.thread_position_in_grid");
+    const uint32_t step = bits(bsr, 8, 0xFF);
+    const uint32_t use_y = op(166 /* OpLogicalOr */, t_bool, {ieq(step, 6), ieq(step, 8)});
+    uint32_t idx = sel(t_u32, use_y, op(81 /* OpCompositeExtract */, t_u32, {gid, 1}),
+                       op(81 /* OpCompositeExtract */, t_u32, {gid, 0}));
+    {
+        const uint32_t ib = stage_in_index_spec;
+        const uint32_t itype = bits(ib, 8, 0xFF);  // 1 = UInt16, 2 = UInt32
+        const uint32_t esz = sel(t_u32, ieq(itype, 1), spv.const_u32(2), spv.const_u32(4));
+        const uint32_t a = op(128 /* OpIAdd */, t_u64,
+                              {buffer_at(bits(ib, 0, 0xFF)), u64(op(132 /* OpIMul */, t_u32, {idx, esz}))});
+        const uint32_t aligned = op(199 /* OpBitwiseAnd */, t_u64, {a, spv.const_u64(~3ULL)});
+        const uint32_t w = load_word(aligned);
+        const uint32_t sh = op(132 /* OpIMul */, t_u32,
+                               {op(113 /* OpUConvert */, t_u32, {op(199, t_u64, {a, spv.const_u64(2)})}), spv.const_u32(8)});
+        const uint32_t v16 = bits(op(194 /* OpShiftRightLogical */, t_u32, {w, sh}), 0, 0xFFFF);
+        const uint32_t indexed = op(166 /* OpLogicalOr */, t_bool, {ieq(step, 7), ieq(step, 8)});
+        idx = sel(t_u32, indexed, sel(t_u32, ieq(itype, 1), v16, w), idx);
+    }
+    const uint32_t rate = op(12 /* OpExtInst */, t_u32, {glsl_ext, 41 /* UMax */, bits(bsr, 16, 0xFFFF), spv.const_u32(1)});
+    idx = op(134 /* OpUDiv */, t_u32, {idx, rate});
+    idx = sel(t_u32, ieq(step, 0), spv.const_u32(0), idx);
+
+    const uint32_t n = bits(fmt, 0, 7);
+    uint32_t addr = op(128 /* OpIAdd */, t_u64, {buffer_at(bits(bsr, 0, 0xFF)), u64(off)});
+    addr = op(128 /* OpIAdd */, t_u64, {addr, op(132 /* OpIMul */, t_u64, {u64(idx), u64(stride)})});
+    addr = sel(t_u64, ieq(n, 0), spv.const_u64(0), addr);  // not described: no read (guard_addr's null buffer)
+
+    const AirType* at = air_t < mod.types.size() ? &mod.types[air_t] : nullptr;
+    const uint32_t et = (at && at->kind == AirType::Vector && !at->elems.empty()) ? at->elems[0] : air_t;
+    const bool air_float = et < mod.types.size() &&
+                           (mod.types[et].kind == AirType::Float || mod.types[et].kind == AirType::Half);
+    std::vector<uint32_t> words;
+    for (uint32_t k = 0; k < 4; ++k) {
+        const uint32_t valid = op(176 /* OpULessThan */, t_bool, {spv.const_u32(k), n});
+        // Words past the format's components read word 0 again (never past the element) and become (0, 0, 0, 1).
+        const uint32_t a = sel(t_u64, valid, op(128 /* OpIAdd */, t_u64, {addr, spv.const_u64(4ULL * k)}), addr);
+        const uint32_t def = spv.const_u32(k == 3 ? (air_float ? 0x3F800000u : 1u) : 0u);
+        words.push_back(sel(t_u32, valid, load_word(a), def));
+    }
+    const uint32_t v4u = op(80 /* OpCompositeConstruct */, t_v4u32, words);
+    VertexInputVar vin;
+    vin.is_int = !air_float;
+    vin.type = air_float ? t_v4f32 : t_v4u32;
+    const uint32_t raw = air_float ? op(124 /* OpBitcast */, t_v4f32, {v4u}) : v4u;
+    return shape_stage_input(raw, vin, air_t);
+}
+
+uint32_t AirLowering::load_fetch_input(const FetchInputVar& fi, uint32_t air_t, uint32_t spv_t) {
+    const uint32_t img = spv.alloc_id();
+    spv.emit_op(61 /* OpLoad */, {fi.img_t, img, fi.var});
+    const uint32_t t_v2i32 = spv.type_vector(t_i32, 2);
+    const uint32_t zero2 = spv.const_composite(t_v2i32, {spv.const_i32(0), spv.const_i32(0)});
+    uint32_t texel = spv.alloc_id();
+    spv.emit_op(98 /* OpImageRead */, {fi.texel_t, texel, img, zero2});
+    const bool tex_int = fi.comp_t != t_f32;
+    if (fi.comp_t == t_i32) {  // AIR integers are unsigned SPIR-V types: same bits
+        const uint32_t u = spv.alloc_id();
+        spv.emit_op(124 /* OpBitcast */, {t_v4u32, u, texel});
+        texel = u;
+    }
+    const uint32_t lane_t = tex_int ? t_u32 : t_f32;
+    auto lane = [&](uint32_t k, uint32_t etid) -> uint32_t {
+        const uint32_t c = spv.alloc_id();
+        spv.emit_op(81 /* OpCompositeExtract */, {lane_t, c, texel, k});
+        if (etid >= mod.types.size()) return spv.const_null(lane_t);
+        const AirType& et = mod.types[etid];
+        const uint32_t et_spv = map_type(etid);
+        if (et_spv == lane_t) return c;
+        const uint32_t r = spv.alloc_id();
+        if (et.kind == AirType::Half && !tex_int) {
+            spv.emit_op(115 /* OpFConvert */, {et_spv, r, c});
+        } else if (et.kind == AirType::Int && tex_int) {
+            spv.emit_op(113 /* OpUConvert */, {et_spv, r, c});
+        } else if (et.kind == AirType::Bool && tex_int) {
+            spv.emit_op(171 /* OpINotEqual */, {t_bool, r, c, spv.const_u32(0)});
+        } else {
+            return spv.const_null(et_spv);
+        }
+        return r;
+    };
+    const AirType* at = air_t < mod.types.size() ? &mod.types[air_t] : nullptr;
+    if (at && at->kind == AirType::Vector && !at->elems.empty()) {
+        std::vector<uint32_t> ops{spv_t, spv.alloc_id()};
+        for (uint32_t k = 0; k < std::clamp<uint32_t>(at->count, 2, 4); ++k) ops.push_back(lane(k, at->elems[0]));
+        spv.emit_op(80 /* OpCompositeConstruct */, ops);
+        return ops[1];
+    }
+    if (at && (at->kind == AirType::Int || at->kind == AirType::Bool || at->kind == AirType::Float ||
+               at->kind == AirType::Half)) {
+        return lane(0, air_t);
+    }
+    MLR_LOGW("AIR2SPV", "%s: framebuffer fetch parameter of unexpected type: reads as 0", fn.name.c_str());
+    return spv.const_null(spv_t);
+}
+
 // Kernel / stage parameters: built-ins, inputs, buffers, textures.
 void AirLowering::bind_parameters() {
     // Materialize Entry Function Parameters
@@ -880,6 +1293,8 @@ void AirLowering::bind_parameters() {
                 spv.emit_op(113 /* OpUConvert */, {spv_t, c, id});
                 v.spv_id = c;
             }
+        } else if (pm.semantic == "air.render_target" && fetch_inputs.count(v.param_idx)) {
+            v.spv_id = load_fetch_input(fetch_inputs[v.param_idx], v.type_id, spv_t);
         } else if (pm.semantic == "air.position") {
             uint32_t id = spv.alloc_id();
             spv.emit_op(61 /* OpLoad */, {t_v4f32, id, in_frag_coord});
@@ -979,43 +1394,45 @@ void AirLowering::bind_parameters() {
             const VertexInputVar& vin = vertex_inputs[v.param_idx];
             uint32_t raw = spv.alloc_id();
             spv.emit_op(61 /* OpLoad */, {vin.type, raw, vin.var});
-            const AirType* at = v.type_id < mod.types.size() ? &mod.types[v.type_id] : nullptr;
-            const bool is_vec = at && at->kind == AirType::Vector;
-            const uint32_t cnt = is_vec ? std::clamp<uint32_t>(at->count, 1, 4) : 1;
-            uint32_t et = (is_vec && !at->elems.empty()) ? at->elems[0] : v.type_id;
-            const bool half = et < mod.types.size() && mod.types[et].kind == AirType::Half;
-            const uint32_t ebits = (et < mod.types.size() && mod.types[et].kind == AirType::Int) ? mod.types[et].bits : 32;
-            // 32-bit view: floats stay float, ints become uint (AIR ints carry no signedness).
-            uint32_t c32 = vin.is_int ? t_u32 : t_f32;
-            uint32_t v4 = raw;
-            if (vin.is_signed) {
-                v4 = spv.alloc_id();
-                spv.emit_op(124 /* OpBitcast */, {t_v4u32, v4, raw});
-            }
-            uint32_t shaped = v4;
-            if (cnt == 1) {
-                shaped = spv.alloc_id();
-                spv.emit_op(81 /* OpCompositeExtract */, {c32, shaped, v4, 0});
-            } else if (cnt < 4) {
-                shaped = spv.alloc_id();
-                std::vector<uint32_t> ops{spv.type_vector(c32, cnt), shaped, v4, v4};
-                for (uint32_t k = 0; k < cnt; ++k) ops.push_back(k);
-                spv.emit_op(79 /* OpVectorShuffle */, ops);
-            }
-            const uint32_t shaped_t = cnt == 1 ? c32 : spv.type_vector(c32, cnt);
-            if (shaped_t == spv_t) {
-                v.spv_id = shaped;
-            } else if (!vin.is_int && half) {
-                v.spv_id = spv.alloc_id();
-                spv.emit_op(115 /* OpFConvert */, {spv_t, v.spv_id, shaped});
-            } else if (vin.is_int && ebits != 32) {
-                v.spv_id = spv.alloc_id();
-                spv.emit_op(vin.is_signed ? 114 /* OpSConvert */ : 113 /* OpUConvert */, {spv_t, v.spv_id, shaped});
-            } else {
+            v.spv_id = shape_stage_input(raw, vin, v.type_id);
+            if (v.spv_id == 0) {
                 MLR_LOGW("AIR2SPV", "%s: vertex input attribute(%u) type '%s' not handled: reads as 0", fn.name.c_str(),
                          pm.location_idx, pm.type_name.c_str());
                 v.spv_id = spv.const_null(spv_t);
             }
+        } else if (pm.semantic == "air.position_in_patch" && in_tess_coord != 0) {
+            // float3 (triangle: barycentric) or float2 (quad) [[position_in_patch]] -> TessCoord.
+            uint32_t tc = spv.alloc_id();
+            spv.emit_op(61 /* OpLoad */, {t_v3f32, tc, in_tess_coord});
+            v.spv_id = tc;
+            if (spv_t != t_v3f32) {
+                const AirType* at = v.type_id < mod.types.size() ? &mod.types[v.type_id] : nullptr;
+                if (at && at->kind == AirType::Vector && at->count == 2 && spv_t == spv.type_vector(t_f32, 2)) {
+                    v.spv_id = spv.alloc_id();
+                    spv.emit_op(79 /* OpVectorShuffle */, {spv_t, v.spv_id, tc, tc, 0, 1});
+                } else {
+                    MLR_LOGW("AIR2SPV", "%s: position_in_patch of unexpected type: reads as 0", fn.name.c_str());
+                    v.spv_id = spv.const_null(spv_t);
+                }
+            }
+        } else if (pm.semantic == "air.sample_mask_in" && in_sample_mask != 0) {
+            uint32_t p = spv.alloc_id();
+            spv.emit_op(65 /* OpAccessChain */, {spv.type_pointer(kSpvStorageInput, t_u32), p, in_sample_mask,
+                                                 spv.const_u32(0)});
+            uint32_t m = spv.alloc_id();
+            spv.emit_op(61 /* OpLoad */, {t_u32, m, p});
+            if (spv_t == t_u32) {
+                v.spv_id = m;
+            } else {
+                MLR_LOGW("AIR2SPV", "%s: sample_mask input of unexpected type: reads as 0", fn.name.c_str());
+                v.spv_id = spv.const_null(spv_t);
+            }
+        } else if (pm.semantic == "air.patch_id" && in_patch_id != 0) {
+            v.spv_id = spv.alloc_id();
+            spv.emit_op(61 /* OpLoad */, {t_u32, v.spv_id, in_patch_id});
+        } else if (pm.semantic == "air.patch_control_point_input" && tess_eval) {
+            // Opaque: only MTL_CONTROL_POINT_FN reads it (call_patch_control_point).
+            v.spv_id = spv.const_null(spv_t);
         } else if (pm.semantic == "air.front_facing" && in_front_facing != 0) {
             uint32_t b = spv.alloc_id();
             spv.emit_op(61 /* OpLoad */, {t_bool, b, in_front_facing});
@@ -1026,6 +1443,14 @@ void AirLowering::bind_parameters() {
                 spv.emit_op(169 /* OpSelect */, {spv_t, v.spv_id, b, spv.const_u32(1), spv.const_u32(0)});
             } else {
                 MLR_LOGW("AIR2SPV", "%s: front_facing parameter of unexpected type: reads as 0", fn.name.c_str());
+                v.spv_id = spv.const_null(spv_t);
+            }
+        } else if (pm.semantic == "air.stage_in" && fn.stage == ShaderStage::Compute && !pm.unused &&
+                   pm.location_idx < kStageInLocations) {
+            v.spv_id = fetch_stage_in(pm.location_idx, v.type_id);
+            if (v.spv_id == 0) {
+                MLR_LOGW("AIR2SPV", "%s: stage_in attribute(%u) type '%s' not handled: reads as 0", fn.name.c_str(),
+                         pm.location_idx, pm.type_name.c_str());
                 v.spv_id = spv.const_null(spv_t);
             }
         } else if (fn.stage == ShaderStage::Compute && is_compute_builtin(pm.semantic)) {

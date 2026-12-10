@@ -4,6 +4,7 @@
 #include <sys/prctl.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <mutex>
@@ -11,6 +12,13 @@
 #include <vector>
 
 #include "logger.hpp"
+
+#ifndef PR_SET_VMA
+#define PR_SET_VMA 0x53564d41
+#endif
+#ifndef PR_SET_VMA_ANON_NAME
+#define PR_SET_VMA_ANON_NAME 0
+#endif
 
 namespace machlator {
 namespace {
@@ -32,9 +40,23 @@ uint8_t* g_cur_page = nullptr;       // the open page new stubs go into (one of 
 size_t g_cur_used = 0;
 size_t g_page_size = 0;
 
+// Data slots (allocate_data_slot): one region, reserved at the first slot and never unmapped (images keep pointers
+// into it for the life of the process). The signal handler reads only these atomics and the id array.
+constexpr size_t kDataSlots = 4096;  // 512 KiB; UnityPlayer.dylib had 59 unresolved data imports
+std::atomic<uintptr_t> g_data_base{0};
+std::atomic<size_t> g_data_used{0};
+uint32_t g_data_ids[kDataSlots];
+
 }  // namespace
 
+// One flag per stub id (the first kFastLogged of them): set once the call was logged. A game may call an unresolved
+// symbol on a hot path; until 2026-12-08 every such call took g_stub_mtx and copied two strings before it found out
+// that the line was written long ago.
+constexpr uint32_t kFastLogged = 1u << 16;
+static std::atomic<bool> g_logged_fast[kFastLogged];
+
 extern "C" void mlr_on_unresolved_call(uint32_t id, uintptr_t lr, uint64_t x0, uint64_t x1) {
+    if (id < kFastLogged && g_logged_fast[id].load(std::memory_order_relaxed)) return;
     std::string lib = "?";
     std::string sym = "?";
     bool first_hit = false;
@@ -46,6 +68,7 @@ extern "C" void mlr_on_unresolved_call(uint32_t id, uintptr_t lr, uint64_t x0, u
         }
         first_hit = g_logged_calls.insert(id).second;
     }
+    if (id < kFastLogged) g_logged_fast[id].store(true, std::memory_order_relaxed);
     if (first_hit) {
         char thread_name[17] = {};
         ::prctl(PR_GET_NAME, thread_name, 0, 0, 0);
@@ -142,6 +165,45 @@ void* TrampolinePool::allocate_stub(const std::string& lib_name, const std::stri
     std::memcpy(slot + 12, &insn3, 4);
     std::memcpy(slot + 16, &target, 8);
     return slot;
+}
+
+void* TrampolinePool::allocate_data_slot(const std::string& lib_name, const std::string& sym_name) {
+    std::lock_guard lock(g_stub_mtx);
+    uintptr_t base = g_data_base.load(std::memory_order_acquire);
+    if (base == 0) {
+        void* p = mmap(nullptr, kDataSlots * kDataSlotBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) {
+            MLR_LOGE(kTag, "mmap of the data slot region failed (errno %d): [%s] %s gets no slot", errno,
+                     lib_name.c_str(), sym_name.c_str());
+            return nullptr;
+        }
+        ::prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, reinterpret_cast<uintptr_t>(p), kDataSlots * kDataSlotBytes,
+                reinterpret_cast<uintptr_t>("mlr-unresolved-data"));
+        base = reinterpret_cast<uintptr_t>(p);
+        g_data_base.store(base, std::memory_order_release);
+    }
+    const size_t n = g_data_used.load(std::memory_order_relaxed);
+    if (n >= kDataSlots) {
+        MLR_LOGE(kTag, "Data slot region full (%zu slots): [%s] %s gets no slot", kDataSlots, lib_name.c_str(),
+                 sym_name.c_str());
+        return nullptr;
+    }
+    const uint32_t id = static_cast<uint32_t>(g_entries.size());
+    g_entries.push_back({lib_name, sym_name});
+    g_data_ids[n] = id;
+    g_data_used.store(n + 1, std::memory_order_release);  // the id is visible before a call can land in the slot
+    return reinterpret_cast<void*>(base + n * kDataSlotBytes);
+}
+
+bool redirect_data_slot_call(uintptr_t pc, uint64_t* x16, uint64_t* pc_out) {
+    const uintptr_t base = g_data_base.load(std::memory_order_acquire);
+    if (base == 0 || pc < base) return false;
+    const uintptr_t off = pc - base;
+    const size_t index = off / TrampolinePool::kDataSlotBytes;
+    if (off % TrampolinePool::kDataSlotBytes != 0 || index >= g_data_used.load(std::memory_order_acquire)) return false;
+    *x16 = g_data_ids[index];
+    *pc_out = reinterpret_cast<uint64_t>(&mlr_unresolved_trampoline_entry);
+    return true;
 }
 
 void TrampolinePool::seal() {

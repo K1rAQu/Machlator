@@ -88,6 +88,7 @@ VkFormat srgb_to_unorm(VkFormat f) {
         case VK_FORMAT_BC2_SRGB_BLOCK: return VK_FORMAT_BC2_UNORM_BLOCK;
         case VK_FORMAT_BC3_SRGB_BLOCK: return VK_FORMAT_BC3_UNORM_BLOCK;
         case VK_FORMAT_BC7_SRGB_BLOCK: return VK_FORMAT_BC7_UNORM_BLOCK;
+        case VK_FORMAT_ASTC_4x4_SRGB_BLOCK: return VK_FORMAT_ASTC_4x4_UNORM_BLOCK;  // BC stored as ASTC (bcn)
         // R8Unorm_sRGB / RG8Unorm_sRGB (MTL 11 / 31): the game views R8Unorm_sRGB textures as R8Unorm (usage 0, no
         // PixelFormatView; Metal allows sRGB <-> UNORM views without it). Until 0.1.63 the pair was missing, the image
         // was not MUTABLE_FORMAT and the view kept the sRGB format, so the shader read sRGB-decoded (darker) values
@@ -107,6 +108,7 @@ VkFormat srgb_twin(VkFormat f) {
         case VK_FORMAT_BC2_UNORM_BLOCK: return VK_FORMAT_BC2_SRGB_BLOCK;
         case VK_FORMAT_BC3_UNORM_BLOCK: return VK_FORMAT_BC3_SRGB_BLOCK;
         case VK_FORMAT_BC7_UNORM_BLOCK: return VK_FORMAT_BC7_SRGB_BLOCK;
+        case VK_FORMAT_ASTC_4x4_UNORM_BLOCK: return VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
         default: return srgb_to_unorm(f);
     }
 }
@@ -123,7 +125,9 @@ VkImageUsageFlags view_usage_for(const MlrMTLTexture* t, VkFormat fmt) {
         const VkFormatFeatureFlags feat = vk_format_features(fmt);
         VkImageUsageFlags u = t->vk_usage;
         if (!(feat & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) u &= ~VK_IMAGE_USAGE_STORAGE_BIT;
-        if (!(feat & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) u &= ~VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        if (!(feat & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
+            u &= ~(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
+        }
         if (!(feat & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) u &= ~VK_IMAGE_USAGE_SAMPLED_BIT;
         return u == t->vk_usage ? 0 : u;
     }
@@ -238,6 +242,68 @@ constexpr const char* kBarrierSiteNames[kBarSiteCount] = {"dispatch c->c", "disp
 static_assert(kBarSiteCount == kHotBarrierSites, "HotStat barrier range must match BarrierSite");
 inline void count_barrier(BarrierSite s) { hot_add(kHotBarrier0 + static_cast<uint32_t>(s)); }
 
+// Several layout transitions (and the memory barrier after them) as one vkCmdPipelineBarrier. The upscaler and frame
+// generation passes bring up to five inputs / outputs to their layouts and then order the frame's earlier writes
+// before their first dispatch: one barrier call each, every one a wait for the GPU's pipeline to drain on Adreno.
+// While a ScopedBarrierBatch is open on this thread for `cmd`, cmd_transition_image only gathers; flush() records
+// them all with the stages of all of them, together with the optional memory barrier. Nothing else may be recorded
+// into `cmd` while it is open (flush first): the transitions would land after it.
+struct BarrierBatch {
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkImageMemoryBarrier img[16];
+    uint32_t n = 0;
+    VkPipelineStageFlags src = 0, dst = 0;
+};
+thread_local BarrierBatch* t_barrier_batch = nullptr;
+
+class ScopedBarrierBatch {
+public:
+    explicit ScopedBarrierBatch(VkCommandBuffer cmd) : prev_(t_barrier_batch) {
+        b_.cmd = cmd;
+        t_barrier_batch = &b_;
+    }
+    ScopedBarrierBatch(const ScopedBarrierBatch&) = delete;
+    ScopedBarrierBatch& operator=(const ScopedBarrierBatch&) = delete;
+    ~ScopedBarrierBatch() { flush(); }
+
+    // An image barrier of the caller's own, recorded with the gathered ones.
+    void add(const VkImageMemoryBarrier& bar, VkPipelineStageFlags src, VkPipelineStageFlags dst) {
+        if (done_ || b_.n >= 16) {
+            vkCmdPipelineBarrier(b_.cmd, src, dst, 0, 0, nullptr, 0, nullptr, 1, &bar);
+            count_barrier(kBarImageLayout);
+            return;
+        }
+        b_.img[b_.n++] = bar;
+        b_.src |= src;
+        b_.dst |= dst;
+    }
+
+    // Records what was gathered and `mb` (null = none) in one call; later transitions are recorded one by one again.
+    void flush(const VkMemoryBarrier* mb = nullptr, VkPipelineStageFlags mb_src = 0, VkPipelineStageFlags mb_dst = 0) {
+        if (!done_) {
+            done_ = true;
+            t_barrier_batch = prev_;
+        } else {
+            b_.n = 0;
+            b_.src = b_.dst = 0;
+        }
+        if (b_.n == 0 && !mb) return;
+        VkPipelineStageFlags src = b_.src | (mb ? mb_src : 0);
+        VkPipelineStageFlags dst = b_.dst | (mb ? mb_dst : 0);
+        if (!src) src = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        if (!dst) dst = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        vkCmdPipelineBarrier(b_.cmd, src, dst, 0, mb ? 1u : 0u, mb, 0, nullptr, b_.n, b_.n ? b_.img : nullptr);
+        count_barrier(kBarImageLayout);
+        b_.n = 0;
+        b_.src = b_.dst = 0;
+    }
+
+private:
+    BarrierBatch b_;
+    BarrierBatch* prev_;
+    bool done_ = false;
+};
+
 void cmd_transition_image(
     VkCommandBuffer cmd,
     VkImage img,
@@ -290,6 +356,12 @@ void cmd_transition_image(
         bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
                             VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                             VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    }
+    if (BarrierBatch* b = t_barrier_batch; b && b->cmd == cmd && b->n < 16) {
+        b->img[b->n++] = bar;
+        b->src |= src_stage;
+        b->dst |= dst_stage;
+        return;
     }
     vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 0, nullptr, 0, nullptr, 1, &bar);
     count_barrier(kBarImageLayout);

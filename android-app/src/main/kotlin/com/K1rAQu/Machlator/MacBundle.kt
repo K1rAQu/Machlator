@@ -9,6 +9,110 @@ import java.io.RandomAccessFile
  * runs in the PC test (tests/test_library) over the real bundles.
  */
 
+/**
+ * A Windows game shipped for the Mac inside a wrapper that runs Windows code (eON by Virtual Programming,
+ * TransGaming's Cider, Wine / CrossOver / Wineskin): a second check beside the Mach-O one, because such a bundle can
+ * hold an arm64 executable (the wrapper itself) while the game's own code is x86 Windows code Machlator cannot run.
+ *
+ * Read from a list of paths only (a store's file list, a bundle on disk), relative to the game's folder.
+ *
+ * Signs, each counted once however many files show it; strong = 2, weak = 1; a wrapper needs 3 points with at least
+ * one strong sign, so no single sign decides:
+ *  - eON, seen in The Witcher 2 (Mac, 2024, an eON port: its executable is a universal x86_64 + arm64 Mach-O):
+ *    Contents/Resources/eonJitArm64.cache and eonJitIntel64.cache (strong), witcher2.vpfs beside the .app - Virtual
+ *    Programming's packed file system (strong), Contents/Frameworks/libxed.dylib and libxed-ild.dylib - Intel's x86
+ *    instruction decoder, what a translator of x86 code needs (weak);
+ *  - eON (older ports, not seen here): a folder named "eon" (strong);
+ *  - Cider: cider.dylib or Cider.framework, a "transgaming" folder (strong, each);
+ *  - Wine and the products built on it: wineserver / wine / wine64 / *-preloader, a drive_c folder, Wineskin or
+ *    wswine.bundle (strong, each); a "CrossOver" folder (weak);
+ *  - Windows code inside the .app: an .exe (weak), three or more .dll (weak).
+ */
+object WrapperCheck {
+    class Found(val kind: String, val evidence: List<String>) {
+        fun describe(): String = "$kind (" + evidence.joinToString("; ") + ")"
+    }
+
+    private class Sign(val id: String, val kind: String, val strong: Boolean)
+
+    private val EON_JIT = Regex("^eonjit.*\\.cache$")
+    private val WINE_BINARIES = setOf("wineserver", "wine", "wine64", "wine-preloader", "wine64-preloader")
+
+    private fun signOf(path: String): Sign? {
+        val parts = path.replace('\\', '/').split('/').filter { it.isNotEmpty() }
+        if (parts.isEmpty()) return null
+        val name = parts.last().lowercase()
+        if (name.startsWith("._")) return null  // an archiver's resource-fork shadow (__MACOSX), not a file of the game
+        val dirs = parts.dropLast(1).map { it.lowercase() }
+        val inApp = dirs.any { it.endsWith(".app") }
+        return when {
+            EON_JIT.matches(name) -> Sign("eon-jit", "eON", true)
+            name.endsWith(".vpfs") -> Sign("vpfs", "eON", true)
+            "eon" in dirs -> Sign("eon-dir", "eON", true)
+            name == "libxed.dylib" || name == "libxed-ild.dylib" -> Sign("xed", "eON", false)
+            name == "cider.dylib" || dirs.any { it == "cider.framework" } -> Sign("cider", "Cider", true)
+            dirs.any { it.contains("transgaming") } || name.contains("transgaming") -> Sign("transgaming", "Cider", true)
+            name in WINE_BINARIES -> Sign("wine-bin", "Wine", true)
+            "drive_c" in dirs || name == "drive_c" -> Sign("drive_c", "Wine", true)
+            dirs.any { it.contains("wineskin") || it == "wswine.bundle" } || name.startsWith("wineskin") -> Sign("wineskin", "Wine", true)
+            dirs.any { it.contains("crossover") } -> Sign("crossover", "Wine", false)
+            inApp && name.endsWith(".exe") -> Sign("exe", "", false)
+            inApp && name.endsWith(".dll") -> Sign("dll", "", false)
+            else -> null
+        }
+    }
+
+    /** The wrapper the files show, or null. [paths] are relative to the game's folder (folders may be listed too). */
+    fun check(paths: Iterable<String>): Found? {
+        val seen = LinkedHashMap<String, MutableList<String>>()
+        val kinds = HashMap<String, Sign>()
+        for (p in paths) {
+            val s = signOf(p) ?: continue
+            kinds[s.id] = s
+            val list = seen.getOrPut(s.id) { ArrayList() }
+            if (list.size < 3) list += p
+            else if (s.id == "dll") list += p  // the count of .dll matters
+        }
+        val dlls = seen["dll"]?.size ?: 0
+        if (dlls in 1..2) { seen.remove("dll"); kinds.remove("dll") }
+        var points = 0
+        var strong = false
+        for (s in kinds.values) { points += if (s.strong) 2 else 1; strong = strong || s.strong }
+        if (points < 3 || !strong) return null
+        val kind = kinds.values.filter { it.strong }.groupingBy { it.kind }.eachCount().maxByOrNull { it.value }?.key ?: "?"
+        val evidence = seen.map { (id, files) ->
+            if (id == "dll") "${files.size} .dll, e.g. ${files.first()}" else files.take(2).joinToString(", ")
+        }
+        return Found(kind, evidence)
+    }
+
+    /**
+     * The files of a game on disk: everything inside [app] (at most [limit] entries) and the files right beside it in
+     * [dataRoot] (where eON keeps its .vpfs), as paths relative to [dataRoot].
+     */
+    fun checkOnDisk(app: File, dataRoot: File, limit: Int = 6000): Found? {
+        val out = ArrayList<String>()
+        dataRoot.listFiles()?.forEach { if (!it.name.startsWith(".")) out += it.name }
+        val base = app.name
+        fun walk(dir: File, rel: String, depth: Int) {
+            if (out.size > limit || depth > 8) return
+            val children = dir.listFiles() ?: return
+            for (c in children) {
+                if (out.size > limit) return
+                val r = "$rel/${c.name}"
+                out += r
+                if (c.isDirectory) walk(c, r, depth + 1)
+            }
+        }
+        walk(app, base, 0)
+        return check(out)
+    }
+
+    /** Why such a bundle cannot run, in English like every [MacBundle.problem]. */
+    fun problemText(found: Found): String =
+        "a Windows game in a ${found.kind} wrapper (eON, Cider or Wine): Machlator will not run it. Signs: ${found.evidence.joinToString("; ")}"
+}
+
 /** The best PNG of an .icns file. */
 object Icns {
     /** An icon picture inside an .icns: a complete PNG file and its size in pixels. */
@@ -120,6 +224,35 @@ object MachO {
         return Info(emptyList(), false)
     }
 
+    const val MH_EXECUTE = 2
+
+    /**
+     * The Mach-O file type (MH_EXECUTE, MH_DYLIB ...) of [file]'s arm64 code: the thin file's header, or the header of
+     * a universal file's arm64 slice; null when there is no arm64 code or it cannot be read.
+     */
+    fun arm64FileType(file: File): Int? = try {
+        RandomAccessFile(file, "r").use { f ->
+            val head = ByteArray(4096)
+            val n = f.read(head)
+            val info = probe(head, n)
+            if (!info.hasArm64) return null
+            val sliceAt: Long = if (!info.universal) 0L else {
+                val wide = be32(head, 0) == 0xCAFEBABF.toInt()
+                val record = if (wide) 32 else 20
+                val i = info.cpuTypes.indexOf(CPU_ARM64)
+                val o = 8 + i * record + 8  // cputype, cpusubtype, then the slice's offset
+                if (wide) (be32(head, o).toLong() shl 32) or (be32(head, o + 4).toLong() and 0xFFFFFFFFL)
+                else be32(head, o).toLong() and 0xFFFFFFFFL
+            }
+            val h = ByteArray(16)
+            f.seek(sliceAt)
+            if (f.read(h) < 16 || Integer.reverseBytes(be32(h, 0)) != 0xFEEDFACF.toInt()) return null
+            Integer.reverseBytes(be32(h, 12))
+        }
+    } catch (_: Exception) {
+        null
+    }
+
     private fun be32(b: ByteArray, o: Int): Int =
         ((b[o].toInt() and 0xFF) shl 24) or ((b[o + 1].toInt() and 0xFF) shl 16) or
             ((b[o + 2].toInt() and 0xFF) shl 8) or (b[o + 3].toInt() and 0xFF)
@@ -144,6 +277,12 @@ class MacBundle(
     /** Where the game looks for its files: the folder that holds the .app (Cyberpunk keeps archive/ there). */
     val dataRoot: File,
     val problem: String?,
+    /** Set when the files show a Windows game in a wrapper ([WrapperCheck]); [problem] then says so. */
+    val wrapper: WrapperCheck.Found? = null,
+    /** The bundle's launch script as read ([LaunchScript]) when the game is started through one; null otherwise. */
+    val launch: LaunchScript.Parsed? = null,
+    /** [problem] in Russian, for the launcher's Russian interface; null where only the English text exists. */
+    val problemRu: String? = null,
 )
 
 object MacBundles {
@@ -190,6 +329,69 @@ object MacBundles {
         return dir.listFiles()?.firstOrNull { it.name.equals(name, ignoreCase = true) }
     }
 
+    /**
+     * Something of a bundle that can be started: [main] is the one Info.plist names; [helper] marks what looks like a
+     * tool of the game rather than the game (a crash reporter, an updater), by its name.
+     */
+    class LaunchTarget(val file: File, val name: String, val main: Boolean, val helper: Boolean)
+
+    private val HELPER_WORDS = listOf("crash", "report", "updat", "helper", "uninstall", "install", "setup", "diagnos", "bootstrap")
+
+    /**
+     * What of [app] can be started here: the arm64 executables in Contents/MacOS, and the executables of bundles
+     * nested in it (Contents/MacOS, Helpers, Resources, Frameworks, SharedSupport). The one Info.plist names comes
+     * first, tools last. One entry (or none) means there is nothing to choose.
+     */
+    fun launchTargets(app: File): List<LaunchTarget> {
+        val contents = child(app, "Contents") ?: return emptyList()
+        val mainExe = inspect(app)?.executable?.absoluteFile
+        // A Game Guide launcher only starts the game's executable (execv), which is offered here directly.
+        val guideLauncher = gameGuideLauncher(app)?.absoluteFile
+        val out = LinkedHashMap<String, LaunchTarget>()
+        fun add(f: File, name: String) {
+            if (!f.isFile || out.containsKey(f.absolutePath) || f.absoluteFile == guideLauncher) return
+            // Programs only: Contents/MacOS also holds libraries (Civilization VI: libtbb.dylib, GameCore_XP2.dll).
+            if (f.absoluteFile == mainExe) {
+                if (!runCatching { MachO.probe(f).hasArm64 }.getOrDefault(false)) return
+            } else if (runCatching { MachO.arm64FileType(f) }.getOrNull() != MachO.MH_EXECUTE) return
+            val lower = name.lowercase()
+            out[f.absolutePath] = LaunchTarget(f.absoluteFile, name, f.absoluteFile == mainExe, HELPER_WORDS.any { lower.contains(it) })
+        }
+        child(contents, "MacOS")?.listFiles()?.sortedBy { it.name.lowercase() }?.forEach { if (it.isFile && !it.name.startsWith(".")) add(it, it.name) }
+        for (dirName in listOf("MacOS", "Helpers", "Resources", "Frameworks", "SharedSupport")) {
+            child(contents, dirName)?.listFiles()?.sortedBy { it.name.lowercase() }?.forEach { nested ->
+                if (isAppDir(nested)) inspect(nested)?.let { b -> b.executable?.let { add(it, b.name) } }
+            }
+        }
+        return out.values.sortedWith(compareBy({ !it.main }, { it.helper }, { it.name.lowercase() }))
+    }
+
+    /**
+     * Aspyr's "Game Guide" launcher (Civilization VI 1.4.6, 2026-12-10): CFBundleExecutable (Civ6_Exe) is a launcher
+     * window from a nib; its Play button (-[AppDelegate finishLaunch]) execv()s the executable Info.plist names under
+     * GameGuide - SteamDefaultPlayExecutable for the Steam build, AppStorePlayExecutable otherwise - with the launcher's
+     * own arguments, argv[0] replaced. Machlator is the launcher here, so that executable is the game's: the bundle-
+     * relative path ("/Contents/MacOS/Civ6_Exe_Child"), when it exists and has arm64 code; null for any other bundle.
+     */
+    private fun gameGuidePlayExecutable(app: File, plist: Map<String, Any?>): File? {
+        val guide = plist["GameGuide"] as? Map<*, *> ?: return null
+        return listOf("SteamDefaultPlayExecutable", "AppStorePlayExecutable").asSequence()
+            .mapNotNull { (guide[it] as? String)?.trim()?.takeIf { s -> s.isNotEmpty() } }
+            .mapNotNull { rel ->
+                rel.split('/').filter { it.isNotEmpty() && it != "." }
+                    .fold(app as File?) { dir, part -> if (part == "..") null else child(dir, part) }
+            }
+            .firstOrNull { it.isFile && MachO.probe(it).hasArm64 }
+    }
+
+    /** The executable Info.plist names (CFBundleExecutable) when [app] has a Game Guide launcher that is not the game. */
+    fun gameGuideLauncher(app: File): File? {
+        val plist = infoPlist(app)?.let { runCatching { Plist.parseDict(it.readBytes()) }.getOrNull() } ?: return null
+        if (gameGuidePlayExecutable(app, plist) == null) return null
+        val name = (plist["CFBundleExecutable"] as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return child(child(child(app, "Contents"), "MacOS"), name)?.takeIf { it.isFile }
+    }
+
     /** Reads one bundle. Null only when [app] has no readable Info.plist dictionary at all. */
     fun inspect(app: File): MacBundle? {
         val plistFile = infoPlist(app) ?: return null
@@ -203,19 +405,46 @@ object MacBundles {
         val appName = app.name.let { if (it.length > 4) it.dropLast(4) else it }
         val contents = child(app, "Contents")
         val exeName = str("CFBundleExecutable")
-        val exe = exeName?.let { child(child(contents, "MacOS"), it) }?.takeIf { it.isFile }
+        val named = exeName?.let { child(child(contents, "MacOS"), it) }?.takeIf { it.isFile }
+        // A launch script (CFBundleExecutable = Launch.sh, or a launcher.sh where Info.plist names no executable that
+        // exists): read as data (LaunchScript), its start line names the real executable.
+        val script = when {
+            named != null && LaunchScript.isScript(named) -> named
+            named == null -> sequenceOf(child(contents, "MacOS"), contents, app).filterNotNull()
+                .flatMap { d -> LaunchScript.NAMES.asSequence().mapNotNull { child(d, it)?.takeIf { f -> f.isFile } } }.firstOrNull()
+            else -> null
+        }
+        val launch = script?.let { runCatching { LaunchScript.parse(it) }.getOrNull() }
+        val scriptExe = launch?.executable?.let { File(it) }?.let { e -> e.takeIf { it.isFile } ?: e.parentFile?.let { p -> child(p, e.name) }?.takeIf { it.isFile } }
+        val guidePlay = if (script == null) gameGuidePlayExecutable(app, plist) else null
+        val exe = if (script != null) scriptExe else guidePlay ?: named
         val arch = exe?.let { MachO.probe(it) } ?: MachO.Info(emptyList(), false)
         val resources = child(contents, "Resources")
         val icon = str("CFBundleIconFile")?.let { n ->
             child(resources, n)?.takeIf { it.isFile } ?: child(resources, "$n.icns")?.takeIf { it.isFile }
         }
         val dataRoot = app.absoluteFile.parentFile ?: app
-        val problem = when {
-            exeName == null -> "Info.plist names no executable (CFBundleExecutable)"
-            exe == null -> "the executable Contents/MacOS/$exeName is missing"
-            !arch.isMachO -> "Contents/MacOS/$exeName is not a Mach-O executable"
-            !arch.hasArm64 -> "the executable is ${arch.describe()} only: an Apple Silicon (arm64) build is needed"
-            else -> null
+        // The second check beside the executable's: an arm64 executable may be a wrapper running Windows code.
+        val wrapper = runCatching { WrapperCheck.checkOnDisk(app, dataRoot) }.getOrNull()
+        val shownExe = exe?.name ?: exeName
+        // English (the log, the tests) and Russian (the launcher's other language) side by side: this file knows no
+        // interface language, the screen picks one. The wrapper's Russian text is the library entry's (shownProblem).
+        val (problem, problemRu) = when {
+            script != null && launch == null -> "the launch script ${script.name} could not be read" to
+                "скрипт запуска ${script.name} не удалось прочитать"
+            script != null && launch?.executable == null -> "the launch script ${script.name} starts no executable that could be found" to
+                "скрипт запуска ${script.name} не запускает ни одного исполняемого файла, который удалось найти"
+            script != null && exe == null -> "the launch script ${script.name} starts ${launch?.executable?.substringAfterLast('/')}, which is missing" to
+                "скрипт запуска ${script.name} запускает ${launch?.executable?.substringAfterLast('/')}, но этого файла нет"
+            exeName == null && script == null -> "Info.plist names no executable (CFBundleExecutable)" to
+                "в Info.plist не указан исполняемый файл (CFBundleExecutable)"
+            exe == null -> "the executable Contents/MacOS/$exeName is missing" to
+                "нет исполняемого файла Contents/MacOS/$exeName"
+            !arch.isMachO -> "$shownExe is not a Mach-O executable" to "$shownExe — не исполняемый файл Mach-O"
+            !arch.hasArm64 -> "the executable${if (script != null) " $shownExe (started by ${script.name})" else ""} is ${arch.describe()} only: an Apple Silicon (arm64) build is needed" to
+                "исполняемый файл${if (script != null) " $shownExe (его запускает ${script.name})" else ""} собран только под ${arch.describe()}: нужна сборка для Apple Silicon (arm64)"
+            wrapper != null -> WrapperCheck.problemText(wrapper) to null
+            else -> null to null
         }
         return MacBundle(
             appDir = app.absoluteFile,
@@ -225,25 +454,56 @@ object MacBundles {
             executable = exe,
             arch = arch,
             iconFile = icon,
-            engine = detectEngine(app, contents, dataRoot, exe),
+            engine = detectEngine(app, contents, dataRoot, exe, str("CFBundleGetInfoString")),
             store = detectStore(contents, dataRoot, str("CFBundleIdentifier") ?: ""),
             dataRoot = dataRoot,
             problem = problem,
+            wrapper = wrapper,
+            launch = launch?.takeIf { exe != null },
+            problemRu = problemRu,
         )
     }
 
     /**
      * UE4: Contents/UE4/ (Lies of P, Stray); the version from the branch name in the executable. REDengine: archive/,
-     * engine/ and r6/ next to the .app (Cyberpunk 2077). "" when neither is recognised.
+     * engine/ and r6/ next to the .app (Cyberpunk 2077). Unity: Contents/Frameworks/UnityPlayer.dylib or
+     * Contents/Resources/Data/globalgamemanagers (Disco Elysium); see [unityEngine]. "" when none is recognised.
      */
-    private fun detectEngine(app: File, contents: File?, dataRoot: File, exe: File?): String {
+    private fun detectEngine(app: File, contents: File?, dataRoot: File, exe: File?, infoString: String?): String {
         if (child(contents, "UE4")?.isDirectory == true) {
             val v = exe?.let { ueVersion(it) }
             return if (v != null) "UE $v" else "UE4"
         }
         if (child(contents, "UE")?.isDirectory == true) return "UE5"
         if (listOf("archive", "engine", "r6").all { child(dataRoot, it)?.isDirectory == true }) return "REDengine 4"
+        unityEngine(contents, infoString)?.let { return it }
         return ""
+    }
+
+    /**
+     * "Unity 2020.3.12f1 (IL2CPP)" for a Unity player bundle, null for anything else. The version comes from
+     * CFBundleGetInfoString ("Unity Player version 2020.3.12f1 (b3b2c6512326). ..."), which Unity writes into every Mac
+     * player's Info.plist. The scripting backend: IL2CPP when Contents/Frameworks/GameAssembly.dylib is there (the C#
+     * code is compiled ahead of time), Mono when Contents/Resources/Data/Managed is (C# compiled at run time).
+     */
+    fun unityEngine(contents: File?, infoString: String?): String? {
+        val frameworks = child(contents, "Frameworks")
+        val data = child(child(contents, "Resources"), "Data")
+        val player = child(frameworks, "UnityPlayer.dylib")?.isFile == true
+        val ggm = child(data, "globalgamemanagers")?.isFile == true
+        if (!player && !ggm) return null
+        val version = infoString?.let { Regex("Unity Player version (\\d+\\.\\d+\\.\\d+[a-z]\\d+)").find(it) }
+            ?.groupValues?.get(1)
+        val backend = when {
+            child(frameworks, "GameAssembly.dylib")?.isFile == true -> "IL2CPP"
+            child(data, "Managed")?.isDirectory == true -> "Mono"
+            else -> null
+        }
+        return buildString {
+            append("Unity")
+            if (version != null) append(' ').append(version)
+            if (backend != null) append(" (").append(backend).append(')')
+        }
     }
 
     /**

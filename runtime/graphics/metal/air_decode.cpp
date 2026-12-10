@@ -38,11 +38,404 @@ uint32_t resolve_rel_id(uint32_t cur_id, uint64_t rel_op) {
     return cur_id - static_cast<uint32_t>(rel_op);
 }
 
+// ---- function constants and the static initializer ----
+
+struct ScalarKind {
+    bool ok = false;
+    bool is_float = false;
+    uint32_t bits = 0;
+};
+
+ScalarKind scalar_kind(const AirModule& m, uint32_t tid) {
+    ScalarKind k;
+    if (tid >= m.types.size()) return k;
+    const AirType& t = m.types[tid];
+    if (t.kind == AirType::Int) k = {true, false, std::max<uint32_t>(t.bits, 1)};
+    else if (t.kind == AirType::Bool) k = {true, false, 1};
+    else if (t.kind == AirType::Float) k = {true, true, 32};
+    else if (t.kind == AirType::Half) k = {true, true, 16};
+    return k;
+}
+
+uint64_t mask_bits(uint64_t v, uint32_t bits) {
+    return bits >= 64 ? v : (v & ((1ULL << bits) - 1));
+}
+
+int64_t sext_bits(uint64_t v, uint32_t bits) {
+    if (bits >= 64 || bits == 0) return static_cast<int64_t>(v);
+    const unsigned sh = 64u - bits;
+    return static_cast<int64_t>(v << sh) >> sh;
+}
+
+uint16_t f32_to_f16_bits(float f) {
+    uint32_t x = 0;
+    std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const int32_t e = static_cast<int32_t>((x >> 23) & 0xFF) - 127 + 15;
+    uint32_t m = x & 0x7FFFFFu;
+    if (((x >> 23) & 0xFF) == 0xFF) return static_cast<uint16_t>(sign | 0x7C00u | (m ? 0x200u : 0u));
+    if (e >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    if (e <= 0) {
+        if (e < -10) return static_cast<uint16_t>(sign);
+        m |= 0x800000u;
+        const uint32_t shift = static_cast<uint32_t>(14 - e);
+        uint32_t h = m >> shift;
+        if ((m >> (shift - 1)) & 1u) ++h;
+        return static_cast<uint16_t>(sign | h);
+    }
+    uint32_t h = (static_cast<uint32_t>(e) << 10) | (m >> 13);
+    if (m & 0x1000u) ++h;  // round half up (enough for constants)
+    return static_cast<uint16_t>(sign | h);
+}
+
+float f16_bits_to_f32(uint16_t h) {
+    const uint32_t s = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023;
+    float v = 0.0f;
+    if (e == 0) v = std::ldexp(static_cast<float>(m), -24);
+    else if (e == 31) v = m ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
+    else v = std::ldexp(static_cast<float>(m | 1024), static_cast<int>(e) - 25);
+    return s ? -v : v;
+}
+
+double bits_to_double(uint64_t bits, const ScalarKind& k) {
+    if (k.bits == 16) return f16_bits_to_f32(static_cast<uint16_t>(bits));
+    float f = 0.0f;
+    const uint32_t b = static_cast<uint32_t>(bits);
+    std::memcpy(&f, &b, 4);
+    return f;
+}
+
+uint64_t double_to_bits(double d, const ScalarKind& k) {
+    if (k.bits == 16) return f32_to_f16_bits(static_cast<float>(d));
+    const float f = static_cast<float>(d);
+    uint32_t b = 0;
+    std::memcpy(&b, &f, 4);
+    return b;
+}
+
+// The specialised values (or 0) of the function constants listed in !air.function_constants become the initializers
+// of their globals; fc_defined records which have one (air.is_function_constant_defined).
+void apply_function_constants(AirModule& mod, const std::string& fn_name) {
+    const auto it = mod.named_md.find("air.function_constants");
+    if (it == mod.named_md.end()) return;
+    auto md = [&](uint32_t one_based) -> const AirMdNode* {
+        return one_based == 0 || one_based > mod.md_nodes.size() ? nullptr : &mod.md_nodes[one_based - 1];
+    };
+    for (uint32_t node0 : it->second) {  // NAMED_NODE: 0-based ids
+        if (node0 >= mod.md_nodes.size()) continue;
+        const AirMdNode& n = mod.md_nodes[node0];
+        const AirMdNode* g = n.elems.size() >= 4 ? md(n.elems[0]) : nullptr;
+        if (!g || !g->is_val || g->val_idx >= mod.values.size() || mod.values[g->val_idx].kind != AirValue::Global) {
+            MLR_LOGW("AIR2SPV", "%s: !air.function_constants entry %u is not {global, type, name, index}: skipped",
+                     fn_name.c_str(), node0);
+            continue;
+        }
+        const AirMdNode* ty = md(n.elems[1]);
+        const AirMdNode* nm = md(n.elems[2]);
+        const AirMdNode* ix = md(n.elems[3]);
+        uint32_t index = UINT32_MAX;
+        if (ix && ix->is_val && ix->val_idx < mod.values.size()) index = static_cast<uint32_t>(mod.values[ix->val_idx].u_val);
+        const std::string name = nm ? nm->str : std::string();
+        const uint32_t gid = g->val_idx;
+        const uint32_t tid = mod.values[gid].type_id;
+        uint32_t comps = 1, etid = tid;
+        if (tid < mod.types.size() && mod.types[tid].kind == AirType::Vector && !mod.types[tid].elems.empty()) {
+            comps = mod.types[tid].count;
+            etid = mod.types[tid].elems[0];
+        }
+        const ScalarKind k = scalar_kind(mod, etid);
+        if (!k.ok) {
+            MLR_LOGW("AIR2SPV", "%s: function constant %s (index %u, %s) has a type the translator does not specialise: "
+                     "left undefined", fn_name.c_str(), name.c_str(), index, ty ? ty->str.c_str() : "?");
+            mod.fc_globals.insert(gid);
+            continue;
+        }
+        const FunctionConstantValue* v = find_function_constant(mod.fc_values, index, name);
+        std::vector<uint64_t> words(comps, 0);
+        if (v) {
+            for (uint32_t c = 0; c < comps; ++c) {
+                bool is_f = false;
+                double f = 0;
+                int64_t i = 0;
+                if (!function_constant_component(*v, c, is_f, f, i)) continue;
+                if (k.bits == 1) words[c] = (is_f ? f != 0.0 : i != 0) ? 1 : 0;
+                else if (k.is_float) words[c] = double_to_bits(is_f ? f : static_cast<double>(i), k);
+                else words[c] = mask_bits(static_cast<uint64_t>(is_f ? static_cast<int64_t>(f) : i), k.bits);
+            }
+            if (function_constant_components(v->type) != comps) {
+                MLR_LOGW("AIR2SPV", "%s: function constant %s (index %u) is %s, the value given has MTLDataType %u",
+                         fn_name.c_str(), name.c_str(), index, ty ? ty->str.c_str() : "?", v->type);
+            }
+            mod.fc_defined.insert(gid);
+        }
+        mod.fc_globals.insert(gid);
+        mod.global_init_words[gid] = std::move(words);
+    }
+}
+
+// Evaluates the static initializer (straight-line scalar code: loads of globals, air.is_function_constant_defined,
+// integer / float arithmetic, compares, casts, selects, stores to globals). Its stores become the globals'
+// initializers. Anything else leaves every global as declared (logged).
+void run_static_init(AirModule& mod, const std::string& fn_name, const std::vector<AirInst>& insts,
+                     const std::vector<AirValue>& locals, uint32_t base) {
+    struct Val {
+        bool ok = false;
+        uint64_t bits = 0;
+        uint32_t global = ~0u;
+    };
+    std::vector<Val> lv(locals.size());
+    auto type_of = [&](uint32_t id) -> uint32_t {
+        if (id < base) return id < mod.values.size() ? mod.values[id].type_id : ~0u;
+        return id - base < locals.size() ? locals[id - base].type_id : ~0u;
+    };
+    auto get = [&](uint32_t id, Val& out) -> bool {
+        out = Val{};
+        // A pointer cast constant expression around a global (typed-pointer AIR: `bitcast (i32 addrspace(2)* @fc to
+        // i8 addrspace(2)*)`, the argument of air.is_function_constant_defined) stands for the global.
+        for (int depth = 0; depth < 4; ++depth) {
+            const AirValue* cv = id < base ? (id < mod.values.size() ? &mod.values[id] : nullptr)
+                                           : (id - base < locals.size() ? &locals[id - base] : nullptr);
+            if (!cv || cv->kind != AirValue::Const || cv->ce_rec_code != 11 /* CE_CAST */ || cv->elems.size() != 1) break;
+            id = cv->elems[0];
+        }
+        if (id >= base) {
+            if (id - base >= lv.size() || !lv[id - base].ok) return false;
+            out = lv[id - base];
+            return true;
+        }
+        if (id >= mod.values.size()) return false;
+        const AirValue& v = mod.values[id];
+        if (v.kind == AirValue::Global) {
+            out.ok = true;
+            out.global = id;
+            return true;
+        }
+        if (v.kind != AirValue::Const || v.ce_rec_code != 0 || !v.elems.empty() || !v.data_words.empty()) return false;
+        const ScalarKind k = scalar_kind(mod, v.type_id);
+        if (!k.ok) return false;
+        out.ok = true;
+        if (v.is_null || v.is_undef) return true;
+        out.bits = k.is_float && k.bits == 32 ? double_to_bits(v.f_val, k) : mask_bits(v.u_val, k.bits);
+        return true;
+    };
+    // Current value of a scalar global: a store earlier in the initializer, a function constant, or its initializer.
+    std::unordered_map<uint32_t, uint64_t> stores;
+    auto load_global = [&](uint32_t g, Val& out) -> bool {
+        if (auto s = stores.find(g); s != stores.end()) {
+            out.bits = s->second;
+        } else if (auto w = mod.global_init_words.find(g); w != mod.global_init_words.end() && w->second.size() == 1) {
+            out.bits = w->second[0];
+        } else {
+            const AirValue& gv = mod.values[g];
+            Val init;
+            if (gv.init_id == 0 || !get(gv.init_id - 1, init)) return false;
+            out.bits = init.bits;
+        }
+        out.ok = true;
+        out.global = ~0u;
+        return true;
+    };
+    std::string why;
+    for (const AirInst& in : insts) {
+        Val a, b, c, r;
+        const uint32_t rt = in.val_idx != ~0u ? type_of(in.val_idx) : ~0u;
+        const ScalarKind rk = scalar_kind(mod, rt);
+        switch (in.rec_code) {
+            case 20: /* LOAD */
+                if (in.args.empty() || !get(in.args[0], a) || a.global == ~0u || !rk.ok || !load_global(a.global, r)) {
+                    why = "a load that is not of a scalar global";
+                }
+                break;
+            case 24:
+            case 44: /* STORE */
+                if (in.args.size() < 2 || !get(in.args[0], a) || a.global == ~0u || !get(in.args[1], b) ||
+                    b.global != ~0u || !scalar_kind(mod, mod.values[a.global].type_id).ok) {
+                    why = "a store that is not of a scalar to a global";
+                } else {
+                    stores[a.global] = b.bits;
+                }
+                break;
+            case 34: { /* CALL */
+                const std::string& cn = in.callee_val_idx < mod.values.size() ? mod.values[in.callee_val_idx].name : "";
+                if (cn.rfind("air.is_function_constant_defined", 0) == 0 && !in.args.empty() && get(in.args[0], a) &&
+                    a.global != ~0u) {
+                    r.ok = true;
+                    r.bits = mod.fc_defined.count(a.global) ? 1 : 0;
+                } else {
+                    why = "a call of " + (cn.empty() ? std::string("?") : cn) + " (" + std::to_string(in.args.size()) +
+                          " args, first " + (in.args.empty() ? std::string("-") : std::to_string(in.args[0])) +
+                          ", base " + std::to_string(base) + ")";
+                }
+                break;
+            }
+            case 5:
+            case 29: /* SELECT: [true, false, cond] */
+                if (in.args.size() < 3 || !get(in.args[0], a) || !get(in.args[1], b) || !get(in.args[2], c) ||
+                    a.global != ~0u || b.global != ~0u) {
+                    why = "a select of non-scalars";
+                } else {
+                    r = (c.bits & 1) ? a : b;
+                }
+                break;
+            case 2: { /* BINOP */
+                const ScalarKind k = scalar_kind(mod, in.explicit_type);
+                if (in.args.size() < 2 || !k.ok || !get(in.args[0], a) || !get(in.args[1], b)) {
+                    why = "a binary operation on non-scalars";
+                    break;
+                }
+                r.ok = true;
+                if (k.is_float) {
+                    const double x = bits_to_double(a.bits, k), y = bits_to_double(b.bits, k);
+                    double z = 0;
+                    switch (in.op_kind) {
+                        case 0: z = x + y; break;
+                        case 1: z = x - y; break;
+                        case 2: z = x * y; break;
+                        case 4: z = x / y; break;
+                        default: why = "float binary operation " + std::to_string(in.op_kind);
+                    }
+                    r.bits = double_to_bits(z, k);
+                    break;
+                }
+                const uint64_t x = a.bits, y = b.bits;
+                const int64_t sx = sext_bits(x, k.bits), sy = sext_bits(y, k.bits);
+                uint64_t z = 0;
+                switch (in.op_kind) {
+                    case 0: z = x + y; break;
+                    case 1: z = x - y; break;
+                    case 2: z = x * y; break;
+                    case 3: if (y) z = x / y; else why = "division by zero"; break;
+                    case 4: if (sy) z = static_cast<uint64_t>(sx / sy); else why = "division by zero"; break;
+                    case 5: if (y) z = x % y; else why = "division by zero"; break;
+                    case 6: if (sy) z = static_cast<uint64_t>(sx % sy); else why = "division by zero"; break;
+                    case 7: z = y < 64 ? x << y : 0; break;
+                    case 8: z = y < 64 ? x >> y : 0; break;
+                    case 9: z = static_cast<uint64_t>(sx >> (y < 63 ? y : 63)); break;
+                    case 10: z = x & y; break;
+                    case 11: z = x | y; break;
+                    case 12: z = x ^ y; break;
+                    default: why = "binary operation " + std::to_string(in.op_kind);
+                }
+                r.bits = mask_bits(z, k.bits);
+                break;
+            }
+            case 28: { /* CMP2 */
+                const ScalarKind k = scalar_kind(mod, in.explicit_type);
+                if (in.args.size() < 2 || !k.ok || !get(in.args[0], a) || !get(in.args[1], b)) {
+                    why = "a compare of non-scalars";
+                    break;
+                }
+                bool z = false;
+                if (k.is_float) {
+                    const double x = bits_to_double(a.bits, k), y = bits_to_double(b.bits, k);
+                    const bool uno = std::isnan(x) || std::isnan(y);
+                    switch (in.op_kind) {  // FCMP: 1 OEQ, 2 OGT, 3 OGE, 4 OLT, 5 OLE, 6 ONE, 7 ORD, 8 UNO, 9 UEQ ...
+                        case 1: z = !uno && x == y; break;
+                        case 2: z = !uno && x > y; break;
+                        case 3: z = !uno && x >= y; break;
+                        case 4: z = !uno && x < y; break;
+                        case 5: z = !uno && x <= y; break;
+                        case 6: z = !uno && x != y; break;
+                        case 14: z = uno || x != y; break;
+                        default: why = "float compare " + std::to_string(in.op_kind);
+                    }
+                } else {
+                    const uint64_t x = a.bits, y = b.bits;
+                    const int64_t sx = sext_bits(x, k.bits), sy = sext_bits(y, k.bits);
+                    switch (in.op_kind) {
+                        case 32: z = x == y; break;
+                        case 33: z = x != y; break;
+                        case 34: z = x > y; break;
+                        case 35: z = x >= y; break;
+                        case 36: z = x < y; break;
+                        case 37: z = x <= y; break;
+                        case 38: z = sx > sy; break;
+                        case 39: z = sx >= sy; break;
+                        case 40: z = sx < sy; break;
+                        case 41: z = sx <= sy; break;
+                        default: why = "integer compare " + std::to_string(in.op_kind);
+                    }
+                }
+                r.ok = true;
+                r.bits = z ? 1 : 0;
+                break;
+            }
+            case 3: { /* CAST */
+                const ScalarKind from = in.args.empty() ? ScalarKind{} : scalar_kind(mod, type_of(in.args[0]));
+                const ScalarKind to = scalar_kind(mod, in.explicit_type);
+                if (in.args.empty() || !from.ok || !to.ok || !get(in.args[0], a) || a.global != ~0u) {
+                    why = "a cast of non-scalars";
+                    break;
+                }
+                r.ok = true;
+                switch (in.op_kind) {
+                    case 0: /* trunc */
+                    case 1: /* zext */ r.bits = mask_bits(a.bits, to.bits); break;
+                    case 2: /* sext */ r.bits = mask_bits(static_cast<uint64_t>(sext_bits(a.bits, from.bits)), to.bits); break;
+                    case 3: /* fptoui */ r.bits = mask_bits(static_cast<uint64_t>(bits_to_double(a.bits, from)), to.bits); break;
+                    case 4: /* fptosi */
+                        r.bits = mask_bits(static_cast<uint64_t>(static_cast<int64_t>(bits_to_double(a.bits, from))), to.bits);
+                        break;
+                    case 5: /* uitofp */ r.bits = double_to_bits(static_cast<double>(a.bits), to); break;
+                    case 6: /* sitofp */ r.bits = double_to_bits(static_cast<double>(sext_bits(a.bits, from.bits)), to); break;
+                    case 7: /* fptrunc */
+                    case 8: /* fpext */ r.bits = double_to_bits(bits_to_double(a.bits, from), to); break;
+                    case 11: /* bitcast */ r.bits = a.bits; break;
+                    default: why = "cast " + std::to_string(in.op_kind);
+                }
+                break;
+            }
+            case 58: /* FREEZE */
+                if (in.args.empty() || !get(in.args[0], r)) why = "a freeze of an unknown value";
+                break;
+            case 10: /* RET */
+                break;
+            default:
+                why = "instruction record " + std::to_string(in.rec_code);
+        }
+        if (!why.empty()) break;
+        if (in.val_idx != ~0u && in.val_idx >= base && in.val_idx - base < lv.size()) {
+            if (!r.ok) {
+                why = "a value it cannot compute (record " + std::to_string(in.rec_code) + ")";
+                break;
+            }
+            lv[in.val_idx - base] = r;
+        }
+        if (in.rec_code == 10) break;
+    }
+    if (!why.empty()) {
+        MLR_LOGW("AIR2SPV", "%s: the static initializer (air.static_init) has %s: not run, the globals keep their "
+                 "declared initializers", fn_name.c_str(), why.c_str());
+        return;
+    }
+    for (const auto& [g, bits] : stores) mod.global_init_words[g] = {bits};
+    MLR_LOGI("AIR2SPV", "%s: static initializer run: %zu global(s) set", fn_name.c_str(), stores.size());
+}
+
 }  // namespace
 
-bool decode_air_module(const MetallibFunction& fn, AirModule& mod, std::string& out_error) {
+bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::string& out_error) {
     mod = AirModule{};
-    mod.stage = fn.stage;
+    mod.stage = fn_in.stage;
+    // A function specialised with function constant values: the values, then the library's bitcode.
+    MetallibFunction spec_inner;
+    std::vector<FunctionConstantValue> spec_values;
+    const bool specialized = split_specialized_function(fn_in, &spec_values, &spec_inner);
+    const MetallibFunction& fn = specialized ? spec_inner : fn_in;
+    mod.fc_values = std::move(spec_values);
+
+    // Static initializer (a function in section "air.static_init", @llvm.global_ctors): SPIRV-Cross output computes
+    // constants derived from function constants there (Lies of P Global cs Main_000026bf: spvLinearTextureAlignment =
+    // is_function_constant_defined(Override) ? Override : 4). It comes before the entry function in the module; it is
+    // decoded on its own (init_*), evaluated after the module is read, and its stores become initializers.
+    std::vector<std::string> section_names;      // MODULE_CODE_SECTIONNAME, 1-based in FUNCTION records
+    std::unordered_set<uint32_t> static_init_fns;  // function values in section air.static_init
+    bool capturing_init = false;
+    uint32_t init_value_base = 0;
+    size_t init_md_base = 0;
+    std::vector<AirInst> init_insts;
+    std::vector<AirValue> init_values;
+    bool init_after_entry = false;  // a static initializer after the entry function: not decoded (logged)
     std::string pending_struct_name;
     uint32_t cur_const_type = 0;
     bool in_func = false;
@@ -81,6 +474,21 @@ bool decode_air_module(const MetallibFunction& fn, AirModule& mod, std::string& 
                         func_blocks_seen < defined_fns.size() ? defined_fns[func_blocks_seen] : ~0u;
                     ++func_blocks_seen;
                     in_func = !entry_func_decoded;
+                    if (this_fn != ~0u && static_init_fns.count(this_fn)) {
+                        if (entry_func_decoded) {
+                            init_after_entry = true;
+                            in_func = false;
+                            return;
+                        }
+                        capturing_init = true;
+                        init_value_base = static_cast<uint32_t>(mod.values.size());
+                        init_md_base = mod.md_nodes.size();
+                        func_inst_bb = 0;
+                        func_start_val_idx = init_value_base;
+                        // Its value is not the entry's: the entry search below starts after it.
+                        while (cur_fn_idx < mod.values.size() && cur_fn_idx <= this_fn) ++cur_fn_idx;
+                        return;
+                    }
                     if (entry_func_decoded && inline_callee != ~0u && this_fn == inline_callee) {
                         in_func = inlining = true;
                         inline_callee = ~0u;
@@ -116,6 +524,22 @@ bool decode_air_module(const MetallibFunction& fn, AirModule& mod, std::string& 
             }
             if (ev.kind == BitcodeRecord::Kind::EndBlock) {
                 if (!block_stack.empty()) {
+                    if (block_stack.back() == 12 && capturing_init) {
+                        // The static initializer's body is set aside; its local values go (the entry function numbers
+                        // its own from the module's value count again).
+                        capturing_init = false;
+                        in_func = false;
+                        init_insts = std::move(mod.insts);
+                        mod.insts.clear();
+                        init_values.assign(mod.values.begin() + init_value_base, mod.values.end());
+                        mod.values.resize(init_value_base);
+                        mod.md_nodes.resize(init_md_base);
+                        mod.num_bbs = 0;
+                        mod.fwd_ref_types.clear();
+                        mod.has_fwd_ref = false;
+                        block_stack.pop_back();
+                        return;
+                    }
                     if (block_stack.back() == 12 && in_func) {
                         in_func = false;
                         const size_t n = mod.insts.size();
@@ -191,6 +615,10 @@ bool decode_air_module(const MetallibFunction& fn, AirModule& mod, std::string& 
             } else if (bid == 8 /* MODULE_BLOCK_ID */) {
                 if (rc == 1 && !ops.empty()) {
                     mod.version = static_cast<uint32_t>(ops[0]);
+                } else if (rc == 5 /* SECTIONNAME: [chars] */) {
+                    std::string s;
+                    for (uint64_t c : ops) s.push_back(static_cast<char>(c));
+                    section_names.push_back(std::move(s));
                 } else if (rc == 7 /* GLOBALVAR */ && ops.size() >= 5) {
                     AirValue gv;
                     gv.kind = AirValue::Global;
@@ -221,6 +649,11 @@ bool decode_air_module(const MetallibFunction& fn, AirModule& mod, std::string& 
                     if (!is_proto) {
                         ++func_def_seen;
                         defined_fns.push_back(static_cast<uint32_t>(mod.values.size()));
+                        // [strtab offset, size, type, cc, isproto, linkage, paramattr, alignment, section, ...]
+                        if (ops.size() > 8 && ops[8] != 0 && ops[8] <= section_names.size() &&
+                            section_names[ops[8] - 1] == "air.static_init") {
+                            static_init_fns.insert(static_cast<uint32_t>(mod.values.size()));
+                        }
                     }
                     mod.values.push_back(std::move(fv));
                 }
@@ -721,7 +1154,7 @@ bool decode_air_module(const MetallibFunction& fn, AirModule& mod, std::string& 
                         // Debug locations, operand bundles and block-address users define no value and do nothing.
                         if (rc == 33 /* DEBUG_LOC_AGAIN */ || rc == 35 /* DEBUG_LOC */ || rc == 55 /* OPERAND_BUNDLE */ ||
                             rc == 60 /* BLOCKADDR_USERS */ || (rc >= 61 && rc <= 65) /* DEBUG_RECORD_* */) {
-                            break;
+                            return;
                         }
                         // Anything else the decoder does not model fails the translation: skipping a record that
                         // defines a value (CMPXCHG, VAARG, LANDINGPAD, the pre-LLVM-3.3 GEP / CMP forms, ...) shifts
@@ -789,6 +1222,17 @@ bool decode_air_module(const MetallibFunction& fn, AirModule& mod, std::string& 
             }
         }
     }
+    for (AirValue& v : init_values) {
+        if (v.kind == AirValue::Global && v.name.empty() && v.strtab_len > 0) {
+            v.name = read_strtab(mod.strtab, v.strtab_off, v.strtab_len);
+        }
+    }
+    apply_function_constants(mod, fn.name);
+    if (!init_insts.empty()) run_static_init(mod, fn.name, init_insts, init_values, init_value_base);
+    if (init_after_entry) {
+        MLR_LOGW("AIR2SPV", "%s: the static initializer (air.static_init) follows the entry function and is not run: "
+                 "the globals it sets keep their declared initializers", fn.name.c_str());
+    }
 
     // Parse AIR metadata (!air.vertex / !air.fragment / !air.kernel)
     auto get_md_str = [&](uint32_t one_based_id) -> const std::string& {
@@ -810,8 +1254,28 @@ bool decode_air_module(const MetallibFunction& fn, AirModule& mod, std::string& 
             // Metal then runs the depth / stencil tests and their writes before the fragment function, so the
             // function's buffer and texture writes happen only for fragments that pass. Without the execution mode
             // Vulkan runs them after it, and a function with side effects has to run for hidden fragments too.
+            auto md_u32 = [&](uint32_t one_based_id) -> uint32_t {
+                if (one_based_id == 0 || one_based_id > mod.md_nodes.size() || !mod.md_nodes[one_based_id - 1].is_val) {
+                    return 0;
+                }
+                const uint32_t vid = mod.md_nodes[one_based_id - 1].val_idx;
+                return vid < mod.values.size() ? static_cast<uint32_t>(mod.values[vid].u_val) : 0;
+            };
             for (size_t k = 3; k < root.elems.size(); ++k) {
-                const std::string& attr = get_md_str(root.elems[k]);
+                const uint32_t nid = root.elems[k];
+                if (mod.stage == ShaderStage::Vertex && nid > 0 && nid <= mod.md_nodes.size() &&
+                    mod.md_nodes[nid - 1].elems.size() >= 4 && get_md_str(mod.md_nodes[nid - 1].elems[0]) == "air.patch") {
+                    // [[patch(triangle, N)]]: a post-tessellation vertex function.
+                    const auto& pn = mod.md_nodes[nid - 1];
+                    const std::string& kind = get_md_str(pn.elems[1]);
+                    mod.patch_type = kind == "triangle" ? 1u : kind == "quad" ? 2u : 0u;
+                    if (get_md_str(pn.elems[2]) == "air.patch_control_point") mod.patch_cps = md_u32(pn.elems[3]);
+                    if (mod.patch_type == 0) {
+                        MLR_LOGW("AIR2SPV", "%s: patch kind '%s' is not handled", fn.name.c_str(), kind.c_str());
+                    }
+                    continue;
+                }
+                const std::string& attr = get_md_str(nid);
                 if (attr.empty()) continue;
                 if (attr == "early_fragment_tests" && mod.stage == ShaderStage::Fragment) {
                     mod.early_fragment_tests = true;
@@ -912,7 +1376,13 @@ bool decode_air_module(const MetallibFunction& fn, AirModule& mod, std::string& 
                         "air.base_vertex", "air.base_instance",
                         // Fragment [[render_target_array_index]] / [[viewport_array_index]]: BuiltIn Layer /
                         // ViewportIndex inputs (layered passes, cache v57).
-                        "air.render_target_array_index", "air.viewport_array_index"};
+                        "air.render_target_array_index", "air.viewport_array_index",
+                        // Post-tessellation vertex function: the control points, [[position_in_patch]], [[patch_id]];
+                        // compute [[stage_in]] (hull kernels fetching through an MTLStageInputOutputDescriptor).
+                        "air.patch_control_point_input", "air.position_in_patch", "air.patch_id", "air.stage_in",
+                        // Fragment [[sample_mask]] input (SV_Coverage; Control's materialPS, 133 shaders in the
+                        // 0.1.94 log): BuiltIn SampleMask since 0.1.96, read as 0 before (A/B legacy_sample_mask).
+                        "air.sample_mask_in"};
                     auto known = [](const std::string& s) {
                         for (const char* n : kKnownSemantics) {
                             if (s == n) return true;
@@ -921,7 +1391,30 @@ bool decode_air_module(const MetallibFunction& fn, AirModule& mod, std::string& 
                     };
                     for (size_t k = 1; k < inode.elems.size(); ++k) {
                         const std::string& s = get_md_str(inode.elems[k]);
-                        if (known(s)) {
+                        const uint32_t sub = inode.elems[k];
+                        if (pm.semantic == "air.patch_control_point_input" && sub > 0 && sub <= mod.md_nodes.size() &&
+                            mod.md_nodes[sub - 1].elems.size() >= 2 &&
+                            get_md_str(mod.md_nodes[sub - 1].elems[0]) == "air.location_index") {
+                            // !{!"air.location_index", i32 L, i32 1, !"generated(..)", !"air.arg_type_name", !"float4", ..}
+                            const auto& cn = mod.md_nodes[sub - 1];
+                            AirModule::PatchCpInput ci;
+                            ci.location = md_u32(cn.elems[1]);
+                            for (size_t q = 2; q + 1 < cn.elems.size(); ++q) {
+                                if (get_md_str(cn.elems[q]) == "air.arg_type_name") ci.type_name = get_md_str(cn.elems[q + 1]);
+                            }
+                            mod.patch_cp_inputs.push_back(std::move(ci));
+                            continue;
+                        }
+                        if (s == "air.render_target" && k + 1 < inode.elems.size()) {
+                            // Framebuffer fetch: a fragment parameter [[color(n)]] reads the pixel's current value of
+                            // color attachment n. !{i32 arg, !"air.render_target", i32 <color>, i32 <index>, ...}
+                            pm.semantic = s;
+                            const uint32_t mid = inode.elems[k + 1];
+                            if (mid > 0 && mid <= mod.md_nodes.size() && mod.md_nodes[mid - 1].is_val) {
+                                const uint32_t vid = mod.md_nodes[mid - 1].val_idx;
+                                if (vid < mod.values.size()) pm.location_idx = static_cast<uint32_t>(mod.values[vid].u_val);
+                            }
+                        } else if (known(s)) {
                             pm.semantic = s;
                         } else if (k == 1 && s.rfind("air.", 0) == 0) {
                             pm.unknown = s;
@@ -933,6 +1426,43 @@ bool decode_air_module(const MetallibFunction& fn, AirModule& mod, std::string& 
                             }
                         } else if (s == "air.arg_unused") {
                             pm.unused = true;
+                        } else if (s == "air.arg_type_size" && k + 1 < inode.elems.size()) {
+                            pm.arg_size = md_u32(inode.elems[k + 1]);
+                        } else if (s == "air.arg_type_align_size" && k + 1 < inode.elems.size()) {
+                            pm.arg_align = md_u32(inode.elems[k + 1]);
+                        } else if (s == "air.struct_type_info" && k + 1 < inode.elems.size() &&
+                                   pm.semantic == "air.indirect_buffer") {
+                            // Argument buffer members (MTLArgumentEncoder, 0.2.57, Resident Evil Village): groups of
+                            // {i32 offset, i32 size, i32 array, !"type", !"name"}, each followed by
+                            // !"air.indirect_argument", !{i32 n, !"air.texture", !"air.location_index", i32 id, i32 count,
+                            // ...} when the member is a resource the encoder sets.
+                            const uint32_t sid = inode.elems[k + 1];
+                            if (sid > 0 && sid <= mod.md_nodes.size()) {
+                                const auto& sn = mod.md_nodes[sid - 1];
+                                for (size_t q = 0; q + 4 < sn.elems.size();) {
+                                    AirParamMeta::ArgBufMember m;
+                                    m.offset = md_u32(sn.elems[q]);
+                                    m.size = md_u32(sn.elems[q + 1]);
+                                    m.count = std::max(1u, md_u32(sn.elems[q + 2]));  // array length, 0 = not an array
+                                    m.name = get_md_str(sn.elems[q + 4]);
+                                    q += 5;
+                                    if (q + 1 < sn.elems.size() && get_md_str(sn.elems[q]) == "air.indirect_argument") {
+                                        const uint32_t aid = sn.elems[q + 1];
+                                        q += 2;
+                                        if (aid > 0 && aid <= mod.md_nodes.size()) {
+                                            const auto& an = mod.md_nodes[aid - 1];
+                                            if (an.elems.size() >= 2) m.kind = get_md_str(an.elems[1]);
+                                            for (size_t r = 2; r + 1 < an.elems.size(); ++r) {
+                                                if (get_md_str(an.elems[r]) == "air.location_index") {
+                                                    m.id = md_u32(an.elems[r + 1]);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    pm.arg_members.push_back(std::move(m));
+                                }
+                            }
                         } else if (s == "air.arg_type_name" && k + 1 < inode.elems.size()) {
                             pm.type_name = get_md_str(inode.elems[k + 1]);
                         } else if (s.size() > 6 && s.rfind("user(", 0) == 0 && s.back() == ')') {
@@ -954,6 +1484,19 @@ bool decode_air_module(const MetallibFunction& fn, AirModule& mod, std::string& 
     }
 
     return true;
+}
+
+bool air_argument_buffer_layout(const MetallibFunction& fn, uint32_t buffer_index, AirParamMeta& out, std::string& err) {
+    AirModule mod;
+    if (!decode_air_module(fn, mod, err)) return false;
+    for (AirParamMeta& pm : mod.param_meta) {
+        if (pm.semantic == "air.indirect_buffer" && pm.location_idx == buffer_index) {
+            out = std::move(pm);
+            return true;
+        }
+    }
+    err = "no argument buffer at this buffer index";
+    return false;
 }
 
 }  // namespace machlator::gfx::metal::air

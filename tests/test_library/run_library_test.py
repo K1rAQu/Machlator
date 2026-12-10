@@ -21,7 +21,7 @@ import toolchain  # noqa: E402
 
 WORK = ROOT / "work" / "test_library"
 KT = ROOT / "android-app" / "src" / "main" / "kotlin" / "com" / "K1rAQu" / "Machlator"
-SOURCES = [KT / "Plist.kt", KT / "MacBundle.kt", Path(__file__).resolve().parent / "LibraryTest.kt"]
+SOURCES = [KT / "Plist.kt", KT / "MacBundle.kt", KT / "LaunchScript.kt", Path(__file__).resolve().parent / "LibraryTest.kt"]
 # The bundles on the developer's machine (read-only). First existing path of each game is used.
 GAMES = {
     "cp2077": [Path(r"F:\CP2077\Cyberpunk2077.app")],

@@ -17,11 +17,21 @@ namespace machlator::gfx::vk::perf_hint {
 // frame: "late" on every GPU-bound frame) stays as an A/B arm, set_legacy_measure(true).
 //
 // The hinted thread list is rescanned every 10 s (and at once when a hinted thread has ended) on a thread of its own,
-// mlr-adpf-scan; the present thread only hands the result to the session.
+// mlr-adpf-scan; the present thread only hands the result to the session. Since 0.2.60 a rescan also adds the busiest
+// threads the names miss (at least 10% of a core since the previous scan, 8 at most, not the runtime's mlr-* threads),
+// so a game of an engine without a name list (Resident Evil Village: JobThread, ResourceManager) is hinted on its
+// real frame threads and not on the committing thread alone.
 
 // The setting (MachlatorJni.nativeSetAdpf); `power_efficient` = also APerformanceHint_setPreferPowerEfficiency (API
 // 35). Any thread, before or while the game runs: the next present opens, closes or adjusts the session.
 void configure(bool on, bool power_efficient);
+
+// More frame threads for the hint session, by the start of their names as the kernel shows them (15 characters at
+// most). The core's own list is the committing thread and the names it has matched since 0.1.193 (redDispatcher*,
+// GameThread*); an engine module adds its engine's (Unreal: RenderThread, RHIThread), without which a game of that
+// engine was hinted on one or two of the threads that build its frame. Called at start, before the session exists;
+// at most 8 prefixes, further ones are ignored and logged.
+void add_frame_thread_prefix(const char* prefix);
 
 // A/B switch of the measure (runtime audit V2). false (default) = thread CPU time vs the pacing period; true = the
 // legacy measure. Meant to be set once at start (launcher); a change while the game runs applies from the next present.

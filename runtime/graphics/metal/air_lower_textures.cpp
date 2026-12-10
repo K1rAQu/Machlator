@@ -42,7 +42,13 @@ uint32_t AirLowering::emit_slot32(uint32_t handle, uint64_t base) {
 }
 
 bool AirLowering::is_rw_tex_read_2d(const AirInst& ins, const std::string& n) {
-    if (n.find("air.read_texture_2d") == std::string::npos || ins.args.size() < 2) return false;
+    // 1D textures are 2D images of height 1 with the same argument layout (tex, coord, [layer,] lod, access): a
+    // read_write one is read through its storage image too (until 2026-12-09 it went through OpImageFetch of the
+    // sampled view, not coherent with the shader's own writes).
+    if ((n.find("air.read_texture_2d") == std::string::npos && n.rfind("air.read_texture_1d", 0) != 0) ||
+        ins.args.size() < 2) {
+        return false;
+    }
     const bool is_arr = n.find("array") != std::string::npos;
     const uint32_t lod_arg = is_arr ? 3u : 2u;
     const uint32_t acc_arg = is_arr ? 4u : 3u;
@@ -267,10 +273,20 @@ bool AirLowering::call_sample_texture_3d_cube(const AirInst& inst, const std::st
         }
         // 3d: (.., float3, i1, int3 offset, i1 is_level, float, float min_lod, i32);
         // cube_array: (.., float3, layer, i1 is_level, float, float min_lod, i32); cube: no layer.
-        // 3d_grad: (.., float3, float3 dPdx, float3 dPdy, i1, int3 offset, i32) -- no level / min_lod arguments.
+        // 3d_grad: (.., float3, float3 dPdx, float3 dPdy, float min_lod, i1, int3 offset, i32), like 2d_grad; the
+        // form without min_lod (.., dPdy, i1, int3 offset, i32) is kept for an i1 right after dPdy. Until v0.1.71 the
+        // min_lod form was read as the short one, so the i1 became a ConstOffset (invalid SPIR-V, Palworld global fs
+        // Main_00000b28_4c795b4d).
         const bool is_grad_3d = !is_cube && cname.rfind("air.sample_texture_3d_grad", 0) == 0;
+        bool grad3d_min_lod = false;
+        if (is_grad_3d && inst.args.size() > 5) {
+            const uint32_t a5 = inst.args[5];
+            const uint32_t t5 = a5 < mod.values.size() ? mod.values[a5].type_id : ~0u;
+            grad3d_min_lod = t5 < mod.types.size() && mod.types[t5].kind == AirType::Float;
+        }
         const uint32_t lf = is_cube ? (is_cube_arr ? 4u : 3u) : 5u;
-        SampleLod sl = is_grad_3d ? sample_lod(inst, cname, ~0u, ~0u, 3u, 6u, ~0u)
+        SampleLod sl = is_grad_3d ? (grad3d_min_lod ? sample_lod(inst, cname, ~0u, ~0u, 3u, 7u, 5u)
+                                                    : sample_lod(inst, cname, ~0u, ~0u, 3u, 6u, ~0u))
                                   : sample_lod(inst, cname, lf, lf + 1, ~0u, is_cube ? ~0u : 4u, lf + 2);
         if (sl.min_lod) {
             fail_reason = "min_lod_clamp is not translated: " + cname;
@@ -341,14 +357,20 @@ bool AirLowering::call_sample_compare_depth(const AirInst& inst, const std::stri
     size_t li = ci + 1;
     size_t ri = is_arr ? ci + 2 : ci + 1;
     // After the reference: (i1, int2 offset, i1 is_level, float level_or_bias, float min_lod, i32).
-    // The lowering samples level 0 without offset; until cache v43 it assumed the arguments said so.
-    // Anything else (an offset, a bias, a level above 0, a min_lod clamp) fails the translation.
-    auto zero_arg = [&](size_t i) { return i < inst.args.size() && const_is_zero(inst.args[i]); };
-    if (ri + 5 < inst.args.size() &&
-        !(zero_arg(ri + 2) && const_flag(inst.args[ri + 3]) == 1 && zero_arg(ri + 4) && zero_arg(ri + 5))) {
-        fail_reason = "sample_compare with an offset, a bias, a level above 0 or a min_lod clamp: " + cname;
-        return true;
+    // Up to 0.2.43 only level 0 without an offset was translated and anything else failed the translation (the shader
+    // became a stub): Resident Evil Village's PS_Forward / PS_PrimitiveMesh, 1603 fragment shaders whose shadow taps
+    // carry a constant offset. Now through sample_lod, like the colour samples: an offset (ConstOffset, or Offset when
+    // not constant), an explicit level, a bias (fragment shaders: DrefImplicitLod + Bias; elsewhere the level), and a
+    // min_lod clamp ignored as there. Level 0 without an offset gives the same words as before (Lod 0.0).
+    SampleLod dref_lod;
+    dref_lod.opcode = 88;
+    dref_lod.ops = {0x2 /* Lod */, spv.const_f32(0.0f)};
+    if (ri + 5 < inst.args.size()) {
+        dref_lod = sample_lod(inst, cname, static_cast<uint32_t>(ri + 3), static_cast<uint32_t>(ri + 4), ~0u,
+                              static_cast<uint32_t>(ri + 2), static_cast<uint32_t>(ri + 5));
     }
+    // sample_lod's opcodes are the colour ones: 87 ImplicitLod -> 89 DrefImplicitLod, 88 ExplicitLod -> 90.
+    const uint32_t dref_op = dref_lod.opcode == 87 ? 89u : 90u;
     if (ri < inst.args.size() && kind_of(inst.args[ri]) == static_cast<int>(AirType::Float)) {
         uint32_t tex_h = get_val(inst.args[0]);
         uint32_t smp_h = get_val(inst.args[1]);
@@ -385,8 +407,9 @@ bool AirLowering::call_sample_compare_depth(const AirInst& inst, const std::stri
         uint32_t uvw = spv.alloc_id();
         spv.emit_op(80 /* OpCompositeConstruct */, {t_v3f32, uvw, u0, v0, w0});
         uint32_t res = spv.alloc_id();
-        spv.emit_op(90 /* OpImageSampleDrefExplicitLod */,
-                    {t_f32, res, si, uvw, get_val(inst.args[ri]), 0x2 /* Lod */, spv.const_f32(0.0f)});
+        std::vector<uint32_t> dop{t_f32, res, si, uvw, get_val(inst.args[ri])};
+        dop.insert(dop.end(), dref_lod.ops.begin(), dref_lod.ops.end());
+        spv.emit_op(dref_op /* OpImageSampleDref{Implicit,Explicit}Lod */, dop);
         if (inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Struct) {
             // { float value, <residency/extra fields> }
             const auto& st = mod.types[inst.explicit_type];
@@ -545,11 +568,24 @@ bool AirLowering::call_sample_compare_depth_cube(const AirInst& inst, const std:
 
 // air.sample_texture_2d_array, air.sample_texture_2d
 bool AirLowering::call_sample_texture_2d(const AirInst& inst, const std::string& cname) {
+    // air.sample_texture_1d / _1d_array (0.2.45): 1D textures are 2D images of height 1 (as for air.read_texture_1d),
+    // so the scalar coordinate u samples the row's centre (u, 0.5), on the layer of a 1D array. Resident Evil Village
+    // reads its IES light profiles this way: 784 fragment shaders (DeferredPS, PS_Forward, VfxPixelShader, light
+    // shafts) were stubs up to 0.2.44. Same argument layout as the 2D forms after the coordinate; an offset (a scalar)
+    // is not translated.
+    const bool is_1d = cname.rfind("air.sample_texture_1d", 0) == 0;
     if (!((cname.find("air.sample_texture_2d_array") != std::string::npos ||
-        cname.find("air.sample_texture_2d") != std::string::npos) && inst.args.size() >= 3)) {
+        cname.find("air.sample_texture_2d") != std::string::npos || is_1d) && inst.args.size() >= 3)) {
         return false;
     }
-    // args[0]=tex handle (u64), args[1]=smp handle (u64), args[2]=vec2 coord, args[3]=array idx
+    // args[0]=tex handle (u64), args[1]=smp handle (u64), args[2]=vec2 coord (1d: float), args[3]=array idx
+    if (is_1d) {
+        const uint32_t a0_1d = (cname.find("array") != std::string::npos) ? 4u : 3u;
+        if (a0_1d + 1 < inst.args.size() && !const_is_zero(inst.args[a0_1d + 1])) {
+            fail_reason = "sample_texture_1d with an offset: " + cname;
+            return true;
+        }
+    }
     uint32_t tex_h = get_val(inst.args[0]);
     uint32_t smp_h = get_val(inst.args[1]);
     uint32_t uv = get_val(inst.args[2]);
@@ -575,9 +611,16 @@ bool AirLowering::call_sample_texture_2d(const AirInst& inst, const std::string&
     spv.emit_op(86 /* OpSampledImage */, {t_sampled_img, si, tex_obj, smp_obj});
     spv.add_decorate(si, kSpvDecNonUniform);
     // Append slice 0 (or args[3]) to make vec3 UVW for arrayed 2D image
-    uint32_t u0 = spv.alloc_id(), v0 = spv.alloc_id();
-    spv.emit_op(81, {t_f32, u0, uv, 0});
-    spv.emit_op(81, {t_f32, v0, uv, 1});
+    uint32_t u0 = 0, v0 = 0;
+    if (is_1d) {
+        u0 = as_f32(inst.args[2]);  // a half coordinate widened
+        v0 = spv.const_f32(0.5f);
+    } else {
+        u0 = spv.alloc_id();
+        v0 = spv.alloc_id();
+        spv.emit_op(81, {t_f32, u0, uv, 0});
+        spv.emit_op(81, {t_f32, v0, uv, 1});
+    }
     uint32_t w0 = spv.const_f32(0.0f);
     if (cname.find("array") != std::string::npos && inst.args.size() > 3) {
         uint32_t sl_t = mod.values[inst.args[3]].type_id;
@@ -602,9 +645,13 @@ bool AirLowering::call_sample_texture_2d(const AirInst& inst, const std::string&
     // Mip selection (was a fixed level 0 before cache v31: no mipmapping or anisotropy anywhere,
     // i.e. shimmering detail and full-resolution texture traffic). See sample_lod for the layouts.
     const bool is_grad = cname.find("_grad") != std::string::npos;
+    if (is_1d && is_grad) {  // scalar gradients: the 2D image would need vec2 ones
+        fail_reason = "sample_texture_1d with gradients: " + cname;
+        return true;
+    }
     const uint32_t a0 = (cname.find("array") != std::string::npos) ? 4u : 3u;  // first arg after coord/layer
     SampleLod sl = is_grad ? sample_lod(inst, cname, ~0u, ~0u, a0, a0 + 4, a0 + 2)
-                           : sample_lod(inst, cname, a0 + 2, a0 + 3, ~0u, a0 + 1, a0 + 4);
+                           : sample_lod(inst, cname, a0 + 2, a0 + 3, ~0u, is_1d ? ~0u : a0 + 1, a0 + 4);
     if (sl.min_lod) {
         fail_reason = "min_lod_clamp is not translated: " + cname;
         return true;
@@ -711,7 +758,8 @@ void AirLowering::set_tex_vector_result(const AirInst& inst, uint32_t c_v4f) {
 
 bool AirLowering::call_read_texture_2d(const AirInst& inst, const std::string& cname) {
     if (!((cname.find("air.read_texture_2d_array") != std::string::npos ||
-        cname.find("air.read_texture_2d") != std::string::npos || cname.rfind("air.read_texture_1d.", 0) == 0) &&
+        cname.find("air.read_texture_2d") != std::string::npos || cname.rfind("air.read_texture_1d.", 0) == 0 ||
+          cname.rfind("air.read_texture_1d_array.", 0) == 0) &&
           inst.args.size() >= 2)) {
         return false;
     }
@@ -829,16 +877,20 @@ bool AirLowering::call_read_texture_2d(const AirInst& inst, const std::string& c
     return true;
 }
 
-// air.write_texture_2d, air.write_texture_3d
+// air.write_texture_2d, air.write_texture_3d, air.write_texture_1d
 bool AirLowering::call_write_texture(const AirInst& inst, const std::string& cname) {
-    if (!((cname.rfind("air.write_texture_2d", 0) == 0 && (var_simg_f != 0 || var_simg_u != 0)) ||
+    const bool is_1d = cname.rfind("air.write_texture_1d", 0) == 0;
+    if (!(((cname.rfind("air.write_texture_2d", 0) == 0 || is_1d) && (var_simg_f != 0 || var_simg_u != 0)) ||
         (cname.rfind("air.write_texture_3d", 0) == 0 && (var_simg3d_f != 0 || var_simg3d_u != 0)))) {
         return false;
     }
     // 2D: (tex, uint2 coord, [uint layer,] color, uint lod, access)
+    // 1D: (tex, uint coord, [uint layer,] color, uint lod, access): 1D textures are 2D images of height 1 (as for
+    //     air.read_texture_1d / air.sample_texture_1d), so the write goes to row 0 of the layer. Resident Evil
+    //     Village fills its IES light profiles (texture1d_array) this way in UpdateIESCS, a stub up to 0.2.60.
     // 3D: (tex, uint3 coord, color, uint lod, access) -> binding 5
     const bool is_3d = cname.rfind("air.write_texture_3d", 0) == 0;
-    bool is_arr = cname.rfind("air.write_texture_2d_array", 0) == 0;
+    bool is_arr = cname.rfind("air.write_texture_2d_array", 0) == 0 || cname.rfind("air.write_texture_1d_array", 0) == 0;
     bool is_int = cname.find(".u.") != std::string::npos || cname.find(".s.") != std::string::npos;
     size_t color_arg = is_arr ? 3 : 2;
     uint32_t img_t = is_3d ? (is_int ? t_simg3d_u : t_simg3d_f) : (is_int ? t_simg_u : t_simg_f);
@@ -866,10 +918,17 @@ bool AirLowering::call_write_texture(const AirInst& inst, const std::string& cna
     if (is_3d) {
         xyz = get_val(inst.args[1]);
     } else {
-        uint32_t xy = get_val(inst.args[1]);
-        uint32_t x = spv.alloc_id(), y = spv.alloc_id();
-        spv.emit_op(81 /* OpCompositeExtract */, {t_u32, x, xy, 0});
-        spv.emit_op(81 /* OpCompositeExtract */, {t_u32, y, xy, 1});
+        uint32_t x = 0, y = 0;
+        if (is_1d) {
+            x = get_val(inst.args[1]);
+            y = spv.const_u32(0);
+        } else {
+            uint32_t xy = get_val(inst.args[1]);
+            x = spv.alloc_id();
+            y = spv.alloc_id();
+            spv.emit_op(81 /* OpCompositeExtract */, {t_u32, x, xy, 0});
+            spv.emit_op(81 /* OpCompositeExtract */, {t_u32, y, xy, 1});
+        }
         uint32_t layer = is_arr ? get_val(inst.args[2]) : spv.const_u32(0);
         xyz = spv.alloc_id();
         spv.emit_op(80 /* OpCompositeConstruct */, {t_v3u32, xyz, x, y, layer});
@@ -880,8 +939,18 @@ bool AirLowering::call_write_texture(const AirInst& inst, const std::string& cna
                           ? mod.values[inst.args[color_arg]].spv_type
                           : map_type(mod.values[inst.args[color_arg]].type_id);
     if (have_t != want_t) {
+        // Same width (e.g. a signed v4i32 into the unsigned v4u32 the image takes): a bitcast - OpUConvert between two
+        // 32-bit types is invalid SPIR-V. Narrower integers widen by the texture's signedness (a short -1 written to
+        // an Sint image stays -1).
+        const uint32_t have_bits = spv.numeric_type_bits(have_t);
+        const bool same_width = have_bits != 0 && have_bits == spv.numeric_type_bits(want_t);
+        const bool is_sint = cname.find(".s.") != std::string::npos;
+        const uint32_t op = same_width ? 124u /* OpBitcast */
+                            : !is_int  ? 115u /* OpFConvert */
+                            : is_sint  ? 114u /* OpSConvert */
+                                       : 113u /* OpUConvert */;
         uint32_t cv = spv.alloc_id();
-        spv.emit_op(is_int ? 113 /* OpUConvert */ : 115 /* OpFConvert */, {want_t, cv, color});
+        spv.emit_op(op, {want_t, cv, color});
         color = cv;
     }
     if (!is_3d || (mod.values[inst.args[1]].spv_type ? mod.values[inst.args[1]].spv_type
@@ -1224,9 +1293,26 @@ bool AirLowering::call_texture_buffer(const AirInst& inst, const std::string& cn
     uint32_t tbl = spv.alloc_id();
     spv.emit_op(61 /* OpLoad */, {t_u64, tbl, pcp});
     uint32_t ent = op2(128 /* OpIAdd */, t_u64, tbl, op2(132 /* OpIMul */, t_u64, slot, spv.const_u64(16)));
-    uint32_t base = emit_phys_load(t_u64, 8, ent);
-    uint32_t elems = emit_phys_load(t_u32, 4, op2(128, t_u64, ent, spv.const_u64(8)));
-    uint32_t meta = emit_phys_load(t_u32, 4, op2(128, t_u64, ent, spv.const_u64(12)));
+    uint32_t base = 0, elems = 0, meta = 0;
+    if (translator_ab() & kTranslatorAbLegacyTexBufEntry) {
+        base = emit_phys_load(t_u64, 8, ent);
+        elems = emit_phys_load(t_u32, 4, op2(128, t_u64, ent, spv.const_u64(8)));
+        meta = emit_phys_load(t_u32, 4, op2(128, t_u64, ent, spv.const_u64(12)));
+    } else {
+        // The table always has kMaxBindlessTextures (65536) entries of 16 bytes and the slot is masked to 16 bits, so
+        // the entry is inside it: one read-only 16-byte load, no wild-address guard. The runtime never passes 0 for
+        // the table (it falls back to the null buffer, as for the StageArgs table). Up to 0.2.16 each of the three
+        // fields was a guarded load of its own (~30 instructions per texture-buffer read, vs:afc062497681).
+        const uint32_t ev = emit_stage_args_load(t_v4u32, 16, ent);
+        const uint32_t lo2 = spv.alloc_id();
+        spv.emit_op(79 /* OpVectorShuffle */, {spv.type_vector(t_u32, 2), lo2, ev, ev, 0, 1});
+        base = spv.alloc_id();
+        spv.emit_op(124 /* OpBitcast */, {t_u64, base, lo2});
+        elems = spv.alloc_id();
+        spv.emit_op(81 /* OpCompositeExtract */, {t_u32, elems, ev, 2});
+        meta = spv.alloc_id();
+        spv.emit_op(81 /* OpCompositeExtract */, {t_u32, meta, ev, 3});
+    }
     uint32_t bpp = op2(199 /* OpBitwiseAnd */, t_u32, meta, u32c(0xFF));
     uint32_t kind = op2(199, t_u32, op2(194 /* OpShiftRightLogical */, t_u32, meta, u32c(8)), u32c(0xFF));
     // Element address (word aligned) and byte shift.
@@ -1267,14 +1353,21 @@ bool AirLowering::call_texture_buffer(const AirInst& inst, const std::string& cn
         if (inst.val_idx != ~0u) pack_v4_result(inst, ret_carrier);
         return true;
     }
-    uint32_t coord64 = spv.alloc_id();
-    spv.emit_op(113 /* OpUConvert */, {t_u64, coord64, coord});
-    uint32_t bpp64 = spv.alloc_id();
-    spv.emit_op(113 /* OpUConvert */, {t_u64, bpp64, bpp});
-    uint32_t boff = op2(132 /* OpIMul */, t_u64, coord64, bpp64);
-    uint32_t waddr = op2(128 /* OpIAdd */, t_u64, base, op2(199, t_u64, boff, spv.const_u64(~3ull)));
-    uint32_t boff32 = spv.alloc_id();
-    spv.emit_op(113 /* OpUConvert */, {t_u32, boff32, boff});
+    uint32_t waddr = 0, boff32 = 0;
+    if (zext_by_join) {
+        // 32-bit byte offset (coord < elems, so it is inside the buffer), widened by join (zext_by_join).
+        boff32 = op2(132 /* OpIMul */, t_u32, coord, bpp);
+        waddr = op2(128 /* OpIAdd */, t_u64, base, zext_u64(op2(199, t_u32, boff32, u32c(~3u))));
+    } else {
+        uint32_t coord64 = spv.alloc_id();
+        spv.emit_op(113 /* OpUConvert */, {t_u64, coord64, coord});
+        uint32_t bpp64 = spv.alloc_id();
+        spv.emit_op(113 /* OpUConvert */, {t_u64, bpp64, bpp});
+        uint32_t boff = op2(132 /* OpIMul */, t_u64, coord64, bpp64);
+        waddr = op2(128 /* OpIAdd */, t_u64, base, op2(199, t_u64, boff, spv.const_u64(~3ull)));
+        boff32 = spv.alloc_id();
+        spv.emit_op(113 /* OpUConvert */, {t_u32, boff32, boff});
+    }
     uint32_t sh = op2(132 /* OpIMul */, t_u32, op2(199, t_u32, boff32, u32c(3)), u32c(8));
     uint32_t ret_carrier = 0;
     if (is_read) {
@@ -1418,14 +1511,20 @@ void AirLowering::emit_tb_fetch_fn(uint32_t k) {
     spv.emit_op(249 /* OpBranch */, {l_merge});
     // Device-address decode.
     spv.add_label_id(l_emu);
-    uint32_t coord64 = spv.alloc_id();
-    spv.emit_op(113 /* OpUConvert */, {t_u64, coord64, coord});
-    uint32_t bpp64 = spv.alloc_id();
-    spv.emit_op(113 /* OpUConvert */, {t_u64, bpp64, bpp});
-    const uint32_t boff = op2(132 /* OpIMul */, t_u64, coord64, bpp64);
-    const uint32_t waddr = op2(128 /* OpIAdd */, t_u64, base, op2(199, t_u64, boff, spv.const_u64(~3ull)));
-    uint32_t boff32 = spv.alloc_id();
-    spv.emit_op(113 /* OpUConvert */, {t_u32, boff32, boff});
+    uint32_t waddr = 0, boff32 = 0;
+    if (zext_by_join) {  // as in call_texture_buffer
+        boff32 = op2(132 /* OpIMul */, t_u32, coord, bpp);
+        waddr = op2(128 /* OpIAdd */, t_u64, base, zext_u64(op2(199, t_u32, boff32, spv.const_u32(~3u))));
+    } else {
+        uint32_t coord64 = spv.alloc_id();
+        spv.emit_op(113 /* OpUConvert */, {t_u64, coord64, coord});
+        uint32_t bpp64 = spv.alloc_id();
+        spv.emit_op(113 /* OpUConvert */, {t_u64, bpp64, bpp});
+        const uint32_t boff = op2(132 /* OpIMul */, t_u64, coord64, bpp64);
+        waddr = op2(128 /* OpIAdd */, t_u64, base, op2(199, t_u64, boff, spv.const_u64(~3ull)));
+        boff32 = spv.alloc_id();
+        spv.emit_op(113 /* OpUConvert */, {t_u32, boff32, boff});
+    }
     const uint32_t sh = op2(132 /* OpIMul */, t_u32, op2(199, t_u32, boff32, spv.const_u32(3)), spv.const_u32(8));
     uint32_t v_emu = spv.alloc_id();
     spv.emit_op(57 /* OpFunctionCall */, {t_v4u32, v_emu, tb_read_fn, waddr, inb, sh, kind, bpp, nullp, one_bits});
@@ -1750,6 +1849,7 @@ void AirLowering::declare_images() {
             has_tex_fence = true;
             rw_tex_vals.insert(ins.args[0]);
         } else if (n.rfind("air.write_texture_2d", 0) == 0 || n.rfind("air.write_texture_3d", 0) == 0 ||
+                   n.rfind("air.write_texture_1d", 0) == 0 ||
                    (n.rfind("air.atomic_", 0) == 0 && n.find("_explicit_texture_2d") != std::string::npos)) {
             rw_tex_vals.insert(ins.args[0]);
         }
@@ -1773,7 +1873,7 @@ void AirLowering::declare_images() {
                 (is_int ? want3_u : want3_f) = true;
                 continue;
             }
-            if (n.rfind("air.write_texture_2d", 0) == 0) {
+            if (n.rfind("air.write_texture_2d", 0) == 0 || n.rfind("air.write_texture_1d", 0) == 0) {
                 want_w = true;
                 (is_int ? want_u : want_f) = true;
                 continue;

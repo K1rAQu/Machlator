@@ -176,7 +176,8 @@ inline void set_layout(vk::VkAllocatedImage& img, VkImageLayout l) {
 VkCommandBuffer init_cmd_locked() MLR_REQUIRES(g_init_mtx);
 void flush_init_locked(uint64_t seq) MLR_REQUIRES(g_submit_mtx, g_init_mtx);
 void init_image_create_locked(VkImage img, VkImageAspectFlags aspect, uint32_t mips, uint32_t layers, VkImageLayout home,
-                              bool clear = false) MLR_REQUIRES(g_init_mtx);
+                              bool clear = false, VkImageLayout from = VK_IMAGE_LAYOUT_UNDEFINED)
+    MLR_REQUIRES(g_init_mtx);
 extern std::vector<vk::VkAllocatedBuffer> g_init_staging MLR_GUARDED_BY(g_init_mtx);
 // GPU completion tracking (defined with the completion thread).
 extern std::atomic<uint64_t> g_completed_seq;
@@ -233,6 +234,11 @@ enum TexCopyStat : size_t {
     kTcBlit,          // format conversion or swapchain scaling by vkCmdBlitImage
     kTcSkipped,       // nothing copied (no level of equal size, outside the textures, formats neither copy nor blit)
     kTcUploadViews,   // buffer -> texture uploads into a view that starts past mip 0 / slice 0
+    // 2026-12-07 (mip audit): kTcShifted counts only copyFromTexture:toTexture:; the per-level copies (UE's shared-mip
+    // copy of a streamed texture) are region / surfaces copies, counted here when the levels differ.
+    kTcLevelPairs,    // region / surfaces copies whose source level differs from the destination level
+    kTcUploadMip0,    // buffer -> texture uploads and replaceRegion calls into image level 0
+    kTcUploadMipN,    // ... into image level 1 and up
     kTcCount
 };
 std::atomic<uint64_t> g_stat_tex_copy[kTcCount]{};
@@ -259,18 +265,52 @@ struct RetireTicket {
 RetireTicket make_retire_ticket() {
     return {g_present_count.load(std::memory_order_relaxed), g_last_submitted_seq.load(std::memory_order_relaxed), 0};
 }
+// Step 1: once the ticket is old enough (3 presents or 256 submissions after it was made), it takes the number of the
+// last submitted command buffer. False: not old enough yet.
+bool retire_ticket_arm(RetireTicket& t) {
+    if (t.seq_target != 0) return true;
+    const uint64_t subs = g_last_submitted_seq.load(std::memory_order_relaxed);
+    if (g_present_count.load(std::memory_order_relaxed) < t.present + 3 && subs < t.submits + 256) return false;
+    t.seq_target = std::max<uint64_t>(subs, 1);
+    return true;
+}
+// Step 2: ready when that command buffer has completed.
 bool retire_ticket_ready(RetireTicket& t) {
-    if (t.seq_target == 0) {
-        const uint64_t subs = g_last_submitted_seq.load(std::memory_order_relaxed);
-        if (g_present_count.load(std::memory_order_relaxed) < t.present + 3 && subs < t.submits + 256) return false;
-        t.seq_target = std::max<uint64_t>(subs, 1);
-    }
-    return g_completed_seq.load(std::memory_order_acquire) >= t.seq_target;
+    return retire_ticket_arm(t) && g_completed_seq.load(std::memory_order_acquire) >= t.seq_target;
 }
 std::mutex g_bindless_mtx;
 std::atomic<uint64_t> g_present_count{0};
 std::atomic<int64_t> g_last_present_ns{0};       // steady_clock ns of the last present (stall sampler)
 std::atomic<int32_t> g_pipeline_compile_depth{0};  // threads currently inside vkCreate*Pipelines
+
+// Full-HUD "Pipelines" row (0.1.60, get_pipeline_hud_stats): what is being built, what waits, what is done. Atomics only,
+// read every 0.5 s by the launcher. A pipeline counts as "from the cache" when the driver found it by module identifier
+// or answered in under kHudCachedNs (a cache hit takes 0.1-2 ms here, a real compile 20-470 ms).
+std::atomic<int32_t> g_hud_building_gfx{0}, g_hud_building_cs{0};
+std::atomic<uint64_t> g_hud_done_cached{0}, g_hud_done_compiled{0};
+std::atomic<uint32_t> g_hud_q_urgent{0}, g_hud_q_background{0}, g_hud_q_pool{0};
+std::atomic<int64_t> g_hud_last_ms_x10{0};
+constexpr int64_t kHudCachedNs = 3'000'000;
+// The last compiled pipeline's name: two slots, the writer fills the one readers are not pointed at, then flips.
+char g_hud_last_name[2][96] = {};
+std::atomic<uint32_t> g_hud_last_slot{0};
+std::atomic<uint64_t> g_hud_last_gen{0};
+
+void hud_note_pipeline(bool compute, const char* name, int64_t dt_ns, bool known_cached) {
+    const bool cached = known_cached || dt_ns < kHudCachedNs;
+    (cached ? g_hud_done_cached : g_hud_done_compiled).fetch_add(1, std::memory_order_relaxed);
+    if (cached) return;  // the HUD names the last real compile
+    // One writer at a time: two compile threads finishing together wrote the same slot. Real compiles only (tens of
+    // milliseconds each), so the lock costs nothing.
+    static std::mutex s_writer_mtx;
+    std::lock_guard writer_lock(s_writer_mtx);
+    const uint32_t slot = (g_hud_last_slot.load(std::memory_order_relaxed) + 1) & 1;
+    std::snprintf(g_hud_last_name[slot], sizeof(g_hud_last_name[slot]), "%s %s", compute ? "cs" : "gfx",
+                  name && *name ? name : "?");
+    g_hud_last_ms_x10.store(dt_ns / 100'000, std::memory_order_relaxed);
+    g_hud_last_slot.store(slot, std::memory_order_release);
+    g_hud_last_gen.fetch_add(1, std::memory_order_release);
+}
 
 // Pipelines being compiled right now, one slot per thread inside vkCreate*Pipelines. Read by the crash
 // handler (report_pipelines_in_flight) when the driver's compiler faults: names the shaders and dumps
@@ -385,6 +425,18 @@ void log_device_thermal_state() {
     if (!std::isnan(headroom)) std::snprintf(hb, sizeof(hb), "%.2f", headroom);
     MLR_LOGI(kTag, "Device state: thermal status %s, headroom %s | GPU clock %s (cap %s)",
              st >= 0 && st <= 6 ? kStatus[st] : "n/a", hb, clk, capb);
+    // ARM Mali: load over the window since the previous line, from the GPU's own counters (vk/mali_counters.hpp).
+    static vk::mali::Totals s_prev{};
+    if (vk::mali::Totals t; vk::mali::totals(t)) {
+        const uint64_t act = t.active_cycles - s_prev.active_cycles;
+        const uint64_t avail = t.available_cycles - s_prev.available_cycles;
+        if (avail > 0) {
+            MLR_LOGI(kTag, "Mali GPU: busy %.0f%% over %llu s (hardware counters), clock %u MHz of %u MHz",
+                     100.0 * static_cast<double>(act) / static_cast<double>(avail),
+                     static_cast<unsigned long long>(t.samples - s_prev.samples), t.clock_mhz, t.max_mhz);
+        }
+        s_prev = t;
+    }
 }
 
 // <shader_cache>/hot_pipelines.txt: the pipeline cache lives in a per-shader-cache-version directory
@@ -414,6 +466,9 @@ std::atomic<uint64_t> g_last_logged_shader_total{0};
 // air_lower.hpp.
 constexpr uint32_t kMaxBindlessTextures = 65536;
 constexpr uint32_t kMaxBindlessSamplers = 1024;
+// Launcher Debug switches of the texture garbage hunt (0.1.76, MetalDebugOptions::top_mip_only / black_cubes).
+std::atomic<bool> g_dbg_top_mip_only{false};
+std::atomic<bool> g_dbg_black_cubes{false};
 constexpr VkDeviceSize kArgsRingBytes = 16ULL * 1024 * 1024;
 
 // Null-page guard: translated shaders redirect buffer addresses below kNullGuardLimit (nil Metal buffer
@@ -460,8 +515,14 @@ struct SlotDiag {
     uint32_t w = 0, h = 0, layers = 0, mips = 0;
     uint8_t state = 0;        // 0 never registered, 1 live, 2 released by the game (GPU retire pending), 3 reset
     uint8_t depth_view = 0;   // binding 6 holds this texture's own depth view (else the D32 fallback)
+    // Frame probe (PROBETEX): the sampled binding (0 2D array, 3 3D, 4 cube array) and the storage binding (2 / 5)
+    // the slot was last written to, + 1; 0 = never written, 0xFF = the slot is beyond that binding's table.
+    uint8_t sampled_binding = 0, storage_binding = 0;
     uint32_t generation = 0;  // registrations of this slot so far (> 1: recycled id)
     uint64_t live_frame = 0, released_frame = 0;
+    // The live texture of the slot (state 1), for machlator_texdump (tex_dump in metal_runtime_frame_probe.inl):
+    // set by note_slot_live, cleared when the game releases it. Diagnostics only, never dereferenced without state 1.
+    const MlrMTLTexture* obj = nullptr;
 };
 std::vector<SlotDiag> g_slot_diag;
 struct SamplerDiag {
@@ -499,9 +560,13 @@ void log_53f4_slot_at_fault() {
              static_cast<unsigned long long>(d->released_frame),
              static_cast<unsigned long long>(g_present_count.load(std::memory_order_relaxed)));
 }
+namespace tex_hist {
+void on_live(const MlrMTLTexture* t);  // metal_runtime_diag_texhist.inl (diagnostic, off unless a profile asks)
+}  // namespace tex_hist
 // Call before the texture's slot descriptors are written (register_bindless_depth_texture_id sets depth_view).
 void note_slot_live(const MlrMTLTexture* t) {
     if (!t) return;
+    tex_hist::on_live(t);
     std::lock_guard lock(g_bindless_mtx);
     SlotDiag* d = slot_diag_locked(t->gpu_id);
     if (!d) return;
@@ -513,6 +578,7 @@ void note_slot_live(const MlrMTLTexture* t) {
     d->layers = t->vk_img.array_layers;
     d->mips = t->vk_img.mip_levels;
     d->state = 1;
+    d->obj = t;
     d->depth_view = 0;
     ++d->generation;
     d->live_frame = g_present_count.load(std::memory_order_relaxed);
@@ -754,7 +820,8 @@ void scan_buffers_for_fault_pointers(std::vector<uint64_t> addrs) {
     if (addrs.empty()) return;
     constexpr uint64_t kWindow = 0x10000;
     const uint64_t lo_all = addrs.front() > kWindow ? addrs.front() - kWindow : 0, hi_all = addrs.back();
-    std::lock_guard lock(g_buf_range_mtx);
+    std::vector<uint64_t> hit_addrs;  // GPU addresses of the hits, for name_draws_holding (after the lock)
+    std::unique_lock lock(g_buf_range_mtx);
     uint32_t hits = 0;
     uint64_t scanned = 0;
     for (const auto& [base, r] : g_buf_ranges) {
@@ -778,6 +845,7 @@ void scan_buffers_for_fault_pointers(std::vector<uint64_t> addrs) {
                              static_cast<unsigned long long>(a - v), r.label.c_str(), static_cast<unsigned long long>(base),
                              static_cast<unsigned long long>(i * 8), qw(-2), qw(-1), qw(0), qw(1), qw(2));
                     ++hits;
+                    if (hit_addrs.size() < 8) hit_addrs.push_back(base + i * 8);
                     break;
                 }
             }
@@ -786,12 +854,33 @@ void scan_buffers_for_fault_pointers(std::vector<uint64_t> addrs) {
     MLR_LOGE("MLR_MTL", "  fault-pointer scan: %u hit(s) in %llu MiB of mapped buffers%s", hits,
              static_cast<unsigned long long>(scanned >> 20),
              hits ? "" : " (the pointer was computed by a shader or lives in GPU-only memory)");
+    lock.unlock();  // name_draws_holding takes g_draw_bc_mtx (dump_pass_draws nests g_buf_range_mtx inside it)
+    if (!hit_addrs.empty() && g_draw_bc_info && g_draw_bc_record_only) {  // Mali only for now (no Adreno change)
+        MLR_LOGE("MLR_MTL", "  draws given those bad pointers (newest per-draw records whose bound buffers hold them; "
+                 "+offset = the argument-buffer field):");
+        for (uint64_t h : hit_addrs) name_draws_holding(h);
+    }
 }
 
 VkDescriptorSetLayout g_bindless_set_layout = VK_NULL_HANDLE;
 VkDescriptorPool g_bindless_pool = VK_NULL_HANDLE;
 VkDescriptorSet g_bindless_set = VK_NULL_HANDLE;
 VkPipelineLayout g_shared_pipeline_layout = VK_NULL_HANDLE;
+// Framebuffer fetch (Metal [[color(n)]] fragment parameters, metal_shaders.hpp kFetchSet): the shared layout's sets
+// plus set kFetchSet of 8 input attachments; only pipelines whose fragment function reads attachments use it, so every
+// other pipeline (and the pipeline cache of games without fetch) is unchanged. g_fb_fetch_on: set by the first such
+// pipeline state; from then on render passes with color attachments are fetch subpasses (RtSignature::fetch).
+VkDescriptorSetLayout g_fetch_set_layout = VK_NULL_HANDLE;
+VkPipelineLayout g_fetch_pipeline_layout = VK_NULL_HANDLE;
+std::atomic<bool> g_fb_fetch_on{false};
+// VK_EXT_rasterization_order_attachment_access (rasterizationOrderColorAttachmentAccess): fetch pipelines read what
+// earlier fragments of the same pixel wrote, in primitive order, like Metal. Without it a by-region barrier separates
+// draws of fetch pipelines (fetch_barrier_locked).
+bool g_fetch_raster_order = false;
+std::mutex g_fetch_pool_mtx;
+std::vector<VkDescriptorPool> g_fetch_pools MLR_GUARDED_BY(g_fetch_pool_mtx);
+// Framebuffer -> its input attachment set (allocated with the framebuffer, freed when it is destroyed).
+std::unordered_map<VkFramebuffer, std::pair<VkDescriptorSet, VkDescriptorPool>> g_fetch_sets MLR_GUARDED_BY(g_fetch_pool_mtx);
 vk::VkAllocatedBuffer g_args_ring{};
 VkDeviceSize g_args_ring_cursor MLR_GUARDED_BY(g_bindless_mtx) = 0;
 vk::VkAllocatedImage g_fallback_img{};
@@ -941,6 +1030,73 @@ bool cmd_set_primitive_type(MlrMTLCommandBuffer* cb, uint64_t prim, bool no_rast
     return true;
 }
 
+// The topology and restart cmd_set_primitive_type gives a draw (or the pipeline's, without dynamic topology: strips
+// are then drawn as lists), for draw_split::plan.
+inline draw_split::Topology draw_topology(uint64_t prim, bool no_raster, bool* restart) {
+    if (no_raster) {
+        *restart = false;
+        return draw_split::Topology::PointList;
+    }
+    const bool strip = prim == 4 && g_dyn_topology;
+    *restart = strip;  // Metal always restarts strips (cmd_set_primitive_type)
+    return strip ? draw_split::Topology::TriangleStrip : draw_split::Topology::TriangleList;
+}
+
+// Mesa issue 17166 (indexed_draw_split.hpp): direct indexed draws above g_split_threshold indices are recorded as
+// chunks (0 = off). g_split_wait: an execution barrier VERTEX_SHADER -> VERTEX_SHADER between chunks, which Turnip
+// records as CP_WAIT_FOR_IDLE (tu_barrier: a barrier whose source stage is not earlier than its destination stage sets
+// TU_CMD_FLAG_WAIT_FOR_IDLE). Legal inside the pass because every game render pass (begin_render_pass) and every
+// pipeline-compatibility render pass (compat_render_pass) then declares the self-dependency kSplitSelfDep. Both are
+// fixed before the first render pass is created (init_indexed_draw_split, from register_metal_framework).
+uint32_t g_split_threshold = 0;
+bool g_split_wait = false;
+constexpr VkPipelineStageFlags kSplitWaitStages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+// Subpass 0 -> subpass 0, execution only (no access masks), not BY_REGION: vertex-stage source and destination are
+// not framebuffer-space stages, and the source is not logically later than the destination (VUID 00867 / 02285).
+constexpr VkSubpassDependency kSplitSelfDep{0, 0, kSplitWaitStages, kSplitWaitStages, 0, 0, 0};
+
+void init_indexed_draw_split(const MetalDebugOptions& opts) {
+    uint32_t driver_version = 0;
+    char driver_info[VK_MAX_DRIVER_INFO_SIZE] = "?";
+    bool turnip = false;
+    if (g_vk) {
+        VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        p2.pNext = &drv;
+        vkGetPhysicalDeviceProperties2(g_vk->physical_device(), &p2);
+        driver_version = p2.properties.driverVersion;
+        std::snprintf(driver_info, sizeof(driver_info), "%s", drv.driverInfo);
+        turnip = g_vk->is_mesa_turnip();
+    }
+    const auto marker = opts.split_indexed_draws == 1   ? draw_split::Marker::Off
+                        : opts.split_indexed_draws >= 2 ? draw_split::Marker::On
+                                                        : draw_split::Marker::Absent;
+    const uint32_t model = device::gpu_model_code();
+    const draw_split::Decision d =
+        draw_split::decide(marker, opts.split_indexed_draws == 3, turnip, model, driver_version);
+    uint32_t threshold = opts.split_indexed_threshold ? opts.split_indexed_threshold : draw_split::kDefaultThreshold;
+    threshold = std::max(threshold, draw_split::kMinThreshold);
+    g_split_threshold = d.mode == draw_split::Mode::Off ? 0 : threshold;
+    g_split_wait = d.mode == draw_split::Mode::SplitWait;
+    char fixed[48];
+    if (draw_split::kTurnipFixedVersion == UINT32_MAX) {
+        std::snprintf(fixed, sizeof(fixed), "none yet (every version)");
+    } else {
+        std::snprintf(fixed, sizeof(fixed), "Mesa %u.%u.%u", VK_API_VERSION_MAJOR(draw_split::kTurnipFixedVersion),
+                      VK_API_VERSION_MINOR(draw_split::kTurnipFixedVersion),
+                      VK_API_VERSION_PATCH(draw_split::kTurnipFixedVersion));
+    }
+    MLR_LOGI(kTag, "Indexed draw split (Mesa issue 17166, Adreno 830 + Turnip GPU hang): %s -- %s | GPU model 0x%x, "
+             "Turnip %s, driverVersion %u.%u.%u (0x%08x, info '%s'), first fixed Turnip: %s | threshold %u indices%s",
+             d.mode == draw_split::Mode::Off     ? "OFF"
+             : d.mode == draw_split::Mode::Split ? "ON, chunks WITHOUT a wait between them"
+                                                 : "ON, chunks with a vertex-stage barrier (wait for idle) between them",
+             d.why, model, turnip ? "yes" : "no", VK_API_VERSION_MAJOR(driver_version),
+             VK_API_VERSION_MINOR(driver_version), VK_API_VERSION_PATCH(driver_version), driver_version, driver_info,
+             fixed, threshold,
+             g_split_wait ? "; render passes declare a vertex-stage self-dependency" : "");
+}
+
 // Persistent pipeline cache: saved in the background once enough new pipelines were compiled.
 std::atomic<uint64_t> g_pipelines_created{0};
 std::atomic<uint64_t> g_pipeline_compile_ns{0};  // time spent inside vkCreate*Pipelines (blocks the caller)
@@ -1009,6 +1165,8 @@ void save_pipeline_cache_now(bool force, bool wait) {
         return;
     }
     std::thread([path] {
+        pthread_setname_np(pthread_self(), "mlr-pcache-save");
+        darwin::apply_compile_thread_policy("mlr-pcache-save", 19);  // serialising + writing 300+ MiB: not urgent
         g_vk->save_pipeline_cache(path);
         g_cache_save_busy.store(false, std::memory_order_release);
     }).detach();
@@ -1024,7 +1182,8 @@ VkImageView create_2d_array_view(VkImage img, VkFormat fmt, VkImageAspectFlags a
                                  uint32_t base_mip = 0, uint32_t base_layer = 0,
                                  VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
                                  VkImageUsageFlags view_usage = 0 /* 0 = image usage */,
-                                 bool alpha_only = false /* MTLPixelFormatA8Unorm stored as R8: sample (0,0,0,R) */) {
+                                 bool alpha_only = false /* MTLPixelFormatA8Unorm stored as R8: sample (0,0,0,R) */,
+                                 const VkComponentMapping* swizzle = nullptr /* MTLTextureSwizzleChannels of a view */) {
     if (!g_vk || g_vk->device() == VK_NULL_HANDLE || img == VK_NULL_HANDLE) return VK_NULL_HANDLE;
     VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     ivci.image = img;
@@ -1034,6 +1193,7 @@ VkImageView create_2d_array_view(VkImage img, VkFormat fmt, VkImageAspectFlags a
         ivci.components = {VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO,
                            VK_COMPONENT_SWIZZLE_R};
     }
+    if (swizzle) ivci.components = *swizzle;
     ivci.subresourceRange = {aspect, base_mip, std::max(1u, mips), base_layer, std::max(1u, layers)};
     VkImageViewUsageCreateInfo ivuci{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
     if (view_usage != 0) {

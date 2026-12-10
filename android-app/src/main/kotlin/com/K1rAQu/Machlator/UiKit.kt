@@ -99,10 +99,18 @@ class RoundDrawable(
     override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
 }
 
-/** The widgets every screen is made of. */
-class UiKit(private val ctx: Context) {
+/**
+ * The widgets every screen is made of.
+ *
+ * [touch]: the screen is used with a thumb over a running game (the in-game overlay): every control that takes a
+ * touch is at least about 48 dp high. The launcher's screens, read at arm's length and scrolled, keep the denser sizes.
+ */
+class UiKit(private val ctx: Context, private val touch: Boolean = false) {
     private fun dp(v: Int) = (v * ctx.resources.displayMetrics.density).toInt()
     private fun dpf(v: Float) = v * ctx.resources.displayMetrics.density
+
+    /** A vertical padding: [dense] in the launcher, [roomy] where [touch] asks for larger targets. */
+    private fun pad(dense: Int, roomy: Int) = dp(if (touch) roomy else dense)
 
     /** A card. [accent] is kept for callers that group cards by colour; the card itself is neutral. */
     @Suppress("UNUSED_PARAMETER")
@@ -186,9 +194,103 @@ class UiKit(private val ctx: Context) {
             RoundDrawable(Ui.alpha(color, 0x33), 0, 0f, dpf(14f)),
             dpf(14f),
         )
-        setPadding(dp(12), dp(12), dp(12), dp(12))
+        setPadding(dp(12), pad(12, 15), dp(12), pad(12, 15))
         setOnClickListener { onClick() }
     }
+
+    /**
+     * An action that must not happen by a stray touch (quit the game, reset or delete a layout): the first tap turns
+     * the button into [confirmText] for three seconds, a second tap within them runs [onConfirm].
+     */
+    fun confirmButton(text: String, confirmText: String, color: Int = Ui.DANGER, onConfirm: () -> Unit): Button {
+        val confirm = ConfirmTap()
+        lateinit var b: Button
+        val restore = Runnable { b.text = text }
+        b = ghost(text, color) {
+            b.removeCallbacks(restore)
+            if (confirm.tap(android.os.SystemClock.elapsedRealtime())) {
+                b.text = text
+                onConfirm()
+            } else {
+                b.text = confirmText
+                b.postDelayed(restore, 3000L)
+            }
+        }
+        return b
+    }
+
+    /**
+     * A card of one setting inside a page: its title, a quiet mark beside it ([tag], e.g. "after a restart"), then
+     * whatever the caller adds. Use [cardLp] to put it on the page.
+     */
+    fun card(title: String, tag: String = ""): LinearLayout = LinearLayout(ctx).apply {
+        orientation = LinearLayout.VERTICAL
+        background = RoundDrawable(Ui.SURFACE, Ui.LINE, dpf(1f), dpf(18f))
+        setPadding(dp(14), dp(12), dp(14), dp(14))
+        if (title.isNotEmpty() || tag.isNotEmpty()) addView(LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(4))
+            addView(TextView(ctx).apply {
+                text = title
+                setTextColor(Ui.TEXT)
+                textSize = 15.5f
+                typeface = Ui.BOLD
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            if (tag.isNotEmpty()) addView(pill(tag), LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(8) })
+        })
+    }
+
+    fun cardLp(): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            .apply { bottomMargin = dp(10) }
+
+    /**
+     * Something folded under a line that says what it is: a tap on the line unfolds [content] and folds it again.
+     * [quiet]: the line is a small link under a control (a long explanation); otherwise it is a row of its own (a
+     * block of the debug page). [onToggle] lets the screen remember what was left open.
+     */
+    fun fold(title: String, content: View, open: Boolean = false, quiet: Boolean = false, onToggle: (Boolean) -> Unit = {}): LinearLayout {
+        val chevron = TextView(ctx).apply {
+            setTextColor(Ui.MUTED)
+            textSize = if (quiet) 12.5f else 15f
+        }
+        fun paint(on: Boolean) {
+            content.visibility = if (on) View.VISIBLE else View.GONE
+            chevron.text = if (on) "▴" else "▾"
+        }
+        val head = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(if (quiet) 44 else 48)
+            addView(TextView(ctx).apply {
+                text = title
+                setTextColor(if (quiet) Ui.MUTED else Ui.TEXT)
+                textSize = if (quiet) 12.5f else 15.5f
+                typeface = if (quiet) Ui.MEDIUM else Ui.BOLD
+            }, if (quiet) LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                .apply { rightMargin = dp(6) }
+            else LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(chevron)
+            isClickable = true
+            setOnClickListener {
+                val on = content.visibility != View.VISIBLE
+                paint(on)
+                onToggle(on)
+            }
+        }
+        paint(open)
+        return LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(head)
+            addView(content)
+        }
+    }
+
+    /** A long explanation of a setting, folded under "More" so the page stays short. */
+    fun help(text: String, open: Boolean = false, onToggle: (Boolean) -> Unit = {}): LinearLayout =
+        fold(tr("More", "Подробнее"), body(text, Ui.MUTED, 12.5f).apply { setPadding(0, 0, 0, dp(2)) }, open, quiet = true, onToggle = onToggle)
 
     fun row(vararg views: View, gap: Int = 8): LinearLayout = LinearLayout(ctx).apply {
         orientation = LinearLayout.HORIZONTAL
@@ -258,6 +360,7 @@ class UiKit(private val ctx: Context) {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(10), 0, dp(10))
+            if (touch) minimumHeight = dp(52)
             addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             addView(sw)
             setOnClickListener { sw.toggle() }
@@ -318,15 +421,23 @@ class UiKit(private val ctx: Context) {
         options.forEachIndexed { i, label ->
             val cell = TextView(ctx).apply {
                 text = label
-                textSize = 12.5f
+                textSize = if (touch) 13f else 12.5f
                 typeface = Ui.MEDIUM
                 gravity = Gravity.CENTER
-                maxLines = 1
-                setPadding(dp(4), dp(11), dp(4), dp(11))
+                // Over the game the cells are a fixed 48 dp high and a longer name ("Max clock") may take two lines
+                // rather than lose its end; the launcher's rows are wider and stay on one line.
+                maxLines = if (touch) 2 else 1
+                if (touch) {
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    setLineSpacing(0f, 0.95f)
+                    setPadding(dp(4), 0, dp(4), 0)
+                } else {
+                    setPadding(dp(4), dp(11), dp(4), dp(11))
+                }
                 setOnClickListener { paint(i); onSelect(i) }
             }
             cells += cell
-            row.addView(cell, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            row.addView(cell, LinearLayout.LayoutParams(0, if (touch) dp(48) else LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                 if (i > 0) leftMargin = dp(6)
             })
         }
@@ -362,7 +473,7 @@ class UiKit(private val ctx: Context) {
                 textSize = 12f
                 typeface = Ui.MEDIUM
                 gravity = Gravity.CENTER
-                setPadding(dp(2), dp(9), dp(2), dp(9))
+                setPadding(dp(2), pad(9, 12), dp(2), pad(9, 12))
                 setOnClickListener { onToggle(i); paint() }
             }
             cells += cell
@@ -413,7 +524,7 @@ class UiKit(private val ctx: Context) {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = RoundDrawable(Ui.BG_DEEP, Ui.LINE, dpf(1f), dpf(12f))
-            setPadding(dp(14), dp(12), dp(14), dp(12))
+            setPadding(dp(14), pad(12, 14), dp(14), pad(12, 14))
             addView(value, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             addView(chevron)
             setOnClickListener { fold(list.visibility != View.VISIBLE) }
@@ -428,7 +539,7 @@ class UiKit(private val ctx: Context) {
                     typeface = if (i == sel) Ui.MEDIUM else Ui.REGULAR
                     setTextColor(if (i == sel) Ui.ACCENT else Ui.TEXT)
                     if (i == sel) background = RoundDrawable(Ui.ACCENT_SOFT, 0, 0f, dpf(9f))
-                    setPadding(dp(12), dp(11), dp(12), dp(11))
+                    setPadding(dp(12), pad(11, 14), dp(12), pad(11, 14))
                     setOnClickListener {
                         fill(opts, i)
                         fold(false)
@@ -494,6 +605,8 @@ class UiKit(private val ctx: Context) {
             progressTintList = ColorStateList.valueOf(Ui.ACCENT)
             thumbTintList = ColorStateList.valueOf(Ui.ACCENT)
             progressBackgroundTintList = ColorStateList.valueOf(Ui.DIM)
+            // The bar itself is thin: the padding makes the strip that takes the thumb tall enough to hit.
+            if (touch) setPadding(paddingLeft, dp(12), paddingRight, dp(12))
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar, progress: Int, fromUser: Boolean) {
                     valueText.text = format(min + progress * st)
@@ -563,6 +676,40 @@ class UiKit(private val ctx: Context) {
      *  ([bottomNav] with vertical = true), shrink their titles and lay cards out in columns ([twoColumns]). */
     val landscape: Boolean
         get() = ctx.resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+
+    /**
+     * A launcher screen takes the whole display: no status bar (a swipe from the edge shows it for a moment) and the
+     * content runs under the camera cut-out instead of leaving a band beside it.
+     */
+    @Suppress("DEPRECATION")  // the bar colours: ignored from Android 15 (edge to edge), still what Android 12-14 draw
+    fun fullScreen(window: android.view.Window) {
+        window.statusBarColor = Ui.BG
+        window.navigationBarColor = Ui.BG_DEEP
+        window.attributes = window.attributes.apply {
+            layoutInDisplayCutoutMode = android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        }
+        window.decorView.post {
+            window.insetsController?.let { c ->
+                c.hide(android.view.WindowInsets.Type.statusBars())
+                c.systemBarsBehavior = android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
+        }
+    }
+
+    /**
+     * The launcher's screens replace one another with a short cross-fade instead of the system's slide: the library
+     * and a game's screen share their frame (the bar of destinations stays where it is), and a sideways slide of the
+     * whole screen, bar included, read as leaving the app (the player's remark). Called from onCreate of each screen.
+     */
+    fun fadeBetweenScreens(activity: android.app.Activity) {
+        if (android.os.Build.VERSION.SDK_INT >= 34) {
+            activity.overrideActivityTransition(android.app.Activity.OVERRIDE_TRANSITION_OPEN, android.R.anim.fade_in, android.R.anim.fade_out)
+            activity.overrideActivityTransition(android.app.Activity.OVERRIDE_TRANSITION_CLOSE, android.R.anim.fade_in, android.R.anim.fade_out)
+        } else {
+            @Suppress("DEPRECATION")
+            activity.overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
+        }
+    }
 
     /** Width of the rail of destinations in landscape. */
     val railWidth: Int get() = dp(82)

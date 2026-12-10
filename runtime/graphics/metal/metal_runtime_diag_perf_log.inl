@@ -453,6 +453,7 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
              d[2], d[3], d[4], d[5], d[6]);
     s_sw = sw;
     s_sns = sns;
+    vis_stats_line(secs);  // the game's occlusion queries (metal_runtime_rec_draw_dispatch.inl)
 
     // Runtime pipeline barriers by reason (the "Vulkan calls" line counts all CmdPipelineBarrier calls).
     static std::array<uint64_t, kBarSiteCount> s_bar{};
@@ -495,6 +496,25 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
                                                : "driver has no depth clamp: clipped",
                  static_cast<unsigned long long>(g_clamp_variants_built.load(std::memory_order_relaxed)));
         s_clamp = clamp;
+    }
+    {
+        // Mesa issue 17166 workaround (init_indexed_draw_split): only while it is on.
+        static uint64_t s_sd = 0, s_sc = 0, s_sb = 0, s_sk = 0, s_si = 0;
+        const uint64_t sd = hot_sum(kHotSplitDraws), sc = hot_sum(kHotSplitChunks), sb = hot_sum(kHotSplitBarriers);
+        const uint64_t sk = hot_sum(kHotSplitKept), si = hot_sum(kHotSplitInstanced);
+        if (g_split_threshold != 0) {
+            MLR_LOGI(kTag, "Indexed draw split %.1fs: %llu draws above %u indices split into %llu chunks, %llu barriers "
+                     "between chunks, %llu of them instanced | left whole: %llu | total since start: %llu split, %llu "
+                     "whole", secs, static_cast<unsigned long long>(sd - s_sd), g_split_threshold,
+                     static_cast<unsigned long long>(sc - s_sc), static_cast<unsigned long long>(sb - s_sb),
+                     static_cast<unsigned long long>(si - s_si), static_cast<unsigned long long>(sk - s_sk),
+                     static_cast<unsigned long long>(sd), static_cast<unsigned long long>(sk));
+        }
+        s_sd = sd;
+        s_sc = sc;
+        s_sb = sb;
+        s_sk = sk;
+        s_si = si;
     }
     {
         static uint64_t s_w = 0, s_we = 0, s_pw = 0, s_ps = 0;
@@ -564,9 +584,40 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
         s_tc[i] = v;
     }
     MLR_LOGI(kTag, "Texture copies %.1fs: region %llu, surfaces %llu, whole %llu (%llu pairing level n with level n+k) | "
-             "levels %llu | with views %llu | size mismatch %llu, blits %llu, skipped %llu | uploads into views %llu",
-             secs, tc[kTcRegion], tc[kTcSurfaces], tc[kTcWhole], tc[kTcShifted], tc[kTcLevels], tc[kTcViews],
-             tc[kTcSizeMismatch], tc[kTcBlit], tc[kTcSkipped], tc[kTcUploadViews]);
+             "levels %llu (%llu region/surfaces copies between different levels) | with views %llu | size mismatch "
+             "%llu, blits %llu, skipped %llu | uploads into views %llu | uploads into level 0 %llu, into levels 1+ %llu",
+             secs, tc[kTcRegion], tc[kTcSurfaces], tc[kTcWhole], tc[kTcShifted], tc[kTcLevels], tc[kTcLevelPairs],
+             tc[kTcViews], tc[kTcSizeMismatch], tc[kTcBlit], tc[kTcSkipped], tc[kTcUploadViews], tc[kTcUploadMip0],
+             tc[kTcUploadMipN]);
+
+    // CPU read-backs of GPU copies (0.2.15, host_read_*): getBytes: of texture CPU copies, how many found the last copy
+    // unfinished and waited for it (how long, how many frames after its commit), timed out, or found one uncommitted;
+    // contents of copyFromTexture:toBuffer: targets while a copy into them was unfinished (counted only).
+    {
+        static uint64_t s_r = 0, s_l = 0, s_w = 0, s_fb = 0, s_to = 0, s_u = 0, s_c = 0, s_ce = 0;
+        const uint64_t r = g_stat_hr_reads.load(std::memory_order_relaxed);
+        const uint64_t l = g_stat_hr_late.load(std::memory_order_relaxed);
+        const uint64_t w = g_stat_hr_wait_ns.load(std::memory_order_relaxed);
+        const uint64_t fb = g_stat_hr_frames_behind.load(std::memory_order_relaxed);
+        const uint64_t to = g_stat_hr_timeouts.load(std::memory_order_relaxed);
+        const uint64_t u = g_stat_hr_uncommitted.load(std::memory_order_relaxed);
+        const uint64_t c = g_stat_hr_contents.load(std::memory_order_relaxed);
+        const uint64_t ce = g_stat_hr_contents_early.load(std::memory_order_relaxed);
+        const uint64_t mx = g_stat_hr_wait_max_ns.exchange(0, std::memory_order_relaxed);
+        const uint64_t dl = l - s_l;
+        if (r != s_r || c != s_c) {
+            MLR_LOGI(kTag, "CPU read-backs %.1fs: getBytes from CPU copies %llu (%.1f/frame), %llu found the GPU copy "
+                     "unfinished and waited %.2f ms/frame (avg %.1f ms, max %.1f ms; copy committed %.1f frames before), "
+                     "%llu timed out, %llu found a copy not committed yet | contents of readback buffers %llu, %llu "
+                     "while a copy into them was unfinished", secs, static_cast<unsigned long long>(r - s_r),
+                     static_cast<double>(r - s_r) / f, static_cast<unsigned long long>(dl),
+                     static_cast<double>(w - s_w) / 1e6 / f, dl ? static_cast<double>(w - s_w) / 1e6 / dl : 0.0,
+                     static_cast<double>(mx) / 1e6, dl ? static_cast<double>(fb - s_fb) / dl : 0.0,
+                     static_cast<unsigned long long>(to - s_to), static_cast<unsigned long long>(u - s_u),
+                     static_cast<unsigned long long>(c - s_c), static_cast<unsigned long long>(ce - s_ce));
+        }
+        s_r = r, s_l = l, s_w = w, s_fb = fb, s_to = to, s_u = u, s_c = c, s_ce = ce;
+    }
 
     // Copies of a StageArgs table written to the args ring: one per stage of a draw, or per dispatch, whose table
     // slots changed since the last one (stage_args_slot_in_table). Compare with draws/frame of "Frame pacing".

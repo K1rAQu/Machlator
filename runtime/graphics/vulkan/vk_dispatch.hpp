@@ -23,6 +23,7 @@
     X(vkGetPhysicalDeviceFeatures2)               \
     X(vkGetPhysicalDeviceFormatProperties)        \
     X(vkGetPhysicalDeviceFormatProperties2)       \
+    X(vkGetPhysicalDeviceImageFormatProperties)   \
     X(vkGetPhysicalDeviceMemoryProperties)        \
     X(vkGetPhysicalDeviceProperties)              \
     X(vkGetPhysicalDeviceProperties2)             \
@@ -69,6 +70,7 @@
     X(vkBindImageMemory)                          \
     X(vkGetImageMemoryRequirements)               \
     X(vkGetImageMemoryRequirements2)              \
+    X(vkGetImageSubresourceLayout)                \
     X(vkCreateImageView)                          \
     X(vkDestroyImageView)                         \
     X(vkCreateSampler)                            \
@@ -92,6 +94,7 @@
     X(vkCreateDescriptorPool)                     \
     X(vkDestroyDescriptorPool)                    \
     X(vkAllocateDescriptorSets)                   \
+    X(vkFreeDescriptorSets)                       \
     X(vkUpdateDescriptorSets)                     \
     X(vkCreateCommandPool)                        \
     X(vkDestroyCommandPool)                       \

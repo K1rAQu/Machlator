@@ -25,6 +25,7 @@
 #include "../../game/verified_patch.hpp"
 #include "../../graphics/metal/metal_api.hpp"
 #include "../../loader/dyld_compat.hpp"
+#include "../../vfs/net_vfs.hpp"
 #include "bink_trace.hpp"
 #include "cp2077_cvars.hpp"
 #include "cp2077_memory_budget.hpp"
@@ -82,6 +83,7 @@ void prepare_fsr3_upscaler_option(const RunnerConfig& cfg) {
                  "first run keeps the game's defaults", why, src.c_str());
     };
     std::string text;
+    vfs::ensure_file(src);  // a game run from a PC (runtime/vfs)
     if (FILE* f = std::fopen(src.c_str(), "rb")) {
         char buf[65536];
         size_t n;
@@ -319,6 +321,42 @@ void apply_cp2077_patches(loader::LoadedImage* main_img, bool ray_tracing) {
     }
     for (const auto& p : patches) {
         apply_patch_group(base, &p, 1, p.name);
+    }
+    // Telemetry removal result into a freed object (log 0.1.88, 2026-12-06, the game's first run from a PC folder):
+    // REDGalaxy delivers ITelemetryRemovalListener failure (libREDGalaxy64 RequestTelemetryRemovalFailureFacadeEvent::Run
+    // +0x3ea38 -> ... -> the game's UserCallback<bool> 0x10406e51c -> 0x104075c90, which calls the callback stored at
+    // +0x600) to the lambda 0x10160b704. It loads the object it captured ([x0], x19) and calls its vtable +0x2d8; that
+    // object had been freed and its memory cleared by then (vtable 0, 0x820 bytes of zeros, not page-aligned: the
+    // allocator's, not a madvise), so `ldr x8, [x8, #0x2d8]` faulted at 0x2d8 on the main thread. The request comes
+    // with a fresh profile; the answer is late when the telemetry server does not answer quickly. The lambda is
+    // re-laid in its own 13 words: the success flag goes into x20 (callee-saved, free until 0x10160b74c) with cset, so
+    // there is room for `cbz x8` on the vtable, which skips to the epilogue 0x10160b774 (the lock at +0x730 is taken
+    // after the call, so nothing is left held). A live object takes exactly the old path (w1 = 0 on success, 1 on
+    // failure). The epilogue words are compared too.
+    {
+        static const VerifiedInsnPatch telemetry_cb_group[] = {
+            {"telemetry_cb_cset", 0x0160b71cULL, 0x540000e1u, 0x1a9f07f4u},     // b.ne +0x1c -> cset w20, ne
+            {"telemetry_cb_bne", 0x0160b720ULL, 0xf9400400u, 0x540000a1u},      // -> b.ne 0x10160b734
+            {"telemetry_cb_ok_1", 0x0160b724ULL, 0xf9400008u, 0xf9400400u},     // ldr x0, [x0, #8]
+            {"telemetry_cb_ok_2", 0x0160b728ULL, 0xf9421508u, 0xf9400008u},     // ldr x8, [x0]
+            {"telemetry_cb_ok_3", 0x0160b72cULL, 0xd63f0100u, 0xf9421508u},     // ldr x8, [x8, #0x428]
+            {"telemetry_cb_ok_4", 0x0160b730ULL, 0x52800001u, 0xd63f0100u},     // blr x8
+            {"telemetry_cb_vt", 0x0160b734ULL, 0x14000002u, 0xf9400268u},       // ldr x8, [x19]
+            {"telemetry_cb_null", 0x0160b738ULL, 0x52800021u, 0xb40001e8u},     // cbz x8, 0x10160b774
+            {"telemetry_cb_fn", 0x0160b73cULL, 0xf9400268u, 0xf9416d08u},       // ldr x8, [x8, #0x2d8]
+            {"telemetry_cb_arg", 0x0160b740ULL, 0xf9416d08u, 0x2a1403e1u},      // mov w1, w20
+            {"telemetry_cb_this", 0x0160b744ULL, 0xaa1303e0u, 0xaa1303e0u},     // mov x0, x19 (unchanged)
+            {"telemetry_cb_call", 0x0160b748ULL, 0xd63f0100u, 0xd63f0100u},     // blr x8 (unchanged)
+            {"telemetry_cb_head", 0x0160b718ULL, 0x7100051fu, 0x7100051fu},     // cmp w8, #1 (unchanged)
+            {"telemetry_cb_epi_1", 0x0160b774ULL, 0xa9417bfdu, 0xa9417bfdu},    // ldp x29, x30, [sp, #0x10]
+            {"telemetry_cb_epi_2", 0x0160b778ULL, 0xa8c24ff4u, 0xa8c24ff4u},    // ldp x20, x19, [sp], #0x20
+            {"telemetry_cb_epi_3", 0x0160b77cULL, 0xd65f03c0u, 0xd65f03c0u},    // ret
+        };
+        if (apply_patch_group(base, telemetry_cb_group, sizeof(telemetry_cb_group) / sizeof(telemetry_cb_group[0]),
+                              "telemetry_removal_callback")) {
+            MLR_LOGI(kTag, "Telemetry removal callback 0x10160b704: a freed target (vtable 0) is skipped instead of "
+                     "called (first-run crash at 0x10160b740)");
+        }
     }
     bool fsr3_upscaler_ok = false;
     if (!fsr3_upscaler_group.empty()) {
@@ -706,6 +744,8 @@ public:
     const char* executable_name() const override { return "Cyberpunk2077"; }
 
     void prepare(const RunnerConfig& cfg) override {
+        // The macOS install path the game opens some files by (in the core until 0.2.59).
+        darwin::add_game_path_alias("/Applications/Cyberpunk 2077/");
         // What archive/ holds as this process lists it (case, counts, names): runs where the game opened only some
         // archives although the launcher's check found them all (log machlator_20261203_162116).
         darwin::log_game_archive_tree(cfg.game_root);
@@ -713,6 +753,10 @@ public:
     }
 
     bool low_memory_mode() override { return membudget::compute().low_memory_mode; }
+
+    // The hottest register-bound G-buffer material fragment shaders (0.1.219 of CyPort; checked against the Turnip
+    // compiler in docs/optimization-audit-9.md, section 6). Core default until Machlator 0.1.71.
+    const char* relaxed_precision_shaders() const override { return "fs:8b3c fs:9f78"; }
 
     // Every shader of the game's two shader caches goes into the SPIR-V cache, once per cache variant.
     std::vector<std::string> shader_caches(const RunnerConfig& cfg) override {

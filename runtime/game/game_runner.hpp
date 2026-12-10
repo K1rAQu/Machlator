@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "../core/logger.hpp"
 
@@ -42,10 +43,18 @@ struct RunnerConfig {
     // game then compiles what it needs on its render thread).
     bool pso_warmup = true;
     // Launcher switch: GPU profiling, driver shader statistics, ir3 dumps (MetalDebugOptions::perf_diagnostics).
-    bool perf_diagnostics = true;
+    bool perf_diagnostics = false;  // launcher Debug tab (2026-12-08: off unless asked)
     // Launcher switch (Debug tab): forensic GPU breadcrumbs for DEVICE_LOST hunting, every run while it is on
     // (MetalDebugOptions::gpu_breadcrumbs). It replaced the marker file machlator_gpu_breadcrumbs.
     bool gpu_breadcrumbs = false;
+    // Launcher switch (Debug tab, 2026-12-08): splitting of large indexed draws (indexed_draw_split.hpp, Mesa issue
+    // 17166). 0 = Auto (the runtime decides by the GPU and driver), 1 = Off, 2 = On (chunks with a barrier between
+    // them) on any GPU and driver. Same values as MetalDebugOptions::split_indexed_draws; it replaced the retired
+    // marker file machlator_split_indexed_draws, so a player on the Qualcomm driver can turn it on.
+    uint32_t split_indexed_draws = 0;
+    // Game setting "Disable Discord SDK" (on by default): a bundled libdiscord_partner_sdk.dylib is replaced by the
+    // runtime's offline stub (frameworks/discord_stub.hpp); off = the game's own library is mapped.
+    bool discord_stub = true;
 
     // Custom Vulkan driver (launcher "Drivers" section). Empty driver_lib = system driver.
     std::string vk_driver_dir;
@@ -89,19 +98,37 @@ struct RunnerConfig {
     static constexpr uint32_t kExpBigCoreAffinity = 0x1000u;   // darwin::set_big_core_affinity
     static constexpr uint32_t kExpStagedYield = 0x2000u;       // darwin::set_staged_yield
     // 0.1.272: [[buffer(0..7)]] constant buffers read as push-descriptor UBOs, Qualcomm proprietary driver only.
-    static constexpr uint32_t kExpQcomUboCbuffers = 0x4000u;   // retired in 0.1.279 (UBOs are the default): ignored
+    // Qualcomm's driver only: constant buffers read through their device address, not push-descriptor UBOs
+    // (VkContext::set_ubo_cbuffers_requested(false)). The bit was kExpQcomUboCbuffers (UBOs on) until 0.1.279; since
+    // then UBOs are the default and the bit turns them off (A/B, RE Village G-buffer on the system driver, 0.2.64).
+    static constexpr uint32_t kExpNoUboCbuffers = 0x4000u;
     static constexpr uint32_t kExpBcDecode = 0x8000u;          // retired in 0.1.282 (decode only when the driver lacks BC): ignored
     static constexpr uint32_t kExpNoRobustImage = 0x100000u;   // VkContext::set_robust_image_off(true)
     static constexpr uint32_t kExpRam8Gb = 0x200000u;          // 8 GB phone: GPU memory balloon + 8 GB budgets
-    static constexpr uint32_t kExpCpuCountShift = 16u;         // bits 16-19: darwin::set_reported_cpu_count, 0 = system
+    static constexpr uint32_t kExpSyncFullBlit = 0x400000u;    // MetalDebugOptions sync_test: full barriers at blits + render pass begin
+    static constexpr uint32_t kExpZeroNewTextures = 0x800000u; // every new color texture cleared (clear_new_textures)
+    // 0.1.76, texture garbage hunt (Lies of P / Stray): launcher Debug switches.
+    static constexpr uint32_t kExpTopMipOnly = 0x1000000u;     // MetalDebugOptions::top_mip_only
+    static constexpr uint32_t kExpBlackCubes = 0x2000000u;     // MetalDebugOptions::black_cubes
+    static constexpr uint32_t kExpBarriersAll = 0x4000000u;    // sync_test: full barriers at all four sites (dispatches too)
+    static constexpr uint32_t kExpSlotQuarantine = 0x8000000u; // MetalDebugOptions::slot_quarantine = 300 presents
+    static constexpr uint32_t kExpObjcLifecycle = 0x10000000u; // 0.1.77: guest -dealloc / .cxx_* + UE frame pools (test)
+    // Adreno 830 DEVICE_LOST hunt (from CyPort 0.1.296-0.1.297): launcher Debug switches.
+    static constexpr uint32_t kExpRobustBuffer = 0x20000000u;  // VkContext::set_robust_buffer_on(true)
+    static constexpr uint32_t kExpDrawBounds = 0x40000000u;    // MetalDebugOptions::draw_bounds_check
+    static constexpr uint32_t kExpCpuCountShift = 16u;       // bits 16-19: darwin::set_reported_cpu_count, 0 = system
     static constexpr uint32_t kExpCpuCountMask = 0xFu << kExpCpuCountShift;
     static constexpr uint32_t exp_cpu_count(uint32_t flags) { return (flags & kExpCpuCountMask) >> kExpCpuCountShift; }
-    static constexpr uint32_t kAbKnown = kAbLegacyRecordingLock | kAbLegacyDarwinSync | kAbLegacyRecordPaths |
-                                         kAbLegacyRwlock | kAbLegacyObjc | kAbLegacyAdpfMeasure |
-                                         kAbLegacyRuntimeThreads | kAbLegacySpatialAudio | kAbLegacyVkDispatch |
-                                         kAbLegacyPrivateMapped | kAbLegacyAllocation | kAbLegacyModuleIds | kExpBigCoreAffinity |
-                                         kExpStagedYield | kExpQcomUboCbuffers | kExpBcDecode | kExpNoRobustImage | kExpRam8Gb |
-                                         kExpCpuCountMask;
+    // 2026-12-08: MTLDevice supportsFamily: Apple8 / Apple9 = yes while ray query is on (was the marker file
+    // machlator_rt_family; Control's ray tracing menu).
+    static constexpr uint32_t kExpRtGpuFamily = 0x80000000u;   // gfx::metal::set_rt_gpu_family(true)
+    // What the launcher's Debug tab still offers (2026-12-08 clean-up, the user's request): the old-code-path A/B
+    // switches (kAbLegacy*), the thread policy experiments, robustImageAccess off, the object life cycle test and the
+    // texture garbage hunt switches (top mip, black cubes, slot quarantine) are retired. Bits of retired switches that
+    // an older launcher saved are dropped here (jni_bridge), so they cannot stay on unseen.
+    static constexpr uint32_t kAbKnown = kExpRam8Gb | kExpCpuCountMask | kExpSyncFullBlit | kExpZeroNewTextures |
+                                         kExpBarriersAll | kExpRobustBuffer | kExpDrawBounds | kExpRtGpuFamily |
+                                         kExpNoUboCbuffers;
     uint32_t ab_flags = 0;
 };
 
@@ -109,5 +136,15 @@ struct RunnerConfig {
 // one. Installs crash signal handlers that dump registers and a Mach-O backtrace to the log file. Returns the game's
 // main() result, or 1 when it could not be started.
 int run_game(const RunnerConfig& cfg);
+
+// Arguments the launcher adds after machlator_game_args.txt for the next run_game: what the game's store gives a game
+// it starts (Epic: -AUTH_PASSWORD=<one-time code> -AUTH_TYPE=exchangecode -epicapp=...). Taken once; logged with the
+// values of -AUTH_PASSWORD hidden.
+void set_store_args(std::vector<std::string> args);
+
+// What the bundle's launch script (launcher.sh / Launch.sh) asks for, read by the launcher as data (never run): its
+// arguments (before the store's), environment variables and working folder ("" = the game root). Next start only.
+void set_launch_script(std::vector<std::string> args, std::vector<std::pair<std::string, std::string>> env,
+                       std::string cwd);
 
 }  // namespace machlator::game

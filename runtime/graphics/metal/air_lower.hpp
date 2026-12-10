@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -105,8 +106,22 @@ inline uint32_t varying_location(const std::string& name) {
     // scheme or the other, so locnN shares Locations 0..19 with texcoordN. Up to cache v52 these names were unknown:
     // each stage numbered them from kVaryingFallbackBase in its own order, so a fragment shader reading a subset of
     // the vertex outputs read the wrong ones (Slate UV from the position varying: a uniformly grey screen).
-    static const Prefix kPrefixes[] = {{"texcoord", 0, 20},    {"locn", 0, 20},        {"sys_texcoord", 20, 2},
+    // locn20..30: the MSL source compiler's names for Unity semantics beyond the first twenty (msl_to_air.cpp
+    // varying_link_name); no metallib of the games has a locn above 12.
+    static const Prefix kPrefixes[] = {{"texcoord", 0, 20},    {"locn", 0, 31},        {"sys_texcoord", 20, 2},
                                        {"sys_texoord", 22, 2}, {"sv_clipdistance", 24, 2}};
+    // Control (Metal shader converter: [[user(<D3D semantic><index>)]]): the Direct3D semantics besides TEXCOORDn.
+    // Up to 0.1.95 they were unknown and each stage numbered them from kVaryingFallbackBase in its own order, so a
+    // fragment shader whose input list differs from its vertex shader's output list read the wrong varyings (its
+    // renderinstance0, the per-instance index, from another output). Seen in the 0.1.94 log (logs095): normal0 634,
+    // tangent0/binormal0 555, renderinstance0 456, color0 267, color1 165, ambient_light0 31, vc0 12, instanceid0 8,
+    // psize0 4 shaders; no texcoord above 19. They take 20..29: a shader mixes them with texcoordN only, never with
+    // Cyberpunk's sys_texcoord / sv_clipdistance names (a clash would still be caught and logged by the caller).
+    // A/B: kTranslatorAbLegacyVaryings.
+    static const Prefix kD3dPrefixes[] = {{"normal", 20, 1},         {"tangent", 21, 1}, {"binormal", 22, 1},
+                                          {"color", 23, 2},          {"renderinstance", 25, 1},
+                                          {"ambient_light", 26, 1},  {"vc", 27, 1},      {"instanceid", 28, 1},
+                                          {"psize", 29, 1}};
     size_t d = name.size();
     while (d > 0 && name[d - 1] >= '0' && name[d - 1] <= '9') --d;
     if (d == name.size() || name.size() - d > 3) return UINT32_MAX;
@@ -114,11 +129,83 @@ inline uint32_t varying_location(const std::string& name) {
     for (const auto& p : kPrefixes) {
         if (name.compare(0, d, p.prefix) == 0 && std::strlen(p.prefix) == d && n < p.count) return p.base + n;
     }
+    if (!(translator_ab() & kTranslatorAbLegacyVaryings)) {
+        for (const auto& p : kD3dPrefixes) {
+            if (name.compare(0, d, p.prefix) == 0 && std::strlen(p.prefix) == d && n < p.count) return p.base + n;
+        }
+    }
     return UINT32_MAX;
 }
-// First free Location for a varying whose name varying_location() does not know (logged by the caller).
-constexpr uint32_t kVaryingFallbackBase = 26;
 constexpr uint32_t kVaryingMaxLocation = 30;
+// kTranslatorAbLegacyVaryings only: the first Location of the names varying_location() does not know.
+constexpr uint32_t kVaryingFallbackBase = 26;
+// Names varying_location() does not know take a Location derived from the name: kVaryingHashBase + hash % the rest.
+constexpr uint32_t kVaryingHashBase = 20;
+
+// Locations of one stage's [[user(name)]] varyings, in the order of `names` (UINT32_MAX: no Location left). Both
+// stages must reach the same Location for a name while their name lists differ (a fragment shader reads a subset),
+// so nothing here depends on the order or on the position of a name:
+//   1. names varying_location() knows take its Location;
+//   2. the others, in name order, take the one their hash picks among kVaryingHashBase..kVaryingMaxLocation.
+// Up to 0.2.33 step 2 numbered the unknown names from 26 in declaration order, per stage: Unity's shader graph names
+// (INTERP0..12, CUSTOM_INSTANCE_ID0) met at one Location only when both stages listed exactly the same names, and a
+// stage with more than five of them lost the rest (Combat Master, Death Must Die, Dredge, Saleblazers: no scene, or
+// a scene with wrong UVs).
+// `clashed` (optional) marks the names that did not get the Location their name alone gives: a taken one (two names
+// of one Location in the stage). Those may differ between the stages; the caller logs them.
+inline std::vector<uint32_t> assign_varying_locations(const std::vector<std::string>& names,
+                                                      std::vector<bool>* clashed = nullptr) {
+    std::vector<uint32_t> locs(names.size(), UINT32_MAX);
+    if (clashed) clashed->assign(names.size(), false);
+    uint32_t used = 0;
+    std::vector<size_t> rest;
+    for (size_t i = 0; i < names.size(); ++i) {
+        const uint32_t loc = varying_location(names[i]);
+        if (loc <= kVaryingMaxLocation && !(used & (1u << loc))) {
+            locs[i] = loc;
+            used |= 1u << loc;
+        } else {
+            rest.push_back(i);
+            if (clashed && loc <= kVaryingMaxLocation) (*clashed)[i] = true;
+        }
+    }
+    if (translator_ab() & kTranslatorAbLegacyVaryings) {
+        // The numbering before the fix: from kVaryingFallbackBase, in declaration order.
+        uint32_t next = kVaryingFallbackBase;
+        for (size_t i : rest) {
+            while (next <= kVaryingMaxLocation && (used & (1u << next))) ++next;
+            if (next > kVaryingMaxLocation) break;
+            locs[i] = next;
+            used |= 1u << next;
+            if (clashed) (*clashed)[i] = true;
+        }
+        return locs;
+    }
+    std::stable_sort(rest.begin(), rest.end(), [&](size_t a, size_t b) { return names[a] < names[b]; });
+    const uint32_t span = kVaryingMaxLocation - kVaryingHashBase + 1;
+    for (size_t i : rest) {
+        uint32_t h = 2166136261u;  // FNV-1a
+        for (unsigned char c : names[i]) h = (h ^ c) * 16777619u;
+        uint32_t loc = UINT32_MAX;
+        for (uint32_t step = 0; step < span && loc == UINT32_MAX; ++step) {
+            const uint32_t s = kVaryingHashBase + (h % span + step) % span;
+            if (!(used & (1u << s))) {
+                loc = s;
+                if (step != 0 && clashed) (*clashed)[i] = true;
+            }
+        }
+        for (uint32_t s = kVaryingHashBase; s-- > 0 && loc == UINT32_MAX;) {
+            if (!(used & (1u << s))) {
+                loc = s;
+                if (clashed) (*clashed)[i] = true;
+            }
+        }
+        if (loc == UINT32_MAX) continue;
+        locs[i] = loc;
+        used |= 1u << loc;
+    }
+    return locs;
+}
 // Drivers without shaderClipDistance (Mali; clip_distance_emulated()): every vertex shader writes its first 4
 // [[clip_distance]] values (1.0 = keep where it has none) to a vec4 at this Location, and every fragment shader reads
 // it and demotes the fragment when a value is negative. Above kVaryingMaxLocation, so no game varying uses it.
@@ -136,6 +223,12 @@ public:
     AirLowering(const MetallibFunction& fn, std::vector<uint32_t>& out_spirv, std::string& out_error,
                 const std::vector<const MetallibFunction*>* linked, std::vector<uint32_t>* linked_uses)
         : fn(fn), out_spirv(out_spirv), out_error(out_error), linked(linked), linked_uses(linked_uses) {}
+    // A module built without bitcode (the MSL source compiler, msl_to_air.hpp): begin() copies it instead of
+    // decoding fn.bitcode; fn supplies the name and the stage.
+    AirLowering(const MetallibFunction& fn, const AirModule& prebuilt, std::vector<uint32_t>& out_spirv,
+                std::string& out_error)
+        : fn(fn), out_spirv(out_spirv), out_error(out_error), linked(nullptr), linked_uses(nullptr),
+          prebuilt(&prebuilt) {}
 
     // Lowers the function: true with the module in out_spirv, false with the reason in out_error.
     bool run();
@@ -266,6 +359,7 @@ private:
     std::string& out_error;
     const std::vector<const MetallibFunction*>* linked;
     std::vector<uint32_t>* linked_uses;
+    const AirModule* prebuilt = nullptr;  // see the second constructor
 
 
     // --- State set up by begin() (or used from there on).
@@ -319,8 +413,40 @@ private:
     bool clip_emul{};          // clip_distance_emulated() for this vertex / fragment shader
     uint32_t in_clip_emul{};   // fragment stage: the kClipEmulLocation input
     std::unordered_map<uint32_t, FragInputVar> frag_in_locs{};  // arg_idx -> [[stage_in]] fragment input
+    // Framebuffer fetch: arg_idx -> input attachment of a [[color(n)]] fragment parameter (set kFetchSet, binding n,
+    // InputAttachmentIndex n). texel_t: vec4 of the attachment's numeric type (float / uint / int).
+    struct FetchInputVar {
+        uint32_t var = 0;
+        uint32_t img_t = 0;
+        uint32_t texel_t = 0;
+        uint32_t comp_t = 0;
+    };
+    std::unordered_map<uint32_t, FetchInputVar> fetch_inputs{};
+    // Pull-model fragment inputs (interpolant<T, P>, Metal Shader Converter: Control's materialPS): arg_idx -> how
+    // air.interpolate_* calls read it, bit 0 perspective, bit 1 no_perspective. Filled before the inputs are declared.
+    std::unordered_map<uint32_t, uint8_t> pull_interp_params{};
+    void collect_pull_interpolants();
+    uint32_t pull_interpolant_param(uint32_t vid);  // the fragment input parameter behind an interpolant, ~0u if none
+    bool call_interpolate(const AirInst& inst, const std::string& cname);
     std::unordered_map<uint32_t, VertexInputVar> vertex_inputs{};  // arg_idx -> [[attribute(n)]] input
     uint32_t in_front_facing{};
+    uint32_t in_sample_mask{};  // BuiltIn SampleMask input (uint[1]) for a [[sample_mask]] parameter
+    // Post-tessellation vertex function ([[patch(triangle|quad, N)]], mod.patch_type != 0): lowered as a
+    // TessellationEvaluation shader. One Input array per control-point field (Location from the
+    // patch_control_point_input list, read by MTL_CONTROL_POINT_FN calls), TessCoord, PrimitiveId.
+    bool tess_eval{};
+    std::vector<VertexInputVar> tess_cp_inputs{};  // parallel to mod.patch_cp_inputs; var = array of cps vec4
+    uint32_t in_tess_coord{}, in_patch_id{};
+    // Lowers a vec4 stage input (float / uint / sint lanes) to the AIR type `air_t` (scalar or <n x T>, n <= 4);
+    // 0 when the type is not handled.
+    uint32_t shape_stage_input(uint32_t raw, const VertexInputVar& vin, uint32_t air_t);
+    // Framebuffer fetch: reads the subpass input and shapes it to the parameter's AIR type.
+    uint32_t load_fetch_input(const FetchInputVar& fi, uint32_t air_t, uint32_t spv_t);
+    bool call_patch_control_point(const AirInst& inst, const std::string& cname);
+    // Compute [[stage_in]] at `loc` (metal_shaders.hpp kStageInSpecBase): fetched from the descriptor's buffer by
+    // the thread position, as the AIR type `air_t`; 0 when the type is not handled.
+    uint32_t fetch_stage_in(uint32_t loc, uint32_t air_t);
+    uint32_t stage_in_index_spec{};
 
     // --- State set up by declare_globals() (or used from there on).
     // Materialize global constant arrays (like @air_pos_xy.0.hca) as Private SPIR-V variables!
@@ -426,6 +552,14 @@ private:
     static constexpr uint64_t kWildAddrLimit = 1ULL << 40;
     uint32_t t_v2u32{};
     bool split_by_bitcast{};
+    // Unguarded address arithmetic (texture-buffer elements, generic consumers of a guarded root + dynamic offset)
+    // widens its 32-bit offset by joining {offset, 0} instead of OpUConvert u32 -> u64 and a 64-bit multiply (zext_u64).
+    // On drivers where the driver self-test found the u64 -> uvec2 split broken (Qualcomm), unless the A/B bit
+    // kTranslatorAbLegacyAddr64 restores the old form. Frostpunk 2 0.1.104 (log 133630): cs:43fa85d13d67 faulted on 40
+    // texture-buffer addresses whose low word is a real buffer address plus offset and whose high word is garbage
+    // (0xb6a..0x1d84a instead of 0x40 / 0x41) -- the high half of the widened offset, which the address guard never sees.
+    bool zext_by_join{};
+    uint32_t zext_u64(uint32_t v32);
     uint32_t null_lo{}, null_hi{};
     // Dynamic offsets from a guarded root (GEP with a runtime index) are added as a 32-bit word index masked by the
     // root's guard_mask instead of a second full guard on the 64-bit sum: a redirected root keeps at most
@@ -538,6 +672,9 @@ private:
     std::unordered_map<uint32_t, LocalPtrRef> local_ptrs{};
     std::unordered_map<uint32_t, LocalPtrPath> local_paths{};
     std::unordered_map<uint32_t, MultiLocalPtr> multi_ptrs{};
+    // Phis of pointers whose incomings are all the same pointer (one value, or GEPs with the same type, base and
+    // indices): phi value idx -> the incoming it stands for (structured CFG; plan_local_phis).
+    std::unordered_map<uint32_t, uint32_t> same_ptr_phis{};
     std::unordered_map<uint32_t, StructLocalPhi> struct_local_phis{};  // phi value idx ->
     std::vector<int32_t> lp_inst_of_val{};  // value idx -> defining inst (built on first use)
     std::vector<uint32_t> lp_root_memo{};  // static_local_root results (~2u: not computed)
@@ -582,6 +719,7 @@ private:
     // --- air_lower.cpp: Driver, types and values.
     uint32_t map_type(uint32_t tid);
     uint32_t const_from_data_words(uint32_t type_id, const std::vector<uint64_t>& words);
+    uint32_t const_from_scalar_words(uint32_t type_id, const std::vector<uint64_t>& words);
     bool is_const_zero(uint32_t v_idx);
     bool is_const_u32(uint32_t v_idx, uint64_t want);
     bool plain_const_tree(uint32_t vid, int depth);
@@ -618,7 +756,8 @@ private:
     uint32_t ro_member_ptr(uint32_t member_t, uint32_t addr_u64);
     uint32_t emit_phys_load(uint32_t spv_val_type, uint64_t align, uint32_t addr_u64, bool already_guarded = false, bool read_only = false);
     uint32_t emit_stage_args_load(uint32_t spv_val_type, uint64_t align, uint32_t addr_u64);
-    uint32_t emit_root_load(uint32_t air_t, uint32_t res_t, uint32_t root, uint32_t off, uint32_t dyn = 0, bool read_only = false);
+    uint32_t emit_root_load(uint32_t air_t, uint32_t res_t, uint32_t root, uint32_t off, uint32_t dyn = 0, bool read_only = false,
+                            uint64_t align = 4);
     std::pair<uint32_t, uint32_t> first_leaf_ptr(const LocalPtrRef& lp, uint32_t want_bits = 0);
     uint32_t multi_elem(const MultiLocalPtr& m);
     std::vector<uint32_t> multi_chains(const MultiLocalPtr& m);
@@ -764,6 +903,9 @@ private:
     bool call_popcount(const AirInst& inst, const std::string& cname);
     bool call_llvm_bitreverse(const AirInst& inst, const std::string& cname);
     bool call_clz(const AirInst& inst, const std::string& cname);
+    bool call_extract_bits(const AirInst& inst, const std::string& cname);
+    bool call_simd_prefix_exclusive_sum(const AirInst& inst, const std::string& cname);
+    bool call_spv_find_msb(const AirInst& inst, const std::string& cname);
     bool call_simd_any_all(const AirInst& inst, const std::string& cname);
     bool call_funnel_shift(const AirInst& inst, const std::string& cname);
     bool call_store_coherent(const AirInst& inst, const std::string& cname);

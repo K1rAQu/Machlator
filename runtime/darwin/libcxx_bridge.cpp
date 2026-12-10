@@ -1,6 +1,13 @@
 #include "libcxx_bridge.hpp"
 
+#include <pthread.h>
+#include <unistd.h>
+
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <climits>
+#include <cwchar>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -23,11 +30,16 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <typeinfo>
 #include <unordered_map>
+#include <vector>
 
 #include "../core/logger.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "darwin_abi.hpp"
+#include "../vfs/net_vfs.hpp"
+
+#include <fcntl.h>
 
 // Direct declarations of NDK libc++abi / libc++ symbols that have identical C++ ABI
 extern "C" {
@@ -344,6 +356,14 @@ DarwinString d_to_string_ul(unsigned long v) { return darwin_to_string_fmt("%lu"
 DarwinString d_to_string_ll(long long v) { return darwin_to_string_fmt("%lld", v); }
 DarwinString d_to_string_ull(unsigned long long v) { return darwin_to_string_fmt("%llu", v); }
 
+long d_stol(const DarwinString* s, size_t* idx, int base) {
+    const std::string tmp(s->data(), s->size());
+    return std::stol(tmp, idx, base);
+}
+DarwinString d_to_string_f(float v) { return darwin_to_string_fmt("%f", v); }
+// long double is the 64-bit double on Apple's arm64 (and 128 bits on Android's): the game passes a double.
+DarwinString d_to_string_ld(double v) { return darwin_to_string_fmt("%f", v); }
+void d_sort_long(long* first, long* last, void* /*less*/) { std::sort(first, last); }
 unsigned long long d_stoull(const DarwinString* s, size_t* idx, int base) {
     std::string tmp(s->data(), s->size());
     return std::stoull(tmp, idx, base);
@@ -494,7 +514,125 @@ unsigned int d_random_device_call(void* /*self*/) {
 }
 void d_random_device_dtor(void* /*self*/) {}
 
+// --- Function-local statics of the game (__cxa_guard_acquire / release / abort) ---
+// The game's code tests byte 0 of the 64-bit Itanium guard itself (load-acquire, bit 0 = initialized) and calls
+// __cxa_guard_acquire only while that bit is clear. The other bytes belong to whoever implements the calls: here byte 1
+// holds the state (kGuardPending / kGuardWaiting) and bytes 4..7 the tid of the thread that runs the initializer.
+//
+// Until 0.1.93 the NDK's libc++abi served these calls; it aborts when the thread that runs an initializer asks for the
+// same guard again ("__cxa_guard_acquire detected recursive initialization", as Apple's libc++abi does). Unreal Engine 5
+// reaches that from its busy waits: Palworld 0.1.90 (tombstone_14, 'Background Work'):
+//   CreateStreamingRequest -> EnsureCanStreamBulkData: static FIgnoreInlineDataReloadEnsures (guard acquired)
+//   -> FConfigCacheIni::LoadLocalIniFile("Engine") -> FPakCompressedReaderPolicy::Serialize
+//   -> FAsyncTaskBase::SyncCompletion -> LowLevelTasks::FScheduler::BusyWaitInternal (runs another queued task)
+//   -> FMipUpdateTask -> FTexture2DStreamIn_IO::SetIORequests -> CreateStreamingRequest -> the same guard -> abort.
+// The busy wait runs a queued task only while the pak decompression it waits for is still running on another worker,
+// which the first launch after a shader cache reset (every worker compiling pipelines) makes likely.
+// A thread that asks again for a guard it is initializing now runs the initializer again (the pre-C++11 behaviour of a
+// static without a guard) instead of aborting: the nested caller gets a constructed object, the guard stays pending
+// for the other threads until the outermost initializer releases it, so they only ever see the final object. Logged.
+namespace guard {
+
+constexpr uint8_t kGuardPending = 0x2;
+constexpr uint8_t kGuardWaiting = 0x4;
+
+std::mutex g_mutex;
+std::condition_variable g_cond;
+std::atomic<uint32_t> g_reentries{0};
+
+struct Nested {
+    uint64_t* guard;
+    uint32_t depth;  // nested acquisitions on this thread still to be released or aborted
+};
+constexpr int kMaxNested = 16;
+thread_local Nested t_nested[kMaxNested];
+thread_local int t_nested_count = 0;
+
+std::atomic<uint8_t>* complete_byte(uint64_t* g) { return reinterpret_cast<std::atomic<uint8_t>*>(g); }
+uint8_t& state_byte(uint64_t* g) { return reinterpret_cast<uint8_t*>(g)[1]; }
+uint32_t& owner_tid(uint64_t* g) { return reinterpret_cast<uint32_t*>(g)[1]; }
+
+// Returns true when this call ends a nested acquisition (the guard stays pending for the outer initializer).
+bool leave_nested(uint64_t* g) {
+    for (int i = 0; i < t_nested_count; ++i) {
+        if (t_nested[i].guard != g) continue;
+        if (--t_nested[i].depth == 0) t_nested[i] = t_nested[--t_nested_count];
+        return true;
+    }
+    return false;
+}
+
+int acquire(uint64_t* g, const void* caller) {
+    if (complete_byte(g)->load(std::memory_order_acquire) & 1) return 0;
+    const uint32_t self = static_cast<uint32_t>(::gettid());
+    std::unique_lock lock(g_mutex);
+    for (;;) {
+        if (complete_byte(g)->load(std::memory_order_relaxed) & 1) return 0;
+        const uint8_t st = state_byte(g);
+        if (!(st & kGuardPending)) {
+            state_byte(g) = kGuardPending;
+            owner_tid(g) = self;
+            return 1;
+        }
+        if (owner_tid(g) == self) break;  // this thread is inside the initializer of this very static
+        state_byte(g) = st | kGuardWaiting;
+        g_cond.wait(lock);
+    }
+    bool tracked = false;
+    for (int i = 0; i < t_nested_count; ++i) {
+        if (t_nested[i].guard == g) {
+            ++t_nested[i].depth;
+            tracked = true;
+            break;
+        }
+    }
+    if (!tracked && t_nested_count < kMaxNested) {
+        t_nested[t_nested_count++] = {g, 1};
+        tracked = true;
+    }
+    lock.unlock();
+    const uint32_t n = g_reentries.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 32 || (n & (n - 1)) == 0) {
+        char tname[32] = "?";
+        pthread_getname_np(pthread_self(), tname, sizeof(tname));
+        MLR_LOGW(kTag,
+                 "__cxa_guard_acquire: guard %p asked for again by the thread that runs its initializer (thread '%s', "
+                 "caller game vm 0x%llx, #%u): the initializer runs again for the nested caller instead of the "
+                 "abort of libc++abi%s", static_cast<void*>(g), tname,
+                 static_cast<unsigned long long>(objc::game_vm_address(caller)), n,
+                 tracked ? "" : "; more than 16 nested guards on this thread, its release completes the guard early");
+    }
+    return 1;
+}
+
+void release(uint64_t* g) {
+    if (leave_nested(g)) return;
+    std::lock_guard lock(g_mutex);
+    const bool waiting = (state_byte(g) & kGuardWaiting) != 0;
+    state_byte(g) = 0;
+    owner_tid(g) = 0;
+    complete_byte(g)->store(1, std::memory_order_release);
+    if (waiting) g_cond.notify_all();
+}
+
+void abort(uint64_t* g) {
+    if (leave_nested(g)) return;
+    std::lock_guard lock(g_mutex);
+    const bool waiting = (state_byte(g) & kGuardWaiting) != 0;
+    state_byte(g) = 0;
+    owner_tid(g) = 0;
+    if (waiting) g_cond.notify_all();
+}
+
+}  // namespace guard
+
 }  // namespace
+
+extern "C" int mlr_cxa_guard_acquire(uint64_t* g) {
+    return machlator::darwin::guard::acquire(g, __builtin_return_address(0));
+}
+extern "C" void mlr_cxa_guard_release(uint64_t* g) { machlator::darwin::guard::release(g); }
+extern "C" void mlr_cxa_guard_abort(uint64_t* g) { machlator::darwin::guard::abort(g); }
 
 // Darwin-ABI pthread primitives from darwin_threads.cpp (translate 0x32AAABA7 / 0x3CB0B1BB)
 extern "C" {
@@ -869,61 +1007,217 @@ DarwinThreadStruct* d_thread_struct_dtor(DarwinThreadStruct* s) {
     return s;
 }
 
-// Promise / Future<void> (__assoc_sub_state)
-struct DarwinAssocSubState {
-    void* vtable_or_pad = nullptr;
-    std::atomic<long> shared_count{1};
-    std::mutex mtx;
-    std::condition_variable cv;
-    bool ready = false;
-    bool has_future = false;
+// std::promise<void> / std::future<void> / std::__assoc_sub_state with Apple's layout (libc++ <future>, arm64):
+//   __shared_count { vptr; long __shared_owners_; }   owners - 1 (0 = one owner)
+//   exception_ptr __exception_;                         +16
+//   mutex __mut_;                                       +24  (Darwin pthread_mutex_t, 64 bytes)
+//   condition_variable __cv_;                           +88  (Darwin pthread_cond_t, 48 bytes)
+//   unsigned __state_;                                  +136
+// Inline code of the game reads and writes these fields and calls the virtual __on_zero_shared through the vtable
+// (__release_shared is inline), and __assoc_state<T> of promise<T> derives from this class in the game's own code.
+// Until 0.1.57 the bridge kept its own state object and returned get_future()'s future<void> in x0, while Apple's ABI
+// returns that object (not trivially copyable) through x8: the game's future then held garbage, and its inline wait()
+// called __assoc_sub_state::wait() on 0x1 (Palworld, Discord partner SDK: SIGSEGV addr=0x11 in mutex::lock).
+struct AppleAssocSubState {
+    void* const* vptr;
+    long shared_owners;
+    void* exception;
+    DarwinPthreadMutex mut;
+    DarwinPthreadCond cv;
+    unsigned state;
 };
+static_assert(offsetof(AppleAssocSubState, exception) == 16);
+static_assert(offsetof(AppleAssocSubState, mut) == 24);
+static_assert(offsetof(AppleAssocSubState, cv) == 88);
+static_assert(offsetof(AppleAssocSubState, state) == 136);
+static_assert(sizeof(AppleAssocSubState) == 144);
+constexpr unsigned kFutConstructed = 1, kFutAttached = 2, kFutReady = 4, kFutDeferred = 8;
 
 struct DarwinPromiseVoid {
-    DarwinAssocSubState* state = nullptr;
+    AppleAssocSubState* state = nullptr;
 };
 
-DarwinPromiseVoid* d_promise_void_ctor(DarwinPromiseVoid* self) {
-    if (self) self->state = new DarwinAssocSubState();
-    return self;
+std::exception_ptr& fut_exc(AppleAssocSubState* s) {
+    static_assert(sizeof(std::exception_ptr) == sizeof(void*));
+    return *reinterpret_cast<std::exception_ptr*>(&s->exception);
+}
+void fut_log_once(const char* what) {
+    static std::atomic<uint32_t> n{0};
+    if (n.fetch_add(1, std::memory_order_relaxed) < 16) MLR_LOGW(kTag, "std::future: %s", what);
 }
 
+// __assoc_sub_state's destructor (D1/D2): its members, as Apple's implicit one destroys them.
+AppleAssocSubState* d_assoc_sub_state_dtor(AppleAssocSubState* s) {
+    if (!s) return s;
+    fut_exc(s).~exception_ptr();
+    darwin_pthread_cond_destroy(&s->cv);
+    darwin_pthread_mutex_destroy(&s->mut);
+    return s;
+}
+void d_assoc_sub_state_deleting_dtor(AppleAssocSubState* s) {
+    if (!s) return;
+    d_assoc_sub_state_dtor(s);
+    ::operator delete(s);
+}
+// __on_zero_shared: the last owner went away (virtual; derived states of the game override it).
+void d_assoc_sub_state_on_zero_shared(AppleAssocSubState* s) {
+    if (s) reinterpret_cast<void (*)(AppleAssocSubState*)>(s->vptr[1])(s);  // the deleting destructor (D0)
+}
+void d_assoc_sub_state_execute(AppleAssocSubState*) {
+    fut_log_once("__assoc_sub_state::__execute called (a deferred std::async task); not supported, ignored");
+}
+// Apple's vtable of __assoc_sub_state: offset-to-top, typeinfo, then D1, D0, __on_zero_shared, __execute.
+// Symbols bind to it with addend 16 (the address point).
+void* g_assoc_sub_state_vtable[6] = {
+    nullptr, nullptr, reinterpret_cast<void*>(&d_assoc_sub_state_dtor),
+    reinterpret_cast<void*>(&d_assoc_sub_state_deleting_dtor), reinterpret_cast<void*>(&d_assoc_sub_state_on_zero_shared),
+    reinterpret_cast<void*>(&d_assoc_sub_state_execute)};
+
+AppleAssocSubState* new_assoc_sub_state() {
+    auto* s = static_cast<AppleAssocSubState*>(::operator new(sizeof(AppleAssocSubState)));
+    std::memset(s, 0, sizeof(*s));
+    s->vptr = &g_assoc_sub_state_vtable[2];
+    s->mut.sig = kDarwinMutexSigInit;  // as Apple's constexpr mutex() / condition_variable() leave them
+    s->cv.sig = kDarwinCondSigInit;
+    return s;
+}
+void fut_add_shared(AppleAssocSubState* s) { __atomic_fetch_add(&s->shared_owners, 1, __ATOMIC_RELAXED); }
+void fut_release_shared(AppleAssocSubState* s) {
+    if (__atomic_fetch_sub(&s->shared_owners, 1, __ATOMIC_ACQ_REL) == 0) {
+        reinterpret_cast<void (*)(AppleAssocSubState*)>(s->vptr[2])(s);  // __on_zero_shared
+    }
+}
+bool fut_has_value(const AppleAssocSubState* s) { return (s->state & kFutConstructed) || s->exception != nullptr; }
+
+void d_assoc_sub_state_make_ready(AppleAssocSubState* s) {
+    if (!s) return;
+    darwin_pthread_mutex_lock(&s->mut);
+    s->state |= kFutReady;
+    darwin_pthread_mutex_unlock(&s->mut);
+    darwin_pthread_cond_broadcast(&s->cv);
+}
+void d_assoc_sub_state_set_value(AppleAssocSubState* s) {
+    if (!s) return;
+    darwin_pthread_mutex_lock(&s->mut);
+    if (fut_has_value(s)) fut_log_once("set_value on a state that has a value (promise_already_satisfied)");
+    s->state |= kFutConstructed | kFutReady;
+    darwin_pthread_mutex_unlock(&s->mut);
+    darwin_pthread_cond_broadcast(&s->cv);
+}
+// set_exception(exception_ptr): the argument is not trivially copyable, so it arrives as a pointer to the caller's copy.
+void d_assoc_sub_state_set_exception(AppleAssocSubState* s, std::exception_ptr* p) {
+    if (!s) return;
+    darwin_pthread_mutex_lock(&s->mut);
+    if (fut_has_value(s)) fut_log_once("set_exception on a state that has a value (promise_already_satisfied)");
+    if (p) fut_exc(s) = *p;
+    s->state |= kFutReady;
+    darwin_pthread_mutex_unlock(&s->mut);
+    darwin_pthread_cond_broadcast(&s->cv);
+}
+// __sub_wait(unique_lock<mutex>&): the caller holds the state's mutex; unique_lock = { mutex*, bool }.
+void d_assoc_sub_state_sub_wait(AppleAssocSubState* s, DarwinPthreadMutex** lk) {
+    if (!s || !lk || !*lk) return;
+    if (s->state & kFutReady) return;
+    if (s->state & kFutDeferred) {
+        s->state &= ~kFutDeferred;
+        darwin_pthread_mutex_unlock(*lk);
+        reinterpret_cast<void (*)(AppleAssocSubState*)>(s->vptr[3])(s);  // __execute
+        darwin_pthread_mutex_lock(*lk);
+        return;
+    }
+    while (!(s->state & kFutReady)) darwin_pthread_cond_wait(&s->cv, *lk);
+}
+void d_assoc_sub_state_wait(AppleAssocSubState* s) {
+    if (!s) return;
+    darwin_pthread_mutex_lock(&s->mut);
+    DarwinPthreadMutex* m = &s->mut;
+    d_assoc_sub_state_sub_wait(s, &m);
+    darwin_pthread_mutex_unlock(&s->mut);
+}
+// copy(): waits, then rethrows the stored exception.
+void d_assoc_sub_state_copy(AppleAssocSubState* s) {
+    if (!s) return;
+    d_assoc_sub_state_wait(s);
+    if (s->exception) std::rethrow_exception(fut_exc(s));
+}
+bool d_assoc_sub_state_is_ready(AppleAssocSubState* s) {
+    if (!s) return false;
+    darwin_pthread_mutex_lock(&s->mut);
+    const bool r = (s->state & kFutReady) != 0;
+    darwin_pthread_mutex_unlock(&s->mut);
+    return r;
+}
+
+DarwinPromiseVoid* d_promise_void_ctor(DarwinPromiseVoid* self) {
+    if (self) self->state = new_assoc_sub_state();
+    return self;
+}
 DarwinPromiseVoid* d_promise_void_dtor(DarwinPromiseVoid* self) {
     if (self && self->state) {
-        if (self->state->shared_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            delete self->state;
+        AppleAssocSubState* s = self->state;
+        if (!fut_has_value(s) && s->shared_owners > 0) {
+            // Apple stores future_error(broken_promise); the waiting future is released without it.
+            fut_log_once("promise<void> destroyed without a value while a future waits (broken_promise)");
+            d_assoc_sub_state_make_ready(s);
         }
+        fut_release_shared(s);
         self->state = nullptr;
     }
     return self;
 }
-
-DarwinAssocSubState* d_promise_void_get_future(DarwinPromiseVoid* self) {
-    if (!self || !self->state) return nullptr;
-    self->state->shared_count.fetch_add(1, std::memory_order_relaxed);
-    self->state->has_future = true;
-    return self->state;
-}
-
-void d_promise_void_set_value(DarwinPromiseVoid* self) {
-    if (!self || !self->state) return;
-    {
-        std::lock_guard<std::mutex> lock(self->state->mtx);
-        self->state->ready = true;
+// future<void> in Apple's ABI: { __assoc_sub_state* }, returned by value through x8 (not trivially copyable). This
+// type has the same property, so clang returns it the same way.
+struct AppleFutureVoidRet {
+    AppleAssocSubState* state;
+    explicit AppleFutureVoidRet(AppleAssocSubState* s) : state(s) {}
+    AppleFutureVoidRet(const AppleFutureVoidRet&) = delete;
+    ~AppleFutureVoidRet() {}  // NOLINT: non-trivial on purpose
+};
+// future<void>::future(__assoc_sub_state*): __attach_future.
+void* d_future_void_ctor_state(DarwinPromiseVoid* self, AppleAssocSubState* s) {
+    if (!self) return self;
+    self->state = s;
+    if (s) {
+        darwin_pthread_mutex_lock(&s->mut);
+        if (s->state & kFutAttached) fut_log_once("future already retrieved (future_already_retrieved)");
+        fut_add_shared(s);
+        s->state |= kFutAttached;
+        darwin_pthread_mutex_unlock(&s->mut);
     }
-    self->state->cv.notify_all();
+    return self;
 }
-
-void d_assoc_sub_state_wait(DarwinAssocSubState* state) {
-    if (!state) return;
-    std::unique_lock<std::mutex> lock(state->mtx);
-    state->cv.wait(lock, [state]() { return state->ready; });
+AppleFutureVoidRet d_promise_void_get_future(DarwinPromiseVoid* self) {
+    if (!self || !self->state) {
+        fut_log_once("get_future on a promise without a state (no_state)");
+        return AppleFutureVoidRet(nullptr);
+    }
+    DarwinPromiseVoid tmp;
+    d_future_void_ctor_state(&tmp, self->state);
+    return AppleFutureVoidRet(tmp.state);
 }
-
+void d_promise_void_set_value(DarwinPromiseVoid* self) {
+    if (self && self->state) d_assoc_sub_state_set_value(self->state);
+}
+void d_promise_void_set_exception(DarwinPromiseVoid* self, std::exception_ptr* p) {
+    if (self && self->state) d_assoc_sub_state_set_exception(self->state, p);
+}
 void d_future_void_dtor(DarwinPromiseVoid* self) {
-    d_promise_void_dtor(self);
+    if (self && self->state) {
+        fut_release_shared(self->state);
+        self->state = nullptr;
+    }
 }
-
+// future<void>::get(): the future gives up its state, waits, rethrows a stored exception.
+void d_future_void_get(DarwinPromiseVoid* self) {
+    if (!self || !self->state) return;
+    AppleAssocSubState* s = self->state;
+    self->state = nullptr;
+    struct Release {
+        AppleAssocSubState* s;
+        ~Release() { fut_release_shared(s); }
+    } rel{s};
+    d_assoc_sub_state_copy(s);
+}
 struct DarwinStrPod {
     union {
         struct {
@@ -1002,6 +1296,39 @@ DarwinStrPod d_locale_name(const void* /*loc*/) {
     return out;
 }
 
+// std::locale(const locale& other, const char* name, category cat) and std::locale::global (Civilization VI 1.4.6,
+// right in main: unresolved up to 0.2.73, the locale stayed unconstructed and its destructor took SIGSEGV). Both
+// libc++ builds keep one __locale_ pointer in std::locale, as the other bridged members above rely on. The category
+// bits are the C library's LC_*_MASK values, which differ: Darwin collate 1, ctype 2, messages 4, monetary 8,
+// numeric 16, time 32. A name Bionic has no locale for ("de_DE" ...) throws in libc++: the copy of other is used then
+// (logged), as the categories it would have replaced stay what they were.
+int darwin_locale_category_to_host(int c) {
+    int h = 0;
+    if (c & 1) h |= LC_COLLATE_MASK;
+    if (c & 2) h |= LC_CTYPE_MASK;
+    if (c & 4) h |= LC_MESSAGES_MASK;
+    if (c & 8) h |= LC_MONETARY_MASK;
+    if (c & 16) h |= LC_NUMERIC_MASK;
+    if (c & 32) h |= LC_TIME_MASK;
+    return h;
+}
+void* d_locale_ctor_named_category(void* self, const void* other, const char* name, int darwin_cat) {
+    const auto& o = *static_cast<const std::locale*>(other);
+    const int cat = darwin_locale_category_to_host(darwin_cat);
+    try {
+        new (self) std::locale(o, name ? name : "C", cat);
+        MLR_LOGI(kTag, "std::locale(other, '%s', category 0x%x)", name ? name : "(null)", darwin_cat);
+    } catch (const std::exception& e) {
+        MLR_LOGW(kTag, "std::locale(other, '%s', category 0x%x): no such locale here (%s): the other locale is kept",
+                 name ? name : "(null)", darwin_cat, e.what());
+        new (self) std::locale(o);
+    }
+    return self;  // Apple's arm64 constructors return this
+}
+std::locale d_locale_global(const void* loc) {
+    return std::locale::global(*static_cast<const std::locale*>(loc));
+}
+
 template <typename T>
 void d_sort_less(T* first, T* last, void* /*comp*/) {
     if (first && last && first < last) {
@@ -1044,6 +1371,27 @@ extern void* ndk_messages_c_id[] __asm__("_ZNSt6__ndk18messagesIcE2idE");
 extern void* ndk_zti_codecvt_w[] __asm__("_ZTINSt6__ndk17codecvtIwc9mbstate_tEE");
 extern void* ndk_zti_cu8w[] __asm__("_ZTINSt6__ndk114__codecvt_utf8IwEE");
 extern void* ndk_ztv_narrow_utf8_32[] __asm__("_ZTVNSt6__ndk116__narrow_to_utf8ILm32EEE");
+// More of libc++ that a UE 5 game imports (Palworld, log 20261206_122839): each is the NDK's own function or object under
+// its NDK name. Apple's and the NDK's libc++ agree on what these take: no std::mutex, std::string or long double.
+void ndk_cu8u16w_unshift() __asm__("_ZNKSt6__ndk120__codecvt_utf8_utf16IwE10do_unshiftER9mbstate_tPcS4_RS4_");
+void ndk_cu8u16w_encoding() __asm__("_ZNKSt6__ndk120__codecvt_utf8_utf16IwE11do_encodingEv");
+void ndk_cu8u16w_max_length() __asm__("_ZNKSt6__ndk120__codecvt_utf8_utf16IwE13do_max_lengthEv");
+void ndk_cu8u16w_noconv() __asm__("_ZNKSt6__ndk120__codecvt_utf8_utf16IwE16do_always_noconvEv");
+void ndk_cu8u16w_in() __asm__("_ZNKSt6__ndk120__codecvt_utf8_utf16IwE5do_inER9mbstate_tPKcS5_RS5_PwS7_RS7_");
+void ndk_cu8u16w_out() __asm__("_ZNKSt6__ndk120__codecvt_utf8_utf16IwE6do_outER9mbstate_tPKwS5_RS5_PcS7_RS7_");
+void ndk_cu8u16w_length() __asm__("_ZNKSt6__ndk120__codecvt_utf8_utf16IwE9do_lengthER9mbstate_tPKcS5_m");
+extern void* ndk_time_put_c_id[] __asm__("_ZNSt6__ndk18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE");
+void ndk_time_put_c_put() __asm__("_ZNKSt6__ndk18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE3putES4_RNS_8ios_baseEcPK2tmPKcSC_");
+extern void* ndk_ztv_ostream[] __asm__("_ZTVNSt6__ndk113basic_ostreamIcNS_11char_traitsIcEEEE");
+void ndk_ostream_ls_ptr() __asm__("_ZNSt6__ndk113basic_ostreamIcNS_11char_traitsIcEEElsEPKv");
+void ndk_ostream_ls_float() __asm__("_ZNSt6__ndk113basic_ostreamIcNS_11char_traitsIcEEElsEf");
+void ndk_ostream_ls_short() __asm__("_ZNSt6__ndk113basic_ostreamIcNS_11char_traitsIcEEElsEs");
+void ndk_istream_rs_int() __asm__("_ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEErsERi");
+void ndk_istream_rs_ulong() __asm__("_ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEErsERm");
+void ndk_shared_count_dtor() __asm__("_ZNSt6__ndk114__shared_countD2Ev");
+void ndk_runtime_err_copy_c1() __asm__("_ZNSt13runtime_errorC1ERKS_");
+void ndk_bad_alloc_c2() __asm__("_ZNSt9bad_allocC2Ev");
+void ndk_cxa_bad_cast() __asm__("__cxa_bad_cast");
 extern void* ndk_zti_streambuf_c[] __asm__("_ZTINSt6__ndk115basic_streambufIcNS_11char_traitsIcEEEE");
 
 void ndk_range_err_d1() __asm__("_ZNSt11range_errorD1Ev");
@@ -1205,6 +1553,14 @@ struct alignas(8) DarwinWString {
 };
 static_assert(sizeof(DarwinWString) == 24 && sizeof(wchar_t) == 4);
 
+// ~basic_string<wchar_t>() (Civilization VI 1.4.6 at exit: a static wstring's destructor was unresolved).
+void dwstr_dtor(DarwinWString* self) {
+    if (self && self->is_long() && self->l.data) {
+        guest_free(self->l.data);
+        self->l.data = nullptr;
+    }
+}
+
 void dwstr_ctor_copy(DarwinWString* self, const DarwinWString* other) {
     std::memset(self, 0, sizeof(*self));
     self->set(other->data(), other->size());
@@ -1261,6 +1617,522 @@ struct ThisReturning<F> {  // declared without parameters (the object pointer st
     }
 };
 
+// --- Streams with Apple's object layout (Control, 0.1.67 log 174258) ------------------------------------------------
+// Game code builds std::stringstream / std::ofstream / std::ifstream objects inline, against Apple's headers, and only
+// borrows vtables, VTTs and a few out-of-line members from libc++.dylib. Two things differ from the NDK's libc++:
+//  * basic_stringbuf<char> keeps a std::string, and Apple's string is the 24-byte alternate layout (the game frees it
+//    inline in the stream destructors: Control+0x3c8eb4). The bridge's own stringbuf (AppleStringbuf) is an NDK
+//    streambuf (same 64-byte base) with Apple's members after it: string at +64, high mark at +88, mode at +96 (104
+//    bytes, as Apple's). Its virtual functions use the NDK's calling conventions, like every NDK stream member the
+//    bridge binds, so NDK istream / ostream code calling through the vtable sees what it expects.
+//  * basic_filebuf<char> holds two mbstate_t, 128 bytes each on Darwin and 8 on Android: Apple's filebuf is 408 bytes,
+//    the NDK's 168. The game puts basic_ios after Apple's filebuf (ofstream: +0x1a0, libRenoirCore+0x5485c; ifstream:
+//    +0x1a8, Control+0x1e9b7c) and finds it again through the vbase offset of the VTT's construction vtable, so the
+//    file streams get vtables and VTTs with Apple's offsets. The filebuf in them is the NDK's (its C1 / open / D1 are
+//    bound to the NDK), which fits in Apple's larger space; the one field game code reads inline, __file_, is at +128
+//    in both.
+// The string streams' offsets agree (stringbuf is 104 bytes in both), so their VTTs are the NDK's; their vtables are
+// the bridge's only for the destructors, which must destroy an Apple string.
+
+class AppleStringbuf : public std::streambuf {
+public:
+    DarwinString str_;
+    char* hm_ = nullptr;
+    unsigned mode_ = std::ios_base::in | std::ios_base::out;
+
+    AppleStringbuf() { str_.init_empty(); }
+    ~AppleStringbuf() override { str_.destroy(); }
+
+    // libc++'s __init_buf_ptrs (inline in Apple's header; the game runs its own copy after construction).
+    void init_buf_ptrs() {
+        hm_ = nullptr;
+        char* data = str_.mutable_data();
+        const size_t sz = str_.size();
+        if (mode_ & std::ios_base::in) {
+            hm_ = data + sz;
+            setg(data, data, hm_);
+        }
+        if (mode_ & std::ios_base::out) {
+            hm_ = data + sz;
+            dstr_resize_c(&str_, str_.capacity(), '\0');
+            data = str_.mutable_data();
+            hm_ = data + sz;
+            setp(data, data + str_.size());
+            if (mode_ & (std::ios_base::app | std::ios_base::ate)) bump_put(static_cast<std::ptrdiff_t>(sz));
+        }
+    }
+    DarwinString get_str() {
+        DarwinString out;
+        out.init_empty();
+        if (mode_ & std::ios_base::out) {
+            if (hm_ < pptr()) hm_ = pptr();
+            out.assign_bytes(pbase(), static_cast<size_t>(hm_ - pbase()));
+        } else if (mode_ & std::ios_base::in) {
+            out.assign_bytes(eback(), static_cast<size_t>(egptr() - eback()));
+        }
+        return out;
+    }
+    void set_str(const DarwinString* s) {
+        if (s != &str_) str_.assign_bytes(s->data(), s->size());
+        init_buf_ptrs();
+    }
+
+protected:
+    void bump_put(std::ptrdiff_t n) {
+        while (n > INT32_MAX) {
+            pbump(INT32_MAX);
+            n -= INT32_MAX;
+        }
+        if (n > 0) pbump(static_cast<int>(n));
+    }
+    int_type underflow() override {
+        if (hm_ < pptr()) hm_ = pptr();
+        if (mode_ & std::ios_base::in) {
+            if (egptr() < hm_) setg(eback(), gptr(), hm_);
+            if (gptr() < egptr()) return traits_type::to_int_type(*gptr());
+        }
+        return traits_type::eof();
+    }
+    int_type pbackfail(int_type c) override {
+        if (hm_ < pptr()) hm_ = pptr();
+        if (eback() < gptr()) {
+            if (traits_type::eq_int_type(c, traits_type::eof())) {
+                setg(eback(), gptr() - 1, hm_);
+                return traits_type::not_eof(c);
+            }
+            if ((mode_ & std::ios_base::out) || traits_type::eq(traits_type::to_char_type(c), gptr()[-1])) {
+                setg(eback(), gptr() - 1, hm_);
+                *gptr() = traits_type::to_char_type(c);
+                return c;
+            }
+        }
+        return traits_type::eof();
+    }
+    int_type overflow(int_type c) override {
+        if (traits_type::eq_int_type(c, traits_type::eof())) return traits_type::not_eof(c);
+        const std::ptrdiff_t ninp = gptr() - eback();
+        if (pptr() == epptr()) {
+            if (!(mode_ & std::ios_base::out)) return traits_type::eof();
+            const std::ptrdiff_t nout = pptr() - pbase();
+            const std::ptrdiff_t hm = hm_ - pbase();
+            dstr_push_back(&str_, '\0');
+            dstr_resize_c(&str_, str_.capacity(), '\0');
+            char* p = str_.mutable_data();
+            setp(p, p + str_.size());
+            bump_put(nout);
+            hm_ = pbase() + hm;
+        }
+        hm_ = std::max(pptr() + 1, hm_);
+        if (mode_ & std::ios_base::in) {
+            char* p = str_.mutable_data();
+            setg(p, p + ninp, hm_);
+        }
+        return sputc(traits_type::to_char_type(c));
+    }
+    pos_type seekoff(off_type off, std::ios_base::seekdir way, std::ios_base::openmode wch) override {
+        if (hm_ < pptr()) hm_ = pptr();
+        const auto io = std::ios_base::in | std::ios_base::out;
+        if ((wch & io) == 0) return pos_type(-1);
+        if ((wch & io) == io && way == std::ios_base::cur) return pos_type(-1);
+        const std::ptrdiff_t hm = hm_ == nullptr ? 0 : hm_ - str_.data();
+        off_type noff;
+        switch (way) {
+            case std::ios_base::beg: noff = 0; break;
+            case std::ios_base::cur: noff = (wch & std::ios_base::in) ? gptr() - eback() : pptr() - pbase(); break;
+            case std::ios_base::end: noff = hm; break;
+            default: return pos_type(-1);
+        }
+        noff += off;
+        if (noff < 0 || hm < noff) return pos_type(-1);
+        if (noff != 0) {
+            if ((wch & std::ios_base::in) && gptr() == nullptr) return pos_type(-1);
+            if ((wch & std::ios_base::out) && pptr() == nullptr) return pos_type(-1);
+        }
+        if (wch & std::ios_base::in) setg(eback(), eback() + noff, hm_);
+        if (wch & std::ios_base::out) {
+            setp(pbase(), epptr());
+            bump_put(noff);
+        }
+        return pos_type(noff);
+    }
+    pos_type seekpos(pos_type sp, std::ios_base::openmode wch) override {
+        return seekoff(off_type(sp), std::ios_base::beg, wch);
+    }
+};
+static_assert(sizeof(AppleStringbuf) == 104, "Apple's basic_stringbuf<char> is 104 bytes");
+
+DarwinString d_stringbuf_str_get(const AppleStringbuf* self) { return const_cast<AppleStringbuf*>(self)->get_str(); }
+void d_stringbuf_str_set(AppleStringbuf* self, const DarwinString* s) { self->set_str(s); }
+
+// The vtable of AppleStringbuf as the symbol __ZTV... names it: two slots (offset to top, type info) before the
+// address point that the object's vptr holds.
+void** apple_stringbuf_vtable() {
+    static void** vt = [] {
+        AppleStringbuf probe;
+        return *reinterpret_cast<void***>(&probe) - 2;
+    }();
+    return vt;
+}
+
+extern "C" {
+void* ndk_filebuf_d1(void*) __asm__("_ZNSt6__ndk113basic_filebufIcNS_11char_traitsIcEEED1Ev");
+void* ndk_filebuf_open(void*, const char*, unsigned) __asm__("_ZNSt6__ndk113basic_filebufIcNS_11char_traitsIcEEE4openEPKcj");
+void ndk_ios_d2(void*) __asm__("_ZNSt6__ndk19basic_iosIcNS_11char_traitsIcEEED2Ev");
+void ndk_ios_clear(void*, unsigned) __asm__("_ZNSt6__ndk18ios_base5clearEj");
+extern void* ndk_zti_ofstream[] __asm__("_ZTINSt6__ndk114basic_ofstreamIcNS_11char_traitsIcEEEE");
+extern void* ndk_zti_ifstream[] __asm__("_ZTINSt6__ndk114basic_ifstreamIcNS_11char_traitsIcEEEE");
+extern void* ndk_zti_ostringstream[] __asm__("_ZTINSt6__ndk119basic_ostringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE");
+extern void* ndk_zti_istringstream[] __asm__("_ZTINSt6__ndk119basic_istringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE");
+extern void* ndk_zti_stringstream[] __asm__("_ZTINSt6__ndk118basic_stringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE");
+extern void* ndk_ztt_ostringstream[] __asm__("_ZTTNSt6__ndk119basic_ostringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE");
+extern void* ndk_ztt_istringstream[] __asm__("_ZTTNSt6__ndk119basic_istringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE");
+extern void* ndk_zti_shared_count[] __asm__("_ZTINSt6__ndk114__shared_countE");
+extern void* ndk_zti_future_error[] __asm__("_ZTINSt6__ndk112future_errorE");
+extern void* ndk_ztv_future_error[] __asm__("_ZTVNSt6__ndk112future_errorE");
+extern void* ndk_zti_system_error[] __asm__("_ZTINSt6__ndk112system_errorE");
+extern void* ndk_zti_cu8u16w[] __asm__("_ZTINSt6__ndk120__codecvt_utf8_utf16IwEE");
+extern void* ndk_ztv_exception[] __asm__("_ZTVSt9exception");
+void ndk_exception_d1(void*) __asm__("_ZNSt9exceptionD1Ev");
+void ndk_future_error_c1(void*, std::error_code) __asm__("_ZNSt6__ndk112future_errorC1ENS_10error_codeE");
+void ndk_future_error_d1(void*) __asm__("_ZNSt6__ndk112future_errorD1Ev");
+const void* ndk_future_category() __asm__("_ZNSt6__ndk115future_categoryEv");
+void ndk_sleep_for(const void*) __asm__("_ZNSt6__ndk111this_thread9sleep_forERKNS_6chrono8durationIxNS_5ratioILl1ELl1000000000EEEEE");
+void* ndk_set_new_handler(void*) __asm__("_ZSt15set_new_handlerPFvvE");
+void* ndk_cxa_get_exception_ptr(void*) __asm__("__cxa_get_exception_ptr");
+int ndk_istream_peek(void*) __asm__("_ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEE4peekEv");
+void* ndk_istream_unget(void*) __asm__("_ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEE5ungetEv");
+void* ndk_istream_seekg_off(void*, long long, int) __asm__("_ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEE5seekgExNS_8ios_base7seekdirE");
+void* ndk_istream_rs_llong(void*, long long&) __asm__("_ZNSt6__ndk113basic_istreamIcNS_11char_traitsIcEEErsERx");
+void* ndk_ostream_ls_ldouble(void*, long double) __asm__("_ZNSt6__ndk113basic_ostreamIcNS_11char_traitsIcEEElsEe");
+long darwin_sysconf(int);
+}
+
+// Where a stream's basic_ios lies: the vbase offset three slots before the address point of its vptr.
+inline char* ios_of(void* stream) {
+    const auto* vptr = *static_cast<const std::ptrdiff_t* const*>(stream);
+    return static_cast<char*>(stream) + vptr[-3];
+}
+
+// Destructors of the stream classes for Apple's layouts. `Buf` is the offset of the buffer member, `Ios` of basic_ios.
+template <std::ptrdiff_t Buf, std::ptrdiff_t Ios, bool File>
+struct StreamDtors {
+    static void* d1(void* self) {
+        char* p = static_cast<char*>(self);
+        if (File) ndk_filebuf_d1(p + Buf);
+        else reinterpret_cast<AppleStringbuf*>(p + Buf)->~AppleStringbuf();
+        ndk_ios_d2(p + Ios);
+        return self;
+    }
+    static void d0(void* self) {
+        d1(self);
+        guest_free(self);
+    }
+    // Entered through the basic_ios subobject's vtable (the virtual thunks).
+    static void* d1_from_ios(void* ios) { return d1(static_cast<char*>(ios) - Ios); }
+    static void d0_from_ios(void* ios) { d0(static_cast<char*>(ios) - Ios); }
+};
+
+// A vtable group for a class with one non-virtual base part and basic_ios as virtual base:
+//   [vbase][top 0][ti][D1][D0] [vcall -Ios][top -Ios][ti][D1 thunk][D0 thunk]  address points: slot 3 and slot 8.
+template <typename D>
+void fill_stream_vtable(void** vt, std::ptrdiff_t ios, void* ti) {
+    vt[0] = reinterpret_cast<void*>(ios);
+    vt[1] = nullptr;
+    vt[2] = ti;
+    vt[3] = reinterpret_cast<void*>(&D::d1);
+    vt[4] = reinterpret_cast<void*>(&D::d0);
+    vt[5] = reinterpret_cast<void*>(-ios);
+    vt[6] = reinterpret_cast<void*>(-ios);
+    vt[7] = ti;
+    vt[8] = reinterpret_cast<void*>(&D::d1_from_ios);
+    vt[9] = reinterpret_cast<void*>(&D::d0_from_ios);
+}
+
+using OfstreamDtors = StreamDtors<8, 0x1a0, true>;          // ostream (vptr) + filebuf 408
+using IfstreamDtors = StreamDtors<16, 0x1a8, true>;         // istream (vptr, gcount) + filebuf 408
+using OstringstreamDtors = StreamDtors<8, 0x70, false>;     // ostream + stringbuf 104
+using IstringstreamDtors = StreamDtors<16, 0x78, false>;    // istream + stringbuf 104
+using StringstreamDtors = StreamDtors<24, 0x80, false>;     // iostream (istream 16 + ostream 8) + stringbuf 104
+
+void* g_ofstream_vt[10];
+void* g_ofstream_ctor_vt[10];  // basic_ostream-in-basic_ofstream construction vtable
+void* g_ofstream_vtt[4];
+void* g_ifstream_vt[10];
+void* g_ifstream_ctor_vt[10];
+void* g_ifstream_vtt[4];
+void* g_ostringstream_vt[10];
+void* g_istringstream_vt[10];
+// basic_stringstream: [vbase][0][ti][D1][D0] [vbase-16][-16][ti][D1 -16][D0 -16] [vcall][-Ios][ti][thunks]
+void* g_stringstream_vt[15];
+
+void* d_stringstream_d1_from_ostream(void* p) { return StringstreamDtors::d1(static_cast<char*>(p) - 16); }
+void d_stringstream_d0_from_ostream(void* p) { StringstreamDtors::d0(static_cast<char*>(p) - 16); }
+
+void init_apple_stream_vtables() {
+    fill_stream_vtable<OfstreamDtors>(g_ofstream_vt, 0x1a0, ndk_zti_ofstream);
+    fill_stream_vtable<OfstreamDtors>(g_ofstream_ctor_vt, 0x1a0, ndk_zti_ostream);
+    g_ofstream_vtt[0] = &g_ofstream_vt[3];
+    g_ofstream_vtt[1] = &g_ofstream_ctor_vt[3];
+    g_ofstream_vtt[2] = &g_ofstream_ctor_vt[8];
+    g_ofstream_vtt[3] = &g_ofstream_vt[8];
+    fill_stream_vtable<IfstreamDtors>(g_ifstream_vt, 0x1a8, ndk_zti_ifstream);
+    fill_stream_vtable<IfstreamDtors>(g_ifstream_ctor_vt, 0x1a8, ndk_zti_istream);
+    g_ifstream_vtt[0] = &g_ifstream_vt[3];
+    g_ifstream_vtt[1] = &g_ifstream_ctor_vt[3];
+    g_ifstream_vtt[2] = &g_ifstream_ctor_vt[8];
+    g_ifstream_vtt[3] = &g_ifstream_vt[8];
+    fill_stream_vtable<OstringstreamDtors>(g_ostringstream_vt, 0x70, ndk_zti_ostringstream);
+    fill_stream_vtable<IstringstreamDtors>(g_istringstream_vt, 0x78, ndk_zti_istringstream);
+    void** s = g_stringstream_vt;
+    s[0] = reinterpret_cast<void*>(std::ptrdiff_t{0x80});
+    s[1] = nullptr;
+    s[2] = ndk_zti_stringstream;
+    s[3] = reinterpret_cast<void*>(&StringstreamDtors::d1);
+    s[4] = reinterpret_cast<void*>(&StringstreamDtors::d0);
+    s[5] = reinterpret_cast<void*>(std::ptrdiff_t{0x80 - 16});
+    s[6] = reinterpret_cast<void*>(std::ptrdiff_t{-16});
+    s[7] = ndk_zti_stringstream;
+    s[8] = reinterpret_cast<void*>(&d_stringstream_d1_from_ostream);
+    s[9] = reinterpret_cast<void*>(&d_stringstream_d0_from_ostream);
+    s[10] = reinterpret_cast<void*>(std::ptrdiff_t{-0x80});
+    s[11] = reinterpret_cast<void*>(std::ptrdiff_t{-0x80});
+    s[12] = ndk_zti_stringstream;
+    s[13] = reinterpret_cast<void*>(&StringstreamDtors::d1_from_ios);
+    s[14] = reinterpret_cast<void*>(&StringstreamDtors::d0_from_ios);
+}
+
+// The path a file stream of the game opens: for a game run from a PC (runtime/vfs) a file of its folder is fetched
+// whole first (the stream reads past the darwin layer), and one opened for writing is the overlay's copy. "" = refuse.
+std::string stream_path(const char* path, unsigned mode) {
+    if (!path || !vfs::active()) return path ? path : "";
+    const bool out = (mode & (std::ios_base::out | std::ios_base::app | std::ios_base::trunc)) != 0;
+    const bool in = (mode & std::ios_base::in) != 0;
+    int flags = out ? (in ? O_RDWR : O_WRONLY) : O_RDONLY;
+    if (out && !in) flags |= O_CREAT;
+    if (mode & std::ios_base::trunc) flags |= O_TRUNC;
+    const vfs::OpenPlan plan = vfs::plan_open(vfs::map_path(path), flags, false);
+    if (plan.err) {
+        errno = plan.err;
+        return "";
+    }
+    return plan.path;
+}
+
+void* d_filebuf_open(void* self, const char* path, unsigned mode) {
+    const std::string p = stream_path(path, mode);
+    if (path && p.empty()) return nullptr;
+    return ndk_filebuf_open(self, path ? p.c_str() : nullptr, mode);
+}
+
+// basic_ofstream<char>::open(const char*, openmode): libc++'s, against Apple's layout.
+void d_ofstream_open(void* self, const char* path, unsigned mode) {
+    char* ios = ios_of(self);
+    if (d_filebuf_open(static_cast<char*>(self) + 8, path, mode | std::ios_base::out)) {
+        ndk_ios_clear(ios, 0);
+    } else {
+        const unsigned state = *reinterpret_cast<unsigned*>(ios + 0x20);
+        ndk_ios_clear(ios, state | std::ios_base::failbit);
+        MLR_LOGI(kTag, "ofstream::open('%s', mode 0x%x) failed: errno %d", path ? path : "(null)", mode, errno);
+    }
+}
+
+// operator<<(long double): Apple's arm64 long double is a double (d0); the NDK's is 128 bits (q0).
+void* d_ostream_ls_ldouble(void* os, double v) { return ndk_ostream_ls_ldouble(os, static_cast<long double>(v)); }
+
+// std::string pieces Control's shader compilers use.
+const char* dstr_at_const(const DarwinString* self, size_t i) {
+    if (i >= self->size()) std::__throw_out_of_range("basic_string");
+    return self->data() + i;
+}
+int dstr_compare_pos_cstr(const DarwinString* self, size_t pos, size_t n1, const char* s) {
+    return dstr_compare_pos_cstr_n(self, pos, n1, s, std::strlen(s));
+}
+DarwinString* dstr_replace_pos_cstr(DarwinString* self, size_t pos, size_t n1, const char* s) {
+    if (pos > self->size()) std::__throw_out_of_range("basic_string");
+    const std::string copy(s);  // `s` may point into `self`
+    return dstr_replace_n(self, pos, n1, copy.data(), copy.size());
+}
+int d_stoi(const DarwinString* s, size_t* idx, int base) { return std::stoi(std::string(s->data(), s->size()), idx, base); }
+float d_stof(const DarwinString* s, size_t* idx) { return std::stof(std::string(s->data(), s->size()), idx); }
+double d_stod(const DarwinString* s, size_t* idx) { return std::stod(std::string(s->data(), s->size()), idx); }
+unsigned long d_stoul(const DarwinString* s, size_t* idx, int base) {
+    return std::stoul(std::string(s->data(), s->size()), idx, base);
+}
+DarwinWString* dwstr_append_cstr(DarwinWString* self, const wchar_t* s) { return dwstr_append_n(self, s, std::wcslen(s)); }
+DarwinWString* dwstr_assign_cstr(DarwinWString* self, const wchar_t* s) {
+    const std::wstring copy(s);
+    self->set(copy.data(), copy.size());
+    return self;
+}
+void dwstr_reserve(DarwinWString* self, size_t n) {
+    if (n <= self->capacity()) return;
+    const std::wstring keep(self->data(), self->size());
+    const size_t count = (n + 1 + 3) & ~size_t{3};
+    auto* buf = static_cast<wchar_t*>(guest_alloc(count * sizeof(wchar_t)));
+    std::memcpy(buf, keep.data(), keep.size() * sizeof(wchar_t));
+    buf[keep.size()] = L'\0';
+    if (self->is_long() && self->l.data) guest_free(self->l.data);
+    self->l.data = buf;
+    self->l.size = keep.size();
+    self->l.cap = count | DarwinWString::kLongFlag64;
+}
+
+// std::filesystem::__current_path(error_code*): the working directory as Apple's path (returned through x8).
+DarwinPath d_fs_current_path(DarwinErrorCode* ec) {
+    DarwinPath out;
+    out.pn.init_empty();
+    char buf[4096];
+    if (::getcwd(buf, sizeof(buf))) {
+        out.pn.assign_bytes(buf, std::strlen(buf));
+        if (ec) {
+            ec->val = 0;
+            ec->cat = &std::system_category();
+        }
+    } else {
+        const int e = errno;
+        if (ec) {
+            ec->val = e;
+            ec->cat = &std::generic_category();
+        } else {
+            std::__throw_system_error(e, "filesystem::current_path");
+        }
+    }
+    return out;
+}
+
+bool d_rmutex_try_lock(DarwinPthreadMutex* m) {
+    if (!m) return false;
+    if (m->sig != 0x4D324452LL) d_rmutex_ctor(m);
+    return darwin_pthread_mutex_trylock(m) == 0;
+}
+
+// What the game is told about cores goes through sysconf (_SC_NPROCESSORS_ONLN is 58 on Darwin), so the thread
+// policy's CPU count applies here too.
+unsigned d_hardware_concurrency() {
+    const long n = darwin_sysconf(58);
+    return n > 0 ? static_cast<unsigned>(n) : 0;
+}
+
+// Type information of __assoc_sub_state (the bridge's own class, above): __si_class_type_info over __shared_count.
+// Types the game derives from it (__assoc_state<T>) name it as their base.
+struct SiTypeInfo {
+    const void* vptr;
+    const char* name;
+    const void* base;
+};
+SiTypeInfo g_assoc_sub_state_ti{nullptr, "NSt3__117__assoc_sub_stateE", nullptr};
+
+extern "C" char** darwin_backtrace_symbols(void* const* addrs, int n);  // darwin_sysctl_env.cpp (C linkage)
+
+// A managed exception of an IL2CPP game (Unity) travels as a C++ throw of Il2CppExceptionWrapper, whose only member
+// is the Il2CppException*. The type alone says nothing (Disco Elysium, 0.1.92 log 001730: two throws before the
+// crash, no type or message). The game's own IL2CPP exports (GameAssembly.dylib) format it: type, message and the
+// managed stack. Only for that C++ type, looked up by the exported API names; the first 32 throws are described.
+static void describe_managed_exception(void* thrown, void* tinfo) {
+    if (!thrown || !tinfo || !g_resolver) return;
+    const auto raw = reinterpret_cast<uintptr_t>(static_cast<const char* const*>(tinfo)[1]);
+    const auto* type_name = reinterpret_cast<const char*>(raw & ~(uintptr_t{1} << 63));
+    if (!type_name || std::strcmp(type_name, "22Il2CppExceptionWrapper") != 0) return;
+    static std::atomic<uint32_t> s_described{0};
+    const uint32_t idx = s_described.fetch_add(1, std::memory_order_relaxed);
+    if (idx >= 32) return;
+    using FormatFn = void (*)(const void* ex, char* out, int size);
+    static const FormatFn s_format = reinterpret_cast<FormatFn>(g_resolver->resolve("", "_il2cpp_format_exception", true));
+    static const FormatFn s_trace = reinterpret_cast<FormatFn>(g_resolver->resolve("", "_il2cpp_format_stack_trace", true));
+    const void* ex = *static_cast<void* const*>(thrown);
+    if (!ex || !s_format) {
+        MLR_LOGW("MLR_CXX", "IL2CPP exception #%u: ex=%p, il2cpp_format_exception %s", idx + 1, ex,
+                 s_format ? "present" : "not exported");
+        return;
+    }
+    char msg[1024] = {};
+    s_format(ex, msg, static_cast<int>(sizeof(msg)));
+    msg[sizeof(msg) - 1] = '\0';
+    MLR_LOGW("MLR_CXX", "IL2CPP exception #%u: %s", idx + 1, msg);
+    if (s_trace) {
+        char trace[2048] = {};
+        s_trace(ex, trace, static_cast<int>(sizeof(trace)));
+        trace[sizeof(trace) - 1] = '\0';
+        if (trace[0]) MLR_LOGW("MLR_CXX", "IL2CPP exception #%u managed stack: %s", idx + 1, trace);
+    }
+    // The stack trace inside the exception is filled only once it is caught, so it is empty at the throw (Saleblazers,
+    // 0.2.22 log 090633: ten "Unrecognized Guid format." with nothing saying who parsed what). At the first throw of
+    // each message, the thrower's managed frames come from IL2CPP's own walker (it maps native return addresses to
+    // methods) and the native return addresses from the frame-pointer chain, as image+offset.
+    static std::mutex s_seen_mtx;
+    static std::vector<std::string> s_seen;
+    {
+        std::lock_guard<std::mutex> lk(s_seen_mtx);
+        if (s_seen.size() >= 16) return;
+        for (const auto& s : s_seen) if (s == msg) return;
+        s_seen.emplace_back(msg);
+    }
+    struct FrameInfo { const void* method; uintptr_t raw_ip; };
+    using WalkFn = void (*)(void (*)(const FrameInfo*, void*), void*);
+    using MethodNameFn = const char* (*)(const void*);
+    using MethodClassFn = const void* (*)(const void*);
+    using ClassNameFn = const char* (*)(const void*);
+    static const auto s_walk = reinterpret_cast<WalkFn>(g_resolver->resolve("", "_il2cpp_current_thread_walk_frame_stack", true));
+    static const auto s_mname = reinterpret_cast<MethodNameFn>(g_resolver->resolve("", "_il2cpp_method_get_name", true));
+    static const auto s_mclass = reinterpret_cast<MethodClassFn>(g_resolver->resolve("", "_il2cpp_method_get_class", true));
+    static const auto s_cname = reinterpret_cast<ClassNameFn>(g_resolver->resolve("", "_il2cpp_class_get_name", true));
+    static const auto s_cns = reinterpret_cast<ClassNameFn>(g_resolver->resolve("", "_il2cpp_class_get_namespace", true));
+    if (s_walk && s_mname && s_mclass && s_cname) {
+        struct Acc { std::string text; int n = 0; };
+        Acc acc;
+        s_walk(+[](const FrameInfo* fi, void* user) {
+            auto* a = static_cast<Acc*>(user);
+            if (!fi || !fi->method || a->n >= 14) return;
+            const void* k = s_mclass(fi->method);
+            const char* ns = (k && s_cns) ? s_cns(k) : nullptr;
+            const char* cn = k ? s_cname(k) : nullptr;
+            const char* mn = s_mname(fi->method);
+            if (!a->text.empty()) a->text += " < ";
+            if (ns && ns[0]) { a->text += ns; a->text += '.'; }
+            a->text += cn ? cn : "?";
+            a->text += "::";
+            a->text += mn ? mn : "?";
+            ++a->n;
+        }, &acc);
+        MLR_LOGW("MLR_CXX", "IL2CPP exception #%u thrown from (managed, innermost first): %s", idx + 1,
+                 acc.text.empty() ? "(IL2CPP's walker gave no frames)" : acc.text.c_str());
+    } else {
+        MLR_LOGW("MLR_CXX", "IL2CPP exception #%u: il2cpp_current_thread_walk_frame_stack or the method/class name "
+                 "exports are missing; native frames only", idx + 1);
+    }
+    void* frames[16];
+    int n = 0;
+    auto fp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+    const uintptr_t lo = fp;
+    while (n < 16 && fp >= lo && fp < lo + 1024 * 1024 && (fp & 0x7) == 0) {
+        const auto* rec = reinterpret_cast<const uintptr_t*>(fp);
+        const uintptr_t ret = rec[1] & 0x0000FFFFFFFFFFFFULL;
+        if (ret == 0) break;
+        frames[n++] = reinterpret_cast<void*>(ret);
+        if (rec[0] <= fp) break;
+        fp = rec[0];
+    }
+    if (char** sym = darwin_backtrace_symbols(frames, n)) {
+        std::string line;
+        for (int i = 0; i < n; ++i) {
+            const char* s = std::strchr(sym[i], ' ');
+            while (s && *s == ' ') ++s;
+            // "<image> 0x<addr> <image> + <off>" -> "<image>+<off>"
+            char img[64] = {};
+            unsigned long off = 0;
+            char addr[32] = {};
+            if (s && std::sscanf(s, "%63s %31s %*s + %lu", img, addr, &off) == 3) {
+                char part[96];
+                std::snprintf(part, sizeof(part), "%s+0x%lx", img, off);
+                if (!line.empty()) line += " < ";
+                line += part;
+            }
+        }
+        std::free(sym);
+        MLR_LOGW("MLR_CXX", "IL2CPP exception #%u native frames: %s", idx + 1, line.c_str());
+    }
+}
+
 void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     g_resolver = &resolver;
 
@@ -1290,6 +2162,7 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
             MLR_LOGW("MLR_CXX", "__cxa_throw(obj=%p, type %s, tinfo=%p): throw #%llu of this type", thrown, name, tinfo,
                      static_cast<unsigned long long>(n));
         }
+        describe_managed_exception(thrown, tinfo);
         __cxa_throw(thrown, tinfo, dest);
     });
     reg("___cxa_begin_catch", &__cxa_begin_catch);
@@ -1298,9 +2171,10 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("___cxa_bad_typeid", &__cxa_bad_typeid);
     reg("___cxa_pure_virtual", &__cxa_pure_virtual);
     reg("___cxa_atexit", &__cxa_atexit);
-    reg("___cxa_guard_acquire", &__cxa_guard_acquire);
-    reg("___cxa_guard_release", &__cxa_guard_release);
-    reg("___cxa_guard_abort", &__cxa_guard_abort);
+    // Own implementation (see guard:: above): the NDK's aborts on a nested acquisition that UE5 busy waits reach.
+    reg("___cxa_guard_acquire", &mlr_cxa_guard_acquire);
+    reg("___cxa_guard_release", &mlr_cxa_guard_release);
+    reg("___cxa_guard_abort", &mlr_cxa_guard_abort);
     reg("___dynamic_cast", &__dynamic_cast);
     reg("___gxx_personality_v0", &__gxx_personality_v0);
     reg("__Unwind_Resume", &_Unwind_Resume);
@@ -1313,6 +2187,23 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     resolver.register_macho_export("libc++.1.dylib", "__ZdaPv", reinterpret_cast<void*>(static_cast<void (*)(void*)>(&::operator delete[])), true);
     resolver.register_macho_export("libc++.1.dylib", "__ZdlPvSt11align_val_t", reinterpret_cast<void*>(static_cast<void (*)(void*, std::align_val_t)>(&::operator delete)), true);
     resolver.register_macho_export("libc++.1.dylib", "__ZnwmRKSt9nothrow_t", reinterpret_cast<void*>(static_cast<void* (*)(size_t, const std::nothrow_t&)>(&::operator new)), true);
+    // Aligned, sized and nothrow forms. Control's libmetalirconverter.dylib (0.1.58 log 150033) looked up
+    // "__ZnwmSt11align_val_t" weakly, got null and crashed writing through it.
+    {
+        using std::align_val_t;
+        using std::nothrow_t;
+        resolver.register_macho_export("libc++.1.dylib", "__ZnwmSt11align_val_t", reinterpret_cast<void*>(static_cast<void* (*)(size_t, align_val_t)>(&::operator new)), true);
+        resolver.register_macho_export("libc++.1.dylib", "__ZnamSt11align_val_t", reinterpret_cast<void*>(static_cast<void* (*)(size_t, align_val_t)>(&::operator new[])), true);
+        resolver.register_macho_export("libc++.1.dylib", "__ZnwmSt11align_val_tRKSt9nothrow_t", reinterpret_cast<void*>(static_cast<void* (*)(size_t, align_val_t, const nothrow_t&)>(&::operator new)), true);
+        resolver.register_macho_export("libc++.1.dylib", "__ZnamSt11align_val_tRKSt9nothrow_t", reinterpret_cast<void*>(static_cast<void* (*)(size_t, align_val_t, const nothrow_t&)>(&::operator new[])), true);
+        resolver.register_macho_export("libc++.1.dylib", "__ZdaPvSt11align_val_t", reinterpret_cast<void*>(static_cast<void (*)(void*, align_val_t)>(&::operator delete[])), true);
+        resolver.register_macho_export("libc++.1.dylib", "__ZdlPvm", reinterpret_cast<void*>(static_cast<void (*)(void*, size_t)>(&::operator delete)), true);
+        resolver.register_macho_export("libc++.1.dylib", "__ZdaPvm", reinterpret_cast<void*>(static_cast<void (*)(void*, size_t)>(&::operator delete[])), true);
+        resolver.register_macho_export("libc++.1.dylib", "__ZdlPvmSt11align_val_t", reinterpret_cast<void*>(static_cast<void (*)(void*, size_t, align_val_t)>(&::operator delete)), true);
+        resolver.register_macho_export("libc++.1.dylib", "__ZdaPvmSt11align_val_t", reinterpret_cast<void*>(static_cast<void (*)(void*, size_t, align_val_t)>(&::operator delete[])), true);
+        resolver.register_macho_export("libc++.1.dylib", "__ZdlPvRKSt9nothrow_t", reinterpret_cast<void*>(static_cast<void (*)(void*, const nothrow_t&)>(&::operator delete)), true);
+        resolver.register_macho_export("libc++.1.dylib", "__ZdaPvRKSt9nothrow_t", reinterpret_cast<void*>(static_cast<void (*)(void*, const nothrow_t&)>(&::operator delete[])), true);
+    }
 
     // Apple 24-byte DarwinString methods
     reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev", &ThisReturning<&dstr_dtor>::call);
@@ -1381,12 +2272,32 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNSt3__115__thread_structC1Ev", &ThisReturning<&d_thread_struct_ctor>::call);
     reg("__ZNSt3__115__thread_structD1Ev", &ThisReturning<&d_thread_struct_dtor>::call);
     reg("__ZNSt3__119__thread_local_dataEv", &d_thread_local_data);
+    // std::promise<void> / future<void> / __assoc_sub_state on Apple's layout (see AppleAssocSubState).
     reg("__ZNSt3__17promiseIvEC1Ev", &ThisReturning<&d_promise_void_ctor>::call);
+    reg("__ZNSt3__17promiseIvEC2Ev", &ThisReturning<&d_promise_void_ctor>::call);
     reg("__ZNSt3__17promiseIvED1Ev", &ThisReturning<&d_promise_void_dtor>::call);
+    reg("__ZNSt3__17promiseIvED2Ev", &ThisReturning<&d_promise_void_dtor>::call);
     reg("__ZNSt3__17promiseIvE10get_futureEv", &d_promise_void_get_future);
     reg("__ZNSt3__17promiseIvE9set_valueEv", &d_promise_void_set_value);
-    reg("__ZNSt3__117__assoc_sub_state4waitEv", &d_assoc_sub_state_wait);
+    reg("__ZNSt3__17promiseIvE13set_exceptionESt13exception_ptr", &d_promise_void_set_exception);
+    reg("__ZNSt3__16futureIvEC1EPNS_17__assoc_sub_stateE", &d_future_void_ctor_state);
+    reg("__ZNSt3__16futureIvEC2EPNS_17__assoc_sub_stateE", &d_future_void_ctor_state);
     reg("__ZNSt3__16futureIvED1Ev", &ThisReturning<&d_future_void_dtor>::call);
+    reg("__ZNSt3__16futureIvED2Ev", &ThisReturning<&d_future_void_dtor>::call);
+    reg("__ZNSt3__16futureIvE3getEv", &d_future_void_get);
+    reg("__ZNSt3__117__assoc_sub_state4waitEv", &d_assoc_sub_state_wait);
+    reg("__ZNSt3__117__assoc_sub_state4copyEv", &d_assoc_sub_state_copy);
+    reg("__ZNSt3__117__assoc_sub_state9set_valueEv", &d_assoc_sub_state_set_value);
+    reg("__ZNSt3__117__assoc_sub_state24set_value_at_thread_exitEv", &d_assoc_sub_state_set_value);
+    reg("__ZNSt3__117__assoc_sub_state13set_exceptionESt13exception_ptr", &d_assoc_sub_state_set_exception);
+    reg("__ZNSt3__117__assoc_sub_state28set_exception_at_thread_exitESt13exception_ptr",
+        &d_assoc_sub_state_set_exception);
+    reg("__ZNSt3__117__assoc_sub_state12__make_readyEv", &d_assoc_sub_state_make_ready);
+    reg("__ZNSt3__117__assoc_sub_state9__executeEv", &d_assoc_sub_state_execute);
+    reg("__ZNSt3__117__assoc_sub_state16__on_zero_sharedEv", &d_assoc_sub_state_on_zero_shared);
+    reg("__ZNSt3__117__assoc_sub_state10__sub_waitERNS_11unique_lockINS_5mutexEEE", &d_assoc_sub_state_sub_wait);
+    reg("__ZNKSt3__117__assoc_sub_state8is_readyEv", &d_assoc_sub_state_is_ready);
+    reg("__ZTVNSt3__117__assoc_sub_stateE", g_assoc_sub_state_vtable);
 
     // Streams, locales, facets, sort, error_category
     reg("__ZNSt3__14coutE", ndk_cout);
@@ -1461,6 +2372,9 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNKSt3__16locale4nameEv", &d_locale_name);
     reg("__ZNSt3__16localeC1Ev", &ThisReturning<&_ZNSt6__ndk16localeC1Ev>::call);
     reg("__ZNSt3__16localeC1ERKS0_", &ThisReturning<&_ZNSt6__ndk16localeC1ERKS0_>::call);
+    reg("__ZNSt3__16localeC1ERKS0_PKci", &d_locale_ctor_named_category);
+    reg("__ZNSt3__16localeC2ERKS0_PKci", &d_locale_ctor_named_category);
+    reg("__ZNSt3__16locale6globalERKS0_", &d_locale_global);
     reg("__ZNSt3__16localeD1Ev", &ThisReturning<&_ZNSt6__ndk16localeD1Ev>::call);
     reg("__ZNSt3__16localeaSERKS0_", &_ZNSt6__ndk16localeaSERKS0_);
     reg("__ZNKSt3__16locale9has_facetERNS0_2idE", &_ZNKSt6__ndk16locale9has_facetERNS0_2idE);
@@ -1492,7 +2406,7 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNSt11logic_errorC2ERKS_", &ThisReturning<&_ZNSt11logic_errorC2ERKS_>::call);
     reg("__ZNSt3__113basic_filebufIcNS_11char_traitsIcEEEC1Ev", &ThisReturning<&_ZNSt6__ndk113basic_filebufIcNS_11char_traitsIcEEEC1Ev>::call);
     reg("__ZNSt3__113basic_filebufIcNS_11char_traitsIcEEED1Ev", &ThisReturning<&_ZNSt6__ndk113basic_filebufIcNS_11char_traitsIcEEED1Ev>::call);
-    reg("__ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE4openEPKcj", &_ZNSt6__ndk113basic_filebufIcNS_11char_traitsIcEEE4openEPKcj);
+    reg("__ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE4openEPKcj", &d_filebuf_open);
     reg("__ZNSt3__16__sortIRNS_6__lessIaaEEPaEEvT0_S5_T_", &d_sort_less<signed char>);
     reg("__ZNSt3__16__sortIRNS_6__lessIddEEPdEEvT0_S5_T_", &d_sort_less<double>);
     reg("__ZNSt3__16__sortIRNS_6__lessIffEEPfEEvT0_S5_T_", &d_sort_less<float>);
@@ -1514,7 +2428,6 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZTVNSt3__112bad_weak_ptrE", ndk_ztv_bad_weak);
     reg("__ZTVNSt3__115basic_streambufIcNS_11char_traitsIcEEEE", ndk_ztv_streambuf);
     reg("__ZTTNSt3__118basic_stringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE", ndk_ztt_sstream);
-    reg("__ZTVNSt3__118basic_stringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE", ndk_ztv_sstream);
     reg("__ZNSt3__119__shared_weak_countD2Ev", &ThisReturning<&ndk_shared_weak_dtor>::call);
     reg("__ZNSt3__119__shared_weak_count14__release_weakEv", &ndk_shared_weak_release);
     reg("__ZNSt3__119__shared_weak_count4lockEv", &ndk_shared_weak_lock);
@@ -1586,6 +2499,35 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZTISt9exception", ndk_zti_exc);
     reg("__ZTISt12length_error", ndk_zti_len_err);
     reg("__ZTISt12out_of_range", ndk_zti_oor_err);
+    // Type information of the fundamental types (typeid(bool), catching an int, ...): the host's objects, same Itanium
+    // layout (vtable, name). Control (0.1.60 log 155322) read typeid(bool).name() from a stub address and crashed
+    // printing it.
+    {
+        auto ti = [&](const char* sym, const std::type_info& t) {
+            reg(sym, const_cast<void*>(static_cast<const void*>(&t)));
+        };
+        ti("__ZTIv", typeid(void));
+        ti("__ZTIb", typeid(bool));
+        ti("__ZTIc", typeid(char));
+        ti("__ZTIa", typeid(signed char));
+        ti("__ZTIh", typeid(unsigned char));
+        ti("__ZTIs", typeid(short));
+        ti("__ZTIt", typeid(unsigned short));
+        ti("__ZTIi", typeid(int));
+        ti("__ZTIj", typeid(unsigned int));
+        ti("__ZTIl", typeid(long));
+        ti("__ZTIm", typeid(unsigned long));
+        ti("__ZTIx", typeid(long long));
+        ti("__ZTIy", typeid(unsigned long long));
+        ti("__ZTIf", typeid(float));
+        ti("__ZTId", typeid(double));
+        ti("__ZTIw", typeid(wchar_t));
+        ti("__ZTIDn", typeid(std::nullptr_t));
+        ti("__ZTIPKc", typeid(const char*));
+        ti("__ZTIPc", typeid(char*));
+        ti("__ZTIPKv", typeid(const void*));
+        ti("__ZTIPv", typeid(void*));
+    }
 
     // GOG game services (libGalaxy.dylib, libGameServicesGOG.dylib): see the block above this function.
     reg("__ZNSt3__17codecvtIwc11__mbstate_tEC2Em", &ThisReturning<&ndk_codecvt_w_c2>::call);
@@ -1600,6 +2542,30 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNKSt3__114__codecvt_utf8IwE13do_max_lengthEv", &ndk_cu8w_max_length);
     reg("__ZNKSt3__114__codecvt_utf8IwE16do_always_noconvEv", &ndk_cu8w_noconv);
     reg("__ZNKSt3__114__codecvt_utf8IwE5do_inER11__mbstate_tPKcS5_RS5_PwS7_RS7_", &ndk_cu8w_in);
+    reg("__ZNKSt3__120__codecvt_utf8_utf16IwE10do_unshiftER11__mbstate_tPcS4_RS4_", &ndk_cu8u16w_unshift);
+    reg("__ZNKSt3__120__codecvt_utf8_utf16IwE11do_encodingEv", &ndk_cu8u16w_encoding);
+    reg("__ZNKSt3__120__codecvt_utf8_utf16IwE13do_max_lengthEv", &ndk_cu8u16w_max_length);
+    reg("__ZNKSt3__120__codecvt_utf8_utf16IwE16do_always_noconvEv", &ndk_cu8u16w_noconv);
+    reg("__ZNKSt3__120__codecvt_utf8_utf16IwE5do_inER11__mbstate_tPKcS5_RS5_PwS7_RS7_", &ndk_cu8u16w_in);
+    reg("__ZNKSt3__120__codecvt_utf8_utf16IwE6do_outER11__mbstate_tPKwS5_RS5_PcS7_RS7_", &ndk_cu8u16w_out);
+    reg("__ZNKSt3__120__codecvt_utf8_utf16IwE9do_lengthER11__mbstate_tPKcS5_m", &ndk_cu8u16w_length);
+    reg("__ZNSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE", ndk_time_put_c_id);
+    reg("__ZNKSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE3putES4_RNS_8ios_baseEcPK2tmPKcSC_", &ndk_time_put_c_put);
+    reg("__ZTVNSt3__113basic_ostreamIcNS_11char_traitsIcEEEE", ndk_ztv_ostream);
+    reg("__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEPKv", &ndk_ostream_ls_ptr);
+    reg("__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEf", &ndk_ostream_ls_float);
+    reg("__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEs", &ndk_ostream_ls_short);
+    reg("__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERi", &ndk_istream_rs_int);
+    reg("__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERm", &ndk_istream_rs_ulong);
+    reg("__ZNSt3__114__shared_countD2Ev", &ndk_shared_count_dtor);
+    reg("__ZNSt13runtime_errorC1ERKS_", &ndk_runtime_err_copy_c1);
+    reg("__ZNSt9bad_allocC2Ev", &ndk_bad_alloc_c2);
+    reg("___cxa_bad_cast", &ndk_cxa_bad_cast);
+    reg("__ZNSt11logic_errorC2ERKNSt3__112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEE", &ThisReturning<&d_logic_error_ctor_dstr>::call);
+    reg("__ZNSt3__14stolERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi", &d_stol);
+    reg("__ZNSt3__19to_stringEf", &d_to_string_f);
+    reg("__ZNSt3__19to_stringEe", &d_to_string_ld);
+    reg("__ZNSt3__16__sortIRNS_6__lessIllEEPlEEvT0_S5_T_", &d_sort_long);
     reg("__ZNKSt3__114__codecvt_utf8IwE6do_outER11__mbstate_tPKwS5_RS5_PcS7_RS7_", &ndk_cu8w_out);
     reg("__ZNKSt3__114__codecvt_utf8IwE9do_lengthER11__mbstate_tPKcS5_m", &ndk_cu8w_length);
     reg("__ZTVNSt3__116__narrow_to_utf8ILm32EEE", ndk_ztv_narrow_utf8_32);
@@ -1666,6 +2632,8 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1ERKS5_mmRKS4_", &ThisReturning<&dstr_ctor_sub>::call);
     reg("__ZNKSt3__121__basic_string_commonILb1EE20__throw_length_errorEv",
         +[](const void*) { std::__throw_length_error("basic_string"); });
+    reg("__ZNKSt3__121__basic_string_commonILb1EE20__throw_out_of_rangeEv",  // IL2CPP's GameAssembly.dylib
+        +[](const void*) { std::__throw_out_of_range("basic_string"); });
     reg("__ZNKSt3__120__vector_base_commonILb1EE20__throw_length_errorEv",
         +[](const void*) { std::__throw_length_error("vector"); });
     reg("__ZNKSt3__120__vector_base_commonILb1EE20__throw_out_of_rangeEv",
@@ -1675,8 +2643,63 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
 
     reg("__ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEEC1ERKS5_", &ThisReturning<&dwstr_ctor_copy>::call);
     reg("__ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE6appendEPKwm", &dwstr_append_n);
+    reg("__ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEED1Ev", &dwstr_dtor);
+    reg("__ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEED2Ev", &dwstr_dtor);
     reg("__ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE6resizeEmw", &dwstr_resize);
     reg("__ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE9__grow_byEmmmmmm", &dwstr_grow_by);
+
+    // Control (0.1.67 log 174258; the importing images in docs/control_unresolved_imports.txt).
+    init_apple_stream_vtables();
+    reg("__ZTVNSt3__115basic_stringbufIcNS_11char_traitsIcEENS_9allocatorIcEEEE", apple_stringbuf_vtable());
+    reg("__ZNKSt3__115basic_stringbufIcNS_11char_traitsIcEENS_9allocatorIcEEE3strEv", &d_stringbuf_str_get);
+    reg("__ZNSt3__115basic_stringbufIcNS_11char_traitsIcEENS_9allocatorIcEEE3strERKNS_12basic_stringIcS2_S4_EE",
+        &d_stringbuf_str_set);
+    reg("__ZTVNSt3__114basic_ofstreamIcNS_11char_traitsIcEEEE", g_ofstream_vt);
+    reg("__ZTTNSt3__114basic_ofstreamIcNS_11char_traitsIcEEEE", g_ofstream_vtt);
+    reg("__ZTVNSt3__114basic_ifstreamIcNS_11char_traitsIcEEEE", g_ifstream_vt);
+    reg("__ZTTNSt3__114basic_ifstreamIcNS_11char_traitsIcEEEE", g_ifstream_vtt);
+    reg("__ZNSt3__114basic_ofstreamIcNS_11char_traitsIcEEE4openEPKcj", &d_ofstream_open);
+    reg("__ZTVNSt3__119basic_ostringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE", g_ostringstream_vt);
+    reg("__ZTTNSt3__119basic_ostringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE", ndk_ztt_ostringstream);
+    reg("__ZTVNSt3__119basic_istringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE", g_istringstream_vt);
+    reg("__ZTTNSt3__119basic_istringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE", ndk_ztt_istringstream);
+    reg("__ZTVNSt3__118basic_stringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE", g_stringstream_vt);
+    reg("__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE4peekEv", &ndk_istream_peek);
+    reg("__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE5ungetEv", &ndk_istream_unget);
+    reg("__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE5seekgExNS_8ios_base7seekdirE", &ndk_istream_seekg_off);
+    reg("__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERx", &ndk_istream_rs_llong);
+    reg("__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEe", &d_ostream_ls_ldouble);
+    reg("__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE2atEm", &dstr_at_const);
+    reg("__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEmmPKc", &dstr_compare_pos_cstr);
+    reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7replaceEmmPKc", &dstr_replace_pos_cstr);
+    reg("__ZNSt3__14stoiERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi", &d_stoi);
+    // Civilization VI 1.4.6 reads floats of its config with std::stof (unresolved until 0.2.89: every value read 0).
+    reg("__ZNSt3__14stofERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPm", &d_stof);
+    reg("__ZNSt3__14stodERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPm", &d_stod);
+    reg("__ZNSt3__15stoulERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi", &d_stoul);
+    reg("__ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE6appendEPKw", &dwstr_append_cstr);
+    reg("__ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE6assignEPKw", &dwstr_assign_cstr);
+    reg("__ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE7reserveEm", &dwstr_reserve);
+    reg("__ZNSt3__14__fs10filesystem14__current_pathEPNS_10error_codeE", &d_fs_current_path);
+    reg("__ZNSt3__111this_thread9sleep_forERKNS_6chrono8durationIxNS_5ratioILl1ELl1000000000EEEEE", &ndk_sleep_for);
+    reg("__ZNSt3__16__sortIRNS_6__lessImmEEPmEEvT0_S5_T_", &d_sort_less<unsigned long>);
+    reg("__ZNSt3__16thread20hardware_concurrencyEv", &d_hardware_concurrency);
+    reg("__ZNSt3__115recursive_mutex8try_lockEv", &d_rmutex_try_lock);
+    reg("__ZNSt3__112future_errorC1ENS_10error_codeE", &ThisReturning<&ndk_future_error_c1>::call);
+    reg("__ZNSt3__112future_errorD1Ev", &ThisReturning<&ndk_future_error_d1>::call);
+    reg("__ZNSt3__115future_categoryEv", &ndk_future_category);
+    reg("__ZTINSt3__112future_errorE", ndk_zti_future_error);
+    reg("__ZTVNSt3__112future_errorE", ndk_ztv_future_error);
+    reg("__ZTINSt3__112system_errorE", ndk_zti_system_error);
+    reg("__ZTINSt3__120__codecvt_utf8_utf16IwEE", ndk_zti_cu8u16w);
+    reg("__ZTVSt9exception", ndk_ztv_exception);
+    reg("__ZNSt9exceptionD1Ev", &ThisReturning<&ndk_exception_d1>::call);
+    reg("__ZSt15set_new_handlerPFvvE", &ndk_set_new_handler);
+    reg("___cxa_get_exception_ptr", &ndk_cxa_get_exception_ptr);
+    g_assoc_sub_state_ti.vptr = &ndk_vtv_si_ti[2];
+    g_assoc_sub_state_ti.base = ndk_zti_shared_count;
+    g_assoc_sub_state_vtable[1] = &g_assoc_sub_state_ti;
+    reg("__ZTINSt3__117__assoc_sub_stateE", &g_assoc_sub_state_ti);
 }
 
 }  // namespace machlator::darwin

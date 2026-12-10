@@ -61,4 +61,10 @@ std::unique_ptr<LoadedImage> map_macho_image(
     SymbolResolver& resolver,
     std::string& out_error);
 
+// dyld's weak-definition coalescing for an image mapped before the main executable: its weak binds (operator new /
+// delete, ...) are resolved again now that the executable's exports are known, so every image uses the same
+// definition. Classic dyld-info images only. Returns 1 when rebound, 0 when the image has no weak binds, -1 on an error
+// (logged).
+int rebind_weak_imports(LoadedImage& img, SymbolResolver& resolver);
+
 }  // namespace machlator::loader

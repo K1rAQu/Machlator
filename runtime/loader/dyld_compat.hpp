@@ -7,6 +7,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "macho_mapper.hpp"
@@ -27,6 +28,9 @@ public:
     // Called before the initializers of newly loaded images run (load_image with run_inits, run_all_initializers),
     // with the lock held: the runner makes the trampoline stubs bound into those images executable here.
     void set_before_initializers_hook(std::function<void()> hook);
+    // Called for every dylib / bundle once it is mapped and bound, before its initializers (dyld's map_images): the
+    // runner registers its ObjC metadata here. Not for the executable (the runner does that after its patches).
+    void set_image_mapped_hook(std::function<void(LoadedImage&)> hook);
     // A bundled dylib (by file name, e.g. "libsteam_api.dylib") whose exports the runtime provides itself: it is
     // never mapped, and its imports bind to the host symbols registered under its install name.
     void add_host_provided_dylib(const std::string& basename);
@@ -74,9 +78,11 @@ private:
     std::vector<std::string> extra_rpaths_;
     std::vector<std::unique_ptr<LoadedImage>> images_;
     std::unordered_map<std::string, LoadedImage*> by_basename_;
+    std::unordered_set<std::string> loading_;  // basenames whose dependencies are being loaded (cycle guard)
     uint64_t next_image_id_ = 1;
     mutable std::string last_error_;
     std::function<void()> before_initializers_;
+    std::function<void(LoadedImage&)> image_mapped_;
     std::vector<std::string> host_provided_;  // basenames, see add_host_provided_dylib
     // Written under mtx_ (entry first, then the count with release), read without a lock.
     ImageRange ranges_[kMaxImageRanges];

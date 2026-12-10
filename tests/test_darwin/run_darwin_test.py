@@ -61,6 +61,7 @@ def main() -> int:
         ROOT / "runtime" / "darwin" / "darwin_dispatch.cpp",
         ROOT / "runtime" / "darwin" / "darwin_sysctl_env.cpp",
         ROOT / "runtime" / "darwin" / "darwin_crt.cpp",
+        ROOT / "runtime" / "darwin" / "darwin_tsd.cpp",
         # The Darwin layer links against the rest of the runtime it calls (signals, futex sync, ObjC objects of
         # dispatch, libc++ bridge, frameworks, audio).
         ROOT / "runtime" / "darwin" / "darwin_signals.cpp",
@@ -69,6 +70,12 @@ def main() -> int:
         ROOT / "runtime" / "objc" / "objc_runtime.cpp",
         ROOT / "runtime" / "frameworks" / "frameworks_core.cpp",
         ROOT / "runtime" / "audio" / "audio_shim.cpp",
+        # Games run from a PC: the darwin layer's file calls pass through runtime/vfs.
+        ROOT / "runtime" / "darwin" / "darwin_commoncrypto.cpp",
+        ROOT / "runtime" / "vfs" / "net_crypto.cpp",
+        ROOT / "runtime" / "vfs" / "net_client.cpp",
+        ROOT / "runtime" / "vfs" / "net_cache.cpp",
+        ROOT / "runtime" / "vfs" / "net_vfs.cpp",
     ]
     run([
         CLANGXX,

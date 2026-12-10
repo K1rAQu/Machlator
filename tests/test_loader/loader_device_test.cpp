@@ -113,7 +113,7 @@ int main(int argc, char** argv) {
 
     if (map_only) {
         // Suppress per-symbol unresolved spam during dry-run real-binary map test
-        resolver.set_unresolved_handler([](const std::string&, const std::string&) -> void* {
+        resolver.set_unresolved_handler([](const std::string&, const std::string&, machlator::loader::ImportUse) -> void* {
             return reinterpret_cast<void*>(0xDEAD0001ULL);
         });
     }

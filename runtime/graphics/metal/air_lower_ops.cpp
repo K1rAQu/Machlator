@@ -65,16 +65,22 @@ void AirLowering::lower_binop(const AirInst& inst) {
                    (mod.types[mod.types[inst.explicit_type].elems[0]].kind == AirType::Float ||
                     mod.types[mod.types[inst.explicit_type].elems[0]].kind == AirType::Half)));
     if (!is_fp) {
-        if (a_spv != rt) {
+        // Same width, other signedness: a bitcast (OpUConvert between two equal widths is invalid SPIR-V). A narrower
+        // operand of a signed operation (SDIV, SREM, ASHR) widens by its sign. Until 2026-12-09 every case was
+        // OpUConvert.
+        const bool signed_op = inst.op_kind == 4 || inst.op_kind == 6 || inst.op_kind == 9;
+        const uint32_t rt_bits = spv.numeric_type_bits(rt);
+        auto fit = [&](uint32_t v, uint32_t v_spv) {
+            const uint32_t vb = spv.numeric_type_bits(v_spv);
+            const uint16_t op = (vb != 0 && vb == rt_bits) ? 124 /* OpBitcast */
+                                : signed_op               ? 114 /* OpSConvert */
+                                                          : 113 /* OpUConvert */;
             uint32_t conv = spv.alloc_id();
-            spv.emit_op(113 /* OpUConvert */, {rt, conv, a});
-            a = conv;
-        }
-        if (b_spv != rt) {
-            uint32_t conv = spv.alloc_id();
-            spv.emit_op(113 /* OpUConvert */, {rt, conv, b});
-            b = conv;
-        }
+            spv.emit_op(op, {rt, conv, v});
+            return conv;
+        };
+        if (a_spv != rt) a = fit(a, a_spv);
+        if (b_spv != rt) b = fit(b, b_spv);
     }
     uint16_t spv_op = 0;
     // LLVM BINOP codes: 0=ADD, 1=SUB, 2=MUL, 3=UDIV, 4=SDIV, 5=UREM, 6=SREM, 7=SHL, 8=LSHR, 9=ASHR, 10=AND, 11=OR, 12=XOR
@@ -172,6 +178,18 @@ void AirLowering::lower_shufflevector(const AirInst& inst) {
     if (comps.empty() || mask.kind != AirValue::Const) {
         fail_reason = "Unsupported shufflevector mask";
         return;
+    }
+    // A <1 x T> result is a 2-component vector in SPIR-V (map_type: vectors have at least 2 lanes), so the shuffle needs
+    // as many components: the extra one is undefined (0xFFFFFFFF) and never read.
+    while (comps.size() < 2) comps.push_back(0xFFFFFFFFu);
+    {
+        // The same for <1 x T> inputs: LLVM numbers the second input's lanes from 1, SPIR-V from 2.
+        const uint32_t in_t = mod.values[inst.args[0]].type_id;
+        if (in_t < mod.types.size() && mod.types[in_t].kind == AirType::Vector && mod.types[in_t].count == 1) {
+            for (uint32_t& c : comps) {
+                if (c != 0xFFFFFFFFu && c >= 1) c += 1;
+            }
+        }
     }
     uint32_t rt = map_type(inst.explicit_type);
     uint32_t res = spv.alloc_id();
@@ -342,6 +360,20 @@ void AirLowering::lower_cast(const AirInst& inst) {
                     copy_guard(mod.values[inst.val_idx], mod.values[src_vi]);
                 }
                 res = a;
+            } else if (uint32_t sl = 1, sb = 0;
+                       rt != src_spv && !split_by_bitcast && src_spv == t_u64 && dst_lanes == 2 && dst_bits == 32 &&
+                       (lanes_bits(mod.values[src_vi].type_id, sl, sb), sl == 1 && sb == 64)) {
+                // i64 -> <2 x i32> / <2 x float> where the driver self-test found OpBitcast u64 -> uvec2 wrong
+                // (Qualcomm: the low word keeps 16 bits): the two words by split_u64's convert + shift.
+                uint32_t lo = 0, hi = 0;
+                split_u64(a, lo, hi);
+                const uint32_t v2 = spv.alloc_id();
+                spv.emit_op(80 /* OpCompositeConstruct */, {t_v2u32, v2, lo, hi});
+                res = v2;
+                if (rt != t_v2u32) {
+                    res = spv.alloc_id();
+                    spv.emit_op(124 /* OpBitcast */, {rt, res, v2});
+                }
             } else if (rt != src_spv) {
                 res = spv.alloc_id();
                 spv.emit_op(124 /* OpBitcast */, {rt, res, a});
@@ -473,6 +505,12 @@ void AirLowering::lower_select(const AirInst& inst) {
     uint32_t fv = get_val(inst.args[1]);
     uint32_t cond = get_val(inst.args[2]);
     uint32_t rt = map_type(inst.explicit_type);
+    // The record has no type of its own: it is the true value's, and a getelementptr's value carries its source
+    // element type, not the pointer. `select i1 %c, ptr %gep_a, ptr %gep_b` then asked for a struct result over two
+    // u64 addresses, invalid SPIR-V that Turnip's spirv_to_nir rejects and then crashes on (Palworld 0.1.69, global
+    // cs Main_00002259_2b38a763, log 184638). Both operands already lowered to one type: that is the result's.
+    const uint32_t tt = spv.result_type_of(tv);
+    if (tt != 0 && tt != rt && tt == spv.result_type_of(fv)) rt = tt;
     uint32_t res = spv.alloc_id();
     spv.emit_op(169 /* OpSelect */, {rt, res, cond, tv, fv});
     mod.values[inst.val_idx].spv_id = res;

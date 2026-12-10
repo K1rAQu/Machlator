@@ -8,8 +8,10 @@
 #include <cerrno>
 #include <cstring>
 #include <new>
+#include <string_view>
 
 #include "../core/logger.hpp"
+#include "../vfs/net_vfs.hpp"
 
 namespace machlator::loader {
 namespace {
@@ -68,8 +70,11 @@ bool walk_export_trie(
             while (children + edge_len < trie_end && edge[edge_len] != '\0') {
                 ++edge_len;
             }
+            if (children + edge_len >= trie_end) return false;  // edge without its NUL
             children += edge_len + 1;
             uint64_t child_off = read_uleb128(children, trie_end);
+            // An empty edge or an offset outside the trie: a damaged trie (an empty edge back to the node looped).
+            if (edge_len == 0 || child_off >= static_cast<uint64_t>(trie_end - trie_start)) return false;
             if (matched + edge_len <= target.size() &&
                 std::memcmp(target.data() + matched, edge, edge_len) == 0) {
                 matched += edge_len;
@@ -167,6 +172,11 @@ void FileBytes::adopt(std::vector<uint8_t> bytes) {
 
 bool FileBytes::open(const std::string& path, std::string& out_error) {
     reset();
+    // A network game (runtime/vfs): the whole image is on the phone and stays there while it is mapped.
+    if (!vfs::ensure_file(path)) {
+        out_error = "Mach-O file not delivered by the PC: " + path;
+        return false;
+    }
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         out_error = "Cannot open Mach-O file: " + path;
@@ -217,7 +227,7 @@ uint64_t read_uleb128(const uint8_t*& p, const uint8_t* end) {
     uint32_t shift = 0;
     while (p < end) {
         uint8_t byte = *p++;
-        result |= static_cast<uint64_t>(byte & 0x7Fu) << shift;
+        if (shift < 64) result |= static_cast<uint64_t>(byte & 0x7Fu) << shift;  // bits past 64 are dropped (no UB)
         if ((byte & 0x80u) == 0) {
             break;
         }
@@ -232,7 +242,7 @@ int64_t read_sleb128(const uint8_t*& p, const uint8_t* end) {
     uint8_t byte = 0;
     while (p < end) {
         byte = *p++;
-        result |= static_cast<int64_t>(byte & 0x7Fu) << shift;
+        if (shift < 64) result |= static_cast<int64_t>(static_cast<uint64_t>(byte & 0x7Fu) << shift);
         shift += 7;
         if ((byte & 0x80u) == 0) {
             break;
@@ -307,7 +317,9 @@ bool ParsedImage::find_export(const std::string& symbol_name, uint64_t& out_vm_o
     }
 
     // Fallback to defined external symbols in LC_SYMTAB
-    if (has_symtab && symtab.nsyms > 0) {
+    if (has_symtab && symtab.nsyms > 0 &&
+        static_cast<uint64_t>(symtab.symoff) + uint64_t{symtab.nsyms} * sizeof(macho::Nlist64) <= slice_size &&
+        static_cast<uint64_t>(symtab.stroff) + symtab.strsize <= slice_size) {
         const auto* syms = reinterpret_cast<const macho::Nlist64*>(slice_data() + symtab.symoff);
         const char* strs = reinterpret_cast<const char*>(slice_data() + symtab.stroff);
         for (uint32_t i = 0; i < symtab.nsyms; ++i) {
@@ -315,7 +327,9 @@ bool ParsedImage::find_export(const std::string& symbol_name, uint64_t& out_vm_o
             if ((sym.n_type & macho::kNStab) != 0) continue;
             if ((sym.n_type & macho::kNType) != macho::kNSect) continue;
             if ((sym.n_type & macho::kNExt) == 0) continue;
-            if (sym.n_strx < symtab.strsize && symbol_name == (strs + sym.n_strx)) {
+            if (sym.n_strx < symtab.strsize &&
+                std::string_view(strs + sym.n_strx, ::strnlen(strs + sym.n_strx, symtab.strsize - sym.n_strx)) ==
+                    symbol_name) {
                 out_vm_offset = sym.n_value - preferred_base;
                 out_is_weak = (sym.n_desc & macho::kNWeakDef) != 0;
                 return true;

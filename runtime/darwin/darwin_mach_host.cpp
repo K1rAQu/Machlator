@@ -10,9 +10,11 @@
 // its caller, never filled with made-up data.
 
 #include <sys/resource.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -84,6 +86,111 @@ extern "C" int darwin_host_statistics(uint32_t, int flavor, uint32_t* info, uint
     MLR_LOGW(kTag, "host_statistics(flavor %d) called from %p: not supported (KERN_INVALID_ARGUMENT)", flavor,
              __builtin_return_address(0));
     return kKernInvalidArgument;
+}
+
+// host_statistics64(host, flavor, info, *count). HOST_VM_INFO64 (4): struct vm_statistics64 (38 natural_t: free,
+// active, inactive, wire as 32-bit page counts, then 64-bit counters); HOST_CPU_LOAD_INFO (3) as host_statistics.
+extern "C" int darwin_host_statistics64(uint32_t host, int flavor, uint32_t* info, uint32_t* count) {
+    if (!info || !count) return kKernInvalidArgument;
+    if (flavor == 4) {
+        uint32_t st[38] = {};
+        uint64_t total = 0, avail = 0;
+        read_meminfo(total, avail);
+        const uint64_t page_kib = std::max<uint64_t>(1, static_cast<uint64_t>(getpagesize()) / 1024);
+        st[0] = static_cast<uint32_t>(avail / page_kib);                                // free_count
+        st[1] = static_cast<uint32_t>((total > avail ? total - avail : 0) / page_kib);  // active_count
+        const uint32_t n = std::min<uint32_t>(*count, 38);
+        std::memcpy(info, st, n * 4);
+        *count = n;
+        return kKernSuccess;
+    }
+    if (flavor == 3) return darwin_host_statistics(host, flavor, info, count);
+    MLR_LOGW(kTag, "host_statistics64(flavor %d) called from %p: not supported (KERN_INVALID_ARGUMENT)", flavor,
+             __builtin_return_address(0));
+    return kKernInvalidArgument;
+}
+
+// --- Mach clocks: host_get_clock_service, clock_get_time, clock_sleep ----------------------------------------------
+// SYSTEM_CLOCK (0, also REALTIME_CLOCK) counts since boot, CALENDAR_CLOCK (1) is the wall clock. A clock "port" here is
+// kClockPortBase + id; mach_port_deallocate on it is accepted like on any port. mach_timespec_t is {unsigned tv_sec;
+// int tv_nsec}. Mono reads SYSTEM_CLOCK through clock_get_time for its tick counts (Songs of Conquest, 0.1.95: called
+// right after libmonobdwgc-2.0.dylib loaded, from mono_clock_init / mono_clock_get_time_ns).
+struct DarwinMachTimespec {
+    uint32_t tv_sec;
+    int32_t tv_nsec;
+};
+static_assert(sizeof(DarwinMachTimespec) == 8);
+namespace {
+constexpr uint32_t kClockPortBase = 0x0c00;
+constexpr int kSystemClock = 0, kCalendarClock = 1;
+bool clock_of_port(uint32_t port, clockid_t* id) {
+    if (port == kClockPortBase + kSystemClock) {
+        *id = CLOCK_MONOTONIC;
+        return true;
+    }
+    if (port == kClockPortBase + kCalendarClock) {
+        *id = CLOCK_REALTIME;
+        return true;
+    }
+    return false;
+}
+}  // namespace
+
+extern "C" int darwin_host_get_clock_service(uint32_t, int clock_id, uint32_t* clock_serv) {
+    if (!clock_serv) return kKernInvalidArgument;
+    if (clock_id != kSystemClock && clock_id != kCalendarClock) {
+        MLR_LOGW(kTag, "host_get_clock_service(clock %d) called from %p: no such clock (KERN_INVALID_ARGUMENT)",
+                 clock_id, __builtin_return_address(0));
+        return kKernInvalidArgument;
+    }
+    *clock_serv = kClockPortBase + static_cast<uint32_t>(clock_id);
+    return kKernSuccess;
+}
+
+extern "C" int darwin_clock_get_time(uint32_t clock_serv, DarwinMachTimespec* out) {
+    clockid_t id;
+    if (!out || !clock_of_port(clock_serv, &id)) {
+        MLR_LOGW(kTag, "clock_get_time(port 0x%x) called from %p: not a clock port (KERN_INVALID_ARGUMENT)", clock_serv,
+                 __builtin_return_address(0));
+        return kKernInvalidArgument;
+    }
+    timespec ts{};
+    ::clock_gettime(id, &ts);
+    out->tv_sec = static_cast<uint32_t>(ts.tv_sec);
+    out->tv_nsec = static_cast<int32_t>(ts.tv_nsec);
+    return kKernSuccess;
+}
+
+// clock_sleep(clock, sleep_type, sleep_time, *wakeup_time): TIME_ABSOLUTE 0 (until that time of the clock),
+// TIME_RELATIVE 1. KERN_ABORTED (14) when a signal interrupts the sleep.
+extern "C" int darwin_clock_sleep(uint32_t clock_serv, int sleep_type, DarwinMachTimespec sleep_time,
+                                  DarwinMachTimespec* wakeup) {
+    clockid_t id;
+    if (!clock_of_port(clock_serv, &id) || (sleep_type != 0 && sleep_type != 1) || sleep_time.tv_nsec < 0 ||
+        sleep_time.tv_nsec >= 1000000000) {
+        return kKernInvalidArgument;
+    }
+    timespec t{static_cast<time_t>(sleep_time.tv_sec), sleep_time.tv_nsec};
+    const int r = ::clock_nanosleep(id, sleep_type == 0 ? TIMER_ABSTIME : 0, &t, nullptr);
+    if (wakeup) {
+        timespec now{};
+        ::clock_gettime(id, &now);
+        wakeup->tv_sec = static_cast<uint32_t>(now.tv_sec);
+        wakeup->tv_nsec = static_cast<int32_t>(now.tv_nsec);
+    }
+    return r == 0 ? kKernSuccess : (r == EINTR ? 14 : kKernInvalidArgument);
+}
+
+// task_for_pid(target, pid, *task): this process's own task port; any other process is refused, as for an app without
+// the debugger entitlement on macOS (KERN_FAILURE).
+extern "C" int darwin_task_for_pid(uint32_t, int pid, uint32_t* task, uint32_t self_task) {
+    if (!task) return kKernInvalidArgument;
+    if (pid == getpid()) {
+        *task = self_task;
+        return kKernSuccess;
+    }
+    MLR_LOGI(kTag, "task_for_pid(%d) called from %p: another process (KERN_FAILURE)", pid, __builtin_return_address(0));
+    return 5;
 }
 
 // task_info(task, flavor, info, *count), for this process.

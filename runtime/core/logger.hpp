@@ -16,6 +16,8 @@ using LogSinkFn = void (*)(LogLevel level, const char* tag, const char* msg);
 
 void set_log_sink(LogSinkFn sink);
 void set_min_log_level(LogLevel level);
+// The level set_min_log_level set (Info until then): lines below it are dropped before they are formatted.
+LogLevel min_log_level();
 bool enable_file_logging(const char* file_path, bool also_logcat = true);
 void disable_file_logging();
 int get_log_file_fd();

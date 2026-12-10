@@ -44,6 +44,11 @@ struct VkAllocatedBuffer {
     uint64_t suballoc = 0;         // its range in a GpuAllocator block (0: not sub-allocated)
     bool host_mappable = false;    // its memory type is host-visible: map_lazily() can give a host address
     bool lazily_mapped = false;    // `mapped` came from map_lazily()
+    // Where the buffer is bound, whoever owns that memory (its own, a placer's or the allocator's block), and the memory
+    // type: create_linear_alias_image binds images over the buffer's bytes there. Null memory: not known.
+    VkDeviceMemory bound_memory = VK_NULL_HANDLE;
+    VkDeviceSize bound_offset = 0;
+    uint32_t mem_type = UINT32_MAX;
 };
 
 struct VkAllocatedImage {
@@ -113,6 +118,8 @@ public:
     // VK_KHR_ray_query. Set before init(). What the driver offers is logged either way; supports_ray_query() says
     // whether the device really got them.
     void set_ray_query_requested(bool on) { ray_query_requested_ = on; }
+    // ARM Mali only: ray query is left off there unless this is set (marker file machlator_mali_rt). Set before init().
+    void set_mali_ray_query(bool on) { mali_ray_query_ = on; }
     bool supports_ray_query() const { return has_ray_query_; }
     // minAccelerationStructureScratchOffsetAlignment of the device (1 when ray queries are off).
     uint32_t accel_scratch_alignment() const { return accel_scratch_align_; }
@@ -161,6 +168,16 @@ public:
         // VK_IMAGE_TYPE_3D even at depth 1 (Metal MTLTextureType3D 1x1x1: UE4's black / white volume textures).
         bool force_3d = false);
     void destroy_image(VkAllocatedImage& img);
+    // A 2D image of one mip and one layer in LINEAR tiling over the bytes of `buf` from `offset`, rows `row_pitch`
+    // bytes apart (Metal -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:]): bound to the buffer's own memory,
+    // so writes through either are seen by the other. Created in VK_IMAGE_LAYOUT_PREINITIALIZED (its texels are the
+    // buffer's bytes); out_img.memory stays null (destroy_image leaves the memory to the buffer). Its default view is
+    // made as by create_image. False, with `why` set, when the device cannot: the format with these usage and flags
+    // in linear tiling, the buffer's memory type, the offset's alignment, the driver's row pitch or the size.
+    bool create_linear_alias_image(const VkAllocatedBuffer& buf, VkDeviceSize offset, VkDeviceSize row_pitch,
+                                   uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage,
+                                   VkImageAspectFlags aspect, VkImageCreateFlags flags, VkImageUsageFlags view_usage,
+                                   bool reinterpret_views, VkAllocatedImage& out_img, const char*& why);
 
     // Device memory blocks a MemoryPlacer sub-allocates from (counted as memory_stats().heaps). With buffer device
     // addresses on, blocks carry the device-address flag (buffers placed in them need it).
@@ -181,6 +198,9 @@ public:
     // Launcher A/B experiment (EXP 0x100000): robustImageAccess left off. It makes out-of-bounds image access defined (the
     // 1x1 fallback descriptors), and may cost texture instructions on Qualcomm's driver; read in init().
     void set_robust_image_off(bool on) { robust_image_off_ = on; }
+    // Launcher Debug switch (EXP 0x20000000, Adreno 830 DEVICE_LOST hunt): robustBufferAccess on. Out-of-range vertex
+    // attribute fetches and descriptor buffer accesses read zeros instead of faulting; read in init().
+    void set_robust_buffer_on(bool on) { robust_buffer_on_ = on; }
     bool suballocation_enabled() const { return allocator_ != nullptr; }
     GpuAllocator* allocator() { return allocator_.get(); }
     // The block buffer over a sub-allocated resource's range (GPU fills of a new texture's memory).
@@ -280,6 +300,24 @@ public:
 
     VkSwapchainKHR swapchain() const { return swapchain_; }
     VkFormat swapchain_format() const { return swapchain_format_; }
+    // VK_EXT_swapchain_colorspace is enabled: the surface may list HDR10 / extended sRGB color spaces.
+    bool has_swapchain_colorspace() const { return has_swapchain_colorspace_; }
+    // HDR10 output. hdr10_surface(): the surface offers A2B10G10R10_UNORM_PACK32 with HDR10_ST2084 (known once the
+    // first swapchain was made). set_hdr_output(): wanted or not, applied by the next create / recreate_swapchain
+    // (the caller rebuilds it). hdr_output_active(): the current swapchain is HDR10 (PQ, BT.2020): what is drawn
+    // into it must be PQ-encoded. set_hdr_luminance(): the panel's luminances (nits) for vkSetHdrMetadataEXT.
+    bool hdr10_surface() const { return hdr10_surface_.load(std::memory_order_acquire); }
+    void set_hdr_output(bool on) { want_hdr_.store(on && !hdr_refused(), std::memory_order_release); }
+    // The platform did not give the HDR10 swapchain's window a PQ dataspace (create_swapchain): no HDR10 for the rest
+    // of the run, every later request stays SDR.
+    bool hdr_refused() const { return hdr_refused_.load(std::memory_order_acquire); }
+    bool hdr_output_wanted() const { return want_hdr_.load(std::memory_order_acquire); }
+    bool hdr_output_active() const { return hdr_active_.load(std::memory_order_acquire); }
+    void set_hdr_luminance(float max_nits, float max_avg_nits, float min_nits) {
+        hdr_max_nits_ = max_nits;
+        hdr_max_avg_nits_ = max_avg_nits;
+        hdr_min_nits_ = min_nits;
+    }
     // Swapchain images were created with TRANSFER_SRC (the surface supports it): pixels can be read back.
     bool swapchain_readable() const { return swapchain_readable_; }
     // The swapchain's size in the orientation the user sees (landscape on the phone). The images themselves are
@@ -315,6 +353,13 @@ public:
     bool depth_clamp_dynamic_enabled() const { return has_dyn_depth_clamp_; }
     // depthClamp feature (enabled whenever offered): depthClampEnable in a pipeline's rasterization state.
     bool depth_clamp_enabled() const { return has_depth_clamp_; }
+    // tessellationShader feature (enabled whenever offered): Metal drawPatches pipelines (metal_tess.hpp).
+    bool tessellation_enabled() const { return has_tessellation_; }
+    // VK_EXT_rasterization_order_attachment_access (or the ARM one) with rasterizationOrderColorAttachmentAccess:
+    // framebuffer fetch reads attachments in primitive order (metal runtime kFetchSet).
+    bool raster_order_color_enabled() const { return has_raster_order_color_; }
+    // The swapchain images may be input attachments (framebuffer fetch in a pass into the drawable).
+    bool swapchain_input_attachment() const { return swapchain_input_attachment_; }
     // occlusionQueryPrecise: MTLVisibilityResultModeCounting queries get exact sample counts.
     bool occlusion_precise_enabled() const { return has_occlusion_precise_; }
     // MTLSamplerDescriptor.maxAnisotropy > 1 / MTLSamplerAddressModeMirrorClampToEdge.
@@ -337,6 +382,10 @@ public:
     // pipelineCreationCacheControl (Vulkan 1.3): VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT asks the
     // pipeline cache only and returns VK_PIPELINE_COMPILE_REQUIRED instead of compiling.
     bool supports_cache_control() const { return has_cache_control_; }
+    // shaderIntegerDotProduct enabled (OpSDot on 4x8-bit packed ints; the network upscaler, runtime/graphics/nn), and
+    // whether the hardware does the signed packed form in one instruction (VK 1.3 properties).
+    bool supports_int_dot() const { return has_int_dot_; }
+    bool int_dot_accelerated() const { return int_dot_accel_; }
     // VK_EXT_shader_module_identifier enabled (with cache control): a pipeline stage can name its module by the
     // identifier the driver gave it, so a pipeline-cache hit needs no SPIR-V (metal_runtime_pso_library.inl).
     bool supports_module_identifiers() const { return has_module_ids_; }
@@ -363,8 +412,9 @@ public:
 
     // Wave width of translated shaders. The translator models Metal's 32-lane SIMD-groups as the two halves of a
     // 64-lane wave (air_lower_builtins.cpp, var_sg_lane: ballot words x / y, cluster reads of lanes 0-31 / 32-63).
-    // Adreno 8xx runs only 64-lane waves; Adreno 6xx / 7xx can also run 128 (Turnip then reports subgroupSize 128
-    // and compiles every fragment / compute shader for SubgroupSize 128), which breaks that model on lanes 64-127.
+    // Adreno 825 / 830 run only 64-lane waves; Adreno 6xx / 7xx and the 840 can also run 128 (Turnip then reports
+    // subgroupSize 128 and compiles every fragment / compute shader for SubgroupSize 128), which breaks that model on
+    // lanes 64-127.
     static constexpr uint32_t kTranslatorWave = 64;
     // VkPipelineShaderStageRequiredSubgroupSizeCreateInfo (requiredSubgroupSize 64) for a translated shader of
     // `stage`, or nullptr when the stage already runs 64-lane waves only or the device cannot be asked.
@@ -454,6 +504,9 @@ private:
     bool has_depth_clip_control_ = false;
     bool has_depth_bias_clamp_ = false;
     bool has_depth_clamp_ = false;
+    bool has_tessellation_ = false;
+    bool has_raster_order_color_ = false;
+    bool swapchain_input_attachment_ = false;
     bool has_occlusion_precise_ = false;
     bool has_dual_src_blend_ = false;
     bool has_dyn_depth_clamp_ = false;
@@ -461,11 +514,25 @@ private:
     float max_sampler_aniso_ = 1.0f;
     bool has_mirror_clamp_ = false;
     bool has_headless_ = false;
+    bool has_swapchain_colorspace_ = false;  // VK_EXT_swapchain_colorspace (instance): HDR / wide-gamut color spaces
+    bool surface_formats_logged_ = false;    // every format / color space of the surface, logged at the first swapchain
+    // HDR output (set_hdr_output): the surface offers A2B10G10R10 + HDR10_ST2084 (checked at every swapchain), the
+    // output is wanted, the current swapchain is HDR10; VK_EXT_hdr_metadata and the panel's luminances.
+    std::atomic<bool> hdr10_surface_{false};
+    std::atomic<bool> want_hdr_{false};
+    std::atomic<bool> hdr_refused_{false};
+    std::atomic<bool> hdr_active_{false};
+    ANativeWindow* window_ = nullptr;  // the surface's window (init / replace_surface): HDR10 dataspace check
+    bool has_hdr_metadata_ = false;
+    PFN_vkSetHdrMetadataEXT set_hdr_metadata_ = nullptr;
+    float hdr_max_nits_ = 0.0f, hdr_max_avg_nits_ = 0.0f, hdr_min_nits_ = 0.0f;
     bool has_device_fault_ = false;
     bool has_exec_props_ = false;
     bool has_gpl_ = false;
     bool gpl_fast_linking_ = false;
     bool has_cache_control_ = false;
+    bool has_int_dot_ = false;
+    bool int_dot_accel_ = false;
     bool module_ids_requested_ = true;
     bool has_module_ids_ = false;
     bool ubo_cbuffers_requested_ = true;
@@ -474,6 +541,7 @@ private:
     VkDeviceSize min_texel_buffer_align_ = 256;
     uint32_t max_texel_buffer_elems_ = 0;
     bool robust_image_off_ = false;
+    bool robust_buffer_on_ = false;
     bool ubo_cbuffers_ = false;
     bool driver_is_qualcomm_ = false;
     PFN_vkCmdPushDescriptorSetKHR push_descriptor_set_ = nullptr;
@@ -483,6 +551,7 @@ private:
     bool has_buffer_marker_ = false;
     PFN_vkCmdWriteBufferMarkerAMD write_buffer_marker_ = nullptr;
     bool ray_query_requested_ = false;
+    bool mali_ray_query_ = false;
     bool has_ray_query_ = false;
     uint32_t accel_scratch_align_ = 1;
     bool driver_is_turnip_ = false;
@@ -497,6 +566,7 @@ private:
     std::unique_ptr<GpuAllocator> allocator_;
     bool suballoc_requested_ = false;
     std::mutex lazy_map_mtx_;  // map_lazily
+    std::mutex one_time_mtx_;  // command_pool_: held from begin_one_time_commands to end_one_time_commands
     VkDeviceSize buffer_image_granularity_ = 1;
     std::atomic<size_t> last_saved_cache_size_{0};
 

@@ -1,575 +1,406 @@
 package com.K1rAQu.Machlator
 
 import android.app.Activity
+import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
-import android.widget.Button
+import android.view.ViewConfiguration
+import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
-import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import kotlin.math.abs
 
 /**
- * In-game settings panel (opened by the gear of ControlsView): the values that can change while the game runs.
- * It sits inside GameActivity's own view tree (no Dialog: the window keeps its immersive mode and focus), on the right
- * side of the screen, so the picture stays visible on the left while settings are tried out.
+ * What a page of the overlay builds with: the game's live settings, the facts of this run, the ways back into
+ * GameActivity, and the two shapes every block is made of (a card, a folded explanation).
+ */
+class OverlayHost(
+    val activity: Activity,
+    val ui: UiKit,
+    val live: LiveSettings,
+    val facts: OverlayFacts,
+    val state: OverlayState,
+    /** The game's control layouts (GameActivity holds and saves them). */
+    val controls: () -> ControlProfiles,
+    /** Switches the screen's shape (LiveSettings.ASPECT_*). False = not possible here (Screen on a screen not wider than 16:9). */
+    val onAspect: (Int) -> Boolean,
+    val onPadChanged: () -> Unit,
+    /** Opens the editor of the layout on screen (the panel closes). */
+    val onEditLayout: () -> Unit,
+    /** Puts the game's next layout on screen. */
+    val onSwitchLayout: () -> Unit,
+    val onHudChanged: () -> Unit,
+    /** The spatial upscaler or its sharpness changed: the runtime and the surface's size follow (GameActivity). */
+    val onUpscaler: () -> Unit,
+    val onExit: () -> Unit,
+    /** Debug: an on-demand frame probe of the next frame with this label; false = the log folder is unknown. */
+    val onFrameProbe: (String) -> Boolean,
+    /** Closes the panel. */
+    val close: () -> Unit,
+    /** Shows another section. */
+    val open: (OverlaySection) -> Unit,
+    /** Builds the page on screen again (a change that decides what the page holds). */
+    val rebuild: () -> Unit,
+    /** The panel's own settings changed (its side, the pause): the panel and GameActivity follow. */
+    val onPanelPrefs: () -> Unit,
+) {
+    /** What the page on screen refreshes twice a second while the panel is open (status lines). */
+    val ticks = ArrayList<() -> Unit>()
+
+    /** The rows of the page being built, in order (OverlayRows); OverlayPages.build lays them out in the page's block. */
+    val units = ArrayList<View>()
+
+    fun dp(v: Int): Int = (v * activity.resources.displayMetrics.density).toInt()
+    fun save() = live.save(activity)
+    fun toast(text: String, long: Boolean = false) =
+        Toast.makeText(activity, text, if (long) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
+
+    /** A long explanation folded under "More"; the panel remembers that it was opened. */
+    fun help(card: LinearLayout, id: String, text: String) {
+        card.addView(ui.help(text, id in state.unfolded) { state.fold(id, it) })
+    }
+}
+/**
+ * The in-game overlay, opened by the gear of ControlsView: a sheet at one side of the screen, so the picture stays in
+ * view beside it while settings are tried out. It sits inside GameActivity's own view tree (no Dialog: the window
+ * keeps its immersive mode and focus).
  *
- * Every change goes to the runtime at once (MachlatorJni.nativeSet*) and into LiveSettings, which the launcher reads
- * when it comes back to the front.
+ * This class is the frame only: the sheet with its rail of sections and the page beside it, opening and closing
+ * (a tap outside, the close button, Back, a swipe towards the edge), the slide, the twice-a-second refresh of status
+ * lines. What the sections are and what stands in each is OverlayModel (data, tested on a PC); how each block looks
+ * is the Overlay*Page files. Every change goes to the runtime at once (MachlatorJni.nativeSet*) and into
+ * LiveSettings, which the launcher reads when it comes back to the front.
  */
 class GameSettingsPanel(
     private val activity: Activity,
     private val live: LiveSettings,
-    /** Switches the widescreen render (the screen's own aspect ratio). False = the screen is not wider than 16:9. */
-    private val onWidescreen: (Boolean) -> Boolean,
-    /** Frame generation (LSFG) can run in this run: the launcher passed a Lossless.dll and this is not the shader
-     *  warm-up run. */
-    private val frameGenLaunched: Boolean,
-    /** The game's control layouts (GameActivity holds and saves them). */
-    private val controls: () -> ControlProfiles,
-    private val onPadChanged: () -> Unit,
-    /** Opens the editor of the layout on screen (the panel closes). */
-    private val onEditLayout: () -> Unit,
-    private val onHudChanged: () -> Unit,
+    private val facts: OverlayFacts,
+    onAspect: (Int) -> Boolean,
+    controls: () -> ControlProfiles,
+    onPadChanged: () -> Unit,
+    onEditLayout: () -> Unit,
+    onSwitchLayout: () -> Unit,
+    onHudChanged: () -> Unit,
+    onUpscaler: () -> Unit,
     private val onExit: () -> Unit,
-    private val onClosed: () -> Unit,
+    /**
+     * The panel opened (true) or closed (false), or its pause setting changed while it is open: GameActivity wakes the
+     * controls and tells the game about its focus.
+     */
+    private val onVisibility: (Boolean) -> Unit,
+    onFrameProbe: (String) -> Boolean = { false },
 ) {
-    private val ui = UiKit(activity)
+    private companion object {
+        const val SLIDE_IN_MS = 190L
+        const val EXIT_CONFIRM_MS = 3000L
+        const val SLIDE_OUT_MS = 150L
+        const val TICK_MS = 500L
+    }
+
+    private val ui = UiKit(activity, touch = true)
     private val handler = Handler(Looper.getMainLooper())
+    private val state = OverlayState()
+    private val sections = OverlayModel.sections(facts)
+    private val density = activity.resources.displayMetrics.density
+    private fun dp(v: Int): Int = (v * density).toInt()
 
-    // The game's graphics groups page. Declared before `init`: the page is built there, and a property initialised
-    // further down the class body would still be null at that point (0.1.107 crashed at launch on exactly that).
-    private lateinit var gfxStatus: TextView
-    private val gfxHints = HashMap<String, TextView>()
-    private val gfxSelectors = HashMap<String, (Int) -> Unit>()
+    private var open = false
 
-    private lateinit var mtlfxStatus: TextView
-    private val mtlfxState = IntArray(6)
-    private lateinit var fgStatus: TextView
-    private lateinit var gameFgStatus: TextView
-    private lateinit var exitBtn: Button
-    private lateinit var padBlock: ControlProfilesBlock
-    private var exitArmedMs = 0L
+    /** The panel is open (true from the moment it starts to slide in until it starts to slide out). */
+    val isShown: Boolean get() = open
+
+    private val sheetWidth: Int
+        get() {
+            val screenPx = activity.resources.displayMetrics.widthPixels
+            return (OverlayGesture.sheetWidthDp((screenPx / density).toInt()) * density).toInt().coerceAtMost(screenPx)
+        }
+
+    /** +1: the sheet stands at the right edge and leaves to the right; -1: at the left. */
+    private val outDir: Float get() = if (live.overlay.leftSide) -1f else 1f
 
     val root: FrameLayout = FrameLayout(activity).apply {
         visibility = View.GONE
-        // Scrim: a touch outside the panel closes it (and never reaches the controller underneath).
+        // The rest of the screen: a touch there closes the panel (and never reaches the controls underneath). It is
+        // not dimmed: the picture beside the panel is what the settings are judged by.
         isClickable = true
         setOnClickListener { hide() }
     }
 
-    val isShown: Boolean get() = root.visibility == View.VISIBLE
-
-    private fun dp(v: Int): Int = (v * activity.resources.displayMetrics.density).toInt()
-
-    // ---------------------------------------------------------------- sections
-
-    private fun buildTitle(): View = LinearLayout(activity).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-        addView(TextView(activity).apply {
-            text = tr("Settings", "Настройки")
-            setTextColor(Ui.TEXT)
-            textSize = 22f
-            typeface = Ui.BOLD
-        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        addView(TextView(activity).apply {
-            text = "✕"
-            setTextColor(Ui.MUTED)
-            textSize = 18f
-            gravity = Gravity.CENTER
-            background = RoundDrawable(Ui.SURFACE_HI, 0, 0f, dp(18).toFloat())
-            setOnClickListener { hide() }
-        }, LinearLayout.LayoutParams(dp(36), dp(36)))
-    }
-
-    private fun section(parent: LinearLayout, title: String) {
-        parent.addView(ui.divider())
-        parent.addView(TextView(activity).apply {
-            text = title
-            setTextColor(Ui.TEXT)
-            textSize = 16f
-            typeface = Ui.BOLD
-            setPadding(0, dp(6), 0, dp(4))
+    private val host = OverlayHost(activity, ui, live, facts, state, controls, onAspect, onPadChanged, onEditLayout,
+        onSwitchLayout, onHudChanged, onUpscaler, onExit, onFrameProbe,
+        close = { hide() },
+        open = { showSection(it) },
+        rebuild = { buildPage() },
+        onPanelPrefs = {
+            // After the touch that changed the setting has finished: the sheet's parts change places under it.
+            handler.post {
+                arrange()
+                onVisibility(open)
+            }
         })
+
+    // No title above the page (user, 2026-12-10): the rail shows which section is open.
+    private val page = LinearLayout(activity).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(12), dp(12), dp(12), dp(16))
+    }
+    private val scroll = ScrollView(activity).apply {
+        isVerticalScrollBarEnabled = false
+        addView(page)
+    }
+    private val content = LinearLayout(activity).apply {
+        orientation = LinearLayout.VERTICAL
+        addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
     }
 
-    /** The game's own MetalFX upscaler: which implementation runs it (0.1.237). */
-    private fun buildMtlfxUpscaler(parent: LinearLayout) {
-        section(parent, tr("MetalFX upscaler (game)", "Апскейлер MetalFX (игры)"))
-        mtlfxStatus = ui.body("", Ui.MUTED, 11f)
-        parent.addView(mtlfxStatus)
-        val (seg, _) = ui.segmented(LiveSettings.MTLFX_LABELS, live.mtlfxUpscaler, Ui.ACCENT2) { i ->
-            live.mtlfxUpscaler = i
-            MachlatorJni.nativeSetMtlfxUpscaler(i)
-            live.save(activity)
-            refreshStatus()
-        }
-        parent.addView(seg, ui.full(seg, 8))
-        parent.addView(ui.body(tr("Works when MetalFX is the upscaler chosen in the game's graphics menu. OURS: the port's " +
-            "temporal upscaler with sharpening. SGSR 2: Snapdragon Game Super Resolution 2 (Qualcomm), built for " +
-            "phone GPUs, no sharpening. Switches at once; the picture settles over a few frames. Compare the " +
-            "\"MetalFX temporal upscale\" rows of the GPU profile in the log.",
-            "Работает, когда в графическом меню игры выбран апскейлер MetalFX. НАШ — временной апскейлер " +
-            "порта с резкостью. SGSR 2 — Snapdragon Game Super Resolution 2 (Qualcomm), сделан для GPU телефонов, " +
-            "без резкости. Переключается сразу; картинка устаканивается за несколько кадров. Сравнить цену — строки " +
-            "«MetalFX temporal upscale» в GPU-профиле лога."), Ui.DIM, 10.5f))
+    // The rail of sections at the screen's edge where the thumb is: the close button above them, the way out of the
+    // game at the bottom (user, 2026-12-10: it asks first). It scrolls when a short screen cannot hold it all.
+    private val closeButton = ui.iconButton(Icon.CLOSE, Ui.MUTED, filled = false) { hide() }
+    private val railNav = ui.bottomNav(sections.map { railIcon(it) to OverlayModel.railTitle(it) }, vertical = true,
+        top = closeButton) { i -> showSection(sections[i]) }
+    // The exit confirms on the button itself (user, 2026-12-10): the first tap turns it into a red "Sure?" for three
+    // seconds, a second tap in that time quits.
+    private val exitConfirm = ConfirmTap(EXIT_CONFIRM_MS)
+    private val exitImage = android.widget.ImageView(activity).apply {
+        setImageDrawable(IconDrawable(Icon.LOGOUT, Ui.DANGER))
+        setPadding(dp(19), dp(4), dp(19), dp(4))
     }
-
-    private fun buildWidescreen(parent: LinearLayout) {
-        section(parent, tr("Widescreen", "Широкий экран"))
-        lateinit var sw: Switch
-        val (row, s) = ui.toggle(tr("Use the full screen width", "На всю ширину экрана"),
-            tr("The game gets a screen with the phone's proportions (wider view, no black bars). If the picture " +
-                "has not changed after a couple of seconds, the game did not pick the change up on the fly; the " +
-                "setting is saved and applies at the next start.",
-                "Игра получает экран с пропорциями телефона (шире обзор, без чёрных полос). Если за пару секунд картинка " +
-                "не изменилась — игра не подхватила смену на лету; настройка сохранена и сработает при следующем запуске."),
-            live.widescreen) { on ->
-            if (onWidescreen(on)) {
-                live.widescreen = on
-                live.save(activity)
-            } else if (sw.isChecked != live.widescreen) {
-                sw.isChecked = live.widescreen
-            }
-        }
-        sw = s
-        parent.addView(row)
+    private val exitLabel = TextView(activity).apply {
+        text = tr("Exit", "Выход")
+        textSize = 11f
+        gravity = Gravity.CENTER
+        maxLines = 1
+        setTextColor(Ui.DANGER)
+        setPadding(0, dp(1), 0, 0)
     }
-
-    private fun buildFpsLimit(parent: LinearLayout) {
-        section(parent, tr("FPS limit", "Лимит FPS"))
-        parent.addView(ui.slider(tr("Game frames per second", "Кадров игры в секунду"), LiveSettings.FPS_SLIDER_OFF, LiveSettings.FPS_LIMIT_MAX,
-            LiveSettings.fpsToSlider(live.fpsLimit), { LiveSettings.fpsSliderText(it) },
-            onChange = { pos ->
-                live.fpsLimit = LiveSettings.fpsFromSlider(pos)
-                MachlatorJni.nativeSetFpsLimit(live.fpsLimit)
-            },
-            onDone = { live.save(activity) },
-            step = LiveSettings.FPS_STEP,
-        ).first)
-        parent.addView(ui.body(tr("An even frame pace: less heat and stutter. With frame generation, set the limit slightly below " +
-            "what the game holds steadily: the generated frames double or triple exactly that.",
-            "Ровный темп кадров: меньше нагрев и рывки. С генерацией кадров ставьте лимит чуть " +
-            "ниже того, что игра держит стабильно, — вставные кадры удвоят или утроят именно его."), Ui.DIM, 10.5f))
-    }
-
-    private fun buildFrameGen(parent: LinearLayout) {
-        section(parent, tr("Frame generation", "Генерация кадров"))
-        fgStatus = ui.body("", Ui.MUTED, 11f)
-        parent.addView(fgStatus)
-        if (!frameGenLaunched) {
-            fgStatus.text = tr("Unavailable in this run: LSFG needs a Lossless.dll chosen in the launcher before the " +
-                "game starts (the shader warm-up run shows no game).",
-                "Недоступна в этом запуске: LSFG нужен Lossless.dll, выбранный в лаунчере до запуска игры (прогрев " +
-                "шейдеров игру не показывает).")
-            return
-        }
-        fun apply() {
-            MachlatorJni.nativeSetFrameGen(live.frameGen, live.fgFlow, live.fgPerformance)
-            live.save(activity)
-        }
-        parent.addView(ui.label(tr("Frame multiplier", "Множитель кадров"), top = 4))
-        val (mult, _) = ui.segmented(LiveSettings.FRAME_GEN_LABELS,
-            LiveSettings.FRAME_GEN_VALUES.indexOf(live.frameGen).coerceAtLeast(0), Ui.ACCENT2) { i ->
-            live.frameGen = LiveSettings.FRAME_GEN_VALUES[i]
-            apply()
-        }
-        parent.addView(mult, ui.full(mult, 8))
-        parent.addView(ui.label(tr("Motion field resolution (Flow Scale, LSFG)", "Разрешение поля движения (Flow Scale, LSFG)"), top = 10))
-        val (flow, _) = ui.segmented(LiveSettings.FG_FLOW_VALUES.map { "$it %" },
-            LiveSettings.FG_FLOW_VALUES.indexOf(live.fgFlow).coerceAtLeast(0)) { i ->
-            live.fgFlow = LiveSettings.FG_FLOW_VALUES[i]
-            apply()
-        }
-        parent.addView(flow)
-        parent.addView(ui.label(tr("Mode", "Режим"), top = 10))
-        val (perf, _) = ui.segmented(listOf("PERFORMANCE", "QUALITY"), if (live.fgPerformance) 0 else 1) { i ->
-            live.fgPerformance = i == 0
-            apply()
-        }
-        parent.addView(perf)
-        parent.addView(ui.body(tr("Generated frames are built between two real ones: smoother motion, but the response comes one " +
-            "game frame later, and the generation itself takes GPU time. Mode: LSFG's performance or quality chain.",
-            "Вставные кадры строятся между двумя настоящими: картинка плавнее, но отклик " +
-            "позже на один кадр игры, а сама генерация занимает время GPU. Режим: цепочка производительности или " +
-            "качества LSFG."), Ui.DIM, 10.5f))
-    }
-
-    /** The game's own frame generation (its "Frame Generation: MetalFX" setting): the generator. */
-    private fun buildGameFg(parent: LinearLayout) {
-        section(parent, tr("Game frame generation (MetalFX)", "Генерация кадров игры (MetalFX)"))
-        gameFgStatus = ui.body("", Ui.MUTED, 11f)
-        parent.addView(gameFgStatus)
-        val (seg, _) = ui.segmented(LiveSettings.GAME_FG_LABELS, LiveSettings.gameFgIndex(live.gameFgEngine),
-            Ui.ACCENT2) { i ->
-            live.gameFgEngine = LiveSettings.GAME_FG_CHOICES[i]
-            MachlatorJni.nativeSetGameFg(live.gameFgEngine)
-            live.save(activity)
-            refreshStatus()
-        }
-        parent.addView(seg, ui.full(seg, 8))
-        parent.addView(ui.body(tr("Turned on in the game's menu: Graphics → Frame Generation → MetalFX. The frame without the " +
-            "interface is built here, between two real ones and shown before the new one (as MetalFX does); the " +
-            "game draws the interface itself. METALFX: as the game intends, from the game's motion vectors (when " +
-            "the MetalFX upscaler is on) and depth, from the camera without them. CAMERA: from camera motion only " +
-            "(moving objects stand still). LSFG: on the frame without the interface (needs a Lossless.dll chosen in " +
-            "the launcher). Changes at once.",
-            "Включается в меню игры: Графика → Генерация кадров → MetalFX. Кадр без интерфейса " +
-            "строится здесь — между двумя настоящими, показывается перед новым (как в MetalFX); интерфейс игра " +
-            "рисует сама. METALFX — как задумано в игре: по векторам движения игры (когда включён апскейлер MetalFX) " +
-            "и глубине, без них по камере. КАМЕРА — только по движению камеры (движущиеся объекты стоят на месте). " +
-            "LSFG — на кадре без интерфейса (нужен Lossless.dll, выбранный в лаунчере). Меняется сразу."), Ui.DIM, 10.5f))
-    }
-
-    private fun buildGpu(parent: LinearLayout) {
-        section(parent, "GPU Turbo (Adreno)")
-        lateinit var select: (Int) -> Unit
-        val (seg, sel) = ui.segmented(LiveSettings.TURBO_LABELS, live.gpuTurbo, Ui.DANGER) { i ->
-            if (MachlatorJni.nativeSetGpuTurbo(i)) {
-                live.gpuTurbo = i
-                live.save(activity)
-            } else {
-                Toast.makeText(activity, tr("The kernel refused the GPU Turbo request (see the log)", "Ядро отклонило запрос GPU Turbo (см. лог)"), Toast.LENGTH_SHORT).show()
-                // What is in effect after a refusal (gpu_turbo.cpp): a refused AWAKE leaves the previous mode, a refused
-                // MAX CLOCK leaves the GPU without a request.
-                if (i == LiveSettings.TURBO_MAX_CLOCK) {
-                    live.gpuTurbo = LiveSettings.TURBO_OFF
-                    live.save(activity)
-                }
-                select(live.gpuTurbo)
-            }
-        }
-        select = sel
-        parent.addView(seg, ui.full(seg, 8))
-        parent.addView(ui.body(tr("MAX CLOCK: the GPU stays at the highest clock heat and battery still allow while frames " +
-            "are shown; the memory clock keeps adapting. AWAKE: the GPU never powers down and frequency control is off " +
-            "(the old GPU Turbo; slower in some tests). Both add heat. Takes effect at once.",
-            "МАКС. ЧАСТОТА: пока идут кадры, GPU держит самую высокую частоту, какую ещё позволяют нагрев и батарея; " +
-            "частота памяти подстраивается как обычно. НЕ СПАТЬ: GPU не выключается, управление частотой отключено " +
-            "(старый GPU Turbo; в части тестов медленнее). Оба режима греют сильнее. Работает сразу."), Ui.DIM, 10.5f))
-    }
-
-    private fun buildLowLatency(parent: LinearLayout) {
-        section(parent, tr("Latency", "Задержка"))
-        val (row, _) = ui.toggle(tr("Low latency", "Низкая задержка (Low latency)"),
-            tr("Without frame generation, the game's next frame starts only when the GPU is ready to take it: " +
-                "faster response. When GPU-bound it costs ~6 fps. Takes effect at once.",
-                "Без генерации кадров следующий кадр игры начинается, только когда GPU готов его взять: отклик быстрее. " +
-                "Когда упор в GPU, стоит ~6 fps. Работает сразу."),
-            live.lowLatency) { on ->
-            live.lowLatency = on
-            MachlatorJni.nativeSetLowLatency(on)
-            live.save(activity)
-        }
-        parent.addView(row)
-        val (unlockRow, _) = ui.toggle(tr("Unlock the refresh-rate cap (no vsync)", "Снять лок частоты экрана (без vsync)"),
-            tr("Frames go to the screen without waiting for its refresh. With the game's FSR 3 frame generation the " +
-                "cap is otherwise half the refresh rate in game frames (60 at 120 Hz, 30 at 60 Hz). No tearing: a " +
-                "newer frame replaces a waiting one, so some shown frames are skipped. Takes effect at once.",
-                "Кадры уходят на экран, не дожидаясь его обновления. С генерацией кадров FSR 3 в игре иначе лок — " +
-                "половина частоты экрана в кадрах игры (60 при 120 Гц, 30 при 60 Гц). Без разрывов: новый кадр " +
-                "заменяет ждущий, часть показанных кадров пропускается. Работает сразу."),
-            live.unlockRefresh) { on ->
-            live.unlockRefresh = on
-            MachlatorJni.nativeSetPresentUnlocked(on)
-            live.save(activity)
-        }
-        parent.addView(unlockRow)
-    }
-
-    private fun buildAdpf(parent: LinearLayout) {
-        section(parent, tr("ADPF (Android performance hints)", "ADPF (подсказки Android)"))
-        val (seg, _) = ui.segmented(LiveSettings.ADPF_LABELS, live.adpf, Ui.ACCENT2) { i ->
-            live.adpf = i
-            MachlatorJni.nativeSetAdpf(i)
-            live.save(activity)
-        }
-        parent.addView(seg, ui.full(seg, 8))
-        parent.addView(ui.body(tr("Android learns how much of the frame time the CPU needs and can lower core clocks while the CPU " +
-            "keeps up with the GPU: less heat. \"Eco\" also asks Android to save power (Android 15+). Takes " +
-            "effect at once; see the \"ADPF\" lines in the log.",
-            "Android узнаёт, сколько времени кадра нужно CPU, и может снижать частоты ядер, пока " +
-            "CPU успевает за GPU: меньше нагрев. «Эконом» — ещё и просьба беречь энергию (Android 15+). " +
-            "Работает сразу; в логе строки «ADPF»."), Ui.DIM, 10.5f))
-    }
-
-    private fun buildCpu(parent: LinearLayout) {
-        section(parent, tr("CPU cores for the game", "Ядра CPU для игры"))
-        val status = ui.body("", Ui.MUTED, 11f)
-        fun apply() {
-            val refused = MachlatorJni.nativeSetCpuAffinity(live.effectiveCpuMask())
-            live.save(activity)
-            status.text = when {
-                refused > 0 -> tr("Cores: ${live.cpuSummary()} — the system refused some requests ($refused threads, see the log)",
-                    "Ядра: ${live.cpuSummary()} — система отклонила часть запросов ($refused потоков, см. лог)")
-                else -> tr("Cores available to the game: ${live.cpuSummary()}", "Игре доступны ядра: ${live.cpuSummary()}")
-            }
-            status.setTextColor(if (refused > 0) Ui.WARN else Ui.MUTED)
-        }
-        status.text = tr("Cores available to the game: ${live.cpuSummary()}", "Игре доступны ядра: ${live.cpuSummary()}")
-        parent.addView(status)
-        var repaint: () -> Unit = {}
-        val (grid, paint) = ui.chips(LiveSettings.coreLabels(), 4, isOn = { live.coreEnabled(it) }) { i ->
-            if (live.toggleCore(i)) apply()
-            else Toast.makeText(activity, tr("At least one core must stay on", "Должно остаться хотя бы одно ядро"), Toast.LENGTH_SHORT).show()
-        }
-        repaint = paint
-        parent.addView(grid, ui.full(grid, 8))
-        parent.addView(ui.ghost(tr("All cores", "Все ядра"), Ui.ACCENT2) {
-            live.cpuMask = 0L
-            apply()
-            repaint()
-        }, ui.full(grid, 8))
-        parent.addView(ui.body(tr("The clock shown is the core's maximum (big cores are faster and hotter). Applies to all game " +
-            "threads at once.",
-            "Частота — максимум ядра (большие ядра быстрее и горячее). Действует сразу на все " +
-            "потоки игры."), Ui.DIM, 10.5f))
-    }
-
-    private fun buildPad(parent: LinearLayout) {
-        section(parent, tr("Touch controls", "Сенсорное управление"))
-        padBlock = ControlProfilesBlock(activity, ui, controls, onChanged = { onPadChanged() }, onEdit = { onEditLayout() })
-        parent.addView(padBlock.root)
-        parent.addView(ui.slider(tr("Look sensitivity (swipe, mouse stick)", "Чувствительность обзора (свайп, стик мыши)"),
-            LiveSettings.LOOK_SENS_MIN, LiveSettings.LOOK_SENS_MAX, live.lookSens, { "$it %" },
-            onChange = { v ->
-                live.lookSens = v
-                onPadChanged()
-            },
-            onDone = { live.save(activity) },
-            step = 10,
-        ).first)
-
-        parent.addView(ui.toggle(tr("Show", "Показывать"), tr("Off: only the gear button stays on screen.", "Выкл — на экране остаётся только шестерёнка."), live.padEnabled) { on ->
-            live.padEnabled = on
-            live.save(activity)
-            onPadChanged()
-        }.first)
-        parent.addView(ui.label(tr("Auto-hide when not touched", "Автоскрытие без касаний"), top = 6))
-        val (hide, _) = ui.segmented(LiveSettings.AUTO_HIDE_LABELS,
-            LiveSettings.AUTO_HIDE_SECONDS.indexOf(live.padAutoHideSec).coerceAtLeast(0)) { i ->
-            live.padAutoHideSec = LiveSettings.AUTO_HIDE_SECONDS[i]
-            live.save(activity)
-            onPadChanged()
-        }
-        parent.addView(hide)
-        parent.addView(ui.slider(tr("Opacity", "Непрозрачность"), 20, 100, live.padOpacity, { "$it %" },
-            onChange = { v ->
-                live.padOpacity = v
-                onPadChanged()
-            },
-            onDone = { live.save(activity) },
-            step = 5,
-        ).first)
-    }
-
-    private fun buildHud(parent: LinearLayout) {
-        section(parent, tr("HUD over the game", "HUD поверх игры"))
-        val (seg, _) = ui.segmented(LiveSettings.HUD_LABELS, live.hudMode) { i ->
-            live.hudMode = i
-            live.save(activity)
-            onHudChanged()
-        }
-        parent.addView(seg, ui.full(seg, 8))
-    }
-
-    // ---------------------------------------------------------------- the game's graphics groups
-
-    private fun buildGraphics(parent: LinearLayout) {
-        gfxStatus = ui.body("", Ui.MUTED, 11f)
-        parent.addView(gfxStatus)
-        parent.addView(ui.body(tr("The game engine's own switches; they change on the fly and are remembered.",
-            "Переключатели самого движка игры, меняются на лету и запоминаются."),
-            Ui.DIM, 10.5f))
-        for (g in GameGraphics.groups) {
-            section(parent, g.title)
-            val hint = ui.body("", Ui.MUTED, 10.5f)
-            val (seg, select) = ui.segmented(g.levels.map { it.label }, live.gfxLevel(g), Ui.ACCENT2) { i ->
-                live.setGfxLevel(g, i)
-                live.save(activity)
-                applyGroup(g)
-            }
-            gfxSelectors[g.id] = select
-            gfxHints[g.id] = hint
-            parent.addView(seg, ui.full(seg, 6))
-            parent.addView(hint)
-        }
-        section(parent, tr("Crowds and traffic", "Толпа и транспорт"))
-        parent.addView(ui.slider(tr("Population", "Население"), 0, 100, live.population, { if (it == 0) tr("off", "выкл") else "$it %" },
-            onChange = { v -> live.population = v },
-            onDone = {
-                live.save(activity)
-                GameGraphics.applyPopulation(live.population)
-            },
-            step = 5,
-        ).first)
-        parent.addView(ui.body(tr("0 %: no pedestrians or cars; 100 %: as the game set it. In between, the share of parked cars and " +
-            "the spawn limit shrink; how noticeable the limit is has not been checked. Affects people and " +
-            "cars that spawn anew, not those already there.",
-            "0 % — прохожих и машин нет; 100 % — как задала игра. Между ними уменьшается доля " +
-            "припаркованных машин и лимит появления; насколько лимит заметен, не проверено. Действует на тех, кто " +
-            "появляется заново, а не на уже стоящих."), Ui.DIM, 10.5f))
-    }
-
-    private fun applyGroup(g: GameGraphics.Group) {
-        val level = live.gfxLevel(g)
-        val missing = GameGraphics.apply(g, level)
-        val lv = g.levels[level]
-        gfxHints[g.id]?.apply {
-            text = when {
-                missing < 0 -> tr("${lv.hint} — applies once the game has loaded", "${lv.hint} — применится, когда игра загрузится")
-                missing > 0 -> tr("${lv.hint} — the game did not let $missing variable(s) change (see the log)",
-                    "${lv.hint} — $missing перем. игра не дала изменить (см. лог)")
-                else -> lv.hint
-            }
-            setTextColor(if (missing > 0) Ui.DANGER else Ui.MUTED)
-        }
-    }
-
-    private fun refreshGraphics() {
-        val ready = MachlatorJni.nativeGameVarsReady()
-        gfxStatus.text = if (ready) tr("Game ready: changes apply at once", "Игра доступна: изменения применяются сразу")
-        else tr("The game has not created its settings yet: the choice applies after loading",
-            "Игра ещё не создала свои настройки — выбор применится после загрузки")
-        gfxStatus.setTextColor(if (ready) Ui.OK else Ui.MUTED)
-        for (g in GameGraphics.groups) {
-            gfxSelectors[g.id]?.invoke(live.gfxLevel(g))
-            gfxHints[g.id]?.text = g.levels[live.gfxLevel(g)].hint
-        }
-    }
-
-    private fun buildActions(parent: LinearLayout) {
-        parent.addView(ui.divider())
-        exitBtn = ui.ghost(tr("Quit to launcher", "Выйти в лаунчер"), Ui.DANGER) {
-            // Two taps within 3 s: the game is not saved by this.
-            val now = SystemClock.elapsedRealtime()
-            if (now - exitArmedMs < 3000L) {
+    private val exitCell = LinearLayout(activity).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER_HORIZONTAL
+        setPadding(0, dp(5), 0, dp(5))
+        addView(exitImage, LinearLayout.LayoutParams(dp(62), dp(28)))
+        addView(exitLabel)
+        isClickable = true
+        setOnClickListener {
+            if (exitConfirm.tap(SystemClock.elapsedRealtime())) {
                 onExit()
-            } else {
-                exitArmedMs = now
-                exitBtn.text = tr("PRESS AGAIN — THE GAME WILL CLOSE", "НАЖМИТЕ ЕЩЁ РАЗ — ИГРА ЗАКРОЕТСЯ")
-                handler.postDelayed({ exitBtn.text = tr("Quit to launcher", "Выйти в лаунчер") }, 3000L)
+                return@setOnClickListener
             }
-        }
-        parent.addView(ui.row(ui.ghost(tr("Continue", "Продолжить"), Ui.ACCENT2) { hide() }, exitBtn))
-        parent.addView(ui.body(tr("Quitting saves the shader cache and the log. The game saves your progress itself: save in its " +
-            "menu first.",
-            "Выход сохраняет кэш шейдеров и лог. Прогресс игры сохраняет сама игра — " +
-            "сначала сохранитесь в её меню."), Ui.DIM, 10.5f))
-    }
-
-    // ---------------------------------------------------------------- state
-
-    private val statusUpdater = object : Runnable {
-        override fun run() {
-            if (!isShown) return
-            refreshStatus()
-            handler.postDelayed(this, 500L)
+            paintExit(true)
+            handler.postDelayed(exitDisarm, EXIT_CONFIRM_MS + 50)
         }
     }
+    private val exitDisarm = Runnable { if (!exitConfirm.armed(SystemClock.elapsedRealtime())) paintExit(false) }
 
-    private fun refreshStatus() {
-        MachlatorJni.nativeGetMtlfxState(mtlfxState)
-        val (mActive, mImpl, mw, mh, mow, moh) = mtlfxState
-        val implName = LiveSettings.MTLFX_LABELS[if (mImpl == LiveSettings.MTLFX_SGSR2) 1 else 0]
-        mtlfxStatus.text = when {
-            mActive == 0 -> tr("Not in use: the game does not upscale with MetalFX right now",
-                "Не используется: игра сейчас не масштабирует через MetalFX")
-            mImpl != live.mtlfxUpscaler -> tr("Now: $implName (SGSR 2 is not possible here, see the log), $mw×$mh → $mow×$moh",
-                "Сейчас: $implName (SGSR 2 здесь невозможен, см. лог), $mw×$mh → $mow×$moh")
-            else -> tr("Now: $implName, $mw×$mh → $mow×$moh", "Сейчас: $implName, $mw×$mh → $mow×$moh")
-        }
-        mtlfxStatus.setTextColor(when {
-            mActive == 0 -> Ui.MUTED
-            mImpl != live.mtlfxUpscaler -> Ui.WARN
-            else -> Ui.OK
+    /** The exit button at rest (a red icon and "Exit") or armed (a red pill: "Sure?", a second tap quits). */
+    private fun paintExit(armed: Boolean) {
+        exitImage.setImageDrawable(IconDrawable(Icon.LOGOUT, if (armed) Ui.ON_ACCENT else Ui.DANGER))
+        exitLabel.text = if (armed) tr("Sure?", "Точно?") else tr("Exit", "Выход")
+        exitLabel.setTextColor(if (armed) Ui.ON_ACCENT else Ui.DANGER)
+        exitLabel.typeface = if (armed) Ui.MEDIUM else Ui.REGULAR
+        exitCell.background = if (armed) RoundDrawable(Ui.DANGER, 0, 0f, dp(14).toFloat()) else null
+    }
+    private val rail = ScrollView(activity).apply {
+        isVerticalScrollBarEnabled = false
+        isFillViewport = true
+        setBackgroundColor(Ui.BG_DEEP)
+        addView(LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Ui.BG_DEEP)
+            addView(railNav.first.apply { setPadding(0, dp(6), 0, dp(6)) })
+            addView(View(activity), LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+            addView(exitCell, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10); leftMargin = dp(8); rightMargin = dp(8) })
         })
-        if (frameGenLaunched) {
-            val st = MachlatorJni.nativeGetFrameGenStatus()
-            fgStatus.text = st
-            fgStatus.setTextColor(if (st.startsWith("!")) Ui.DANGER else Ui.MUTED)
+    }
+    private val edge = View(activity).apply { setBackgroundColor(Ui.LINE) }
+
+    private fun railIcon(s: OverlaySection): Icon = when (s) {
+        OverlaySection.GAME -> Icon.GAUGE
+        OverlaySection.PICTURE -> Icon.DISPLAY
+        OverlaySection.PERFORMANCE -> Icon.CHIP
+        OverlaySection.CONTROLS -> Icon.GAMEPAD
+        OverlaySection.GAME_GRAPHICS -> Icon.SETTINGS
+        OverlaySection.DEBUG -> Icon.BUG
+    }
+
+    /** The width the page's rows get (the sheet without the rail, the edge and the page's padding), px. */
+    private val pageWidthPx: Int get() = sheetWidth - ui.railWidth - dp(1) - dp(24)
+    /**
+     * The sheet: the page and the rail side by side. A sideways drag towards the screen's edge moves it and, far or
+     * fast enough, closes the panel (OverlayGesture: a slider or a switch under the finger takes its own drag first,
+     * the page's scroll takes a vertical one).
+     */
+    private inner class Sheet(ctx: Context) : LinearLayout(ctx) {
+        private val slop = ViewConfiguration.get(ctx).scaledTouchSlop.toFloat()
+        private val flingMin = 700f * density
+        private var downX = 0f
+        private var downY = 0f
+        private var dragging = false
+        private var lastX = 0f
+        private var lastMs = 0L
+        private var velocity = 0f  // px/s towards the edge
+
+        /** A move of the finger: does the drag that shuts the sheet begin with it? */
+        private fun begins(ev: MotionEvent): Boolean {
+            if (dragging || !open || !OverlayGesture.starts(ev.rawX - downX, ev.rawY - downY, slop, outDir)) return false
+            dragging = true
+            // The drag is counted from here, so the sheet does not jump by the distance it took to start.
+            downX = ev.rawX
+            lastX = ev.rawX
+            lastMs = ev.eventTime
+            velocity = 0f
+            animate().cancel()
+            parent?.requestDisallowInterceptTouchEvent(true)
+            return true
         }
-        val gst = MachlatorJni.nativeGetGameFgStatus()
-        gameFgStatus.text = gst.ifEmpty { tr("Not active in this run (off in the game, or MetalFX not chosen there)",
-            "Не работала в этом запуске (в игре выключена или не выбрана MetalFX)") }
-        // ". <engine>: <why>" = the chosen engine made no frame (game_fg_status_text, metal_runtime_mtlfx.inl).
-        val fgWhy = gst.contains("LSFG:")
-        gameFgStatus.setTextColor(if (gst.isEmpty()) Ui.MUTED else if (fgWhy) Ui.WARN else Ui.OK)
+
+        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = ev.rawX
+                    downY = ev.rawY
+                    dragging = false
+                }
+                MotionEvent.ACTION_MOVE -> if (begins(ev)) return true
+            }
+            return false
+        }
+
+        override fun onTouchEvent(ev: MotionEvent): Boolean {
+            // A finger that came down on an empty place of the sheet: no child took it, so the moves arrive here.
+            if (!dragging && ev.actionMasked == MotionEvent.ACTION_MOVE) begins(ev)
+            if (!dragging) return super.onTouchEvent(ev)
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_MOVE -> {
+                    val dt = ev.eventTime - lastMs
+                    if (dt > 0) {
+                        velocity = velocity * 0.4f + (ev.rawX - lastX) * outDir * 1000f / dt * 0.6f
+                        lastX = ev.rawX
+                        lastMs = ev.eventTime
+                    }
+                    translationX = OverlayGesture.offset(ev.rawX - downX, outDir, width.toFloat()) * outDir
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    dragging = false
+                    val shut = ev.actionMasked == MotionEvent.ACTION_UP &&
+                        OverlayGesture.closes(abs(translationX), velocity, width.toFloat(), flingMin)
+                    if (shut) hide() else slideIn()
+                }
+            }
+            return true
+        }
+    }
+
+    private val sheet = Sheet(activity).apply {
+        orientation = LinearLayout.HORIZONTAL
+        setBackgroundColor(Ui.alpha(Ui.BG, 0xF4))
+        // Touches on the sheet's own empty places stay here (they must not close it through the rest of the screen).
+        isClickable = true
+        isSoundEffectsEnabled = false
+    }
+
+    /** Puts the rail at the screen's edge and the page inwards of it, on the side the player chose. */
+    private fun arrange() {
+        sheet.removeAllViews()
+        val railLp = LinearLayout.LayoutParams(ui.railWidth, LinearLayout.LayoutParams.MATCH_PARENT)
+        val edgeLp = LinearLayout.LayoutParams(dp(1), LinearLayout.LayoutParams.MATCH_PARENT)
+        val contentLp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+        if (live.overlay.leftSide) {
+            sheet.addView(rail, railLp)
+            sheet.addView(content, contentLp)
+            sheet.addView(edge, edgeLp)
+        } else {
+            sheet.addView(edge, edgeLp)
+            sheet.addView(content, contentLp)
+            sheet.addView(rail, railLp)
+        }
+        sheet.layoutParams = FrameLayout.LayoutParams(sheetWidth, FrameLayout.LayoutParams.MATCH_PARENT,
+            if (live.overlay.leftSide) Gravity.START else Gravity.END)
+        sheet.translationX = if (open) 0f else sheetWidth * outDir
+    }
+
+    // ---------------------------------------------------------------- pages
+
+    private fun showSection(s: OverlaySection) {
+        state.select(s, sections)
+        buildPage()
+        scroll.scrollTo(0, 0)
+    }
+
+    /** Builds the section on screen from the settings as they are now (cheap: a few dozen views). */
+    private fun buildPage() {
+        val s = state.current(sections)
+        railNav.second(sections.indexOf(s))
+        OverlayPages.build(host, s, page, pageWidthPx)
+        tick()
+    }
+
+    private fun tick() {
+        for (t in host.ticks.toList()) t()
+    }
+
+    private val ticker = object : Runnable {
+        override fun run() {
+            if (!open) return
+            tick()
+            handler.postDelayed(this, TICK_MS)
+        }
+    }
+
+    // ---------------------------------------------------------------- open / close
+
+    private fun slideIn() {
+        // A hardware layer for the length of the slide: the sheet is drawn once and moved by the compositor, so the
+        // game's frames are not held up by redrawing it.
+        sheet.animate().translationX(0f).setDuration(SLIDE_IN_MS).setInterpolator(DecelerateInterpolator()).withLayer().start()
     }
 
     fun show() {
-        if (isShown) return
+        if (open) return
+        open = true
+        arrange()
+        sheet.translationX = sheetWidth * outDir
+        buildPage()  // the settings may have changed since the panel was last open (the launcher, the layout editor)
         root.visibility = View.VISIBLE
         root.bringToFront()
-        padBlock.refresh()  // the editor may have changed the layouts since the panel was last open
-        refreshStatus()
-        handler.postDelayed(statusUpdater, 500L)
+        slideIn()
+        handler.removeCallbacks(ticker)
+        handler.postDelayed(ticker, TICK_MS)
+        onVisibility(true)
     }
 
     fun hide() {
-        if (!isShown) return
-        root.visibility = View.GONE
-        handler.removeCallbacks(statusUpdater)
-        onClosed()
+        if (!open) return
+        open = false
+        handler.removeCallbacks(ticker)
+        // An armed exit does not wait for the next opening.
+        exitConfirm.reset()
+        handler.removeCallbacks(exitDisarm)
+        paintExit(false)
+        host.ticks.clear()
+        sheet.animate().translationX(sheet.width.coerceAtLeast(sheetWidth) * outDir).setDuration(SLIDE_OUT_MS)
+            .setInterpolator(DecelerateInterpolator()).withLayer()
+            .withEndAction { if (!open) root.visibility = View.GONE }.start()
+        // The game gets its controls and its focus back at once, not when the slide ends.
+        onVisibility(false)
     }
 
     // The initializer block is the last thing in the class on purpose: Kotlin runs property initializers and init
-    // blocks in the order they are written, so a page built here may use any property declared above. Twice
-    // (0.1.107 and 0.1.114) a map declared below this block was still null when a page was built, and the game
-    // activity crashed at launch.
+    // blocks in the order they are written, so what is built here may use any property declared above. Twice
+    // (0.1.107 and 0.1.114 of CyPort) a property declared below such a block was still null when a page was built,
+    // and the game activity crashed at launch. Pages themselves are built when the panel opens, not here.
     init {
-        val content = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(12), dp(16), dp(16))
-        }
-        content.addView(buildTitle())
-        // Two pages: the port's own settings and the game's graphics groups.
-        val portPage = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-        val gfxPage = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
-        val (tabs, _) = ui.segmented(listOf(tr("Machlator", "Machlator"), tr("Game graphics", "Графика игры")), 0, Ui.ACCENT) { i ->
-            portPage.visibility = if (i == 0) View.VISIBLE else View.GONE
-            gfxPage.visibility = if (i == 1) View.VISIBLE else View.GONE
-            if (i == 1) refreshGraphics()
-        }
-        content.addView(tabs, ui.full(tabs, 8))
-        buildMtlfxUpscaler(portPage)
-        buildWidescreen(portPage)
-        buildFpsLimit(portPage)
-        buildLowLatency(portPage)
-        buildFrameGen(portPage)
-        buildGameFg(portPage)
-        buildGpu(portPage)
-        buildAdpf(portPage)
-        buildCpu(portPage)
-        buildPad(portPage)
-        buildHud(portPage)
-        buildGraphics(gfxPage)
-        content.addView(portPage)
-        content.addView(gfxPage)
-        buildActions(content)
-
-        val scroll = ScrollView(activity).apply {
-            isFillViewport = true
-            isVerticalScrollBarEnabled = false
-            setBackgroundColor(Ui.alpha(Ui.BG, 0xF2))
-            // Swallow touches on the panel's own empty areas (they must not close it through the scrim).
-            isClickable = true
-            addView(content)
-        }
-        val screenW = activity.resources.displayMetrics.widthPixels
-        val width = minOf(dp(400), (screenW * 0.48f).toInt()).coerceAtLeast(dp(260))
-        root.addView(View(activity).apply { setBackgroundColor(Ui.LINE) },
-            FrameLayout.LayoutParams(dp(1), FrameLayout.LayoutParams.MATCH_PARENT, Gravity.END).apply {
-                rightMargin = width
-            })
-        root.addView(scroll, FrameLayout.LayoutParams(width, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.END))
+        root.addView(sheet, FrameLayout.LayoutParams(sheetWidth, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.END))
+        arrange()
+        // A block the model lists and no page draws would be a setting that went missing without a word: say so once.
+        val undrawn = OverlayModel.ITEMS.map { it.id }.filter { it !in OverlayPages.drawn }
+        if (undrawn.isNotEmpty()) MachlatorJni.nativeLogLine("Overlay: blocks without a view: ${undrawn.joinToString()}")
     }
 }
-
-private operator fun IntArray.component6(): Int = this[5]

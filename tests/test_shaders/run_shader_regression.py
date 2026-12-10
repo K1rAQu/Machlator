@@ -36,6 +36,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parents[1] / "tools"))
+import host_load  # noqa: E402  (below-normal priority, half the cores)
 import run_air_corpus as corpus  # noqa: E402  (build(), find_spirv_val(), ROOT, WORK)
 
 ROOT = corpus.ROOT
@@ -139,8 +141,11 @@ def main():
     ap.add_argument("--sets", default=",".join(SETS))
     ap.add_argument("--configs", default=",".join(CONFIGS))
     ap.add_argument("--save-baseline", action="store_true")
-    ap.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
+    ap.add_argument("--jobs", type=int, default=host_load.worker_count(),
+                    help="processes at once in total (default: half the logical cores)")
+    ap.add_argument("--translators", type=int, default=2, help="sets translated at once (default 2)")
     args = ap.parse_args()
+    host_load.be_gentle()
 
     exe = corpus.build()
     val = corpus.find_spirv_val()
@@ -157,10 +162,19 @@ def main():
             continue
         for c in args.configs.split(","):
             jobs.append((s, src, c))
-    # Each translation is one single-threaded process: run the sets side by side, validation shares the rest.
+    # Each translation is one single-threaded process. 2026-12-07 the PC froze under 4 translators + 16 validators next to
+    # a running game: now at most args.translators sets at once (default 2: a translator holds a whole corpus in memory),
+    # their validators share args.jobs, and every translation waits for free RAM first.
     results = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(len(jobs), 4))) as pool:
-        futs = {pool.submit(run_one, exe, val, s, src, c, max(1, args.jobs // 2)): f"{s}_{c}" for s, src, c in jobs}
+    outer = max(1, min(len(jobs), args.translators, args.jobs))
+    inner = max(1, args.jobs // outer)
+
+    def run_gentle(s, src, c):
+        host_load.wait_for_ram(f"translating {s}/{c}")
+        return run_one(exe, val, s, src, c, inner)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=outer) as pool:
+        futs = {pool.submit(run_gentle, s, src, c): f"{s}_{c}" for s, src, c in jobs}
         for f in concurrent.futures.as_completed(futs):
             results[futs[f]] = f.result()
 

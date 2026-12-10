@@ -2,8 +2,8 @@
 """Builds the signed Machlator APK (Kotlin launcher + JNI + C++20 runtime).
 
 The toolchain (JDK, Android SDK / NDK, Kotlin compiler) is found or downloaded by tools/toolchain.py; nothing else
-is needed besides Python 3.9+. Every build gets a new versionCode and versionName (0.1.<versionCode - 1>: the first
-APK is 0.1.0 with versionCode 1), written back into AndroidManifest.xml and build.gradle.kts; never reuse or lower one.
+is needed besides Python 3.9+. Every build gets a new versionCode and versionName (patch 0..99, minor 0..9, each
+carrying into the next: the first APK is 0.1.0 with versionCode 1, after 0.1.99 comes 0.2.0, after 0.9.99 1.0.0), written back into AndroidManifest.xml and build.gradle.kts; never reuse or lower one.
 """
 
 from __future__ import annotations
@@ -21,6 +21,8 @@ import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import host_load  # noqa: E402
+import steam_libs  # noqa: E402
 import toolchain  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,6 +54,7 @@ LICENSE_FILES = [
     (ROOT / "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md"),
     (ROOT / "runtime" / "third_party" / "lsfg" / "LICENSE.bannerlator", "GPL-3.0.txt"),
     (ROOT / "runtime" / "third_party" / "dxbc" / "LICENSE.md", "DXVK-zlib.txt"),
+    (ROOT / "runtime" / "third_party" / "fsr3" / "LICENSE.txt", "AMD-FidelityFX-MIT.txt"),
 ]
 
 # Set by configure_toolchain() from tools/toolchain.py (found on this machine or downloaded into .deps/).
@@ -79,13 +82,28 @@ def configure_toolchain(tc: toolchain.Toolchain) -> None:
 
 MANIFEST = APP_DIR / "src" / "main" / "AndroidManifest.xml"
 GRADLE_KTS = APP_DIR / "build.gradle.kts"
-VERSION_NAME_PREFIX = "0.1."
+# Owner's rule (2026-12-07): the patch number runs 0..99 and the minor 0..9, each carrying into the next one:
+# 0.1.99 -> 0.2.0, 0.9.99 -> 1.0.0.
+PATCHES_PER_MINOR = 100
+MINORS_PER_MAJOR = 10
+
+
+def version_name_for(code: int) -> str:
+    """versionName of a versionCode: code 1 = 0.1.0, every build one patch step further (101 = 0.2.0, 901 = 1.0.0)."""
+    t = (code - 1) + PATCHES_PER_MINOR  # steps from 0.0.0; the first APK was 0.1.0
+    major, rest = divmod(t, PATCHES_PER_MINOR * MINORS_PER_MAJOR)
+    minor, patch = divmod(rest, PATCHES_PER_MINOR)
+    return f"{major}.{minor}.{patch}"
 
 
 def run(cmd: list[str | Path], env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     if env is None and globals().get("TC") is not None:
         env = TC.env()  # JAVA_HOME for the .bat / shell wrappers of d8, apksigner and kotlinc
+    if env is not None:
+        env = dict(env)
+        env.setdefault("JAVA_OPTS", host_load.JAVA_OPTS)  # kotlinc / d8 / apksigner: capped heap (host_load)
     str_cmd = [str(c) for c in cmd]
+    host_load.wait_for_ram(Path(str_cmd[0]).name)
     print(">>", " ".join(str_cmd))
     return subprocess.run(str_cmd, check=True, env=env)
 
@@ -97,7 +115,7 @@ def next_version() -> tuple[int, str]:
     if not m:
         raise SystemExit(f"versionCode not found in {MANIFEST}")
     code = int(m.group(1)) + 1
-    return code, f"{VERSION_NAME_PREFIX}{code - 1}"
+    return code, version_name_for(code)
 
 
 def store_version(code: int, name: str) -> None:
@@ -114,6 +132,19 @@ def store_version(code: int, name: str) -> None:
         if n != 1:
             raise SystemExit(f"pattern {pattern!r} not found in {path}")
         path.write_text(new_text, encoding="utf-8")
+
+
+def translator_id() -> str:
+    """16 hex digits: SHA-256 of the AIR -> SPIR-V translator sources (runtime/graphics/metal, everything but the
+    metal_runtime* files), line endings normalised. The shader cache keeps it and empties itself when it changes."""
+    import hashlib
+    h = hashlib.sha256()
+    metal = ROOT / "runtime" / "graphics" / "metal"
+    for p in sorted(metal.iterdir()):
+        if p.is_file() and p.suffix in (".cpp", ".hpp", ".inl", ".h") and not p.name.startswith("metal_runtime"):
+            h.update(p.name.encode())
+            h.update(p.read_bytes().replace(b"\r\n", b"\n"))
+    return h.hexdigest()[:16]
 
 
 def cmake_sources(target: str, command: str = "add_library", keyword: str = "SHARED") -> list[Path]:
@@ -183,13 +214,14 @@ def compile_units(sources: list[Path], flags: list[str], per_file: dict[str, lis
         t0 = time.monotonic()
         if obj.exists():
             obj.unlink()
+        host_load.wait_for_ram(f"compiling {src.name}", 1536)
         res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if res.returncode == 0:
             cmd_file.write_text("\n".join(cmd), encoding="utf-8")
         return src, res, time.monotonic() - t0
 
     failed = False
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, (os.cpu_count() or 4) - 1)) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=host_load.worker_count()) as pool:
         for src, res, secs in pool.map(compile_one, jobs):
             print(f">> compiled {src.relative_to(ROOT)} ({secs:.0f} s)")
             output = (res.stdout + res.stderr).strip()
@@ -243,6 +275,10 @@ def manifest_package() -> str:
     return m.group(1)
 
 
+# Files the Java libraries need at run time (META-INF/services/...), filled by main() before the APK is packed.
+JAVA_RESOURCES: dict[str, bytes] = {}
+
+
 def package_apk(tag: str, package: str, label: str | None, out_apk: Path, base_package: str, version_code: int,
                 version_name: str, native_libs: list[Path], keystore: Path) -> None:
     """aapt2 link + dex + native libraries + zipalign + sign for one variant of the APK.
@@ -250,15 +286,18 @@ def package_apk(tag: str, package: str, label: str | None, out_apk: Path, base_p
     A variant under another package name (the "ludashi" build) is the same code: aapt2 --rename-manifest-package
     changes the application id and keeps the class names (com.K1rAQu.Machlator.*, which the JNI symbols are named
     after). Two installed apps cannot declare the same provider authority, so the manifest copy of such a variant
-    gets "<package>.logs" (LogFileProvider builds the same string from Context.packageName).
+    gets "<package>.logs" and "<package>.saves" (LogFileProvider and SavesDocumentsProvider build the same strings
+    from Context.packageName).
     """
     manifest = MANIFEST
     extra: list[str] = []
     if package != base_package:
         text = MANIFEST.read_text(encoding="utf-8")
-        text, n = re.subn(r'android:authorities="[^"]*"', f'android:authorities="{package}.logs"', text)
-        if n != 1:
-            raise SystemExit(f"expected exactly one android:authorities in {MANIFEST}, found {n}")
+        all_auth = re.findall(r'android:authorities="[^"]*"', text)
+        text, n = re.subn(r'android:authorities="' + re.escape(base_package) + r'\.(logs|saves)"',
+                          lambda m: f'android:authorities="{package}.{m.group(1)}"', text)
+        if n != 2 or len(all_auth) != 2:
+            raise SystemExit(f"expected the .logs and .saves android:authorities in {MANIFEST}, found {all_auth}")
         if label:
             text, n = re.subn(r'(<application\b[^>]*?android:label=")[^"]*(")', rf"\g<1>{label}\g<2>", text, count=1,
                               flags=re.S)
@@ -303,6 +342,8 @@ def package_apk(tag: str, package: str, label: str | None, out_apk: Path, base_p
     with zipfile.ZipFile(unaligned_apk, "a", compression=zipfile.ZIP_DEFLATED) as zf:
         for dex_file in sorted((WORK / "dex").glob("*.dex")):
             zf.write(dex_file, dex_file.name)
+        for name, data in sorted(JAVA_RESOURCES.items()):
+            zf.writestr(name, data)
         for lib in native_libs:
             zf.write(lib, f"lib/arm64-v8a/{lib.name}")
     run([ZIPALIGN, "-f", "4", str(unaligned_apk), str(aligned_apk)])
@@ -384,6 +425,7 @@ def main() -> int:
                              "Vulkan-ValidationLayers Android release, Apache-2.0) into the APK; the marker file "
                              "machlator_vk_validation turns it on. Never for a release.")
     args = parser.parse_args()
+    host_load.be_gentle()  # below-normal priority, half the cores (MACHLATOR_FULL_SPEED=1 for all of them)
 
     if args.deps_only:
         toolchain.ensure(download_missing=not args.no_download, accept_licenses=args.accept_licenses)
@@ -443,7 +485,10 @@ def main() -> int:
             "-fno-semantic-interposition",
         ],
         # The version string changes with every build: only the file that prints it sees it, the rest stays cached.
-        {"game_runner.cpp": [f"-DMLR_BUILD_VERSION_RAW={version_name}"]},
+        # The translator id (hash of the AIR -> SPIR-V sources) goes to metal_shaders.cpp only: a changed translator
+        # empties the shader / pipeline cache by itself (0.1.78), no kShaderCacheVersion bump or "clear cache" needed.
+        {"game_runner.cpp": [f"-DMLR_BUILD_VERSION_RAW={version_name}"],
+         "metal_shaders.cpp": [f"-DMLR_TRANSLATOR_ID=0x{translator_id()}ULL"]},
         "machlator",
     )
     link_and_strip(
@@ -454,6 +499,7 @@ def main() -> int:
             # No -lvulkan: Vulkan entry points come from a run-time chosen loader (vk_dispatch.hpp).
             "-ldl",
             "-laaudio",
+            "-lmediandk",
             "-llog",
             # A source missing from the list must fail the link, not dlopen on the phone (0.1.26).
             "-Wl,--no-undefined",
@@ -498,16 +544,29 @@ def main() -> int:
     # Lossless.dll, so a build problem or a missing file here can never keep the game from starting.
     build_lsfg(WORK / "lib" / "arm64-v8a" / "libmlr_lsfg.so", version_name)
 
+    # 1d. libmlr_steamhost.so: the Steam host of the ":steam" process (android-app/src/main/cpp/steam_host/). It loads
+    # Valve's libsteamclient.so, which the player downloads in the launcher; nothing of Valve's is in the APK.
+    steam_objs = compile_units(cmake_sources("mlr_steamhost"), common_flags + ["-fvisibility=hidden"], {}, "mlr_steamhost")
+    link_and_strip(steam_objs, ["-static-libstdc++", "-ldl", "-llog", "-Wl,--no-undefined"], "libmlr_steamhost.so",
+                   version_name, WORK / "lib" / "arm64-v8a" / "libmlr_steamhost.so")
+
     # 2. Compile Kotlin sources into one jar (a jar, not loose .class files: their paths would overflow the Windows
     # command line of the d8 wrapper).
     kt_sources = sorted((APP_DIR / "src" / "main" / "kotlin").rglob("*.kt"))
     classes_jar = WORK / "classes.jar"
+    # EXPERIMENTAL (branch experimental/steam): the Steam client's Java libraries (tools/steam_libs.py: pinned
+    # versions, each file checked against its SHA-256). The class path goes through an argument file, because the
+    # compiler's .bat wrapper splits a command line at ";".
+    steam_jars = steam_libs.for_apk(download=not args.no_download)
+    kotlinc_args = WORK / "kotlinc.args"
+    kotlinc_args.write_text(
+        '-classpath "' + os.pathsep.join([str(PLATFORM_JAR), *map(str, steam_jars)]).replace("\\", "\\\\") + '"\n',
+        encoding="utf-8")
     run([
         KOTLINC,
         "-jvm-target",
         "17",
-        "-classpath",
-        str(PLATFORM_JAR),
+        f"@{kotlinc_args}",
         "-d",
         str(classes_jar),
         *[str(k) for k in kt_sources],
@@ -524,7 +583,22 @@ def main() -> int:
         str(WORK / "dex"),
         str(classes_jar),
         str(KOTLIN_STDLIB),
+        *map(str, steam_jars),
     ])
+    # What those libraries carry beside classes and need at run time: the service lists (which HTTP engine ktor
+    # finds, the security provider). They go into the APK under their own names; their licence files go to assets (one flat folder: the launcher lists it).
+    java_resources: dict[str, bytes] = {}
+    for lib in steam_jars:
+        with zipfile.ZipFile(lib) as zf:
+            for info in zf.infolist():
+                name = info.filename
+                if name.startswith("META-INF/services/") and not info.is_dir() and info.file_size:
+                    java_resources[name] = java_resources.get(name, b"") + zf.read(info).rstrip() + b"\n"
+                elif re.fullmatch(r"(META-INF/)?(LICEN[SC]E|NOTICE)[^/]*", name, re.I):
+                    (WORK / "assets" / "licenses" / f"Steam-{lib.stem}-{Path(name).stem}.txt").write_bytes(zf.read(info))
+    (WORK / "assets" / "licenses" / "Steam-LIBRARIES.txt").write_text(steam_libs.NOTICE, encoding="utf-8")
+    JAVA_RESOURCES.clear()
+    JAVA_RESOURCES.update(java_resources)
 
     # 4. Resources (launcher icon) and the licence texts that travel inside the APK.
     run([AAPT2, "compile", "--dir", str(RES_DIR), "-o", str(WORK / "res.zip")])
@@ -554,6 +628,8 @@ def main() -> int:
             raise SystemExit(f"--validation-layer: not a libVkLayer_khronos_validation.so: {args.validation_layer}")
         shutil.copy2(args.validation_layer, WORK / "lib" / "arm64-v8a" / args.validation_layer.name)
         print(f"DEBUG APK: Vulkan validation layer inside ({args.validation_layer.stat().st_size >> 20} MiB)")
+    for so in steam_libs.native_for_apk(download=not args.no_download):
+        shutil.copy2(so, WORK / "lib" / "arm64-v8a" / so.name)
     native_libs = sorted((WORK / "lib" / "arm64-v8a").glob("*.so"))
     keystore = ROOT / "work" / "debug.keystore"
     if not keystore.exists():

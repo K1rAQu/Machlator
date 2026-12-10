@@ -43,6 +43,7 @@ void* dev_new_library_with_file(MlrMTLDevice*, objc::SEL, void* ns_path, void** 
     const char* path = reinterpret_cast<const char*>(path_str);
     MLR_LOGI(kTag, "newLibraryWithFile: %s", path ? path : "<null>");
     auto* lib = alloc_mtl_library();
+    if (path && !vfs::ensure_file(path)) MLR_LOGE(kTag, "newLibraryWithFile: the PC did not deliver %s", path);
     if (path) {
         std::ifstream ifs(path, std::ios::binary | std::ios::ate);
         if (ifs) {
@@ -374,6 +375,32 @@ void dump_function_locked(MlrMTLFunction* fn, const char* why) {
     }
 }
 
+// The shader GPU forensics blamed (a hang or DEVICE_LOST): its name in the log and its AIR / SPIR-V in the dump folder,
+// so the fault can be analysed off the phone (the game's shader libraries are not on the PC).
+// Also used by the frame probe for the shaders of passes whose output is all zero (`why` names the reason).
+void dump_shader_by_tag(const std::string& tag, const char* why) {
+    MlrMTLFunction* fn = nullptr;
+    {
+        std::lock_guard lock(g_fn_by_tag_mtx);
+        auto it = g_fn_by_tag.find(tag);
+        if (it != g_fn_by_tag.end()) fn = it->second;
+    }
+    std::lock_guard lock(g_dump_mtx);
+    fn = valid_fn(fn);
+    if (!fn || tag != fn->trace_tag) {
+        MLR_LOGW(kTag, "Shader %s (%s): no live function object with this tag, its AIR / SPIR-V cannot be dumped",
+                 tag.c_str(), why);
+        return;
+    }
+    MLR_LOGW(kTag, "Shader %s (%s) is '%s' (%zu SPIR-V words, AIR %zu bytes%s); dump folder: %s", tag.c_str(), why,
+             fn->meta.name.c_str(), static_cast<size_t>(fn->spirv_words), fn->meta.bitcode.size(),
+             fn->meta.bitcode.empty() ? " dropped, read back from the PSO library" : "",
+             g_debug_opts.dump_dir.empty() ? "(none: dumps are off)" : g_debug_opts.dump_dir.c_str());
+    dump_function_locked(fn, why);
+}
+
+void dump_blamed_shader(const std::string& tag) { dump_shader_by_tag(tag, "first unfinished at a GPU fault"); }
+
 // Logs every distinct PSO the first time it is bound inside a swapchain pass and dumps its shaders.
 void note_swapchain_pso(MlrMTLRenderPipelineState* pso) {
     static std::unordered_set<const void*> s_seen;
@@ -383,11 +410,17 @@ void note_swapchain_pso(MlrMTLRenderPipelineState* pso) {
              s_seen.size(), static_cast<void*>(pso),
              fn_name_or(pso->vertex_fn, "stub"), fn_words(pso->vertex_fn), fn_tag(pso->vertex_fn),
              fn_name_or(pso->fragment_fn, "stub"), fn_words(pso->fragment_fn), fn_tag(pso->fragment_fn));
+    // Their files only with the launcher's "Shader debugging" (2026-12-08 clean-up: a normal run writes no shader
+    // dumps into the game's logs folder; a GPU fault still dumps the shader it blames).
+    if (!g_debug_opts.dump_all_fallback_air) return;
     dump_function_locked(pso->vertex_fn, "swapchain-pass");
     dump_function_locked(pso->fragment_fn, "swapchain-pass");
 }
 
+void log_msl_stats();
+
 void log_shader_translation_stats() {
+    log_msl_stats();
     ShaderTranslationStats s;
     get_shader_translation_stats(s, 10);
     MLR_LOGI(kTag,
@@ -409,10 +442,192 @@ void log_shader_translation_stats() {
     }
 }
 
-void* dev_new_library_with_source(MlrMTLDevice*, objc::SEL, void* src_nsstr, void*, void**) {
+// --- Libraries from MSL source (msl_to_air.hpp) ----------------------------------------------------------------------
+std::atomic<uint64_t> g_msl_libraries{0}, g_msl_functions{0}, g_msl_errors{0};
+
+void log_msl_stats() {
+    const uint64_t libs = g_msl_libraries.load(std::memory_order_relaxed);
+    const uint64_t errs = g_msl_errors.load(std::memory_order_relaxed);
+    if (libs == 0 && errs == 0) return;
+    MLR_LOGI(kTag, "MSL: %llu libraries compiled, %llu functions, %llu errors", static_cast<unsigned long long>(libs),
+             static_cast<unsigned long long>(g_msl_functions.load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(errs));
+}
+
+// MTLCompileOptions.preprocessorMacros (an NSDictionary of NSString -> NSString / NSNumber) -> defines.
+void msl_defines_from_options(void* options, msl::MslOptions& out) {
+    if (!options) return;
+    using Msg0 = void* (*)(void*, objc::SEL);
+    using MsgIdx = void* (*)(void*, objc::SEL, uint64_t);
+    using MsgObj = void* (*)(void*, objc::SEL, void*);
+    using MsgCount = uint64_t (*)(void*, objc::SEL);
+    void* dict = reinterpret_cast<Msg0>(objc::mlr_objc_msgSend)(options, objc::register_selector("preprocessorMacros"));
+    if (!dict) return;
+    void* keys = reinterpret_cast<Msg0>(objc::mlr_objc_msgSend)(dict, objc::register_selector("allKeys"));
+    const uint64_t n = keys ? reinterpret_cast<MsgCount>(objc::mlr_objc_msgSend)(keys, objc::register_selector("count")) : 0;
+    for (uint64_t i = 0; i < n; ++i) {
+        void* k = reinterpret_cast<MsgIdx>(objc::mlr_objc_msgSend)(keys, objc::register_selector("objectAtIndex:"), i);
+        void* v = reinterpret_cast<MsgObj>(objc::mlr_objc_msgSend)(dict, objc::register_selector("objectForKey:"), k);
+        const std::string name = frameworks::cf_string_utf8(k);
+        if (name.empty()) continue;
+        std::string value = "1";
+        frameworks::CfNumberValue num;
+        if (v && frameworks::cf_is_string(v)) {
+            value = frameworks::cf_string_utf8(v);
+        } else if (v && frameworks::cf_number_value(v, &num)) {
+            char buf[64];
+            if (num.is_float) {
+                std::snprintf(buf, sizeof(buf), "%.9g", num.f);
+            } else if (num.is_unsigned) {
+                std::snprintf(buf, sizeof(buf), "%llu", static_cast<unsigned long long>(num.i));
+            } else {
+                std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(num.i));
+            }
+            value = buf;
+        } else if (v) {
+            MLR_LOGW(kTag, "newLibraryWithSource: preprocessor macro %s has a value of an unknown kind: defined as 1",
+                     name.c_str());
+        }
+        out.defines.emplace_back(name, value);
+    }
+}
+
+// MTLLibraryErrorDomain / MTLLibraryErrorCompileFailure (3) with the compiler's "line:col: message".
+void* make_msl_compile_error(const std::string& text) {
+    using MsgObjKey = void* (*)(void*, objc::SEL, void*, void*);
+    using MsgErr = void* (*)(void*, objc::SEL, void*, int64_t, void*);
+    void* dict_cls = objc::lookup_class("NSDictionary");
+    void* err_cls = objc::lookup_class("NSError");
+    if (!dict_cls || !err_cls) return nullptr;
+    void* info = reinterpret_cast<MsgObjKey>(objc::mlr_objc_msgSend)(
+        dict_cls, objc::register_selector("dictionaryWithObject:forKey:"), frameworks::cf_make_string(text),
+        frameworks::cf_make_string("NSLocalizedDescription"));
+    return reinterpret_cast<MsgErr>(objc::mlr_objc_msgSend)(err_cls,
+                                                            objc::register_selector("errorWithDomain:code:userInfo:"),
+                                                            frameworks::cf_make_string("MTLLibraryErrorDomain"), 3, info);
+}
+
+// The first lines of a source for a log line (newlines shown as " | ").
+std::string msl_source_head(const char* src, size_t max_lines, size_t max_chars) {
+    std::string out;
+    size_t lines = 0;
+    for (const char* p = src; *p && lines < max_lines && out.size() < max_chars; ++p) {
+        if (*p == '\n') {
+            ++lines;
+            if (lines < max_lines) out += " | ";
+        } else if (*p != '\r') {
+            out += *p;
+        }
+    }
+    return out;
+}
+
+// The source line a compile error names ("<line>:<col>: message"), without its indentation, for the error's log line:
+// the construct the compiler refused, so that it can be added without the game's files at hand. "" when the message
+// names no line of the source.
+std::string msl_error_line(const std::string& source, const std::string& err, size_t max_chars) {
+    char* end = nullptr;
+    const unsigned long line = std::strtoul(err.c_str(), &end, 10);
+    if (line == 0 || !end || *end != ':') return {};
+    size_t pos = 0;
+    for (unsigned long n = 1; n < line; ++n) {
+        pos = source.find('\n', pos);
+        if (pos == std::string::npos) return {};
+        ++pos;
+    }
+    size_t stop = source.find('\n', pos);
+    if (stop == std::string::npos) stop = source.size();
+    while (pos < stop && (source[pos] == ' ' || source[pos] == '\t')) ++pos;
+    while (stop > pos && (source[stop - 1] == '\r' || source[stop - 1] == ' ')) --stop;
+    std::string out = source.substr(pos, std::min(stop - pos, max_chars));
+    if (stop - pos > max_chars) out += "...";
+    return out;
+}
+
+// A library made from MSL source: every entry point is compiled once here (an error gives nil and an NSError, as
+// Metal does), and the library keeps one packed function per entry point (msl::make_msl_function), compiled to SPIR-V
+// by newFunctionWithName: through the shader disk cache.
+MlrMTLLibrary* msl_library_from_source(const char* src, void* options, void** error) {
+    const std::string source(src);
+    msl::MslOptions opts;
+    msl_defines_from_options(options, opts);
+    std::vector<msl::MslEntryPoint> entries;
+    std::string err;
+    std::string failed_entry;
+    bool ok = msl::list_msl_entry_points(source, opts, entries, err);
+    if (ok && entries.empty()) {
+        ok = false;
+        err = "1:1: the source has no vertex / fragment / kernel function";
+    }
+    for (size_t i = 0; ok && i < entries.size(); ++i) {
+        air::AirModule mod;
+        MetallibFunction tmp;
+        if (!msl::compile_msl_to_air(source, entries[i].name, opts, mod, tmp, err)) {
+            ok = false;
+            failed_entry = entries[i].name;
+        }
+    }
+    if (!ok) {
+        const uint64_t n = g_msl_errors.fetch_add(1, std::memory_order_relaxed) + 1;
+        // Besides the first 32 and powers of two: every error message not seen before (without its "line:col: "),
+        // up to 256 of them, so that a construct one kind of shader trips on is not hidden behind the common one.
+        bool new_kind = false;
+        {
+            static std::mutex s_mtx;
+            static std::unordered_set<std::string> s_seen;
+            const size_t colon2 = err.find(": ");
+            const std::string kind = colon2 == std::string::npos ? err : err.substr(colon2 + 2);
+            std::lock_guard lock(s_mtx);
+            if (s_seen.size() < 256) new_kind = s_seen.insert(kind).second;
+        }
+        if (new_kind) {
+            // The whole source of the first shader of each kind of error, next to the log (the log line has its head
+            // and the line only): msl_error_<n>.metal in the shader dump folder.
+            std::lock_guard lock(g_dump_mtx);
+            if (ensure_dump_dir_locked()) {
+                const std::string path = g_debug_opts.dump_dir + "/msl_error_" + std::to_string(n) + ".metal";
+                const std::string text = "// " + err + "\n" + source;
+                if (!write_binary_file(path, text.data(), text.size())) {
+                    MLR_LOGW(kTag, "MSL error source not written: %s", path.c_str());
+                }
+            }
+        }
+        if (n <= 32 || (n & (n - 1)) == 0 || new_kind) {
+            MLR_LOGE(kTag, "newLibraryWithSource: MSL compile error #%llu (len=%zu, %zu define(s)%s%s): %s; the line: %s; "
+                     "source: %s", static_cast<unsigned long long>(n), source.size(), opts.defines.size(),
+                     failed_entry.empty() ? "" : ", entry ", failed_entry.c_str(), err.c_str(),
+                     msl_error_line(source, err, 600).c_str(), msl_source_head(src, 6, 400).c_str());
+        }
+        if (error) *error = make_msl_compile_error("Compilation failed: " + err);
+        log_msl_stats();
+        return nullptr;
+    }
+    auto* lib = alloc_mtl_library();
+    for (const auto& e : entries) {
+        MetallibFunction fn;
+        msl::make_msl_function(source, opts, e, fn);
+        lib->parsed.functions.push_back(std::move(fn));
+    }
+    g_msl_functions.fetch_add(entries.size(), std::memory_order_relaxed);
+    const uint64_t n = g_msl_libraries.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 4) {
+        MLR_LOGI(kTag, "newLibraryWithSource #%llu (len=%zu, %zu define(s)): MSL compiled, %zu function(s), first '%s'",
+                 static_cast<unsigned long long>(n), source.size(), opts.defines.size(), entries.size(),
+                 entries[0].name.c_str());
+    }
+    if ((n & (n - 1)) == 0) log_msl_stats();
+    return lib;
+}
+
+void* dev_new_library_with_source(MlrMTLDevice*, objc::SEL, void* src_nsstr, void* options, void** error) {
     const char* src = src_nsstr ? reinterpret_cast<const char* (*)(void*, objc::SEL)>(objc::mlr_objc_msgSend)(
                                       src_nsstr, objc::register_selector("UTF8String"))
                                 : nullptr;
+    if (error) *error = nullptr;
+    if (src && !std::strstr(src, "CopyBufferCompute") && !std::strstr(src, "CopyBufferRender") &&
+        !std::strstr(src, "ClearBufferCompute") && !std::strstr(src, "ClearBufferRender")) {
+        return msl_library_from_source(src, options, error);
+    }
     auto* lib = alloc_mtl_library();
     if (src) {
         struct KnownFn { const char* name; ShaderStage stage; };
@@ -421,10 +636,17 @@ void* dev_new_library_with_source(MlrMTLDevice*, objc::SEL, void* src_nsstr, voi
             {"CopyBufferRender", ShaderStage::Vertex},
             {"ClearBufferCompute", ShaderStage::Compute},
             {"ClearBufferRender", ShaderStage::Vertex},  // `vertex void ClearBufferRender` in the source
+            // Control's d3d.dylib: ClearUnorderedAccessViewUint on a texture (build_clear_uav_int_spirv, 0.1.96).
+            {"clearUavInt", ShaderStage::Compute},
         };
         size_t real = 0;
         for (const auto& kf : known) {
             if (std::strstr(src, kf.name)) {
+                if ((translator_ab() & kTranslatorAbNoClearUav) && std::strcmp(kf.name, "clearUavInt") == 0) {
+                    MLR_LOGW(kTag, "newLibraryWithSource: clearUavInt NOT synthesized (machlator_translator_ab "
+                             "no_clear_uav): the library stays empty, its clears are dropped (A/B)");
+                    continue;
+                }
                 MetallibFunction fn;
                 fn.name = kf.name;
                 fn.stage = kf.stage;
@@ -442,9 +664,6 @@ void* dev_new_library_with_source(MlrMTLDevice*, objc::SEL, void* src_nsstr, voi
         }
         MLR_LOGI(kTag, "newLibraryWithSource(len=%zu) synthesized %zu buffer utility functions (%zu real implementations)",
                  std::strlen(src), lib->parsed.functions.size(), real);
-        if (lib->parsed.functions.empty()) {
-            MLR_LOGW(kTag, "newLibraryWithSource: unknown source, no functions synthesized: %.200s", src);
-        }
     }
     return lib;
 }

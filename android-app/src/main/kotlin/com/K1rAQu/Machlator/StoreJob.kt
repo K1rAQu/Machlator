@@ -1,0 +1,486 @@
+package com.K1rAQu.Machlator
+
+import android.content.Context
+import java.io.File
+
+/**
+ * EXPERIMENTAL (branch experimental/steam): the downloads from the stores. There may be several; they go one after
+ * another (one runs with all the connections, the others wait their turn), each can be paused, continued or removed
+ * on its own. They outlive the screens; the downloads window draws them.
+ *
+ * What is kept on disk (files/store/download.tsv, a line for each download, and each one's journal in
+ * files/store/<store>_<id>/) is enough to continue after the app was closed or killed: the downloads come back
+ * paused, and "continue" has the store read the game's file lists again, after which the journal - or, where it is
+ * missing or of an older version of this app, a look at the files themselves - says what is already there.
+ */
+object StoreJob {
+    enum class State { QUEUED, PREPARING, RUNNING, PAUSED, FAILED }
+
+    class Job(val store: String, val id: String, val name: String, val dest: String) {
+        @Volatile var state = State.PAUSED; internal set
+        @Volatile var done = 0L; internal set
+        @Volatile var total = 0L; internal set
+        @Volatile var phase = StoreDownload.PHASE_DOWNLOAD; internal set
+        @Volatile var error: String? = null; internal set
+        @Volatile var speed = 0L; internal set  // bytes a second, over the last second
+        @Volatile internal var stop = false
+        /** The player cancelled it while it was at work: removed (with what it downloaded) as soon as its worker ends. */
+        @Volatile var discarding = false; internal set
+        /** A pause was asked and the worker has not ended yet. */
+        val stopping: Boolean get() = stop && (state == State.RUNNING || state == State.PREPARING)
+        /** Why a paused download was paused, when it was not the player who did it (the system's limit, a game started). */
+        @Volatile var pauseNote: String? = null; internal set
+        /** Paused because a game was started: continued when the player is back in the launcher. */
+        @Volatile internal var afterGame = false
+        /** Waits for a network that is not mobile or metered ([StoreNet]): continued by itself when one is there. */
+        @Volatile var waitWifi = false; internal set
+        /** Paused after the servers did not answer for a long time: continued by itself at this time (System.currentTimeMillis). */
+        @Volatile var retryAt = 0L; internal set
+        /** While it runs: why no data comes, in words for the player (servers not answering); null when data comes. */
+        @Volatile var note: String? = null; internal set
+        /** While what the folder held before is looked at: files looked at, files to look at. */
+        @Volatile var checkDone = 0L; internal set
+        @Volatile var checkTotal = 0L; internal set
+        // What the store prepared for this download; gone after a restart of the app, then asked for again.
+        internal var plan: StoreDownload.Plan? = null
+        internal var source: StoreDownload.Source? = null
+        val share: Float get() = if (total > 0) (done.toDouble() / total).coerceIn(0.0, 1.0).toFloat() else 0f
+    }
+
+    /** Reads a game's file lists again for a download that was kept: gives (plan, source) or the reason it cannot. */
+    fun interface Preparer {
+        fun prepare(ctx: Context, job: Job, done: (StoreDownload.Plan?, StoreDownload.Source?, String?) -> Unit)
+    }
+
+    @Volatile var jobs: List<Job> = emptyList(); private set
+    /** What the player should read after a download ended (installed, or installed with a remark). */
+    @Volatile var notice: String? = null
+
+    /** Called on any thread: [onChange] when the set of downloads or a state changed, [onProgress] when only numbers did. */
+    @Volatile var onChange: (() -> Unit)? = null
+    @Volatile var onProgress: (() -> Unit)? = null
+    @Volatile var onLibraryChanged: (() -> Unit)? = null
+
+    private val preparers = HashMap<String, Preparer>()
+    private var loaded = false
+
+    const val THREADS = 8
+
+    private fun log(line: String) { StoreLog.i("MLR_STORE", line) }
+    private fun dir(ctx: Context) = File(ctx.filesDir, "store").apply { mkdirs() }
+    private fun descriptor(ctx: Context) = File(dir(ctx), "download.tsv")
+    fun journalDir(ctx: Context, store: String, id: String) = File(dir(ctx), "${store}_$id")
+    private fun clean(s: String) = s.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ')
+
+    fun find(store: String, id: String): Job? = jobs.firstOrNull { it.store == store && it.id == id }
+    val active: Job? get() = jobs.firstOrNull { it.state == State.RUNNING || it.state == State.PREPARING }
+
+    fun register(store: String, preparer: Preparer) { synchronized(preparers) { preparers[store] = preparer } }
+
+    @Synchronized
+    fun load(ctx: Context) {
+        if (loaded) return
+        loaded = true
+        StoreLog.init(ctx)
+        StoreNet.watch(ctx.applicationContext)
+        val list = ArrayList<Job>()
+        fun add(store: String, id: String, name: String, dest: String, total: Long, done: Long) {
+            if (id.isEmpty() || dest.isEmpty() || list.any { it.store == store && it.id == id }) return
+            list += Job(store, id, name, dest).also { it.total = total; it.done = done.coerceAtMost(total) }
+        }
+        runCatching {
+            val f = descriptor(ctx)
+            if (f.isFile) for (line in f.readLines()) {
+                val p = line.split('\t')
+                if (p.size >= 4) add(p[0], p[1], p[2], p[3], p.getOrNull(4)?.toLongOrNull() ?: 0L, p.getOrNull(5)?.toLongOrNull() ?: 0L)
+            }
+        }.onFailure { log("downloads: $it") }
+        // The record 0.1.37 kept of its one Steam download (id, name, folder, total, done): taken over, so that the
+        // download is not lost with the update. Its journal is of an older form; the files themselves are looked at.
+        runCatching {
+            val old = File(dir(ctx), "steam_download.tsv")
+            if (old.isFile) {
+                val p = old.readText().trim().split('\t')
+                if (p.size >= 3) add("steam", p[0], p[1], p[2], p.getOrNull(3)?.toLongOrNull() ?: 0L, p.getOrNull(4)?.toLongOrNull() ?: 0L)
+                old.delete()
+            }
+        }.onFailure { log("downloads (0.1.37): $it") }
+        // A record whose folder holds a game that is in the library is of a download that has ended since (0.1.44 took
+        // over a record 0.1.37 had left behind, of a game 0.1.41 then installed): it is dropped, the game is not touched.
+        val installed = installedAppDirs(ctx)
+        val stale = list.filter { StoreDownload.holdsInstalled(it.dest, installed) }
+        for (j in stale) {
+            log("downloads: the record of ${j.store} ${j.id} is dropped, its folder holds an installed game: ${j.dest}")
+            journalDir(ctx, j.store, j.id).deleteRecursively()
+        }
+        list.removeAll(stale)
+        jobs = list
+        if (list.isNotEmpty() || stale.isNotEmpty()) save(ctx)
+        if (list.isNotEmpty()) log("downloads kept from before: ${list.joinToString { "${it.store} ${it.id}" }}")
+    }
+
+    private fun save(ctx: Context) {
+        runCatching {
+            val f = descriptor(ctx)
+            val all = jobs
+            if (all.isEmpty()) { f.delete(); return }
+            val tmp = File(f.path + ".tmp")
+            tmp.writeText(all.joinToString("") { "${it.store}\t${it.id}\t${clean(it.name)}\t${it.dest}\t${it.total}\t${it.done}\n" })
+            tmp.renameTo(f)
+        }
+    }
+
+    /** Adds a download the store has just prepared (or takes the kept one of the same game) and lets it take its turn. */
+    fun enqueue(ctx: Context, store: String, id: String, plan: StoreDownload.Plan, source: StoreDownload.Source, remaining: Long) {
+        val app = ctx.applicationContext
+        synchronized(this) {
+            val old = find(store, id)
+            if (old != null && (old.state == State.RUNNING || old.state == State.PREPARING)) return
+            val job = if (old != null && old.dest == plan.dest.absolutePath) old else Job(store, id, plan.name, plan.dest.absolutePath)
+            job.plan = plan; job.source = source
+            job.total = plan.bytes; job.done = plan.bytes - remaining
+            job.error = null; job.stop = false
+            job.state = State.QUEUED
+            jobs = jobs.filter { it !== old } + job
+            save(app)
+            markDest(app, job)
+        }
+        notice = null
+        onChange?.invoke()
+        pump(app)
+        DownloadService.sync(app)
+    }
+
+    /**
+     * A download asked for while it may not use the network ("wait for Wi-Fi"): kept with no plan yet; when it may go,
+     * the store prepares it like a continued download (file lists, room) and it runs.
+     */
+    fun enqueueWaiting(ctx: Context, store: String, id: String, name: String, dest: File) {
+        val app = ctx.applicationContext
+        synchronized(this) {
+            if (find(store, id) != null) return
+            jobs = jobs + Job(store, id, name, dest.absolutePath).also { it.state = State.QUEUED }
+            save(app)
+        }
+        log("download: $store $id ($name) queued to wait for Wi-Fi")
+        onChange?.invoke()
+        pump(app)
+        DownloadService.sync(app)
+    }
+
+    /** Puts a paused or stopped download back in the line. */
+    fun resume(ctx: Context, job: Job) {
+        synchronized(this) {
+            if (job.state != State.PAUSED && job.state != State.FAILED) return
+            job.error = null; job.stop = false; job.pauseNote = null; job.afterGame = false; job.waitWifi = false; job.retryAt = 0L
+            // What the store prepared before the pause may hold a connection that is gone: it is asked for again.
+            job.plan = null; job.source = null
+            job.state = State.QUEUED
+        }
+        onChange?.invoke()
+        pump(ctx.applicationContext)
+        DownloadService.sync(ctx.applicationContext)
+    }
+
+    fun phaseOf(s: State) = DownloadControl.Phase.valueOf(s.name)
+
+    /**
+     * The cross on a card: a download that is not at work is removed now with what it downloaded; one at work is
+     * stopped and removed when its worker ends (the card says "Cancelling…" until then).
+     */
+    fun cancel(ctx: Context, job: Job) {
+        val app = ctx.applicationContext
+        val now: Boolean
+        synchronized(this) {
+            when (DownloadControl.cross(phaseOf(job.state), job.discarding)) {
+                DownloadControl.Cross.NONE -> return
+                DownloadControl.Cross.DISCARD_NOW -> now = true
+                DownloadControl.Cross.STOP_THEN_DISCARD -> { job.discarding = true; job.stop = true; now = false }
+            }
+        }
+        log("download: ${job.store} ${job.id}: cancel asked (${job.state}${if (now) ", removed now" else ", removed when its worker ends"})")
+        if (now) discard(app, job, deleteFiles = true) else onChange?.invoke()
+    }
+
+    fun pause(ctx: Context, job: Job) {
+        log("download: ${job.store} ${job.id}: pause asked (${job.state})")
+        synchronized(this) {
+            if (job.pauseNote == null) { job.waitWifi = false; job.retryAt = 0L }  // the player's own pause
+            when (job.state) {
+                State.RUNNING, State.PREPARING -> job.stop = true  // the worker ends it as PAUSED
+                State.QUEUED -> job.state = State.PAUSED
+                // The player pauses one that waits to go on by itself (for Wi-Fi, for the servers): it no longer does.
+                State.PAUSED -> if (job.waitWifi || job.retryAt != 0L) { job.waitWifi = false; job.retryAt = 0L; job.pauseNote = null } else return
+                else -> return
+            }
+        }
+        onChange?.invoke()
+    }
+
+    /** Pauses everything that is at work or waits, with [why] shown beside each (the system's doing, not the player's). */
+    fun pauseAll(ctx: Context, why: String?) {
+        for (j in jobs) if (j.state == State.RUNNING || j.state == State.PREPARING || j.state == State.QUEUED) {
+            j.pauseNote = why
+            pause(ctx, j)
+        }
+    }
+
+    /**
+     * A game is about to start: the downloads make way for it (the network, the disk and the memory are the game's),
+     * and are marked to go on when the player is back in the launcher.
+     */
+    fun pauseForGame(ctx: Context) {
+        for (j in jobs) if (j.state == State.RUNNING || j.state == State.PREPARING || j.state == State.QUEUED) {
+            j.afterGame = true
+            j.pauseNote = tr("Paused while a game runs; continues when you are back in the launcher.", "На паузе, пока запущена игра; продолжится, когда вернётесь в лаунчер.")
+            pause(ctx, j)
+        }
+    }
+
+    /** The player is back in the launcher and no game runs: what [pauseForGame] paused goes on. */
+    fun resumeAfterGame(ctx: Context) {
+        for (j in jobs) if (j.afterGame && j.state == State.PAUSED) resume(ctx, j)
+    }
+
+    private fun installedAppDirs(ctx: Context): List<String> = runCatching { GameLibrary.load(ctx).map { it.appDir } }.getOrDefault(emptyList())
+
+    /** Whether the folder of [job] holds a game of the library: then removing the download never deletes files. */
+    fun holdsInstalledGame(ctx: Context, job: Job): Boolean = StoreDownload.holdsInstalled(job.dest, installedAppDirs(ctx))
+
+    /**
+     * Forgets a download that is not at work. [deleteFiles]: also removes what was downloaded (the download's own
+     * folder) - never when that folder holds a game of the library: an installed game is removed only from Games.
+     */
+    fun discard(ctx: Context, job: Job, deleteFiles: Boolean) {
+        val app = ctx.applicationContext
+        val delete = deleteFiles && !holdsInstalledGame(app, job)
+        if (deleteFiles && !delete) log("download: the files of ${job.dest} are kept, the folder holds an installed game")
+        synchronized(this) {
+            if (job.state == State.RUNNING || job.state == State.PREPARING) return
+            jobs = jobs.filter { it !== job }
+            save(app)
+        }
+        val which = if (delete) DownloadControl.filesToDelete(job.plan?.files?.map { it.path }, destCreated(app, job)) else emptyList()
+        val folders = job.plan?.folders.orEmpty()
+        journalDir(app, job.store, job.id).deleteRecursively()
+        job.discarding = false
+        onChange?.invoke()
+        if (delete) Thread({
+            val dest = File(job.dest)
+            if (which == null) {
+                dest.deleteRecursively()
+                log("download: removed ${job.dest}")
+            } else {
+                var n = 0
+                for (p in which) if (File(dest, p).delete()) n++
+                // Folders the download made that are now empty, deepest first; then the folder itself if empty.
+                for (d in folders.sortedByDescending { it.count { c -> c == '/' } }) File(dest, d).delete()
+                dest.list()?.let { if (it.isEmpty()) dest.delete() }
+                log("download: removed $n downloaded files of ${job.dest}; nothing else in the folder was touched")
+            }
+        }, "mlr-store-discard").start()
+        pump(app)
+    }
+
+    /** What a download waiting for Wi-Fi shows. */
+    fun waitWifiNote(): String = tr("Waiting for Wi‑Fi: downloading over a mobile or metered network is off in Settings.",
+        "Ждёт Wi‑Fi: загрузка через мобильную или лимитную сеть выключена в настройках.")
+
+    /**
+     * The network changed ([StoreNet] calls this on its own thread): on a mobile or metered network with that not
+     * allowed, what runs or waits its turn is paused to wait for Wi-Fi; on another network what waited goes on.
+     */
+    fun networkChanged(ctx: Context) {
+        val app = ctx.applicationContext
+        val blocked = StoreNet.blocked(app)
+        val online = StoreNet.metered(app) != null
+        if (blocked) {
+            for (j in jobs) if (j.state == State.RUNNING || j.state == State.PREPARING || j.state == State.QUEUED) {
+                log("network: ${j.store} ${j.id} paused to wait for Wi-Fi (mobile or metered network, not allowed)")
+                j.waitWifi = true
+                j.pauseNote = waitWifiNote()
+                pause(app, j)
+            }
+        } else if (online) {
+            for (j in jobs) if (j.waitWifi && j.state == State.PAUSED) {
+                log("network: ${j.store} ${j.id} continues (a network that may be used is there)")
+                resume(app, j)
+            }
+        }
+        onChange?.invoke()
+    }
+
+    /** The servers did not answer for a long time: the download rests and goes on by itself later. */
+    private fun scheduleRetry(app: Context, job: Job) {
+        job.retryAt = System.currentTimeMillis() + RETRY_AFTER_OUTAGE_MS
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            if (job.state == State.PAUSED && job.retryAt != 0L && jobs.any { it === job }) {
+                log("download: ${job.store} ${job.id}: trying the servers again")
+                resume(app, job)
+            }
+        }, RETRY_AFTER_OUTAGE_MS)
+    }
+
+    private const val RETRY_AFTER_OUTAGE_MS = 10L * 60 * 1000
+
+    private fun storeName(job: Job) = when (job.store) { "steam" -> "Steam"; "gog" -> "GOG"; "epic" -> "Epic"; else -> job.store }
+
+    /** A download's error in a few words for its card; the whole text is in the store log. */
+    fun shortError(job: Job, e: Throwable): String {
+        val m = e.message ?: e.toString()
+        val shop = storeName(job)
+        return when {
+            m.contains("not enough room") -> tr("Not enough free space on the storage.", "Не хватает свободного места в памяти.")
+            m.contains("could not be written") -> tr("The game's folder could not be written to.", "Не удалось записать в папку игры.")
+            m.contains("refuse") -> tr("$shop's servers refuse part of the game's files, also after asking for them again. Try later or sign in again.",
+                "Серверы $shop отказывают в части файлов игры, даже после повторного запроса. Попробуйте позже или войдите заново.")
+            m.contains("checksum") || m.contains("do not match") -> tr("Downloaded data came damaged again and again; nothing damaged was kept. Try again later.",
+                "Загруженные данные снова и снова приходили повреждёнными; повреждённое не сохранено. Попробуйте позже.")
+            m.contains("no content server") -> tr("$shop named no server to download from.", "$shop не назвал серверов для загрузки.")
+            else -> if (m.length > 160) m.take(157) + "…" else m
+        }
+    }
+
+    /** Starts the next download in the line when none is at work. */
+    private fun pump(app: Context) {
+        val job: Job
+        synchronized(this) {
+            if (active != null) return
+            if (jobs.none { it.state == State.QUEUED }) return
+            // On a mobile or metered network that is not allowed nothing starts: what waits, waits for Wi-Fi.
+            if (StoreNet.blocked(app)) {
+                for (j in jobs) if (j.state == State.QUEUED) {
+                    j.state = State.PAUSED; j.waitWifi = true; j.pauseNote = waitWifiNote()
+                    log("network: ${j.store} ${j.id} waits for Wi-Fi (mobile or metered network, not allowed)")
+                }
+                job = jobs.first()
+            } else {
+                job = jobs.firstOrNull { it.state == State.QUEUED } ?: return
+                job.state = State.PREPARING
+            }
+        }
+        if (job.state != State.PREPARING) { save(app); onChange?.invoke(); return }
+        onChange?.invoke()
+        val plan = job.plan
+        val source = job.source
+        if (plan != null && source != null) { run(app, job, plan, source); return }
+        val preparer = synchronized(preparers) { preparers[job.store] }
+        if (preparer == null) { end(app, job, State.FAILED, "no store \"${job.store}\" to continue this download"); return }
+        preparer.prepare(app, job) { p, s, why ->
+            when {
+                p == null || s == null -> end(app, job, State.FAILED, why ?: "?")
+                p.dest.absolutePath != job.dest -> end(app, job, State.FAILED, "the folder changed: ${p.dest} / ${job.dest}")
+                job.stop -> end(app, job, State.PAUSED, null)
+                else -> { job.plan = p; job.source = s; run(app, job, p, s) }
+            }
+        }
+    }
+
+    private fun end(app: Context, job: Job, state: State, error: String?) {
+        val after: DownloadControl.After
+        synchronized(this) {
+            job.error = error
+            job.speed = 0
+            job.note = null
+            job.state = state
+            after = DownloadControl.afterWorker(installed = jobs.none { it === job }, discarding = job.discarding)
+        }
+        if (after == DownloadControl.After.DISCARD) {
+            log("download: ${job.store} ${job.id}: stopped, now removed as asked")
+            discard(app, job, deleteFiles = true)
+            return
+        }
+        save(app)
+        onChange?.invoke()
+        pump(app)
+    }
+
+    /** Notes whether the download's folder is its own (made by it) before anything is written there. */
+    private fun markDest(app: Context, job: Job) {
+        val jd = journalDir(app, job.store, job.id)
+        if (File(jd, DEST_CREATED).exists() || File(jd, DEST_EXISTED).exists()) return
+        jd.mkdirs()
+        runCatching { File(jd, if (File(job.dest).exists()) DEST_EXISTED else DEST_CREATED).writeText("1") }
+    }
+
+    private fun destCreated(app: Context, job: Job): Boolean? {
+        val jd = journalDir(app, job.store, job.id)
+        return when { File(jd, DEST_CREATED).exists() -> true; File(jd, DEST_EXISTED).exists() -> false; else -> null }
+    }
+
+    private const val DEST_CREATED = "dest_created"
+    private const val DEST_EXISTED = "dest_existed"
+
+    private fun run(app: Context, job: Job, plan: StoreDownload.Plan, source: StoreDownload.Source) {
+        markDest(app, job)
+        job.state = State.RUNNING
+        job.total = plan.bytes
+        onChange?.invoke()
+        Thread({
+            var state = State.PAUSED
+            var error: String? = null
+            try {
+                val down = StoreDownload(source, ::log)
+                down.onStatus = { s ->
+                    job.note = s?.let {
+                        val shop = storeName(job)
+                        if (it.retryInSec > 0) tr("$shop servers are not answering (${it.reason}); retrying in ${it.retryInSec} s",
+                            "Серверы $shop не отвечают (${it.reason}); повтор через ${it.retryInSec} с")
+                        else tr("$shop servers are not answering (${it.reason}); retrying", "Серверы $shop не отвечают (${it.reason}); повторяю")
+                    }
+                    onProgress?.invoke()
+                }
+                var lastTick = System.nanoTime()
+                var lastBytes = -1L
+                var lastSave = lastTick
+                val outcome = down.run(plan, THREADS, progress@{ d, t, ph ->
+                    job.phase = ph
+                    if (ph == StoreDownload.PHASE_ADOPT) { job.checkDone = d; job.checkTotal = t; onProgress?.invoke(); return@progress }
+                    job.done = d; job.total = t
+                    val now = System.nanoTime()
+                    if (lastBytes < 0) lastBytes = d
+                    if (now - lastTick >= 1_000_000_000L) {
+                        job.speed = if (ph == StoreDownload.PHASE_DOWNLOAD) ((d - lastBytes) * 1_000_000_000L / (now - lastTick)).coerceAtLeast(0) else 0
+                        lastTick = now; lastBytes = d
+                    }
+                    if (now - lastSave > 15_000_000_000L) { lastSave = now; save(app) }
+                    onProgress?.invoke()
+                }) { job.stop }
+                if (outcome == StoreDownload.Outcome.UNREACHABLE) {
+                    job.pauseNote = tr("${storeName(job)} servers have not answered for 30 minutes; the download tries again by itself in 10 minutes.",
+                        "Серверы ${storeName(job)} не отвечают 30 минут; загрузка сама попробует снова через 10 минут.")
+                    scheduleRetry(app, job)
+                    log("download: ${job.store} ${job.id}: the servers do not answer; trying again in ${RETRY_AFTER_OUTAGE_MS / 60000} min")
+                }
+                if (outcome == StoreDownload.Outcome.DONE) {
+                    // The game goes into the library here, so that it is there even if no screen is open.
+                    val found = runCatching { MacBundles.scan(plan.dest) }.getOrDefault(emptyList())
+                    // Marked as installed by the store into a folder of its own: removing it offers to delete that folder.
+                    // Named as the store names it ("Doki Doki Literature Club Plus!", not the bundle's "DDLC"); a folder
+                    // that holds several games keeps their own names.
+                    for (b in found) GameLibrary.add(app, b, job.store, plan.dest.absolutePath, if (found.size == 1) job.name else "",
+                        storeAppId = job.id)
+                    GameLibrary.applyStoreTitles(app)
+                    log("download: done, ${found.size} bundle(s) added to the library from ${plan.dest}")
+                    notice = if (found.isEmpty()) tr("${plan.name}: downloaded, but no .app was found in ${plan.dest}; nothing was added to Games.",
+                        "${plan.name}: загружено, но в ${plan.dest} не нашлось .app; в «Игры» ничего не добавлено.")
+                    else tr("${plan.name} is installed and added to Games.", "${plan.name} установлена и добавлена в «Игры».")
+                    // Its own record goes, and any other record of the same folder with it.
+                    synchronized(this) { jobs = jobs.filter { it !== job && it.dest != job.dest } }
+                    journalDir(app, job.store, job.id).deleteRecursively()
+                    onLibraryChanged?.invoke()
+                }
+            } catch (e: Throwable) {
+                log("download: ${job.store} ${job.id} stopped: $e")
+                e.cause?.let { log("download: cause: $it") }
+                state = State.FAILED
+                error = shortError(job, e)
+            }
+            end(app, job, state, error)
+        }, "mlr-store-download").start()
+    }
+
+    /** The folder a game is downloaded into, inside the folder for installed games. */
+    fun folderFor(parent: File, gameName: String, fallback: String): File =
+        File(parent, gameName.replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001f]"), " ").replace(Regex("\\s+"), " ").trim().trimEnd('.').ifEmpty { fallback })
+}

@@ -30,13 +30,60 @@ class GameEntry(
     val plistMtime: Long,
     /** The game changed on disk (another version or executable) since the player last opened it. */
     val updated: Boolean = false,
+    /** The wrapper the bundle's files show ("eON", "Cider", "Wine"; [WrapperCheck]), "" for none. */
+    val wrapper: String = "",
+    /** Which checks the entry was read with ([GameLibrary.CHECKS]); an entry of older checks is read again. */
+    val checks: Int = 0,
+    /** Who put the game's files on the phone: "steam" / "gog" (the Store tab), "dmg" (a disk image); "" = the player. */
+    val installedBy: String = "",
+    /** The folder that installation made for this game (all of it is the game's); "" when the player added the game. */
+    val installDir: String = "",
+    /**
+     * A game run from a PC over the local network (NetHosts.kt, runtime/vfs): the paired PC's id, its shared folder
+     * and the game folder (the one holding the .app) inside it. "" for a game on the phone. [appDir], [exePath] and
+     * [dataRoot] of such a game point into its local mirror, files/games/<id>/netcache/tree.
+     */
+    val netHost: String = "",
+    val netRoot: String = "",
+    val netBase: String = "",
+    /**
+     * The game's name in the store it was installed from (Steam, GOG, Epic), "" for none. When set, it is [name]: the
+     * bundle's own names are often short or a build target ("DDLC", "fm", "DeadIsland2"); the store's is the title.
+     */
+    val storeTitle: String = "",
+    /**
+     * The store's own id of the game it installed (Steam app id, GOG product id, Epic app name), "" for none. With
+     * [installedBy] and [installDir] it says which store tab shows the game as installed (0.2.17: the tabs matched by
+     * folder name only, so a game installed from one store showed as installed in every store that lists it).
+     */
+    val storeAppId: String = "",
+    /** The bundle's launch script as [LaunchScript] read it: arguments, "KEY=VALUE" variables, working folder. */
+    val launchArgs: List<String> = emptyList(),
+    val launchEnv: List<String> = emptyList(),
+    val launchCwd: String = "",
+    /** [problem] in Russian ("" when there is none, or for an entry read before 0.2.91: English then shows). */
+    val problemRu: String = "",
 ) {
+    val isNet: Boolean get() = netHost.isNotEmpty()
+
+    /** [problem] for the player, in the interface language. */
+    fun shownProblem(): String = when {
+        wrapper.isNotEmpty() -> tr("A Windows game in a $wrapper wrapper (eON, Cider or Wine): Machlator will not run it.",
+            "Windows-игра в обёртке $wrapper (eON, Cider или Wine): Machlator её не запустит.")
+        L10n.russian && problemRu.isNotEmpty() -> problemRu
+        else -> problem
+    }
+
     enum class Verdict { SUPPORTED, TRY, BROKEN, MISSING }
 
+    /**
+     * SUPPORTED only for a game the player confirmed playable ([GameLibrary.CONFIRMED]). A profile alone does not make a
+     * game supported: Palworld's (2026-12-07) holds only diagnostics, and the game is not playable yet.
+     */
     fun verdict(): Verdict = when {
         !File(appDir).isDirectory -> Verdict.MISSING
         problem.isNotEmpty() -> Verdict.BROKEN
-        profileId.isNotEmpty() -> Verdict.SUPPORTED
+        GameLibrary.isConfirmed(this) -> Verdict.SUPPORTED
         else -> Verdict.TRY
     }
 
@@ -44,28 +91,61 @@ class GameEntry(
         .put("id", id).put("name", name).put("version", version).put("appDir", appDir).put("exePath", exePath)
         .put("dataRoot", dataRoot).put("engine", engine).put("store", store).put("arch", arch).put("problem", problem)
         .put("profileId", profileId).put("exeSize", exeSize).put("exeMtime", exeMtime).put("plistMtime", plistMtime)
-        .put("updated", updated)
+        .put("updated", updated).put("wrapper", wrapper).put("checks", checks)
+        .put("installedBy", installedBy).put("installDir", installDir)
+        .put("netHost", netHost).put("netRoot", netRoot).put("netBase", netBase).put("storeTitle", storeTitle)
+        .put("storeAppId", storeAppId).put("launchArgs", JSONArray(launchArgs)).put("launchEnv", JSONArray(launchEnv))
+        .put("launchCwd", launchCwd).put("problemRu", problemRu)
 
     fun copy(updated: Boolean): GameEntry = GameEntry(id, name, version, appDir, exePath, dataRoot, engine, store, arch,
-        problem, profileId, exeSize, exeMtime, plistMtime, updated)
+        problem, profileId, exeSize, exeMtime, plistMtime, updated, wrapper, checks, installedBy, installDir,
+        netHost, netRoot, netBase, storeTitle, storeAppId, launchArgs, launchEnv, launchCwd, problemRu)
+
+    /** The entry with the store's id of the game ([storeAppId]). */
+    fun withStoreAppId(appId: String): GameEntry = GameEntry(id, name, version, appDir, exePath, dataRoot, engine, store,
+        arch, problem, profileId, exeSize, exeMtime, plistMtime, updated, wrapper, checks, installedBy, installDir,
+        netHost, netRoot, netBase, storeTitle, appId, launchArgs, launchEnv, launchCwd, problemRu)
+
+    /** The entry named as the store names the game ([storeTitle]). */
+    fun withStoreTitle(title: String): GameEntry = GameEntry(id, title, version, appDir, exePath, dataRoot, engine, store,
+        arch, problem, profileId, exeSize, exeMtime, plistMtime, updated, wrapper, checks, installedBy, installDir,
+        netHost, netRoot, netBase, title, storeAppId, launchArgs, launchEnv, launchCwd, problemRu)
 
     companion object {
         fun fromJson(o: JSONObject): GameEntry = GameEntry(
             o.getString("id"), o.optString("name"), o.optString("version"), o.getString("appDir"), o.optString("exePath"),
             o.optString("dataRoot"), o.optString("engine"), o.optString("store"), o.optString("arch"), o.optString("problem"),
             o.optString("profileId"), o.optLong("exeSize"), o.optLong("exeMtime"), o.optLong("plistMtime"),
-            o.optBoolean("updated"),
+            o.optBoolean("updated"), o.optString("wrapper"), o.optInt("checks"),
+            o.optString("installedBy"), o.optString("installDir"),
+            o.optString("netHost"), o.optString("netRoot"), o.optString("netBase"),
+            o.optString("storeTitle"),
+            o.optString("storeAppId"),
+            strings(o.optJSONArray("launchArgs")), strings(o.optJSONArray("launchEnv")), o.optString("launchCwd"),
+            o.optString("problemRu"),
         )
 
-        fun fromBundle(b: MacBundle, updated: Boolean = false): GameEntry {
+        private fun strings(a: JSONArray?): List<String> = if (a == null) emptyList() else (0 until a.length()).map { a.optString(it) }
+
+        fun fromBundle(b: MacBundle, updated: Boolean = false, installedBy: String = "", installDir: String = "",
+                       netHost: String = "", netRoot: String = "", netBase: String = "", storeTitle: String = "",
+                       storeAppId: String = ""): GameEntry {
             val plist = MacBundles.child(MacBundles.child(b.appDir, "Contents"), "Info.plist")
             return GameEntry(
-                id = b.bundleId, name = b.name, version = b.version, appDir = b.appDir.absolutePath,
+                id = b.bundleId, name = storeTitle.ifEmpty { b.name }, version = b.version, appDir = b.appDir.absolutePath,
                 exePath = b.executable?.absolutePath ?: "", dataRoot = b.dataRoot.absolutePath, engine = b.engine,
                 store = b.store, arch = b.arch.describe(), problem = b.problem ?: "",
                 profileId = GameLibrary.profileFor(b.bundleId),
                 exeSize = b.executable?.length() ?: 0L, exeMtime = b.executable?.lastModified() ?: 0L,
                 plistMtime = plist?.lastModified() ?: 0L, updated = updated,
+                wrapper = b.wrapper?.kind ?: "", checks = GameLibrary.CHECKS,
+                installedBy = installedBy, installDir = installDir,
+                netHost = netHost, netRoot = netRoot, netBase = netBase, storeTitle = storeTitle,
+                storeAppId = storeAppId,
+                launchArgs = b.launch?.args ?: emptyList(),
+                launchEnv = b.launch?.env?.map { (k, v) -> "$k=$v" } ?: emptyList(),
+                launchCwd = b.launch?.workDir ?: "",
+                problemRu = b.problemRu ?: "",
             )
         }
     }
@@ -86,6 +166,12 @@ object GameLibrary {
     /** Bundle id of Cyberpunk 2077 (GOG): the game the single-game builds up to 0.1.1 were for (see [migrateLegacy]). */
     const val CP2077_ID = "com.cdprojektred.cyberpunk.gog"
     private const val KEY_LAST_GAME = "last_game_id"
+    /**
+     * 1: the wrapper check (eON, Cider, Wine) was added to the reading of a bundle. 2: launch scripts (0.2.17).
+     * 3: Aspyr Game Guide launchers: the executable is the one GameGuide names (Civilization VI, 2026-12-10).
+     * 4: the reason a bundle cannot run is also kept in Russian (0.2.91).
+     */
+    const val CHECKS = 4
 
     @Volatile
     var current: GameEntry? = null
@@ -138,6 +224,18 @@ object GameLibrary {
     fun lastGameId(ctx: Context): String? =
         ctx.getSharedPreferences(LogStorage.PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_LAST_GAME, null)
 
+    /**
+     * Games the player confirmed playable on the phone (2026-12-07: Cyberpunk 2077, Lies of P, Control), by bundle id;
+     * Cyberpunk 2077 also by its profile (its bundle id differs between builds). Others are shown as experimental.
+     */
+    val CONFIRMED: Set<String> = setOf(
+        "com.cdprojektred.Cyberpunk2077",
+        "com.neowiz.game.lop",          // Lies of P
+        "com.remedygames.control-ue",   // Control Ultimate Edition
+    )
+
+    fun isConfirmed(e: GameEntry): Boolean = e.id in CONFIRMED || e.profileId == MachlatorJni.PROFILE_CP2077
+
     /** The runtime's profile id for a bundle id, "" for none (also when the native library cannot be loaded here). */
     fun profileFor(bundleId: String): String = try {
         MachlatorJni.nativeProfileForBundle(bundleId)
@@ -145,13 +243,41 @@ object GameLibrary {
         ""
     }
 
-    /** Adds a game or replaces the entry with the same bundle id; its icon is copied out of the bundle's .icns. */
-    fun add(ctx: Context, bundle: MacBundle): GameEntry {
-        val entry = GameEntry.fromBundle(bundle)
+    /**
+     * Adds a game or replaces the entry with the same bundle id; its icon is copied out of the bundle's .icns.
+     * [installedBy] / [installDir]: set when Machlator itself installed the game (Store tab, disk image) into a folder of
+     * its own; when not given, what the entry of the same .app said is kept.
+     */
+    @Synchronized
+    fun add(ctx: Context, bundle: MacBundle, installedBy: String = "", installDir: String = "", storeTitle: String = "",
+            storeAppId: String = ""): GameEntry {
+        val old = load(ctx).firstOrNull { it.id == bundle.bundleId && it.appDir == bundle.appDir.absolutePath }
+        val entry = if (installedBy.isNotEmpty()) GameEntry.fromBundle(bundle, installedBy = installedBy, installDir = installDir,
+                        storeTitle = storeTitle.trim(), storeAppId = storeAppId)
+                    else GameEntry.fromBundle(bundle, installedBy = old?.installedBy ?: "", installDir = old?.installDir ?: "",
+                        storeTitle = old?.storeTitle ?: "", storeAppId = old?.storeAppId ?: "")
+        bundle.wrapper?.let { StoreLog.i("MLR_STORE", "library: ${bundle.name} is a Windows game in a wrapper: ${it.describe()}") }
         save(ctx, load(ctx).filter { it.id != entry.id } + entry)
         extractIcon(ctx, bundle)
         return entry
     }
+
+    /**
+     * Adds a game that stays on a PC ([NetAddUi]): [bundle] is read from its mirror (files/games/<id>/netcache/tree),
+     * which holds the bundle's Info.plist, executables and icons by then.
+     */
+    fun addNet(ctx: Context, bundle: MacBundle, hostId: String, root: String, base: String): GameEntry {
+        val entry = GameEntry.fromBundle(bundle, netHost = hostId, netRoot = root, netBase = base)
+        save(ctx, load(ctx).filter { it.id != entry.id } + entry)
+        extractIcon(ctx, bundle)
+        return entry
+    }
+
+    /** files/games/<id>/netcache: the mirror of a game run from a PC and its block cache. */
+    fun netCacheDir(ctx: Context, id: String): File = File(gameDir(ctx, id), "netcache")
+    fun netTreeDir(ctx: Context, id: String): File = File(netCacheDir(ctx, id), "tree")
+    /** files/games/<id>/overlay: every file such a game writes into its own folder (the PC's copy is never changed). */
+    fun overlayDir(ctx: Context, id: String): File = File(gameDir(ctx, id), "overlay")
 
     private fun extractIcon(ctx: Context, bundle: MacBundle) {
         val out = iconFile(ctx, bundle.bundleId)
@@ -165,15 +291,47 @@ object GameLibrary {
         if (pic != null) out.writeBytes(pic.png) else out.delete()
     }
 
-    /** Takes a game out of the library; with [deleteData] also its settings and caches. The game's files stay. */
-    fun remove(ctx: Context, id: String, deleteData: Boolean) {
+    /** The game's saves: the runtime's HOME for it (macOS ~/Library/Application Support and the like live there). */
+    fun savesDir(ctx: Context, id: String): File = File(dataDir(ctx, id), "home")
+
+    /**
+     * Takes a game out of the library; with [deleteData] also its settings and caches, and with [deleteSaves] as well
+     * its saves ([savesDir]; kept otherwise). The game's own files are not touched here ([GameRemoval] deletes those).
+     */
+    fun remove(ctx: Context, id: String, deleteData: Boolean, deleteSaves: Boolean = false) {
+        val wasNet = load(ctx).any { it.id == id && it.isNet }
         save(ctx, load(ctx).filter { it.id != id })
         iconFile(ctx, id).delete()
-        if (deleteData) {
-            gameDir(ctx, id).deleteRecursively()
-            ctx.deleteSharedPreferences(prefsName(id))
+        // A game from a PC: its mirror, block cache and overlay go with the entry (the PC's files are never touched).
+        // Off the calling (UI) thread: the mirror holds every file name of the game.
+        if (wasNet) {
+            val cache = File(File(File(ctx.filesDir, "games"), safeId(id)), "netcache")
+            val overlay = File(File(File(ctx.filesDir, "games"), safeId(id)), "overlay")
+            Thread({
+                GameRemoval.deleteTree(cache)
+                GameRemoval.deleteTree(overlay)
+            }, "mlr-net-remove").start()
         }
+        if (deleteData) deleteOwnData(ctx, id, deleteSaves)
         if (current?.id == id) current = null
+    }
+
+    /** Machlator's settings and caches of a game; its saves only with [deleteSaves]. */
+    fun deleteOwnData(ctx: Context, id: String, deleteSaves: Boolean) {
+        val dir = File(File(ctx.filesDir, "games"), safeId(id))  // not gameDir(): that would make it
+        if (deleteSaves) {
+            GameRemoval.deleteTree(dir)
+        } else {
+            val data = File(dir, "data")
+            val saves = File(data, "home")
+            dir.listFiles()?.forEach { if (it.name != data.name) GameRemoval.deleteTree(it) }
+            // The automatic backups taken before a save import (SavesUi.backupDir) are saves too.
+            data.listFiles()?.forEach { if (it.name != saves.name && it.name != "save_backups") GameRemoval.deleteTree(it) }
+            // An empty saves folder is no saves at all: nothing is left behind then.
+            if (saves.list().isNullOrEmpty()) GameRemoval.deleteTree(dir)
+        }
+        ctx.deleteSharedPreferences(prefsName(id))
+        SavesDocumentsProvider.notifyRoots(ctx)  // the Files app: free space, and the game's folder is gone
     }
 
     fun clearUpdated(ctx: Context, id: String) {
@@ -186,27 +344,101 @@ object GameLibrary {
      * again and marked as updated when its version or executable differs. A missing folder is left in the list (the
      * tile says so): the storage may only be unmounted. Returns the list as it is now.
      */
+    @Synchronized
     fun refresh(ctx: Context): List<GameEntry> {
+        applyStoreTitles(ctx)
         val games = load(ctx)
         if (!Environment.isExternalStorageManager()) return games
         var changed = false
         val out = games.map { e ->
+            // A game from a PC: its mirror is brought up to date when it starts (runtime/vfs), not here — an
+            // executable that changed on the PC is an empty sparse file in the mirror until then.
+            if (e.isNet) return@map e
             val app = File(e.appDir)
             if (!app.isDirectory) return@map e
             val plist = MacBundles.child(MacBundles.child(app, "Contents"), "Info.plist")
             val exe = File(e.exePath)
             val same = plist != null && plist.lastModified() == e.plistMtime &&
                 (e.exePath.isEmpty() || (exe.length() == e.exeSize && exe.lastModified() == e.exeMtime)) &&
-                e.profileId == profileFor(e.id)
+                e.profileId == profileFor(e.id) && e.checks == CHECKS
             if (same) return@map e
             val b = MacBundles.inspect(app) ?: return@map e
             changed = true
-            val differs = b.version != e.version || (b.executable?.length() ?: 0L) != e.exeSize
+            b.wrapper?.let { StoreLog.i("MLR_STORE", "library: ${b.name} is a Windows game in a wrapper: ${it.describe()}") }
+            // An entry read with older checks may now name another executable (CHECKS 3): not an update of the game.
+            val differs = b.version != e.version || (e.checks == CHECKS && (b.executable?.length() ?: 0L) != e.exeSize)
             if (differs) extractIcon(ctx, b)
-            GameEntry.fromBundle(b, updated = e.updated || differs)
+            GameEntry.fromBundle(b, updated = e.updated || differs, installedBy = e.installedBy, installDir = e.installDir,
+                storeTitle = e.storeTitle, storeAppId = e.storeAppId)
         }
         if (changed) save(ctx, out)
         return out
+    }
+
+    fun storeRecs(games: List<GameEntry>): List<StoreInstalls.Rec> =
+        games.map { StoreInstalls.Rec(it.installedBy, it.storeAppId, it.installDir, it.appDir) }
+
+    /**
+     * 0.2.17 migration: entries [store] installed before store ids were kept get the id of the game whose folder they
+     * are ([StoreInstalls.migrate]; [candidates] = the store's games: id and folder). Only the list is written; no
+     * game file is touched. Returns the list as it is now.
+     */
+    @Synchronized
+    fun migrateStoreAppIds(ctx: Context, store: String, candidates: List<Pair<String, String>>): List<GameEntry> {
+        val games = load(ctx)
+        val ids = StoreInstalls.migrate(storeRecs(games), store, candidates)
+        if (ids.isEmpty()) return games
+        val out = games.mapIndexed { i, e -> ids[i]?.let { e.withStoreAppId(it) } ?: e }
+        runCatching { save(ctx, out) }.onFailure { StoreLog.i("MLR_STORE", "library: store ids not saved: $it"); return games }
+        StoreLog.i("MLR_STORE", "library: $store ids of earlier installations: " +
+            ids.entries.joinToString("; ") { (i, id) -> "${games[i].name} -> $id" })
+        return out
+    }
+
+    /** The stores whose installations carry the store's title ([GameEntry.storeTitle]). */
+    private val TITLED_STORES = setOf("steam", "gog", "epic")
+
+    /**
+     * Names the games installed from a store as that store names them now (its cached list; a store whose list is
+     * not loaded in this process changes nothing). Only an installation that holds one game of the library: a folder
+     * the store filled with several .app bundles keeps the bundles' own names. Returns whether anything changed.
+     * Called after a store's list was read and whenever the library is looked at again.
+     */
+    @Synchronized
+    fun applyStoreTitles(ctx: Context): Boolean {
+        val games = load(ctx)
+        val perDir = games.filter { it.installDir.isNotEmpty() }.groupingBy { it.installDir }.eachCount()
+        val renamed = ArrayList<String>()
+        val out = games.map { e ->
+            if (e.installedBy !in TITLED_STORES || e.installDir.isEmpty() || perDir[e.installDir] != 1) return@map e
+            val title = runCatching { storeTitleOf(ctx, e) }.getOrNull()?.trim().orEmpty()
+            if (title.isEmpty() || (title == e.storeTitle && title == e.name)) return@map e
+            renamed += "${e.name} -> $title"
+            e.withStoreTitle(title)
+        }
+        if (renamed.isEmpty()) return false
+        runCatching { save(ctx, out) }.onFailure { StoreLog.i("MLR_STORE", "library: store titles not saved: $it"); return false }
+        StoreLog.i("MLR_STORE", "library: named as the store names them: ${renamed.joinToString("; ")}")
+        return true
+    }
+
+    /** The store's title of a game it installed, from the store's cached list; null when the list does not name it. */
+    private fun storeTitleOf(ctx: Context, e: GameEntry): String? {
+        val dir = File(e.installDir).absolutePath
+        val parent = File(e.installDir).parentFile ?: return null
+        fun at(title: String, fallback: String) = StoreJob.folderFor(parent, title, fallback).absolutePath == dir
+        return when (e.installedBy) {
+            "epic" -> {
+                // The store kept which app it installed into which folder.
+                val app = EpicStore.installedFor(ctx, e.appDir)?.appName
+                val g = EpicStore.games.firstOrNull { it.appName == app } ?: EpicStore.games.firstOrNull { at(it.title, "Epic ${it.appName}") }
+                // A title that is only the app's code name (the catalog did not answer) is no better than the bundle's.
+                g?.title?.takeIf { it != g.appName }
+            }
+            "steam" -> SteamStore.games.firstOrNull { at(it.name, "Steam ${it.appId}") }?.name
+            "gog" -> GogStore.games.firstOrNull { at(it.title, "GOG ${it.id}") }?.title
+            else -> null
+        }
     }
 
     /**

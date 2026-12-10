@@ -168,6 +168,7 @@ void AirLowering::struct_exec(const cfg::PlanItem& it) {
             std::vector<std::pair<uint32_t, uint32_t>> stores;  // var, value
             for (uint32_t pi : struct_phis_of_bb[it.b]) {
                 const AirInst& phi = mod.insts[pi];
+                if (same_ptr_phis.count(phi.val_idx)) continue;  // lowered as its one pointer in its own block
                 if (auto lit = struct_local_phis.find(phi.val_idx); lit != struct_local_phis.end()) {
                     // Phi of local pointers: store this edge's candidate index and access-chain indices.
                     StructLocalPhi& sp = lit->second;
@@ -426,6 +427,22 @@ void AirLowering::lower_br(const AirInst& inst) {
 }
 
 void AirLowering::lower_phi(const AirInst& inst) {
+    if (auto sp = same_ptr_phis.find(inst.val_idx); sp != same_ptr_phis.end()) {
+        // All incomings are one pointer (plan_local_phis): lower it here as that GEP, or alias that value.
+        const uint32_t rep = sp->second;
+        if (const AirInst* d = def_of(rep); d != nullptr && d->rec_code == 43 /* GEP */) {
+            AirInst g = *d;
+            g.val_idx = inst.val_idx;
+            g.bb_idx = inst.bb_idx;
+            lower_gep(g);
+            return;
+        }
+        if (auto lp = local_ptrs.find(rep); lp != local_ptrs.end()) local_ptrs[inst.val_idx] = lp->second;
+        if (auto pp = local_paths.find(rep); pp != local_paths.end()) local_paths[inst.val_idx] = pp->second;
+        mod.values[inst.val_idx].spv_id = mod.values[rep].spv_id;
+        mod.values[inst.val_idx].spv_type = mod.values[rep].spv_type;
+        return;
+    }
     bool local_phi = false;
     for (const auto& in : inst.phi_incoming) {
         if (in.first >= 0 && static_cast<size_t>(in.first) < mod.values.size() &&
@@ -604,10 +621,15 @@ bool AirLowering::plan_control_flow() {
 
         std::vector<uint8_t> merge_claimed(mod.num_bbs + 1, 0);
 
-        // Loops via backedges u -> v (v <= u)
+        // Loops via backedges u -> v (v <= u). A header with backedges from two blocks has no structured form here
+        // (a SPIR-V loop has one back-edge block, the continue target): the structurizer takes that function. Until
+        // 2026-12-09 the last latch silently became the continue target and the others were invalid backedges.
         for (uint32_t u = 0; u < mod.num_bbs; ++u) {
             for (uint32_t v : succs[u]) {
                 if (v <= u) {
+                    if (loop_hdr_merge_cont[v].second != UINT32_MAX && loop_hdr_merge_cont[v].second != u) {
+                        shared_merge_conflict = true;
+                    }
                     if (loop_hdr_merge_cont[v].second == UINT32_MAX || u > loop_hdr_merge_cont[v].second) {
                         loop_hdr_merge_cont[v].second = u;
                     }
@@ -845,8 +867,50 @@ bool AirLowering::plan_control_flow() {
 // Phis of local pointers in a structured CFG: selector / index variables.
 void AirLowering::plan_local_phis() {
     if (struct_cfg) {
+        // A phi whose incomings are all one pointer (0.2.61, Resident Evil Village's CS_MiniClusterBoundingBox and
+        // CS_BuildGroundNodeList: `phi [gep @normals, 0, %i, 1], [gep @normals, 0, %i, 1], ...` and GEPs of one
+        // alloca with the same constant indices, the same GEP repeated in each predecessor): the phi is that GEP,
+        // lowered again in the phi's block. Its base and indices are SSA values used in every predecessor, so they
+        // dominate the phi's block. Until 0.2.60 such a phi failed a relocated (spilled) structured plan.
+        for (const auto& phi : mod.insts) {
+            if (phi.rec_code != 16 /* PHI */ || phi.val_idx == ~0u || phi.phi_incoming.empty()) continue;
+            const uint32_t pt = mod.values[phi.val_idx].type_id;
+            if (pt >= mod.types.size() || mod.types[pt].kind != AirType::Pointer) continue;
+            bool same = true;
+            uint32_t rep = ~0u;
+            const AirInst* rep_gep = nullptr;
+            for (const auto& in : phi.phi_incoming) {
+                if (in.first < 0 || static_cast<size_t>(in.first) >= mod.values.size() ||
+                    static_cast<uint32_t>(in.first) == phi.val_idx) {
+                    same = false;
+                    break;
+                }
+                const uint32_t v = static_cast<uint32_t>(in.first);
+                if (rep == ~0u) {
+                    rep = v;
+                    const AirInst* d = def_of(v);
+                    rep_gep = (d != nullptr && d->rec_code == 43 /* GEP */) ? d : nullptr;
+                    continue;
+                }
+                if (v == rep) continue;
+                const AirInst* d = def_of(v);
+                if (rep_gep == nullptr || d == nullptr || d->rec_code != 43 /* GEP */ ||
+                    d->explicit_type != rep_gep->explicit_type || d->args != rep_gep->args) {
+                    same = false;
+                    break;
+                }
+            }
+            // A single value on every edge that is not a GEP (an alloca, a global) is used as it is.
+            if (!same || rep == ~0u || (rep_gep == nullptr && def_of(rep) != nullptr)) continue;
+            // Local pointers only (threadgroup / thread memory): a device pointer phi stays an ordinary phi.
+            const uint32_t r = static_local_root(rep, 0);
+            if (r == ~0u || r == ~1u) continue;
+            same_ptr_phis[phi.val_idx] = rep;
+        }
+        if (!same_ptr_phis.empty()) lp_root_memo.clear();  // roots through these phis are recomputed via rep
         for (const auto& phi : mod.insts) {
             if (phi.rec_code != 16 /* PHI */ || phi.val_idx == ~0u) continue;
+            if (same_ptr_phis.count(phi.val_idx)) continue;
             StructLocalPhi sp;
             bool any_local = false, bad = false;
             for (const auto& in : phi.phi_incoming) {

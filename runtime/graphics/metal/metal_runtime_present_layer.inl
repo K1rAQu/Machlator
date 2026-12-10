@@ -5,10 +5,75 @@
 // so everything above in metal_runtime.cpp and its earlier parts is visible here (docs/runtime-audit.md,
 // phase 5: split without changing the compiled code).
 
+// --- HDR output (set_hdr_output) ---
+// macOS EDR as the game asks for it (Control's d3d.dylib configureLayerForHDR 0x2f448): wantsExtendedDynamicRange-
+// Content YES, pixelFormat RGBA16Float (115), colorspace kCGColorSpaceExtendedLinearSRGB - linear scRGB values where
+// 1.0 is SDR white and the headroom the screen reported (NSScreen EDR) the brightest. Such a layer gets an HDR10
+// swapchain (VkContext::set_hdr_output) and its frame is PQ-encoded by the present pass (present_copy.frag, srgb = 2).
+// Any other layer, or HDR not allowed (no HDR10 panel / surface, marker machlator_no_hdr), stays SDR as before.
+std::atomic<bool> g_hdr_allowed{false};
+std::atomic<float> g_hdr_sdr_white_nits{203.0f};
+std::atomic<float> g_hdr_max_nits{1000.0f};
+std::atomic<bool> g_hdr_dirty{false};  // the wanted swapchain kind changed: apply_surface_changes rebuilds it
+constexpr uint64_t kMtlPixelFormatRGBA16Float = 115;
+// The layer's frame is already PQ-encoded (colorspace kCGColorSpaceITUR_2100_PQ: Cyberpunk 2077's HDR10). The present
+// pass then copies it as it is into an HDR10 swapchain, or decodes and tone-maps it to SDR (present_copy.frag srgb = 3)
+// on an SDR one: before 0.1.110 it was PQ-encoded twice or shown raw, a pale, washed-out picture with the HUD.
+std::atomic<bool> g_layer_pq{false};
+
+void update_layer_hdr(MlrCAMetalLayer* l) {
+    if (!l || !g_vk) return;
+    // Not allowed at start (panel, surface, marker), or refused later (the window got no PQ dataspace).
+    const bool allowed = g_hdr_allowed.load(std::memory_order_acquire) && !g_vk->hdr_refused();
+    const bool pq = l->transfer == frameworks::CgTransfer::Pq;
+    if (g_layer_pq.exchange(pq, std::memory_order_acq_rel) != pq) {
+        MLR_LOGI(kTag, "Layer colour space: %s (MTLPixelFormat %llu, wantsEDR %d): %s",
+                 frameworks::cg_transfer_name(l->transfer), static_cast<unsigned long long>(l->pixel_format),
+                 l->wants_edr ? 1 : 0,
+                 !pq ? "frame presented as linear / sRGB values"
+                     : (allowed && l->wants_edr) ? "PQ frame copied as it is into the HDR10 swapchain"
+                                                 : "PQ frame decoded and tone-mapped to SDR (HDR output not allowed here)");
+    }
+    // scRGB (Control: RGBA16Float, extended linear sRGB) is PQ-encoded by the present pass; a PQ frame of any pixel
+    // format is copied as it is. HLG is not output as HDR.
+    const bool scrgb = l->pixel_format == kMtlPixelFormatRGBA16Float && !pq &&
+                       l->transfer != frameworks::CgTransfer::Hlg;
+    const bool want = allowed && l->wants_edr && (pq || scrgb);
+    if (l->wants_edr && allowed && !want) {
+        static std::atomic<uint32_t> s_warn{0};
+        if (s_warn.fetch_add(1, std::memory_order_relaxed) < 4) {
+            MLR_LOGW(kTag, "HDR output: the layer wants EDR content with MTLPixelFormat %llu, colour space %s (HDR is "
+                     "output for RGBA16Float scRGB or a PQ colour space): stays SDR",
+                     static_cast<unsigned long long>(l->pixel_format), frameworks::cg_transfer_name(l->transfer));
+        }
+    }
+    if (want == g_vk->hdr_output_wanted()) return;
+    g_vk->set_hdr_output(want);
+    g_hdr_dirty.store(true, std::memory_order_release);
+    MLR_LOGI(kTag, "HDR output %s by the game (layer wantsExtendedDynamicRangeContent %d, MTLPixelFormat %llu, colour "
+             "space %s): the swapchain is rebuilt %s", want ? "turned ON" : "turned off", l->wants_edr ? 1 : 0,
+             static_cast<unsigned long long>(l->pixel_format), frameworks::cg_transfer_name(l->transfer),
+             want ? "as HDR10 (A2B10G10R10, PQ, BT.2020)" : "as SDR");
+}
+
 // --- CAMetalLayer & Drawable ---
 void layer_set_device(MlrCAMetalLayer* l, objc::SEL, MlrMTLDevice* d) { if (l) l->device = d; }
-void layer_set_fmt(MlrCAMetalLayer* l, objc::SEL, uint64_t fmt) { if (l) l->pixel_format = fmt; }
+void layer_set_fmt(MlrCAMetalLayer* l, objc::SEL, uint64_t fmt) {
+    if (!l) return;
+    l->pixel_format = fmt;
+    update_layer_hdr(l);
+}
+void layer_set_wants_edr(MlrCAMetalLayer* l, objc::SEL, bool v) {
+    if (!l) return;
+    l->wants_edr = v;
+    update_layer_hdr(l);
+}
 void layer_set_size(MlrCAMetalLayer* l, objc::SEL, double w, double h) {
+    // What size the game thinks its view has (Palworld rendered 8x8 into a 960x540 drawable, 0.1.62): first 8 calls.
+    static std::atomic<uint32_t> s_logs{0};
+    if (s_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+        MLR_LOGI(kTag, "CAMetalLayer setDrawableSize: %.0fx%.0f (was %ux%u)", w, h, l ? l->width : 0u, l ? l->height : 0u);
+    }
     if (l) {
         l->width = static_cast<uint32_t>(w);
         l->height = static_cast<uint32_t>(h);
@@ -137,6 +202,24 @@ void apply_surface_changes() {
                  g_vk->swapchain_rotation() * 90);
         return;
     }
+    if (g_hdr_dirty.exchange(false, std::memory_order_acq_rel) && !g_surface_lost.load(std::memory_order_acquire) &&
+        g_vk->swapchain() != VK_NULL_HANDLE && g_vk->hdr_output_wanted() != g_vk->hdr_output_active()) {
+        // The game turned HDR on or off (update_layer_hdr): same size, another format and color space.
+        bool ok = false;
+        {
+            ExclusiveRec lock(g_vk_cmd_mtx, kExSwapchain);
+            std::lock_guard slock(g_swapchain_op_mtx);
+            std::lock_guard qlock(g_vk->queue_mutex());
+            if (g_surface_lost.load(std::memory_order_acquire) || g_vk->swapchain() == VK_NULL_HANDLE) return;
+            vkDeviceWaitIdle(g_vk->device());
+            purge_swapchain_fb_cache_locked();
+            ok = g_vk->recreate_swapchain(g_vk->swapchain_extent().width, g_vk->swapchain_extent().height);
+            g_swapchain_gen.fetch_add(1, std::memory_order_relaxed);
+        }
+        MLR_LOGI(kTag, "HDR output: swapchain %s, VkFormat %d, HDR10 %s", ok ? "recreated" : "FAILED",
+                 static_cast<int>(g_vk->swapchain_format()), g_vk->hdr_output_active() ? "ON" : "off");
+        return;
+    }
     if (g_present_mode_dirty.exchange(false, std::memory_order_acq_rel) && !g_surface_lost.load(std::memory_order_acquire) &&
         g_vk->swapchain() != VK_NULL_HANDLE) {
         // The in-game "unlock the refresh-rate cap" switch: same swapchain size, another present mode.
@@ -208,12 +291,47 @@ bool wait_for_surface() {
 // Offscreen texture behind composited drawables (see MlrCAMetalDrawable::composite). One per layer size and
 // format: frames are ordered on the single queue and every composite ends with a barrier against all later
 // work, so the next frame's writes never overtake the previous frame's copy out of it.
-MlrMTLTexture* composite_backing_texture(MlrCAMetalLayer* l, uint32_t w, uint32_t h, VkExtent2D sc_ext) {
+// One offscreen texture per swapchain image, as every Metal drawable has a texture of its own. Up to 0.1.71 all
+// drawables shared one: UE4 (FMetalViewport::Present) blits its back buffer into the drawable and calls [drawable
+// present] from the completed handler, so the composite copy of drawable N is committed by the present worker later,
+// while the game may already have taken drawable N+1 - the same texture - and written its next frame into it (Stray,
+// logs 192844 and earlier: frames shown out of turn). A swapchain image is acquired again only after its present was
+// queued, which is after the composite copy that reads its texture, so keying by image index keeps a texture from
+// being written again before its copy.
+void fsr_forget_drawable_backing(MlrMTLTexture* tex);  // metal_runtime_mtlfx.inl
+MlrMTLTexture* composite_backing_texture(MlrCAMetalLayer* l, uint32_t w, uint32_t h, VkExtent2D sc_ext,
+                                         uint32_t image_index) {
+    constexpr uint32_t kSlots = 8;
+    // A replaced texture's reference is dropped this many presents later: every drawable holds a reference of its own
+    // (layer_next_drawable), so this delay only covers raw pointers outside drawables (the FSR drawable table, cleared
+    // at once, may still be read by a thread that loaded it just before).
+    constexpr uint64_t kRetireFrames = 8;
+    struct Retired {
+        MlrMTLTexture* tex;
+        uint64_t frame;
+    };
     static std::mutex s_mtx;
-    static MlrMTLTexture* s_tex = nullptr;
+    static MlrMTLTexture* s_tex[kSlots] = {};
+    static std::vector<Retired> s_retired;
     const uint64_t fmt = l ? l->pixel_format : 80;
-    std::lock_guard lock(s_mtx);
-    if (s_tex && s_tex->width == w && s_tex->height == h && s_tex->mtl_pixel_format == fmt) return s_tex;
+    std::vector<MlrMTLTexture*> drop;
+    std::unique_lock lock(s_mtx);
+    const uint64_t frame = g_present_count.load(std::memory_order_relaxed);
+    std::erase_if(s_retired, [&](const Retired& r) {
+        if (frame < r.frame + kRetireFrames) return false;
+        drop.push_back(r.tex);
+        return true;
+    });
+    if (!drop.empty()) {
+        lock.unlock();  // a texture dtor takes resource locks of its own
+        for (MlrMTLTexture* t : drop) objc::release_object(t);
+        lock.lock();
+    }
+    MlrMTLTexture*& slot = s_tex[image_index % kSlots];
+    if (slot && slot->width == w && slot->height == h && slot->mtl_pixel_format == fmt) return slot;
+    const bool first_of_size = std::none_of(std::begin(s_tex), std::end(s_tex), [&](const MlrMTLTexture* t) {
+        return t && t->width == w && t->height == h && t->mtl_pixel_format == fmt;
+    });
     auto* d = alloc_with_defaults<MlrMTLTextureDescriptor>(g_cls_tex_desc);
     d->texture_type = 2;
     d->pixel_format = fmt;
@@ -230,8 +348,14 @@ MlrMTLTexture* composite_backing_texture(MlrCAMetalLayer* l, uint32_t w, uint32_
                  sc_ext.width, sc_ext.height);
         return nullptr;
     }
-    // The previous texture (drawableSize changed) stays alive: drawables still in flight may reference it.
-    s_tex = t;
+    // The previous texture (drawableSize changed): drawables still in flight hold references of their own; ours goes
+    // kRetireFrames presents later. Up to 2026-12-09 it was never released (a full-size image per resolution change).
+    if (slot) {
+        fsr_forget_drawable_backing(slot);
+        s_retired.push_back({slot, frame});
+    }
+    slot = t;
+    if (!first_of_size) return t;
     const VkFormat sc_fmt = g_vk->swapchain_format();
     MLR_LOGI(kTag, "Drawable %ux%u (MTLPixelFormat %llu, VkFormat %d) is composited into the %ux%u swapchain "
              "(VkFormat %d): scaled to fit, centered, black bars%s", w, h, static_cast<unsigned long long>(fmt),
@@ -262,9 +386,14 @@ std::atomic<int64_t> g_dt_sum_ns{0}, g_dt_count{0};
 // MetalFX Frame Interpolation does (Apple, WWDC25 session 211; the game's present thread takes the generated drawable
 // first). The runtime's own extrapolation mode (0.1.162-0.1.234: the real frame warped ahead and shown after it, with
 // look_follow and the next frame's camera through fg_late) was removed in 0.1.235 (docs/runtime-audit.md, V6).
-enum Engine : uint32_t { kEngineAuto = 0, kEngineCamera = 1, kEngineVectors = 2, kEngineLsfg = 3, kEngines = 4 };
+// kEngineFsr (2026-12-08): AMD FSR 3.1 frame generation (metal_runtime_mtlfx_fsrfg.inl) - the game's vectors and depth
+// plus optical flow; frames it cannot make go to the motion-vector / camera generators.
+enum Engine : uint32_t {
+    kEngineAuto = 0, kEngineCamera = 1, kEngineVectors = 2, kEngineLsfg = 3, kEngineFsr = 4, kEngines = 5
+};
 std::atomic<uint32_t> g_engine{kEngineAuto};
-// Generated frames by what made them: 0 a copy of the real frame, 1 camera, 2 motion vectors, 3 LSFG; the last one's.
+// Generated frames by what made them: 0 a copy of the real frame, 1 camera, 2 motion vectors, 3 LSFG, 4 FSR 3.1; the
+// last one's.
 std::atomic<uint64_t> g_made[kEngines]{};
 std::atomic<uint32_t> g_last_made{0};
 // Depth / motion copies taken when the game writes its HUD-free colour (metal_runtime_mtlfx.inl, fg_snap): taken (with

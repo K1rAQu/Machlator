@@ -38,6 +38,11 @@ struct MlrMTLBuffer : objc::ObjcObject {
     uint64_t options = 0;
     // Read-only view slot (rbuf_views(), rbuf_slot_of): 0 = not made yet, kRbufNone = the buffer has none.
     std::atomic<uint32_t> rview{0};
+    // GPU copies into this buffer that the CPU reads back (the CPU copy of a Shared texture for getBytes:, and the
+    // destination of copyFromTexture:toBuffer:; 0.2.15): submission number and present count of the last committed
+    // command buffer with one, and how many are recorded but not committed yet (host_read_* in mem_resources).
+    std::atomic<uint64_t> gpu_write_seq{0}, gpu_write_frame{0};
+    std::atomic<uint32_t> gpu_writes_uncommitted{0};
 };
 inline constexpr uint32_t kRbufNone = UINT32_MAX;
 
@@ -57,6 +62,13 @@ struct MlrMTLTexture : objc::ObjcObject {
     uint64_t usage = 0;
     uint64_t gpu_id = 0x10000001ULL;
     bool is_swapchain_image = false;
+    // A drawable's offscreen texture while frame generation reads the game's frame (layer_next_drawable), and the
+    // depth / motion snapshot of the frame the game last wrote into it (fsr_note_drawable_write; 0 = none; atomic).
+    bool fg_drawable = false;
+    bool fg_empty_clear = false;
+    uint64_t fg_prep_seq = 0;
+    uint64_t fg_base_seq = 0;
+    uint64_t fg_hudless_seq = 0;
     bool rt_slices_3d = false;  // 3D image created 2D_ARRAY_COMPATIBLE: its depth slices can be attachments
     bool img_3d = false;        // VK_IMAGE_TYPE_3D (also at depth 1: vk_img.depth > 1 alone does not say it)
     bool cube_traced = false;   // cube image larger than 1x1 (cube_trace, diagnostic); views inherit it
@@ -99,6 +111,12 @@ struct MlrMTLTexture : objc::ObjcObject {
     // The MTLBuffer whose memory the texture buffer uses (Metal's texture.buffer, a strong reference): the one
     // -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:] was called on, or the one newTexture created for it.
     MlrMTLBuffer* tbuf_backing = nullptr;
+    // CPU copy of level 0 / layer 0 of a Shared or Managed texture (Metal: the CPU reads it with getBytes:): filled in
+    // the command buffer of every blit copy into the texture, tightly packed rows of cpu_shadow_bpp-byte texels. Created
+    // at the first such copy (under g_cpu_shadow_mtx: copies are recorded on several threads), released with the
+    // texture. A view (tex_new_view) has none of its own.
+    MlrMTLBuffer* cpu_shadow = nullptr;
+    uint32_t cpu_shadow_bpp = 0;
     // Resource lifetime (see "Resource lifetime"): kTexOwn* bits. 0 = nothing is released when the
     // game drops the texture (swapchain images, creation paths not audited yet).
     uint8_t own_mask = 0;
@@ -113,6 +131,9 @@ VkImageLayout tex_home_layout(const MlrMTLTexture* t) {
     if (t && t->storage) return VK_IMAGE_LAYOUT_GENERAL;
     return VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 }
+
+struct MlrMTLFunction;
+void forget_fn_trace_tag(MlrMTLFunction* fn);  // metal_runtime_diag_gpu.inl: drops it from the tag -> function map
 
 // Created with objc::make_object (game functions) or std::make_unique (PSO warm-up): the destructor runs in both
 // cases. Until 0.1.95 a released function was freed without it, leaking its bitcode, SPIR-V and shader module.
@@ -140,6 +161,7 @@ struct MlrMTLFunction : objc::ObjcObject {
     uint32_t air_bytes = 0;
     std::string spv_cache_path;
     ~MlrMTLFunction() {
+        forget_fn_trace_tag(this);
         // Pipelines built from the module keep working without it; nothing compiles from a function that has no
         // references left (every PSO holds its functions).
         if (module != VK_NULL_HANDLE && g_vk && g_vk->device() != VK_NULL_HANDLE) {
@@ -147,6 +169,7 @@ struct MlrMTLFunction : objc::ObjcObject {
         }
     }
     bool is_fallback = false;     // AIR lowering failed, `spirv` is a constant-output stub
+    bool writes_layer = false;    // the SPIR-V decorates an output BuiltIn Layer ([[render_target_array_index]])
     bool is_passthrough = false;  // synthesized/raw SPIR-V (e.g. newLibraryWithSource known stubs)
     // Ray tracing (metal_runtime_raytracing.inl). rt_callable: a visible or intersection function - not a stage of
     // its own, it has no module and keeps its AIR to be built into the kernels that link it. rt_kernel: a compute
@@ -160,17 +183,30 @@ struct MlrMTLFunction : objc::ObjcObject {
     // Vertex shaders: the game's skinning (spirv_vs_skinned: a uvec4 bone-index attribute and weights normalised by
     // their sum). Statistics only (skin_stats).
     bool skinned = false;
+    // Post-tessellation vertex function (its SPIR-V is a TessellationEvaluation module, scan_spirv_vertex_inputs):
+    // domain 1 = triangle, 2 = quad (0 = a plain vertex function), and the patch size. vertex_input_* then
+    // describe its control-point fields, which the pass-through vertex stage reads (metal_tess.cpp).
+    uint8_t tess_domain = 0;
+    uint8_t tess_cps = 0;
     uint32_t vertex_input_mask = 0;  // vertex shaders: Input Locations ([[attribute(n)]]) the SPIR-V reads
     uint32_t vertex_input_int_mask = 0;   // ... of those, integer-typed inputs
     uint32_t vertex_input_sint_mask = 0;  // ... of those, signed integer inputs
     // Fragment shaders: Input Locations of the [[stage_in]] varyings (vec4 / flat uvec4, air_lower_interface.cpp) and
     // their interpolation decorations. Used by the G-buffer null-FS experiment (build_null_fs_spirv).
     uint32_t frag_input_mask = 0;
+    // Framebuffer fetch ([[color(n)]] parameters): color attachments the SPIR-V reads as input attachments (bit n =
+    // InputAttachmentIndex n, set kFetchSet). Pipelines of such a stage use g_fetch_pipeline_layout.
+    uint32_t fb_fetch_mask = 0;
     uint32_t frag_input_int_mask = 0;
     uint32_t frag_input_flat_mask = 0;
     uint32_t frag_input_noperspective_mask = 0;
     uint32_t frag_input_centroid_mask = 0;
     uint32_t frag_input_sample_mask = 0;
+    // Fragment shaders: nothing but color outputs can come out of it (scan_spirv_vertex_inputs, spirv_fs_no_effects):
+    // no discard / demote, no BuiltIn output (depth, stencil ref, sample mask), no store outside Function / Private /
+    // Output memory, no image write, no atomic. In a pass without color attachments such a stage changes nothing and
+    // is left out (MetalDebugOptions::depth_only_no_fs).
+    bool frag_no_effects = false;
     char trace_tag[32];  // "<stage>:<hash12>[(stub)]", set once at creation (set_fn_trace_tag); "" = not set yet
 };
 
@@ -186,6 +222,8 @@ struct MlrMTLRenderPassColorAttachment : objc::ObjcObject {
     uint64_t level = 0;
     uint64_t slice = 0;
     uint64_t depth_plane = 0;
+    uint64_t resolve_level = 0;  // of resolve_texture
+    uint64_t resolve_slice = 0;
     MTLClearColor clear_color{0.0, 0.0, 0.0, 1.0};
     double clear_depth = 1.0;
     uint32_t clear_stencil = 0;
@@ -218,6 +256,10 @@ constexpr uint32_t kMaxColorAttachments = 8;
 struct RtSignature {
     std::array<VkFormat, kMaxColorAttachments> color{};  // VK_FORMAT_UNDEFINED = slot unused
     VkFormat ds = VK_FORMAT_UNDEFINED;
+    // Framebuffer fetch subpass (g_fb_fetch_on, set once a fragment function reads a color attachment): every color
+    // attachment is also the input attachment of its index, in GENERAL layout, with a by-region self-dependency (and
+    // the rasterization-order flag where the device has it). Part of render pass compatibility, so of the key too.
+    bool fetch = false;
     uint32_t color_count() const {
         uint32_t n = 0;
         for (uint32_t i = 0; i < kMaxColorAttachments; ++i) {
@@ -228,13 +270,18 @@ struct RtSignature {
     std::array<uint32_t, kMaxColorAttachments + 1> key() const {
         std::array<uint32_t, kMaxColorAttachments + 1> k{};
         for (uint32_t i = 0; i < kMaxColorAttachments; ++i) k[i] = static_cast<uint32_t>(color[i]);
-        k[kMaxColorAttachments] = static_cast<uint32_t>(ds);
+        k[kMaxColorAttachments] = static_cast<uint32_t>(ds) | (fetch ? 0x80000000u : 0u);
         return k;
     }
-    bool operator==(const RtSignature& o) const { return color == o.color && ds == o.ds; }
+    bool operator==(const RtSignature& o) const { return color == o.color && ds == o.ds && fetch == o.fetch; }
 };
-// Color blend / write state of every slot of a PSO (graphics pipeline input besides shaders + signature).
-using BlendStates = std::array<VkPipelineColorBlendAttachmentState, kMaxColorAttachments>;
+// Color blend / write state of every slot of a PSO (graphics pipeline input besides shaders + signature), and the
+// descriptor's alphaToCoverageEnabled (0.1.93: until then the setter was a silent no-op; Control's D3D layer sets it
+// from D3D12 BlendState.AlphaToCoverageEnable). Single-sampled targets (MSAA textures are created with one sample)
+// make it a per-pixel cut at the driver's alpha threshold instead of drawing the transparent texels opaque.
+struct BlendStates : std::array<VkPipelineColorBlendAttachmentState, kMaxColorAttachments> {
+    bool alpha_to_coverage = false;
+};
 
 // Values of an MTLDepthStencilState (encoder state; applied as Vulkan dynamic state at draw time).
 struct StencilFace {
@@ -314,13 +361,23 @@ struct MlrMTLRenderPipelineDescriptor : objc::ObjcObject {
     uint64_t stencil_pixel_format = 0;
     uint64_t sample_count = 1;
     bool rasterization_enabled = true;
+    bool alpha_to_coverage = false;  // alphaToCoverageEnabled (BlendStates::alpha_to_coverage)
     MlrMTLVertexDescriptor* vertex_desc = nullptr;  // owned copy (setVertexDescriptor: copies, like Metal)
+    // Tessellation state (used when vertex_fn is a post-tessellation vertex function; Metal defaults).
+    uint64_t tess_partition = 0;      // MTLTessellationPartitionMode (Pow2)
+    uint64_t tess_winding = 0;        // MTLWinding (Clockwise)
+    uint64_t tess_factor_step = 0;    // MTLTessellationFactorStepFunction (Constant)
+    uint64_t tess_factor_format = 0;  // MTLTessellationFactorFormat (Half)
+    uint64_t tess_cp_index_type = 0;  // MTLTessellationControlPointIndexType (None)
+    uint64_t tess_max_factor = 16;
+    bool tess_factor_scale = false;
 };
 
 struct PsoCompileJob;  // metal_runtime_pso_compile_pool.inl
 struct MlrMTLRenderPipelineState : objc::ObjcObject {
     VkRenderPass render_pass = VK_NULL_HANDLE;
-    VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
+    VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;  // g_fetch_pipeline_layout when `fetch`
+    bool fetch = false;  // the fragment function reads color attachments (framebuffer fetch): set kFetchSet per draw
     // Read through render_pso_main_pipeline() (pso_compile_pool.inl): with the compile pool it is written by a pool
     // thread after newRenderPipelineState returned, and `compile_job` is non-null until then.
     VkPipeline pipeline = VK_NULL_HANDLE;
@@ -334,12 +391,21 @@ struct MlrMTLRenderPipelineState : objc::ObjcObject {
     bool rasterization_enabled = true;
     BlendStates blend{};  // per color slot; slots the descriptor leaves Invalid have writeMask 0
     const VertexInputState* vertex_input = nullptr;  // nullptr = no vertex buffers (vertex pulling only)
+    // Post-tessellation vertex function: the pipeline is VS (generated) + TCS (generated) + TES (vertex_fn) + FS
+    // with a patch list (metal_tess.hpp); built synchronously, outside the compile pool and pipeline libraries.
+    bool tess = false;
+    TessPipelineConfig tess_cfg{};
+    uint32_t tess_cp_index_type = 0;  // MTLTessellationControlPointIndexType: 0 none, 1 UInt16, 2 UInt32
 };
 
 struct MlrMTLComputePipelineState : objc::ObjcObject {
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;  // default variant (8x8x1 workgroup); see compute_variant()
     MlrMTLFunction* fn = nullptr;          // translated SPIR-V uses SpecIds 0..2 for WorkgroupSize
+    // The descriptor's MTLStageInputOutputDescriptor as specialization data (metal_shaders.hpp kStageInSpecBase):
+    // UE4 hull kernels fetch their [[stage_in]] through it. Set before any variant is compiled.
+    bool has_stage_in = false;
+    uint32_t stage_in[kStageInSpecWords] = {};
     // Ray tracing pipelines only (rt::new_pipeline_state): the functions of the descriptor's MTLLinkedFunctions,
     // retained; a function's index + 1 is its id in function handles and tables.
     std::vector<MlrMTLFunction*>* rt_linked = nullptr;
@@ -384,6 +450,7 @@ struct MlrCAMetalDrawable : objc::ObjcObject {
     // scaled to fit (aspect kept) and centered, with black bars around it. See record_drawable_composite.
     bool composite = false;
     bool acquire_taken = false;  // composite: acquire_sem already waited on by a submitted command buffer
+    bool texture_retained = false;  // composite: holds a reference on `texture` (released by drawable_dtor)
     VkImage swap_image = VK_NULL_HANDLE;
     VkExtent2D swap_extent{};
 };
@@ -394,6 +461,10 @@ struct MlrCAMetalLayer : objc::ObjcObject {
     uint32_t width = 1920;
     uint32_t height = 1080;
     bool framebuffer_only = true;
+    bool wants_edr = false;  // wantsExtendedDynamicRangeContent (HDR output: update_layer_hdr)
+    // setColorspace: what encoding the frame holds (CGColorSpaceCreateWithName). Pq: already HDR10 code values
+    // (BT.2020, ST 2084), copied as they are into an HDR10 swapchain or tone-mapped to SDR (update_layer_hdr).
+    frameworks::CgTransfer transfer = frameworks::CgTransfer::Unknown;
 };
 
 struct MlrMTLCommandQueue : objc::ObjcObject {};
@@ -407,7 +478,10 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     VkFence fence = VK_NULL_HANDLE;
     MlrCAMetalDrawable* pending_present = nullptr;
     bool swapchain_transitioned = false;
-    bool committed = false;
+    // Set by commit (or when a sub-encoder's recording ended) while other threads may still be encoding into the buffer
+    // (args_take_block, adopt_cb_transient read it): atomic since 2026-12-09.
+    std::atomic<bool> committed{false};
+    bool sync_taken = false;  // enqueue_completion took its g_cbsync entry (guarded by g_cbsync_mtx)
     // Render encoder whose fixed-function state was last sent to `cmd` (guarded by this target's RecGuard or
     // g_vk_cmd_mtx held exclusively): another encoder or an internal pass recording into `cmd` in between means the
     // state must be re-sent.
@@ -468,8 +542,14 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
         uint64_t tex_id = 0;
         VkImage img = VK_NULL_HANDLE;
         uint32_t level = 0, layer = 0, w = 0, h = 0;
+        uint64_t soff = 0;            // offset of the copy in the buffer
+        uint64_t present_encode = 0;  // g_present_count when the copy was encoded
+        uint64_t present_commit = 0;  // ... and when its command buffer was committed
     };
     std::vector<StagingCheck> staging_checks;
+    // Buffers this command buffer copies into for the CPU to read back (host_read_note_write, under the recording lock;
+    // each kept alive until completion). Stamped with the submission number at commit (host_read_on_commit).
+    std::vector<MlrMTLBuffer*> host_read_writes;
     std::atomic<uint32_t> status{0};
     int64_t submit_ns = 0;
     // When the last vkQueueSubmit of this command buffer returned (0 = not submitted): the earliest the GPU can have
@@ -526,11 +606,18 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     static constexpr uint32_t kKeepInline = 24;
     std::atomic<uint32_t> keep_n{0};
     objc::ObjcObject* keep_inline[kKeepInline]{};
+    // The last two buffers a blit kept (keep_for_cb): a buffer already kept is not kept again (a kept buffer cannot be
+    // freed, so its address stays unique). Guarded by this command buffer's recording lock.
+    const void* blit_kept[2]{};
     // Occlusion queries (vis_pool_begin_locked): this command buffer's query pool (owned by the render encoder that
     // took it, which gives it back once the command buffer completed) and its next unreserved query. Guarded by this
     // command buffer's recording lock (render passes begin under it). Zero (calloc) = none.
     VisQueryPool* vis_pool = nullptr;
     uint32_t vis_pool_next = 0;
+    // Diagnostics: the visibility-result slots this command buffer writes (buffer retained, offset), read on the CPU
+    // when it completed (vis_check_on_complete: how many say 0). Owned; filled under the recording lock, read by the
+    // completion thread after commit.
+    std::vector<std::pair<MlrMTLBuffer*, uint64_t>>* vis_check = nullptr;
 };
 
 // Layout shared with air_lower.hpp (kStageArgsGridOffset == offsetof(grid_size)).

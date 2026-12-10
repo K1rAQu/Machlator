@@ -6,6 +6,7 @@
 // copied into the image with vkCmdCopyBufferToImage.
 //   BC1 / BC2 / BC3 / BC7 -> RGBA8 (sRGB stays sRGB: the image is the _SRGB format, the values are not converted)
 //   BC4 -> R8 (UNORM / SNORM), BC5 -> RG8 (UNORM / SNORM), BC6H -> RGBA16F (alpha 1)
+//   with kAstcOut (driver samples ASTC): BC1 / BC2 / BC3 / BC7 -> ASTC 4x4 (re-encoded, astc_encode.glsl)
 // Both buffers are reached by device address; the layout is the runtime's shared pipeline layout, of whose push
 // range only the first 48 bytes are used.
 // Compiled offline to SPIR-V and embedded as bcn_decode.spv.inc:
@@ -36,6 +37,8 @@ layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Ou
 
 const uint kModeBC1 = 1u, kModeBC2 = 2u, kModeBC3 = 3u, kModeBC4U = 4u, kModeBC4S = 5u, kModeBC5U = 6u,
            kModeBC5S = 7u, kModeBC6U = 8u, kModeBC6S = 9u, kModeBC7 = 10u;
+// Added to an RGBA8 mode (BC1 / BC2 / BC3 / BC7): write ASTC 4x4 blocks instead of texels (astc_encode.glsl).
+const uint kAstcOut = 0x100u;
 
 #include "bcn_decode_tables.glsl"
 
@@ -293,11 +296,14 @@ void decode_bc6(bool is_signed) {
     }
 }
 
+// --- ASTC output (kAstcOut) -----------------------------------------------------------------------------------------
+#include "astc_encode.glsl"
+
 // --- main -----------------------------------------------------------------------------------------------------------
 void main() {
     uvec3 id = gl_GlobalInvocationID;
     if (id.x >= pc.blocks_x || id.y >= pc.blocks_y) return;
-    uint mode = pc.mode;
+    uint mode = pc.mode & 0xFFu;
     bool small = mode == kModeBC1 || mode == kModeBC4U || mode == kModeBC4S;  // 8-byte blocks
     uint64_t at = pc.src + uint64_t(id.z) * pc.src_slice + uint64_t(id.y) * pc.src_row +
                   uint64_t(id.x) * (small ? 8u : 16u);
@@ -336,8 +342,18 @@ void main() {
         decode_bc7();
     }
 
-    // Four texel rows of the block, each written as whole 32-bit words (dst_row is a multiple of 4).
     OutWords dst = OutWords(pc.dst);
+    // ASTC output (RGBA8 modes only): one 16-byte block per BC block, dst_row = bytes between block rows.
+    if ((pc.mode & kAstcOut) != 0u) {
+        uvec4 blk = astc_encode_block();
+        uint at4 = uint((uint64_t(id.z) * pc.dst_slice + uint64_t(id.y) * pc.dst_row + uint64_t(id.x) * 16u) >> 2);
+        dst.w[at4] = blk.x;
+        dst.w[at4 + 1u] = blk.y;
+        dst.w[at4 + 2u] = blk.z;
+        dst.w[at4 + 3u] = blk.w;
+        return;
+    }
+    // Four texel rows of the block, each written as whole 32-bit words (dst_row is a multiple of 4).
     uint64_t base = uint64_t(id.z) * pc.dst_slice + uint64_t(id.x) * 4u * texel_bytes;
     for (uint y = 0u; y < 4u; ++y) {
         uint row = uint((base + uint64_t(id.y * 4u + y) * pc.dst_row) >> 2);  // word index (< 16 GiB of output)

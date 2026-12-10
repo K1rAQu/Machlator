@@ -26,17 +26,17 @@ std::atomic<bool> g_cb_trace_used{false};  // g_cb_trace got an entry in this ru
 std::array<std::string, 8> g_recent_submits;
 uint64_t g_recent_submit_seq = 0;
 
-void trace_append(std::string& t, const std::string& item) {
+void trace_append(std::string& t, std::string_view item) {
     if (t.size() > 6000) return;
     size_t last = t.rfind(' ');
-    if (t.compare(last == std::string::npos ? 0 : last + 1, std::string::npos, item) == 0) return;
+    if (std::string_view(t).substr(last == std::string::npos ? 0 : last + 1) == item) return;
     if (!t.empty()) t.push_back(' ');
     t += item;
 }
 // Adds `item` to the fault trace of `cb`. Since 2026-11-30 (R10) in the command buffer itself under its own flag (the
 // parallel sub-encoders of one command buffer are the only writers that can meet); the global map under g_trace_mtx
 // with legacy_record_paths.
-void trace_cb(MlrMTLCommandBuffer* cb, const std::string& item) {
+void trace_cb(MlrMTLCommandBuffer* cb, std::string_view item) {
     if (!cb) return;
     if (legacy_record_paths()) {
         g_cb_trace_used.store(true, std::memory_order_relaxed);
@@ -68,10 +68,56 @@ std::string take_cb_trace(MlrMTLCommandBuffer* cb) {
     return t;
 }
 
+// Shader tag ("cs:<12 hex>") -> the newest function object with that tag, for dumping the shader GPU forensics blame
+// (dump_blamed_shader). Frostpunk 2 0.1.95: cs:43fa85d13d67 hung the GPU and only its tag was known; its AIR and
+// SPIR-V were nowhere to analyse. Entries are never removed: dump_blamed_shader checks the object (valid_fn and its
+// trace_tag) before using it.
+std::mutex g_fn_by_tag_mtx;
+std::unordered_map<std::string, MlrMTLFunction*> g_fn_by_tag;
+
 // Called once when a function object is complete (meta and is_fallback set), before it is shared.
 void set_fn_trace_tag(MlrMTLFunction* fn) {
     std::snprintf(fn->trace_tag, sizeof(fn->trace_tag), "%s:%s%s", shader_stage_tag(fn->meta.stage),
                   shader_hash_hex(fn->meta, 6).c_str(), fn->is_fallback ? "(stub)" : "");
+    if (!fn->is_fallback) {
+        std::lock_guard lock(g_fn_by_tag_mtx);
+        g_fn_by_tag[fn->trace_tag] = fn;
+    }
+}
+
+void forget_fn_trace_tag(MlrMTLFunction* fn) {
+    if (!fn || !fn->trace_tag[0]) return;
+    std::lock_guard lock(g_fn_by_tag_mtx);
+    auto it = g_fn_by_tag.find(fn->trace_tag);
+    if (it != g_fn_by_tag.end() && it->second == fn) g_fn_by_tag.erase(it);
+}
+
+// Writes the AIR and SPIR-V of the function behind `tag` to the shader dump folder (defined with the shader dumps).
+void dump_blamed_shader(const std::string& tag);
+void dump_shader_by_tag(const std::string& tag, const char* why);
+
+// The heaviest shaders of the GPU profile (rows of >= 2 ms a frame among the first 6) are dumped (AIR + SPIR-V, the
+// log names them): their cost on a GPU without driver statistics (ARM Mali: no VK_KHR_pipeline_executable_properties)
+// is analysed off the phone with the vendor's offline compiler. At most 16 shaders a run, each once.
+void dump_heavy_shaders(const std::string& key, double ms_per_frame) {
+    static std::mutex s_mtx;
+    static std::unordered_set<std::string> s_done;
+    if (ms_per_frame < 2.0) return;
+    size_t pos = 0;
+    while (pos < key.size()) {
+        size_t end = key.find_first_of(" +", pos);  // render passes name "vs:<hash>+fs:<hash>" pairs
+        if (end == std::string::npos) end = key.size();
+        const std::string tok = key.substr(pos, end - pos);
+        pos = end + 1;
+        if (tok.rfind("vs:", 0) != 0 && tok.rfind("fs:", 0) != 0 && tok.rfind("cs:", 0) != 0) continue;
+        {
+            std::lock_guard lk(s_mtx);
+            if (s_done.size() >= 16 || !s_done.insert(tok).second) continue;
+        }
+        char why[64];
+        std::snprintf(why, sizeof(why), "GPU profile: %.1f ms a frame", ms_per_frame);
+        dump_shader_by_tag(tok, why);
+    }
 }
 
 std::string trace_fn_tag(const MlrMTLFunction* fn) {
@@ -93,15 +139,21 @@ std::string trace_fn_tag(const MlrMTLFunction* fn) {
 //
 // Cost: the slot write is a transfer command behind an execution barrier after EVERY dispatch / render pass, which
 // splits the driver's merged barriers and drains the GPU hundreds of times per frame. It is therefore only on in
-// forensic mode (MetalDebugOptions::gpu_breadcrumbs: the launcher's Debug switch, or one run after a lost device); otherwise
-// breadcrumbs only carry GPU timestamps, and only in one frame out of kProfileEvery (MlrMTLCommandBuffer::profiled).
+// forensic mode (MetalDebugOptions::gpu_breadcrumbs: the launcher's Debug switch only; up to 0.2.22 also one run after
+// a lost device); otherwise breadcrumbs only carry GPU timestamps, and only in one frame out of kProfileEvery
+// (MlrMTLCommandBuffer::profiled).
 constexpr uint32_t kBcSlots = 16384;
 constexpr uint32_t kProfileEvery = 8;
 bool g_bc_forensic = false;  // set by set_debug_options()
+// What the DEVICE_LOST dump did to the suspect shader (dump_breadcrumbs, under g_trace_mtx; read by the submit path
+// right after it, on the same thread): 0 = nothing was blamed, otherwise its strike count (kGpuFaultStrikes or more =
+// it runs as a stub from the next launch). The closing DEVICE_LOST line says only what really happened
+// (2026-12-08: a run without breadcrumbs told the player "the shader blamed above runs as a stub" with none blamed).
+uint32_t g_fault_blame_strikes = 0;
 // Launcher switch "performance diagnostics" (MetalDebugOptions::perf_diagnostics): sampled GPU timestamps
 // ("GPU profile" / "GPU top"), driver shader statistics and ir3 dumps. Off = none of them (and no HUD GPU load
 // fallback). Forensic breadcrumbs still bring their own timestamps.
-bool g_perf_diag = true;  // set by set_debug_options()
+bool g_perf_diag = false;  // set by set_debug_options()
 // MetalDebugOptions::force_shader_quirks (marker machlator_shader_quirks): translation variants forced on top of what
 // the device needs; applied where the device's own needs are decided (driver self-test, subgroup properties).
 std::atomic<uint32_t> g_force_shader_quirks{0};
@@ -118,6 +170,7 @@ bool g_gbuffer_raster_discard = false;
 // did NOT remove the colour noise / floor rectangles: run 235749 (marker on) still showed both, so the unwritten slots
 // are not what the shading reads there.
 bool g_clear_new_cubes = false;
+bool g_clear_new_textures = false;  // MetalDebugOptions::clear_new_textures (launcher Debug, 0.1.60)
 std::atomic<uint64_t> g_stat_cleared_cubes{0};
 std::atomic<uint32_t> g_null_fs_pipelines{0};  // pipelines built for any of the three experiments
 vk::VkAllocatedBuffer g_breadcrumb_buf{};
@@ -127,6 +180,7 @@ std::unordered_map<const void*, std::vector<uint32_t>> g_cb_bc;  // command buff
 struct SubmittedBreadcrumbs {
     uint64_t submit_no = 0;
     uint64_t frame = 0;
+    int64_t submit_ns = 0;  // mono_now_ns() at commit (split chunks went to the queue earlier)
     std::vector<uint32_t> seqs;
 };
 // 512 submissions = about 11 frames at the ~45 command buffers per frame of the open world (2026-12-05: with 64,
@@ -147,6 +201,13 @@ std::unordered_map<const void*, std::string> g_pass_trace;  // render encoder ->
 // tile, so a landed marker would only mean "done in some tile".
 constexpr uint32_t kDrawBcSlots = 65536;
 bool g_draw_bc_on = false;  // set with g_draw_bc_buf (ensure_bindless_infra): forensic mode + VK_AMD_buffer_marker
+// ARM Mali (no VK_AMD_buffer_marker): forensic runs still record every draw's DrawBcInfo on the CPU, without the GPU
+// marker (g_draw_bc_buf stays empty, so dump_pass_draws cannot tell finished draws). What it gives: a DEVICE_LOST fault
+// address that the fault-pointer scan finds in game memory is traced to the recorded draws whose bound buffers held
+// it (name_draws_holding). Mediatek Mali-G615, CyPort 0.1.283 (log 20261207_123449): TRANSLATION_FAULT at
+// 0x1100000000 = a qword stored in the game's 40 MiB argument-buffer ring, but nothing said which draw / shader read
+// it. Off with the marker machlator_no_mali_draw_records.
+bool g_draw_bc_record_only = false;
 vk::VkAllocatedBuffer g_draw_bc_buf{};
 std::atomic<uint32_t> g_draw_bc_seq{0};
 struct DrawBcBuf {
@@ -168,6 +229,56 @@ std::vector<DrawBcInfo>* g_draw_bc_info = nullptr;           // kDrawBcSlots ent
 std::array<std::vector<uint32_t>, kBcSlots> g_bc_pass_draws;  // render-pass breadcrumb -> its draws (g_trace_mtx)
 // Defined with the buffer-range registry (metal_runtime_core_state.inl).
 std::string describe_draw_buffer(uint64_t base, uint64_t addr);
+int64_t mono_now_ns();  // metal_runtime_submit_completion.inl
+
+// When each breadcrumb LANDED (forensic mode, 2026-12-07). Frostpunk 2 0.1.97 on the Qualcomm driver lost the device
+// four times after kgsl's ~2 s hangcheck with no fault address, and every time the first unfinished unit was a
+// different trivial dispatch (cs:48cae2d6f652 = 1x1x1 clear of 1 uint per indirect draw, cs:915d6519fb4c,
+// cs:a0c3cc6d6b3a that runs 4x per frame at 0.5 ms). "First unfinished" says where the GPU WAS, not how long it had
+// been there: the completion thread samples the breadcrumb slots (bc_sample_landings, ~100 ms resolution while it
+// waits for a fence) and keeps the host time each slot was first seen landed (0 = not seen yet). The dump then names
+// the slowest steps and how long the GPU sat on the suspect before it stopped.
+std::array<std::atomic<int64_t>, kBcSlots> g_bc_land_ns{};
+std::atomic<uint32_t> g_bc_scan_lo{1};       // oldest breadcrumb not seen landed yet (completion thread)
+std::atomic<int64_t> g_bc_last_scan_ns{0};
+// Resources a dispatch was given (forensic mode): its bound buffers and the texture buffers behind its texture slots
+// (address and element count from the texture-buffer table at record time). The dump checks them against the live /
+// freed buffer registry: a write into freed or unmapped memory stalls Adreno until the hangcheck as well (stall on
+// fault), which looks exactly like a shader that never ends.
+struct BcRes {
+    char kind = 'b';      // 'b' buffer slot, 't' texture-buffer texture slot
+    uint8_t idx = 0;      // [[buffer(n)]] / [[texture(n)]]
+    uint32_t tex_id = 0;  // 't': texture id
+    uint32_t elems = 0;   // 't': elements in the table entry
+    uint32_t bpp = 0;     // 't': bytes per element
+    uint64_t base = 0;    // 'b': bound buffer start; 't': table entry address
+    uint64_t addr = 0;    // 'b': address the shader gets (base + offset); 't': = base
+};
+std::array<std::vector<BcRes>, kBcSlots> g_bc_res;  // guarded by g_trace_mtx
+
+// Completion thread (and the dump). Cheap outside forensic mode: returns at once.
+void bc_sample_landings(bool force = false) {
+    if (!g_bc_forensic || !g_breadcrumb_buf.mapped) return;
+    const int64_t now = mono_now_ns();
+    if (!force && now - g_bc_last_scan_ns.load(std::memory_order_relaxed) < 10'000'000) return;
+    g_bc_last_scan_ns.store(now, std::memory_order_relaxed);
+    const auto* slots = static_cast<const uint32_t*>(g_breadcrumb_buf.mapped);
+    const uint32_t issued = g_bc_seq.load(std::memory_order_acquire);
+    uint32_t lo = g_bc_scan_lo.load(std::memory_order_relaxed);
+    if (issued - lo >= kBcSlots) lo = issued - kBcSlots + 1;
+    bool advancing = true;
+    for (uint32_t s = lo; s != issued + 1; ++s) {
+        if (s == 0) continue;
+        if (__atomic_load_n(&slots[s % kBcSlots], __ATOMIC_ACQUIRE) == s) {
+            std::atomic<int64_t>& t = g_bc_land_ns[s % kBcSlots];
+            if (t.load(std::memory_order_relaxed) == 0) t.store(now, std::memory_order_relaxed);
+            if (advancing) lo = s + 1;
+        } else {
+            advancing = false;  // recorded but not executed yet (or never submitted): keep scanning from here
+        }
+    }
+    g_bc_scan_lo.store(lo, std::memory_order_relaxed);
+}
 std::string describe_index_range(uint64_t ib_base, uint64_t ib_off, uint64_t count, uint32_t type_bytes,
                                  int64_t base_vertex);
 
@@ -183,6 +294,7 @@ void trace_submit(MlrMTLCommandBuffer* cb, uint64_t frame) {
     SubmittedBreadcrumbs& sb = g_submit_bc[g_recent_submit_seq % g_submit_bc.size()];
     sb.submit_no = g_recent_submit_seq;
     sb.frame = frame;
+    sb.submit_ns = mono_now_ns();
     sb.seqs.clear();
     if (auto bit = g_cb_bc.find(cb); bit != g_cb_bc.end()) {
         sb.seqs = std::move(bit->second);
@@ -359,7 +471,11 @@ void note_hot_pipelines(const std::string& row_key, double ms_per_frame) {
         if (end == std::string::npos) end = row_key.size();
         const std::string tok = row_key.substr(pos, end - pos);
         pos = end + 1;
-        if ((tok.rfind("vs:", 0) != 0 || tok.find("+fs:") == std::string::npos) && tok.rfind("cs:", 0) != 0) continue;
+        // "vs:..+fs:.." and, since 0.2.16, depth-only "vs:..+-".
+        if ((tok.rfind("vs:", 0) != 0 || (tok.find("+fs:") == std::string::npos && tok.find("+-") == std::string::npos)) &&
+            tok.rfind("cs:", 0) != 0) {
+            continue;
+        }
         double& m = g_hot_ms[tok];
         m = std::max(m, ms_per_frame);
     }
@@ -773,6 +889,7 @@ void log_gpu_timing_window(double secs, uint64_t frames) {
                  total > 0 ? 100.0 * a.sum_ms / total : 0.0, static_cast<double>(a.count) / fdiv, a.max_ms, dv,
                  rows[i].first.c_str());
         if (i < 8) log_driver_stats_for_key(rows[i].first);
+        if (i < 6) dump_heavy_shaders(rows[i].first, a.sum_ms / fdiv);
         note_hot_pipelines(rows[i].first, a.sum_ms / fdiv);  // all 16 rows: save_hot_pipelines picks per category
     }
     save_hot_pipelines();
@@ -840,7 +957,7 @@ bool bc_wanted(const MlrMTLCommandBuffer* cb) {
 // (bc_barrier_needed()). `owner` is the MlrMTLCommandBuffer that `cmd` belongs to (the key trace_submit uses).
 // `draws`: a render pass's per-draw breadcrumbs (taken; null for other units).
 uint32_t breadcrumb(const void* owner, VkCommandBuffer cmd, std::string desc, uint64_t indirect_addr = 0,
-                    std::vector<uint32_t>* draws = nullptr) {
+                    std::vector<uint32_t>* draws = nullptr, std::vector<BcRes>* res = nullptr) {
     if (cmd == VK_NULL_HANDLE || !bc_wanted(static_cast<const MlrMTLCommandBuffer*>(owner))) return 0;
     uint32_t seq = g_bc_seq.fetch_add(1, std::memory_order_relaxed) + 1;
     if (seq == 0) seq = g_bc_seq.fetch_add(1, std::memory_order_relaxed) + 1;  // 0 means "never written"
@@ -854,8 +971,16 @@ uint32_t breadcrumb(const void* owner, VkCommandBuffer cmd, std::string desc, ui
         } else if (g_draw_bc_on) {
             g_bc_pass_draws[seq % kBcSlots].clear();  // the slot's previous owner was another unit
         }
+        if (g_bc_forensic) {
+            if (res) {
+                g_bc_res[seq % kBcSlots] = std::move(*res);
+            } else {
+                g_bc_res[seq % kBcSlots].clear();
+            }
+        }
     }
     if (g_bc_forensic) {
+        g_bc_land_ns[seq % kBcSlots].store(0, std::memory_order_relaxed);
         vkCmdFillBuffer(cmd, g_breadcrumb_buf.buffer, static_cast<VkDeviceSize>(seq % kBcSlots) * 4, 4, seq);
     }
     if (g_ts_pool != VK_NULL_HANDLE) {
@@ -895,6 +1020,23 @@ std::atomic<bool> g_bc_hang_dumped{false};
 // Per-draw breadcrumbs of the suspect render pass `pass_seq` (caller holds g_trace_mtx): which draw did not finish,
 // and the buffers that draw and the next one were given.
 void dump_pass_draws(uint32_t pass_seq) {
+    if (g_draw_bc_record_only && g_draw_bc_info) {
+        // Mali: no GPU marker, so no "first unfinished draw"; list how many draws the pass had and its distinct draw
+        // descriptions (pipelines), so name_draws_holding's results can be matched to this pass.
+        const std::vector<uint32_t>& draws = g_bc_pass_draws[pass_seq % kBcSlots];
+        MLR_LOGE("MLR_MTL", "  per-draw records of #%u (CPU only, no GPU marker on this driver): %zu draws", pass_seq,
+                 draws.size());
+        std::lock_guard dlock(g_draw_bc_mtx);
+        std::vector<std::string> seen;
+        for (size_t k = 0; k < draws.size() && seen.size() < 24; ++k) {
+            const DrawBcInfo& in = (*g_draw_bc_info)[draws[k] % kDrawBcSlots];
+            const std::string key = in.desc.substr(0, in.desc.find(" count="));
+            if (std::find(seen.begin(), seen.end(), key) != seen.end()) continue;
+            seen.push_back(key);
+            MLR_LOGE("MLR_MTL", "    draw %zu (#%u): %s", k + 1, draws[k], in.desc.c_str());
+        }
+        return;
+    }
     if (!g_draw_bc_on || !g_draw_bc_buf.mapped || !g_draw_bc_info) return;
     const std::vector<uint32_t>& draws = g_bc_pass_draws[pass_seq % kBcSlots];
     if (draws.empty()) {
@@ -941,13 +1083,95 @@ void dump_pass_draws(uint32_t pass_seq) {
     }
 }
 
+// DEVICE_LOST, after the fault-pointer scan (scan_buffers_for_fault_pointers): `hit` is the GPU address of a qword in
+// game memory that holds the faulting pointer. Names the newest recorded draws (per-draw records: VK_AMD_buffer_marker
+// drivers or g_draw_bc_record_only on Mali) whose bound vertex / fragment buffer covered `hit` within kWindow bytes from
+// the address the shader got: the shader of such a draw read that buffer, and `+offset` is the field it read the
+// pointer from (an argument buffer slot). Argument-buffer rings are reused, so only the newest users can have read the
+// value that is there now. Caller holds no lock (takes g_draw_bc_mtx).
+void name_draws_holding(uint64_t hit) {
+    if (!g_draw_bc_info) return;
+    constexpr uint64_t kWindow = 0x1000;
+    struct Match {
+        uint32_t seq;
+        uint8_t stage, slot;
+        uint64_t off;
+    };
+    std::vector<Match> m;
+    std::lock_guard dlock(g_draw_bc_mtx);
+    const uint32_t issued = g_draw_bc_seq.load(std::memory_order_relaxed);
+    for (uint32_t k = 0; k < kDrawBcSlots && k < issued; ++k) {
+        const uint32_t s = issued - k;  // newest first
+        const DrawBcInfo& in = (*g_draw_bc_info)[s % kDrawBcSlots];
+        for (const DrawBcBuf& b : in.bufs) {
+            if (b.addr && hit >= b.addr && hit - b.addr < kWindow) m.push_back({s, b.stage, b.slot, hit - b.addr});
+        }
+        if (m.size() >= 4) break;
+    }
+    if (m.empty()) {
+        MLR_LOGE("MLR_MTL", "    0x%llx: no recorded draw (last %u) was given a buffer covering it",
+                 static_cast<unsigned long long>(hit), std::min(issued, kDrawBcSlots));
+        return;
+    }
+    for (const Match& x : m) {
+        const DrawBcInfo& in = (*g_draw_bc_info)[x.seq % kDrawBcSlots];
+        MLR_LOGE("MLR_MTL", "    0x%llx = %s buffer(%u) +0x%llx of draw #%u (frame %llu, %u draws before the newest): %s",
+                 static_cast<unsigned long long>(hit), x.stage ? "fragment" : "vertex", x.slot,
+                 static_cast<unsigned long long>(x.off), x.seq, static_cast<unsigned long long>(in.frame),
+                 issued - x.seq, in.desc.c_str());
+    }
+}
+
+// The resources unit `s` was given (caller holds g_trace_mtx), checked against the live / freed buffer registry. Texture
+// buffers are always listed; buffer slots only when they are not plainly live (the shader may not read every bound
+// slot: a stale binding to a freed buffer is harmless when the shader does not read it). True = a texture buffer of
+// the unit lies outside every live buffer or runs past the end of its buffer.
+bool dump_unit_resources(uint32_t s) {
+    const std::vector<BcRes>& rs = g_bc_res[s % kBcSlots];
+    if (rs.empty()) return false;
+    auto bad_text = [](const std::string& d) {
+        return d.find("NOT IN ANY LIVE BUFFER") != std::string::npos || d.find("PAST THE END") != std::string::npos;
+    };
+    bool bad = false;
+    size_t live_bufs = 0;
+    for (const BcRes& r : rs) {
+        if (r.kind == 't') {
+            if (!r.base) {
+                MLR_LOGE("MLR_MTL", "    texture(%u) id=0x%x: texture buffer without a table entry (released? reads 0, "
+                         "writes dropped)", r.idx, r.tex_id);
+                continue;
+            }
+            const uint64_t bytes = static_cast<uint64_t>(r.elems) * r.bpp;
+            const std::string first = describe_draw_buffer(r.base, r.base);
+            const std::string last = bytes ? describe_draw_buffer(r.base, r.base + bytes - 1) : std::string("(0 elements)");
+            const bool b = bad_text(first) || bad_text(last);
+            bad = bad || b;
+            MLR_LOGE("MLR_MTL", "    texture(%u) id=0x%x texture buffer %u x %u B%s: first byte %s; last byte %s", r.idx,
+                     r.tex_id, r.elems, r.bpp, b ? " -> OUTSIDE LIVE MEMORY" : "", first.c_str(), last.c_str());
+            continue;
+        }
+        const std::string d = describe_draw_buffer(r.base, r.addr);
+        if (!bad_text(d)) {
+            ++live_bufs;
+            continue;
+        }
+        // Not counted in the result: nothing here says the shader reads this slot.
+        MLR_LOGE("MLR_MTL", "    buffer(%u) %s (bound; the shader may not read this slot)", r.idx, d.c_str());
+    }
+    MLR_LOGE("MLR_MTL", "    + %zu bound buffers inside live buffers", live_bufs);
+    return bad;
+}
+
 void dump_breadcrumbs(bool from_hang_watchdog = false) {
     if (!g_breadcrumb_buf.mapped) return;
     if (!g_bc_forensic) {
-        MLR_LOGW(kTag, "GPU breadcrumbs are off: no faulting-unit report. Turn on the launcher's Debug -> \"GPU "
-                       "breadcrumbs\" (or just start the game again: the next run records them once) and reproduce.");
+        // Since the 2026-12-08 clean-up nothing turns them on by itself after a crash (0.2.22 and older left a marker
+        // for one forensic run): only the launcher's switch does.
+        MLR_LOGW(kTag, "GPU breadcrumbs are off: no faulting-unit report, and starting again does not turn them on. "
+                       "Turn on the launcher's Debug -> \"GPU breadcrumbs\" and reproduce.");
         return;
     }
+    bc_sample_landings(true);
     const auto* slots = static_cast<const uint32_t*>(g_breadcrumb_buf.mapped);
     const uint32_t issued = g_bc_seq.load(std::memory_order_relaxed);
     // A slot is reused kBcSlots breadcrumbs later; anything that old is treated as completed.
@@ -1013,6 +1237,75 @@ void dump_breadcrumbs(bool from_hang_watchdog = false) {
                g_bc_desc[seqs[sus_idx + 1] % kBcSlots].rfind("render pass", 0) == 0) {
         dump_pass_draws(seqs[sus_idx + 1]);  // a pass right after an unfinished non-draw unit
     }
+
+    // Timing (bc_sample_landings): when the GPU reached the suspect, how long it stayed there, and where the time of
+    // the window went. Only breadcrumbs younger than kBcSlots have their own landing time.
+    const int64_t now = mono_now_ns();
+    auto land_ns = [&](uint32_t s) -> int64_t {
+        if (issued - s >= kBcSlots || !landed(s)) return 0;
+        return g_bc_land_ns[s % kBcSlots].load(std::memory_order_relaxed);
+    };
+    int64_t pred_land = 0, after_first = 0;
+    uint32_t after_landed = 0, timed = 0;
+    struct Step {
+        int64_t ns = 0;
+        uint32_t seq = 0;
+    };
+    std::array<Step, 5> slow{};
+    {
+        int64_t prev = 0;
+        bool past = false;
+        for (uint64_t i = total - n; i < total; ++i) {
+            const SubmittedBreadcrumbs& sb = g_submit_bc[i % g_submit_bc.size()];
+            for (size_t k = 0; k < sb.seqs.size(); ++k) {
+                if (&sb == sus_sb && k == sus_idx) {
+                    past = true;
+                    continue;
+                }
+                const int64_t t = land_ns(sb.seqs[k]);
+                if (t == 0) continue;
+                ++timed;
+                if (!past) {
+                    pred_land = std::max(pred_land, t);
+                } else {
+                    ++after_landed;
+                    if (after_first == 0 || t < after_first) after_first = t;
+                }
+                // GPU time of this step: from the later of the previous landing and its command buffer's commit.
+                const int64_t from = std::max(prev, sb.submit_ns);
+                if (prev != 0 && t > from) {
+                    Step st{t - from, sb.seqs[k]};
+                    for (Step& x : slow) {
+                        if (st.ns > x.ns) std::swap(st, x);
+                    }
+                }
+                prev = std::max(prev, t);
+            }
+        }
+    }
+    // -1 = unknown (no landing time seen before the suspect).
+    int64_t stuck_ns = -1;
+    if (pred_land != 0) {
+        const int64_t start = std::max(pred_land, sus_sb->submit_ns);
+        stuck_ns = (after_first != 0 ? after_first : now) - start;
+        MLR_LOGE("MLR_MTL", "  timing (host samples, ~0.1 s resolution, %u timed units): the GPU reached the suspect "
+                 "%.0f ms before this dump and %s %.0f ms on it%s", timed, static_cast<double>(now - start) * 1e-6,
+                 after_first != 0 ? "left its command buffer after" : "has been", static_cast<double>(stuck_ns) * 1e-6,
+                 after_first != 0 ? " (later units landed: the driver dropped the rest of that command buffer)" : "");
+        if (after_landed != 0) {
+            MLR_LOGE("MLR_MTL", "  %u units queued after the suspect landed: the GPU went on past it", after_landed);
+        }
+        for (const Step& st : slow) {
+            if (st.ns < 50'000'000) continue;
+            MLR_LOGE("MLR_MTL", "  slow step %.0f ms: #%u %s", static_cast<double>(st.ns) * 1e-6, st.seq,
+                     g_bc_desc[st.seq % kBcSlots].c_str());
+        }
+    } else {
+        MLR_LOGE("MLR_MTL", "  timing: no landing time recorded before the suspect (%u timed units)", timed);
+    }
+    MLR_LOGE("MLR_MTL", "  resources of the suspect #%u:", seqs[sus_idx]);
+    const bool sus_data_bad = dump_unit_resources(seqs[sus_idx]);
+
     if (window_untouched) {
         MLR_LOGE("MLR_MTL", "  none of these %llu command buffers started: the stuck work is older than the breadcrumb "
                  "window%s; nothing auto-disabled", static_cast<unsigned long long>(n),
@@ -1073,7 +1366,32 @@ void dump_breadcrumbs(bool from_hang_watchdog = false) {
         return;
     }
     if (tag == "cs:53f4e96f7f11") log_53f4_slot_at_fault();
+    dump_blamed_shader(tag);  // its AIR / SPIR-V: the evidence for finding why it faulted
+    bool data_bad = sus_data_bad;
+    if (pick != sus_idx) {
+        MLR_LOGE("MLR_MTL", "  resources of #%u:", seqs[pick]);
+        data_bad = dump_unit_resources(seqs[pick]) || data_bad;
+    }
+    // No strike (2026-12-07, Frostpunk 2 0.1.97: four innocent one-line dispatches were struck, one became a stub):
+    //  * the GPU stayed on the suspect less than kMinStuckNs (until the dump, or until later units landed because the
+    //    driver dropped the rest of the command buffer): kgsl's ~2 s hangcheck cannot have been spent on it; the time
+    //    went into the slow steps listed above;
+    //  * a texture buffer it was given lies outside live memory: the data is wrong (a write into freed memory stalls
+    //    the GPU on fault), not the shader -- a stub would hide the bug.
+    constexpr int64_t kMinStuckNs = 1'000'000'000;
+    if (stuck_ns >= 0 && stuck_ns < kMinStuckNs) {
+        MLR_LOGW(kTag, "Shader %s NOT blamed: the GPU was on it for only %.0f ms (a hang of the shader itself keeps "
+                 "it there until the ~2 s hangcheck); see the slow steps above", tag.c_str(),
+                 static_cast<double>(stuck_ns) * 1e-6);
+        return;
+    }
+    if (data_bad) {
+        MLR_LOGW(kTag, "Shader %s NOT blamed: a texture buffer it was given lies outside live memory (see above): "
+                 "suspected use after free / stale texture-buffer table entry", tag.c_str());
+        return;
+    }
     const uint32_t strikes = record_gpu_fault_shader(tag, "breadcrumb #" + std::to_string(seqs[pick]) + ": " + d);
+    g_fault_blame_strikes = strikes;
     if (strikes >= kGpuFaultStrikes) {
         MLR_LOGE("MLR_MTL", "Shader %s blamed for GPU fault #%u with this driver: it runs as a STUB from the next "
                  "launch, the picture will be incomplete (list: shader_cache/v<N>/gpu_faults.txt, kept across "

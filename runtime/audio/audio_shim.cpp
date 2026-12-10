@@ -26,6 +26,7 @@
 #include <sys/mman.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_set>
 #include <vector>
 
 #include "../core/logger.hpp"
@@ -248,6 +249,59 @@ aaudio_data_callback_result_t aaudio_callback(
     }
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
+
+// --- A dead stream is opened again (AUGraph / AudioUnit output) ------------------------------------------------------
+// AAudio ends a stream when the output device changes (headphones plugged or pulled, Bluetooth connecting): it reports
+// AAUDIO_ERROR_DISCONNECTED and never calls the data callback again. The AVAudioEngine path has reopened its stream
+// since 0.1.95; this path and the AudioQueue one had no error callback until 2026-12-08, so a game on them stayed silent
+// until its next start. A stream may not be closed from its own error callback: a short-lived thread closes it and opens
+// a new one on the current default device. g_au_streams_mtx guards the set of instances that have a stream and every
+// open / close / swap of AUGraphInstance::stream (the data callback takes no lock, so closing under it cannot deadlock).
+std::mutex g_au_streams_mtx;
+std::unordered_set<AUGraphInstance*> g_au_live;  // started and not disposed: their stream may be reopened
+
+void au_aaudio_error_callback(AAudioStream* stream, void* user, aaudio_result_t error);
+
+// Opens and starts g's output stream. The caller holds g_au_streams_mtx and g->stream is null.
+aaudio_result_t au_open_stream_locked(AUGraphInstance* g) {
+    AAudioStreamBuilder* builder = nullptr;
+    aaudio_result_t rc = AAudio_createStreamBuilder(&builder);
+    if (rc != AAUDIO_OK || !builder) return rc != AAUDIO_OK ? rc : AAUDIO_ERROR_NO_MEMORY;
+    AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
+    AAudioStreamBuilder_setSampleRate(builder, static_cast<int32_t>(g->sample_rate));
+    AAudioStreamBuilder_setChannelCount(builder, static_cast<int32_t>(g->channels));
+    AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
+    AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+    AAudioStreamBuilder_setDataCallback(builder, aaudio_callback, g);
+    AAudioStreamBuilder_setErrorCallback(builder, au_aaudio_error_callback, g);
+    rc = AAudioStreamBuilder_openStream(builder, &g->stream);
+    AAudioStreamBuilder_delete(builder);
+    if (rc != AAUDIO_OK || !g->stream) {
+        g->stream = nullptr;
+        return rc != AAUDIO_OK ? rc : AAUDIO_ERROR_INTERNAL;
+    }
+    const aaudio_result_t start_rc = AAudioStream_requestStart(g->stream);
+    MLR_LOGI(kTag, "AAudio stream started (%u Hz, %u ch; device rate %d, burst %d, start rc %d)", g->sample_rate,
+             g->channels, AAudioStream_getSampleRate(g->stream), AAudioStream_getFramesPerBurst(g->stream), start_rc);
+    return AAUDIO_OK;
+}
+
+void au_stream_restart_worker(AUGraphInstance* g, AAudioStream* dead) {
+    std::lock_guard lock(g_au_streams_mtx);
+    if (g_au_live.count(g) == 0 || g->stream != dead) return;  // disposed meanwhile, or replaced already
+    AAudioStream_requestStop(dead);
+    AAudioStream_close(dead);  // waits for a running data callback
+    g->stream = nullptr;
+    const aaudio_result_t rc = au_open_stream_locked(g);
+    MLR_LOGI(kTag, "AU output: AAudio stream reopened after an error: %s",
+             rc == AAUDIO_OK ? "ok" : AAudio_convertResultToText(rc));
+}
+
+void au_aaudio_error_callback(AAudioStream* stream, void* user, aaudio_result_t error) {
+    MLR_LOGW(kTag, "AU output: AAudio stream error %d (%s): reopening the stream", static_cast<int>(error),
+             AAudio_convertResultToText(error));
+    std::thread(au_stream_restart_worker, static_cast<AUGraphInstance*>(user), stream).detach();
+}
 #endif
 
 int32_t new_au_graph(AUGraphInstance** out_graph) {
@@ -257,10 +311,14 @@ int32_t new_au_graph(AUGraphInstance** out_graph) {
 int32_t dispose_au_graph(AUGraphInstance* g) {
     if (!g) return 0;
 #ifdef __ANDROID__
-    if (g->stream) {
-        AAudioStream_requestStop(g->stream);
-        AAudioStream_close(g->stream);
-        g->stream = nullptr;
+    {
+        std::lock_guard lock(g_au_streams_mtx);
+        g_au_live.erase(g);  // a restart worker that has not run yet finds the instance gone
+        if (g->stream) {
+            AAudioStream_requestStop(g->stream);
+            AAudioStream_close(g->stream);
+            g->stream = nullptr;
+        }
     }
 #endif
     delete g;
@@ -303,26 +361,14 @@ int32_t au_graph_start(AUGraphInstance* g) {
              g->format.mSampleRate, g->format.mChannelsPerFrame, g->format.mFormatFlags, g->format.mBitsPerChannel,
              reinterpret_cast<void*>(g->callback));
 #ifdef __ANDROID__
-    if (!g->stream) {
-        AAudioStreamBuilder* builder = nullptr;
-        if (AAudio_createStreamBuilder(&builder) == AAUDIO_OK && builder) {
-            AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
-            AAudioStreamBuilder_setSampleRate(builder, static_cast<int32_t>(g->sample_rate));
-            AAudioStreamBuilder_setChannelCount(builder, static_cast<int32_t>(g->channels));
-            AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
-            AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
-            AAudioStreamBuilder_setDataCallback(builder, aaudio_callback, g);
-            const aaudio_result_t open_rc = AAudioStreamBuilder_openStream(builder, &g->stream);
-            if (open_rc == AAUDIO_OK && g->stream) {
-                const aaudio_result_t start_rc = AAudioStream_requestStart(g->stream);
-                MLR_LOGI(kTag, "AAudio stream started (%u Hz, %u ch; device rate %d, burst %d, start rc %d)",
-                         g->sample_rate, g->channels, AAudioStream_getSampleRate(g->stream),
-                         AAudioStream_getFramesPerBurst(g->stream), start_rc);
-            } else {
+    {
+        std::lock_guard lock(g_au_streams_mtx);
+        g_au_live.insert(g);
+        if (!g->stream) {
+            const aaudio_result_t open_rc = au_open_stream_locked(g);
+            if (open_rc != AAUDIO_OK) {
                 MLR_LOGE(kTag, "AAudio openStream failed (%d): AU output stays silent", open_rc);
-                g->stream = nullptr;
             }
-            AAudioStreamBuilder_delete(builder);
         }
     }
 #endif
@@ -721,6 +767,53 @@ aaudio_data_callback_result_t aq_aaudio_callback(AAudioStream*, void* user, void
     if (returned_any) q->cv.notify_one();
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
+
+// A dead stream is opened again, as for the AU output (au_stream_restart_worker says why). g_aq_streams_mtx guards the
+// set of queues that may have a stream and every open / close / swap of AudioQueueObj::stream; it is never taken with
+// q->mtx held (the data callback takes q->mtx, and a close waits for that callback).
+std::mutex g_aq_streams_mtx;
+std::unordered_set<AudioQueueObj*> g_aq_live;
+
+void aq_aaudio_error_callback(AAudioStream* stream, void* user, aaudio_result_t error);
+
+// Opens (does not start) q's stream. The caller holds g_aq_streams_mtx and q->stream is null.
+aaudio_result_t aq_open_stream_locked(AudioQueueObj* q) {
+    AAudioStreamBuilder* builder = nullptr;
+    aaudio_result_t rc = AAudio_createStreamBuilder(&builder);
+    if (rc != AAUDIO_OK || !builder) return rc != AAUDIO_OK ? rc : AAUDIO_ERROR_NO_MEMORY;
+    AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
+    AAudioStreamBuilder_setSampleRate(builder, static_cast<int32_t>(q->fmt.mSampleRate));
+    AAudioStreamBuilder_setChannelCount(builder, static_cast<int32_t>(q->channels));
+    AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
+    AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+    AAudioStreamBuilder_setDataCallback(builder, aq_aaudio_callback, q);
+    AAudioStreamBuilder_setErrorCallback(builder, aq_aaudio_error_callback, q);
+    rc = AAudioStreamBuilder_openStream(builder, &q->stream);
+    AAudioStreamBuilder_delete(builder);
+    if (rc != AAUDIO_OK || !q->stream) {
+        q->stream = nullptr;
+        return rc != AAUDIO_OK ? rc : AAUDIO_ERROR_INTERNAL;
+    }
+    return AAUDIO_OK;
+}
+
+void aq_stream_restart_worker(AudioQueueObj* q, AAudioStream* dead) {
+    std::lock_guard lock(g_aq_streams_mtx);
+    if (g_aq_live.count(q) == 0 || q->stream != dead) return;  // disposed meanwhile, or replaced already
+    AAudioStream_requestStop(dead);
+    AAudioStream_close(dead);  // waits for a running data callback
+    q->stream = nullptr;
+    const aaudio_result_t rc = aq_open_stream_locked(q);
+    if (rc == AAUDIO_OK) AAudioStream_requestStart(q->stream);
+    MLR_LOGI(kTag, "AudioQueue #%u: AAudio stream reopened after an error: %s", q->id,
+             rc == AAUDIO_OK ? "ok" : AAudio_convertResultToText(rc));
+}
+
+void aq_aaudio_error_callback(AAudioStream* stream, void* user, aaudio_result_t error) {
+    MLR_LOGW(kTag, "AudioQueue: AAudio stream error %d (%s): reopening the stream", static_cast<int>(error),
+             AAudio_convertResultToText(error));
+    std::thread(aq_stream_restart_worker, static_cast<AudioQueueObj*>(user), stream).detach();
+}
 #endif
 
 void aq_worker(AudioQueueObj* q) {
@@ -797,21 +890,12 @@ int32_t aq_start(void* aq, const void*) {
     auto* q = static_cast<AudioQueueObj*>(aq);
     if (!q) return -50;
 #ifdef __ANDROID__
-    if (!q->stream) {
-        AAudioStreamBuilder* builder = nullptr;
-        if (AAudio_createStreamBuilder(&builder) == AAUDIO_OK && builder) {
-            AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
-            AAudioStreamBuilder_setSampleRate(builder, static_cast<int32_t>(q->fmt.mSampleRate));
-            AAudioStreamBuilder_setChannelCount(builder, static_cast<int32_t>(q->channels));
-            AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
-            AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
-            AAudioStreamBuilder_setDataCallback(builder, aq_aaudio_callback, q);
-            const aaudio_result_t r = AAudioStreamBuilder_openStream(builder, &q->stream);
-            if (r != AAUDIO_OK) {
-                MLR_LOGW(kTag, "AudioQueue #%u: AAudio openStream failed (%d)", q->id, r);
-                q->stream = nullptr;
-            }
-            AAudioStreamBuilder_delete(builder);
+    {
+        std::lock_guard slock(g_aq_streams_mtx);
+        g_aq_live.insert(q);
+        if (!q->stream) {
+            const aaudio_result_t r = aq_open_stream_locked(q);
+            if (r != AAUDIO_OK) MLR_LOGW(kTag, "AudioQueue #%u: AAudio openStream failed (%d)", q->id, r);
         }
     }
 #endif
@@ -820,10 +904,13 @@ int32_t aq_start(void* aq, const void*) {
         q->started = true;
     }
 #ifdef __ANDROID__
-    if (q->stream) {
-        AAudioStream_requestStart(q->stream);
-        MLR_LOGI(kTag, "AudioQueueStart #%u: AAudio %d Hz %d ch, %zu buffers queued", q->id,
-                 AAudioStream_getSampleRate(q->stream), AAudioStream_getChannelCount(q->stream), q->queued.size());
+    {
+        std::lock_guard slock(g_aq_streams_mtx);
+        if (q->stream) {
+            AAudioStream_requestStart(q->stream);
+            MLR_LOGI(kTag, "AudioQueueStart #%u: AAudio %d Hz %d ch", q->id, AAudioStream_getSampleRate(q->stream),
+                     AAudioStream_getChannelCount(q->stream));
+        }
     }
 #endif
     return 0;
@@ -853,10 +940,14 @@ int32_t aq_dispose(void* aq, bool /*immediate*/) {
     auto* q = static_cast<AudioQueueObj*>(aq);
     if (!q) return -50;
 #ifdef __ANDROID__
-    if (q->stream) {
-        AAudioStream_requestStop(q->stream);
-        AAudioStream_close(q->stream);  // waits for a running data callback
-        q->stream = nullptr;
+    {
+        std::lock_guard slock(g_aq_streams_mtx);
+        g_aq_live.erase(q);  // a restart worker that has not run yet finds the queue gone
+        if (q->stream) {
+            AAudioStream_requestStop(q->stream);
+            AAudioStream_close(q->stream);  // waits for a running data callback
+            q->stream = nullptr;
+        }
     }
 #endif
     {
@@ -1444,22 +1535,28 @@ ChannelLayoutDesc default_channel_layout(uint32_t channels) {
 }
 
 extern "C" void* darwin_Block_copy(void* blk);
+extern "C" void darwin_Block_release(void* blk);
 
+// The entry's copy of the render block is released when the entry lets it go: refused, replaced for the same node, or
+// forgotten with the node (until 2026-12-09 never: one block per voice leaked, and the game makes them by the hundred).
 void av_source_register(void* node, void* render_block, double sample_rate, const ChannelLayoutDesc& layout,
                         bool interleaved) {
     auto& st = av_audio_state();
     AVBlockLiteral* copied = render_block ? static_cast<AVBlockLiteral*>(darwin_Block_copy(render_block)) : nullptr;
     if (!copied || !copied->invoke) {
         MLR_LOGW(kTag, "AVAudioSourceNode %p: render block %p has no invoke; node stays silent", node, render_block);
+        if (copied) darwin_Block_release(copied);
         return;
     }
     const uint32_t channels = layout.channels;
     if (channels < 1 || channels > kAvMaxChannels) {
         MLR_LOGW(kTag, "AVAudioSourceNode %p: %u channels (layout tag 0x%08x) not supported (max %u); node stays silent",
                  node, channels, layout.tag, kAvMaxChannels);
+        darwin_Block_release(copied);
         return;
     }
-    std::lock_guard lock(st.mtx);
+    AVBlockLiteral* replaced = nullptr;
+    std::unique_lock lock(st.mtx);
     if (sample_rate >= 8000.0 && sample_rate <= 192000.0) st.sample_rate = static_cast<uint32_t>(sample_rate);
     AVSourceEntry* e = find_source(st, node);
     if (!e) {
@@ -1467,6 +1564,7 @@ void av_source_register(void* node, void* render_block, double sample_rate, cons
         e = &st.sources.back();
         e->node = node;
     }
+    if (e->block != copied) replaced = e->block;
     e->block = copied;
     e->sample_rate = st.sample_rate;
     e->channels = channels;
@@ -1481,13 +1579,22 @@ void av_source_register(void* node, void* render_block, double sample_rate, cons
         MLR_LOGI(kTag, "AVAudioSourceNode %p: %u Hz, %u ch, layout tag 0x%08x%s", node, e->sample_rate, channels,
                  layout.tag, layout.known ? "" : " (channel labels not decoded)");
     }
+    lock.unlock();  // the render callback invokes blocks under st.mtx: the old one is out of its reach now
+    if (replaced) darwin_Block_release(replaced);
 }
 
 void av_source_forget(void* node) {
     auto& st = av_audio_state();
-    std::lock_guard lock(st.mtx);
-    st.sources.erase(std::remove_if(st.sources.begin(), st.sources.end(), [&](const AVSourceEntry& e) { return e.node == node; }),
-                     st.sources.end());
+    std::vector<AVBlockLiteral*> blocks;
+    {
+        std::lock_guard lock(st.mtx);
+        auto end = std::remove_if(st.sources.begin(), st.sources.end(), [&](const AVSourceEntry& e) { return e.node == node; });
+        for (auto it = end; it != st.sources.end(); ++it) {
+            if (it->block) blocks.push_back(it->block);
+        }
+        st.sources.erase(end, st.sources.end());
+    }
+    for (AVBlockLiteral* b : blocks) darwin_Block_release(b);
 }
 
 void av_source_set_position(void* node, float x, float y, float z) {
@@ -1506,9 +1613,9 @@ void av_source_get_position(void* node, float* x, float* y, float* z) {
     auto& st = av_audio_state();
     std::lock_guard lock(st.mtx);
     const AVSourceEntry* e = find_source(st, node);
-    *x = e ? e->pos[0] : 0.0f;
-    *y = e ? e->pos[1] : 0.0f;
-    *z = e ? e->pos[2] : 0.0f;
+    if (x) *x = e ? e->pos[0] : 0.0f;
+    if (y) *y = e ? e->pos[1] : 0.0f;
+    if (z) *z = e ? e->pos[2] : 0.0f;
 }
 
 void av_source_set_volume(void* node, float volume) {

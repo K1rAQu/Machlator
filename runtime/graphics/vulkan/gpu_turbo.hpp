@@ -28,6 +28,12 @@ bool set_gpu_turbo(int mode);
 // KEEP AWAKE, and the GPU then stays awake at its top clock until something resets it. Quiet when there is no KGSL.
 void reset_stale_gpu_power();
 
+// Thermal guard (metal_runtime_present_drawable.inl): while it holds the game to 30 fps, the turbo the player chose is
+// suspended (MAX CLOCK: no constraint submissions and the constraint cleared; KEEP AWAKE: PWRCTRL back to 1), and it
+// comes back when the guard lets go. Control 0.1.90 / 0.1.92: the guard engaged at headroom 0.90 while MAX CLOCK kept
+// the GPU at its top level, and the GPU still reached 100.8 -> 104.0 C (and 104.8 C) at 30 fps. Any thread; logged.
+void gpu_turbo_thermal_hold(bool hold);
+
 // Called with every present: MAX CLOCK refreshes its constraint only while frames are being shown (not while the app
 // is in the background or the game is loading without presenting). One relaxed atomic store.
 void gpu_turbo_note_present();

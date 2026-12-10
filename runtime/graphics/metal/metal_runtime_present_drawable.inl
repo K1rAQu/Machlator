@@ -46,6 +46,49 @@ std::atomic<bool> g_on{false};
 int64_t game_period_ns(int64_t now);
 }  // namespace fg_eco
 
+// Thermal guard (0.1.73). Thresholds from Lies of P on the OPPO K13 Turbo Pro (0.1.71, 2026-12-06, 10 min at
+// ~45 fps, GPU 100 %): the 10 s headroom forecast rose 0.26 -> 0.91 in 3 min with the frame rate 43 -> 40, the status
+// went light at 0.95 and severe at 1.01 (minute 4), where the frame rate fell to ~26 fps; it then stayed near 1.0.
+// Holding game frames to 30 fps from 0.90 cuts the GPU's work by about a third before the system throttles it
+// harder; released at 0.75 so that it does not flap. A game slower than 30 fps is not touched (pacing never sleeps).
+namespace thermal_guard {
+std::atomic<bool> g_on{true};  // launcher: game settings -> "Thermal guard" (nativeSetThermalGuard)
+constexpr float kEngage = 0.90f;
+constexpr float kRelease = 0.75f;
+constexpr uint32_t kCapFps = 30;
+std::atomic<bool> g_capped{false};
+
+// While the hold is on, the GPU turbo the player chose (max clock / keep awake) is suspended as well: Control 0.1.90
+// and 0.1.92 engaged the hold at 0.90 with MAX CLOCK on, and the GPU still went 100.8 -> 104.0 C (104.8 C) at 30 fps.
+int64_t game_period_ns(int64_t now) {
+    static std::atomic<int64_t> s_checked{0};
+    if (!g_on.load(std::memory_order_relaxed)) {
+        if (g_capped.exchange(false, std::memory_order_relaxed)) {
+            vk::gpu_turbo_thermal_hold(false);
+            MLR_LOGI(kTag, "Thermal guard turned off: the %u fps hold is lifted", kCapFps);
+        }
+        return 0;
+    }
+    if (now - s_checked.load(std::memory_order_relaxed) >= 2'000'000'000LL) {
+        s_checked.store(now, std::memory_order_relaxed);
+        const float h = vk::perf_hint::thermal_headroom();
+        if (!std::isnan(h)) {
+            const bool capped = g_capped.load(std::memory_order_relaxed);
+            if (!capped && h >= kEngage) {
+                g_capped.store(true, std::memory_order_relaxed);
+                MLR_LOGW(kTag, "Thermal guard: headroom %.2f >= %.2f, game frames held to %u fps", h, kEngage, kCapFps);
+                vk::gpu_turbo_thermal_hold(true);
+            } else if (capped && h <= kRelease) {
+                g_capped.store(false, std::memory_order_relaxed);
+                MLR_LOGI(kTag, "Thermal guard: headroom %.2f <= %.2f, the %u fps hold is lifted", h, kRelease, kCapFps);
+                vk::gpu_turbo_thermal_hold(false);
+            }
+        }
+    }
+    return g_capped.load(std::memory_order_relaxed) ? 1'000'000'000LL / kCapFps : 0;
+}
+}  // namespace thermal_guard
+
 // What the game does with drawables ("Drawables 10.0s" log line). The game's own frame generation (FSR 3) shows two
 // drawables per rendered frame, the second one through presentDrawable:afterMinimumDuration:; these counters say
 // whether it asks for them and whether a present is lost on the way (two on one command buffer keep the last).
@@ -84,7 +127,8 @@ void pace_next_drawable() {
     const bool mtlfx_fg = game_fg::active(now0);
     const bool fsr3_fg = limit != 0 && !mtlfx_fg && external_fg::active(now0);
     const bool fg = mtlfx_fg || fsr3_fg;
-    const int64_t eco_period = mtlfx_fg ? fg_eco::game_period_ns(now0) : 0;
+    const int64_t eco_period = std::max<int64_t>(mtlfx_fg ? fg_eco::game_period_ns(now0) : 0,
+                                                 thermal_guard::game_period_ns(now0));
     int64_t sleep_ns = 0;
     {
         std::lock_guard lock(s_mtx);
@@ -123,7 +167,7 @@ void pace_next_drawable() {
         }
         const int64_t now = mono_now_ns();
         // The game's own frame generation takes two drawables per game frame: the limit is about game frames. The
-        // battery saver's period, when longer, wins.
+        // battery saver's or the thermal guard's period, when longer, wins.
         const int64_t game_period = std::max<int64_t>(limit ? 1'000'000'000LL / limit : 0, eco_period);
         const int64_t period = game_period / (fg ? 2 : 1);
         g_paced_period_ns.store(period, std::memory_order_relaxed);
@@ -220,9 +264,22 @@ void* layer_next_drawable(MlrCAMetalLayer* l, objc::SEL) {
     const uint32_t lh = (l && l->height) ? l->height : sc_ext.height;
     // Frame generation reads the game's frame as a texture and presents several swapchain images per frame: it
     // needs the offscreen drawable even when the sizes match (one copy into the swapchain per presented image). So
-    // does a pre-rotated swapchain (portrait images holding the picture turned: the present pass turns it).
-    if (lw != sc_ext.width || lh != sc_ext.height || framegen::wanted() || g_vk->swapchain_rotation() != 0) {
-        if (MlrMTLTexture* backing = composite_backing_texture(l, lw, lh, sc_ext)) {
+    // does a pre-rotated swapchain (portrait images holding the picture turned: the present pass turns it), and an
+    // HDR10 swapchain (the game draws scRGB, the present pass PQ-encodes it), and a PQ frame on an SDR swapchain (the
+    // present pass tone-maps it).
+    if (lw != sc_ext.width || lh != sc_ext.height || framegen::wanted() || fsr_present_on() ||
+        g_vk->swapchain_rotation() != 0 ||
+        g_vk->hdr_output_active() || g_layer_pq.load(std::memory_order_acquire)) {
+        if (MlrMTLTexture* backing = composite_backing_texture(l, lw, lh, sc_ext, img_idx)) {
+            backing->fg_drawable = true;
+            backing->fg_empty_clear = false;
+            __atomic_store_n(&backing->fg_base_seq, uint64_t{0}, __ATOMIC_RELAXED);
+            __atomic_store_n(&backing->fg_hudless_seq, uint64_t{0}, __ATOMIC_RELAXED);
+            fsr_note_drawable_backing(backing);
+            // The drawable keeps its texture alive: composite_backing_texture drops its own reference when the size or
+            // format changes, while drawables of the old size may still be in flight.
+            objc::retain_object(backing);
+            drw->texture_retained = true;
             drw->texture = backing;
             drw->composite = true;
             drw->swap_image = g_vk->swapchain_images()[img_idx];

@@ -1,16 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.K1rAQu.Machlator"
-    android:versionCode="20"
-    android:versionName="0.1.19">
+    android:versionCode="193"
+    android:versionName="0.2.92">
 
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
     <!-- GameKeepAliveService: keeps the game process out of the "cached" class while another app is in front. -->
+    <!-- EXPERIMENTAL (branch experimental/steam): the Steam screen talks to the Steam network. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- EXPERIMENTAL (branch experimental/steam): DownloadService keeps a download from a store going while the
+         launcher is in the background or the screen is off, and holds the processor and Wi-Fi awake for it. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Controller rumble of the game (CoreHaptics) on the phone's vibrator. -->
+    <uses-permission android:name="android.permission.VIBRATE" />
 
     <uses-feature android:name="android.hardware.vulkan.level" android:version="1" android:required="false" />
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="false" />
@@ -26,7 +35,7 @@
         android:allowBackup="false"
         android:extractNativeLibs="true"
         android:requestLegacyExternalStorage="true"
-        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        android:theme="@style/Theme.Machlator">
 
         <!-- Android Game Mode: performance / battery modes for the system's game dashboard (GameActivity.reportGameState). -->
         <meta-data
@@ -62,6 +71,17 @@
             android:process=":game"
             android:foregroundServiceType="mediaPlayback" />
 
+        <service
+            android:name=".DownloadService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <!-- Steam host: Valve's Android Steam client (downloaded by the player) signed in with the launcher's session. -->
+        <service
+            android:name=".SteamHostService"
+            android:exported="false"
+            android:process=":steam" />
+
         <!-- authorities = "<package>.logs" (LogFileProvider.authority): tools/build_apk.py rewrites it for the variant
              built under another package name. -->
         <provider
@@ -69,5 +89,18 @@
             android:authorities="com.K1rAQu.Machlator.logs"
             android:exported="false"
             android:grantUriPermissions="true" />
+
+        <!-- The games' saves in the system's Files app (SavesDocumentsProvider). authorities = "<package>.saves",
+             rewritten by tools/build_apk.py like the one above. -->
+        <provider
+            android:name=".SavesDocumentsProvider"
+            android:authorities="com.K1rAQu.Machlator.saves"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+        </provider>
     </application>
 </manifest>

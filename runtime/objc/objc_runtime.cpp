@@ -8,7 +8,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <shared_mutex>
 #include <string_view>
 #include <unordered_set>
@@ -582,6 +584,90 @@ ObjcClass* rt_lookup_class_logged(const char* name) {
     return c;
 }
 
+// --- Object life cycle of the game's classes (objc_runtime.hpp) ------------------------------------------------------
+namespace {
+// Off by default since 0.1.77: on in 0.1.74-0.1.76 it crashed Palworld (a guest -dealloc freed through the game's own
+// allocator memory this runtime had allocated: "FMallocBinned2 Attempt to realloc an unrecognized block"). Launcher Debug
+// "Object life cycle (test)" turns it on.
+std::atomic<bool> g_lifecycle{false};
+std::atomic<uint64_t> g_lc_constructed{0}, g_lc_deallocs{0}, g_lc_destructed{0};
+// The count an object carries while its -dealloc runs: a retain / release pair inside it (objc4 allows them) must
+// not reach zero again. The memory is freed after -dealloc and the destructors, whatever the count is then.
+constexpr int32_t kDeallocatingCount = 1 << 29;
+
+// Constructors of the class chain, root first (objc4 object_cxxConstructFromClass).
+void run_cxx_constructors(ObjcObject* obj, ObjcClass* cls) {
+    ObjcClass* chain[64];
+    int n = 0;
+    for (ObjcClass* c = cls; c && n < 64; c = c->superclass) chain[n++] = c;
+    static const SEL s_ctor = register_selector(".cxx_construct");
+    for (int i = n - 1; i >= 0; --i) {
+        if (IMP f = chain[i]->own_cxx_construct) {
+            reinterpret_cast<void* (*)(void*, SEL)>(f)(obj, s_ctor);
+            g_lc_constructed.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+
+// The destructors of the class chain, leaf first (objc4 object_cxxDestructFromClass).
+void run_cxx_destructors(ObjcObject* obj, ObjcClass* cls) {
+    static const SEL s_dtor = register_selector(".cxx_destruct");
+    for (ObjcClass* c = cls; c; c = c->superclass) {
+        if (IMP f = c->own_cxx_destruct) {
+            reinterpret_cast<void (*)(void*, SEL)>(f)(obj, s_dtor);
+            g_lc_destructed.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+
+// The object whose -dealloc chain runs on this thread, and whether it reached NSObject's -dealloc (objc4: that one
+// destroys the instance and frees it; a class whose -dealloc does not call [super dealloc] keeps or frees the memory
+// itself, as Unreal's FApplePlatformObject does through its own allocator).
+thread_local ObjcObject* t_dealloc_obj = nullptr;
+thread_local bool t_dealloc_reached_root = false;
+std::atomic<uint64_t> g_lc_kept{0};  // -dealloc chains that did not end in NSObject's: memory not freed by us
+
+// The last reference went: -dealloc (when a class of the chain has one), then the destructors. Returns whether the
+// runtime frees the memory now (false: the class's own -dealloc took the object over without [super dealloc]).
+bool run_dealloc(ObjcObject* obj, HostObjHeader* hdr) {
+    ObjcClass* cls = hdr->cls;
+    hdr->refcount.store(kDeallocatingCount, std::memory_order_relaxed);
+    bool has_dealloc = false;
+    for (ObjcClass* c = cls; c; c = c->superclass) {
+        if (c->own_dealloc) { has_dealloc = true; break; }
+    }
+    if (!has_dealloc) {
+        run_cxx_destructors(obj, cls);
+        return true;
+    }
+    ObjcObject* const saved_obj = t_dealloc_obj;
+    const bool saved_reached = t_dealloc_reached_root;
+    t_dealloc_obj = obj;
+    t_dealloc_reached_root = false;
+    static const SEL s_dealloc = register_selector("dealloc");
+    mlr_objc_msgSend(obj, s_dealloc);  // the most derived -dealloc; [super dealloc] ends in NSObject's (ns_dealloc)
+    const bool reached = t_dealloc_reached_root;
+    t_dealloc_obj = saved_obj;
+    t_dealloc_reached_root = saved_reached;
+    g_lc_deallocs.fetch_add(1, std::memory_order_relaxed);
+    if (!reached) g_lc_kept.fetch_add(1, std::memory_order_relaxed);
+    return reached;
+}
+
+// NSObject -dealloc: the end of a [super dealloc] chain. The destructors run here (objc4 objc_destructInstance); the
+// memory is freed by release_object once -dealloc has returned. Sent outside release_object (a game calling -dealloc
+// itself) it does nothing.
+void ns_dealloc(ObjcObject* self, SEL) {
+    if (!self || self != t_dealloc_obj || t_dealloc_reached_root) return;
+    t_dealloc_reached_root = true;
+    HostObjHeader* hdr = reinterpret_cast<HostObjHeader*>(reinterpret_cast<uint8_t*>(self) - sizeof(HostObjHeader));
+    run_cxx_destructors(self, hdr->cls);
+}
+}  // namespace
+
+void set_object_lifecycle(bool on) { g_lifecycle.store(on, std::memory_order_relaxed); }
+bool object_lifecycle() { return g_lifecycle.load(std::memory_order_relaxed); }
+
 ObjcObject* alloc_object(ObjcClass* cls, size_t size_bytes) {
     cls = normalize_class(cls);  // raw guest class -> host class (lock-free on the new paths)
     size_t cls_sz = cls ? cls->instance_size : sizeof(ObjcObject);
@@ -604,6 +690,7 @@ ObjcObject* alloc_object(ObjcClass* cls, size_t size_bytes) {
     if (cls) count_object_created(cls);
     auto* obj = reinterpret_cast<ObjcObject*>(raw + sizeof(HostObjHeader));
     obj->isa = cls;
+    if (cls && cls->lifecycle_in_chain && g_lifecycle.load(std::memory_order_relaxed)) run_cxx_constructors(obj, cls);
     return obj;
 }
 
@@ -634,11 +721,22 @@ extern "C" void mlr_objc_log_unimplemented(void* self, SEL op, void* caller) {
     const ObjcClass* cls = (valid && obj->isa) ? normalize_class(obj->isa) : nullptr;
     // Invalid receivers share one key per selector (their "class" would be whatever the pointer points at).
     const void* key_cls = valid ? static_cast<const void*>(cls) : reinterpret_cast<const void*>(1);
+    // The pairs this thread already took to the table below: a game may send an unimplemented selector on a hot path
+    // from several threads, and until 2026-12-08 every such message took s_warn_mtx.
+    struct SeenPair {
+        const void* cls = nullptr;
+        const void* sel = nullptr;
+    };
+    thread_local SeenPair t_seen[64];
+    SeenPair& slot = t_seen[((reinterpret_cast<uintptr_t>(key_cls) >> 4) ^ (reinterpret_cast<uintptr_t>(op) >> 3)) & 63];
+    if (slot.cls == key_cls && slot.sel == op && op != nullptr) return;
     bool first = false;
     {
         std::lock_guard lock(s_warn_mtx);
         first = s_warned.size() < 4096 && s_warned.insert({key_cls, op}).second;
     }
+    slot.cls = key_cls;
+    slot.sel = op;
     if (!first) return;
     const char* cls_name = !valid ? "<invalid receiver>" : (cls && cls->name) ? cls->name : "<no class>";
     const char kind = (cls && cls->is_metaclass) ? '+' : '-';
@@ -668,11 +766,117 @@ void retain_object(ObjcObject* obj) {
     }
 }
 
+bool try_retain_object(ObjcObject* obj) {
+    if (!is_valid_heap_objc_ptr(obj)) return false;
+    auto* hdr = reinterpret_cast<HostObjHeader*>(reinterpret_cast<uint8_t*>(obj) - sizeof(HostObjHeader));
+    if (hdr->magic != kHostObjMagic) return false;
+    int32_t rc = hdr->refcount.load(std::memory_order_relaxed);
+    while (rc > 0) {
+        if (hdr->refcount.compare_exchange_weak(rc, rc + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+    return false;  // the last reference is gone: its dtor runs or ran
+}
+
+int64_t retain_count(const ObjcObject* obj) {
+    if (!obj) return 0;
+    if (!is_valid_heap_objc_ptr(obj)) return 1;
+    const auto* hdr = reinterpret_cast<const HostObjHeader*>(reinterpret_cast<const uint8_t*>(obj) - sizeof(HostObjHeader));
+    if (hdr->magic == kHostObjMagic) {
+        const int32_t rc = hdr->refcount.load(std::memory_order_relaxed);
+        return rc > 0 ? rc : 1;
+    }
+    return 1;
+}
+
+// --- Weak references (objc_storeWeak / objc_loadWeakRetained / objc_destroyWeak / objc_initWeak ...) ------------------
+// A table object -> the __weak variables that point at it. When the object's last reference goes, the variables are
+// set to nil under the table's lock before the memory is freed; objc_loadWeakRetained takes a reference only from an
+// object whose count is not already zero, under the same lock, so it never resurrects one being freed. Objects that
+// are not ours (no host header) are stored as plain pointers and never cleared.
+namespace {
+std::mutex g_weak_mtx;
+std::unordered_map<ObjcObject*, std::vector<void**>> g_weak_table;
+std::atomic<uint32_t> g_weak_objects{0};  // fast path: no lock in release_object while no object has weak refs
+
+bool host_object(ObjcObject* obj) {
+    return is_valid_heap_objc_ptr(obj) && header_of(obj)->magic == kHostObjMagic;
+}
+void weak_unregister_locked(ObjcObject* obj, void** slot) {
+    auto it = g_weak_table.find(obj);
+    if (it == g_weak_table.end()) return;
+    auto& v = it->second;
+    v.erase(std::remove(v.begin(), v.end(), slot), v.end());
+    if (v.empty()) {
+        g_weak_table.erase(it);
+        g_weak_objects.fetch_sub(1, std::memory_order_relaxed);
+    }
+}
+void weak_register_locked(ObjcObject* obj, void** slot) {
+    auto& v = g_weak_table[obj];
+    if (v.empty()) g_weak_objects.fetch_add(1, std::memory_order_relaxed);
+    v.push_back(slot);
+}
+// The object is being freed: its weak variables become nil.
+void weak_clear_for(ObjcObject* obj) {
+    if (g_weak_objects.load(std::memory_order_acquire) == 0) return;
+    std::lock_guard lock(g_weak_mtx);
+    auto it = g_weak_table.find(obj);
+    if (it == g_weak_table.end()) return;
+    for (void** slot : it->second) {
+        if (*slot == obj) *slot = nullptr;
+    }
+    g_weak_table.erase(it);
+    g_weak_objects.fetch_sub(1, std::memory_order_relaxed);
+}
+}  // namespace
+
+void* weak_store(void** slot, void* value) {
+    if (!slot) return value;
+    auto* nv = static_cast<ObjcObject*>(value);
+    std::lock_guard lock(g_weak_mtx);
+    auto* old = static_cast<ObjcObject*>(*slot);
+    if (old && host_object(old)) weak_unregister_locked(old, slot);
+    // An object already on its way out is stored as nil, as objc4 does for a deallocating object.
+    if (nv && host_object(nv) && header_of(nv)->refcount.load(std::memory_order_acquire) <= 0) nv = nullptr;
+    *slot = nv;
+    if (nv && host_object(nv)) weak_register_locked(nv, slot);
+    return nv;
+}
+
+void* weak_load_retained(void** slot) {
+    if (!slot) return nullptr;
+    std::lock_guard lock(g_weak_mtx);
+    auto* obj = static_cast<ObjcObject*>(*slot);
+    if (!obj) return nullptr;
+    if (!host_object(obj)) return obj;
+    auto& rc = header_of(obj)->refcount;
+    int32_t n = rc.load(std::memory_order_acquire);
+    while (n > 0 && !rc.compare_exchange_weak(n, n + 1, std::memory_order_acq_rel)) {}
+    return n <= 0 ? nullptr : obj;
+}
+
+void weak_destroy(void** slot) { weak_store(slot, nullptr); }
+
+void weak_move(void** dst, void** src) {  // objc_moveWeak: dst takes src's object, src becomes nil
+    if (!dst || !src) return;
+    void* obj = weak_load_retained(src);
+    weak_store(dst, obj);
+    weak_store(src, nullptr);
+    if (obj) release_object(static_cast<ObjcObject*>(obj));
+}
+
 void release_object(ObjcObject* obj) {
     if (!is_valid_heap_objc_ptr(obj)) return;
     auto* hdr = reinterpret_cast<HostObjHeader*>(reinterpret_cast<uint8_t*>(obj) - sizeof(HostObjHeader));
     if (hdr->magic == kHostObjMagic) {
         if (hdr->refcount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            weak_clear_for(obj);
+            if (hdr->cls && hdr->cls->lifecycle_in_chain && g_lifecycle.load(std::memory_order_relaxed)) {
+                // The class's own -dealloc took the object over (no [super dealloc]): its memory is not ours to free.
+                if (!run_dealloc(obj, hdr)) return;
+            }
             if (hdr->dtor) hdr->dtor(obj);
             if (hdr->cls) count_object_freed(hdr->cls);
             hdr->magic = 0;  // a stale extra release of freed memory must not run the dtor twice
@@ -703,6 +907,11 @@ struct PoolTls {
     bool warned = false;
     bool owns_stats = false;  // this thread attached a ThreadStats block: hand it back at thread exit
     size_t checkpoint_mark = kNoMark;  // objs.size() at the previous autorelease checkpoint hit (kNoMark = none yet)
+    // The runtime's own frame pool on this thread (set_frame_pools): its mark (kNoMark = none open), the pool depth
+    // with it innermost, and whether a frame was presented from this thread since it was last renewed.
+    size_t frame_mark = kNoMark;
+    uint32_t frame_depth = 0;
+    bool frame_pending = false;
     // Runtime audit O10: the object objc_autoreleaseReturnValue handed to the caller at +1 instead of autoreleasing
     // it; the caller's objc_retainAutoreleasedReturnValue (right after the `mov x29, x29` marker) takes it.
     ObjcObject* rv_handoff = nullptr;
@@ -820,13 +1029,61 @@ void* autorelease_pool_push() {
     return reinterpret_cast<void*>(static_cast<uintptr_t>(t.objs.size()) + 1);
 }
 
+namespace {
+std::atomic<bool> g_frame_pools{false};
+std::atomic<uint64_t> g_fp_renewed{0}, g_fp_released{0}, g_fp_waits{0}, g_fp_lost{0};
+
+// A frame was presented from this thread and the game has just closed one of its pools: the runtime's frame pool is
+// renewed when it is the innermost pool (no pool of the game open above it), so it only ever releases what was
+// autoreleased in the game's outer scope since the previous renewal, a frame or more ago - what a pool around each
+// frame would release. Opened the first time inside a pool of the game, never on a thread without one.
+void frame_pool_renew(PoolTls& t) {
+    if (t.frame_mark != PoolTls::kNoMark) {
+        if (t.depth != t.frame_depth) {  // a pool of the game is open above the frame pool
+            g_fp_waits.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        const size_t n = t.objs.size() > t.frame_mark ? t.objs.size() - t.frame_mark : 0;
+        t.drain_to(t.frame_mark);
+        if (t.depth) --t.depth;
+        t.frame_mark = PoolTls::kNoMark;
+        g_fp_released.fetch_add(n, std::memory_order_relaxed);
+    }
+    t.frame_pending = false;
+    if (t.depth == 0) return;
+    t.frame_mark = t.objs.size();
+    ++t.depth;
+    t.frame_depth = t.depth;
+    if (g_fp_renewed.fetch_add(1, std::memory_order_relaxed) == 0) {
+        const ThreadLabel thread;
+        MLR_LOGI(kTag, "Frame autorelease pool: first opened on thread %s (inside %u pool(s) of the game); renewed after "
+                 "each frame this thread presents", thread.text, t.depth - 1);
+    }
+}
+}  // namespace
+
+void set_frame_pools(bool on) { g_frame_pools.store(on, std::memory_order_relaxed); }
+
+void autorelease_frame_presented() {
+    if (!g_frame_pools.load(std::memory_order_relaxed)) return;
+    pool_tls().frame_pending = true;
+}
+
 void autorelease_pool_pop(void* token) {
     if (!token) return;
     PoolTls& t = pool_tls();
     if (t.rv_handoff) t.flush_handoff();  // never on a correct handshake; the pool then still releases the object
     const size_t mark = static_cast<size_t>(reinterpret_cast<uintptr_t>(token) - 1);
     if (t.depth) --t.depth;
+    // A pool of the game below the frame pool was closed (pools close in order: with the frame pool innermost, the
+    // depth falls under it): the frame pool's objects go with it.
+    if (t.frame_mark != PoolTls::kNoMark && t.depth < t.frame_depth) {
+        t.frame_mark = PoolTls::kNoMark;
+        if (t.depth) --t.depth;
+        g_fp_lost.fetch_add(1, std::memory_order_relaxed);
+    }
     if (mark <= t.objs.size()) t.drain_to(mark);
+    if (t.frame_pending) frame_pool_renew(t);
 }
 
 std::atomic<uintptr_t> g_autorelease_checkpoint_ra{0};
@@ -1043,6 +1300,19 @@ void log_object_stats(double secs, uint64_t frames) {
              static_cast<double>(pushes - s_pushes) / f, static_cast<double>(no_pool - s_no_pool) / f,
              static_cast<unsigned long long>(added - released), ckpt.c_str(),
              by_ignored.empty() ? " none" : by_ignored.c_str());
+    MLR_LOGI(kTag, "ObjC object life cycle (game classes, whole run): %s | .cxx_construct %llu, -dealloc %llu, "
+             ".cxx_destruct %llu", object_lifecycle() ? "on" : "OFF (machlator_no_objc_lifecycle)",
+             static_cast<unsigned long long>(g_lc_constructed.load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(g_lc_deallocs.load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(g_lc_destructed.load(std::memory_order_relaxed)));
+    if (g_frame_pools.load(std::memory_order_relaxed)) {
+        MLR_LOGI(kTag, "Frame autorelease pools (whole run): renewed %llu, objects released %llu, renewals waiting for "
+                 "a pool of the game %llu, closed with a pool of the game %llu",
+                 static_cast<unsigned long long>(g_fp_renewed.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_fp_released.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_fp_waits.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_fp_lost.load(std::memory_order_relaxed)));
+    }
     s_added = added;
     s_released = released;
     s_no_pool = no_pool;
@@ -1154,6 +1424,19 @@ extern "C" IMP mlr_objc_lookup_super_imp(ObjcSuper* sup, SEL op) {
     const IMP found = super_lookup_locked(sup, op);
     imp_cache_insert_into(g_super_cache, kSuperCacheMinCapacity, key, sel, reinterpret_cast<uintptr_t>(found), epoch);
     return found;
+}
+
+// Lookup half of mlr_objc_msgSendSuper (the original objc_msgSendSuper): struct objc_super's class is where the search
+// STARTS (the superclass itself), not the current class as in objc_msgSendSuper2.
+extern "C" IMP mlr_objc_lookup_super1_imp(ObjcSuper* sup, SEL op) {
+    if (!sup || !sup->receiver || !sup->super_class || !op) return unimplemented_imp();
+    ObjcClass* start = normalize_class(sup->super_class);
+    std::lock_guard lock(g_objc_mtx);
+    int depth = 0;
+    for (ObjcClass* cur = start; cur != nullptr && depth < 64; cur = normalize_class(cur->superclass), ++depth) {
+        if (auto it = cur->methods.find(std::string_view(op)); it != cur->methods.end()) return it->second;
+    }
+    return unimplemented_imp();
 }
 
 #if defined(__aarch64__)
@@ -1275,6 +1558,39 @@ __asm__(
     "  fmov d3, xzr\n"
     "  ret\n"
 
+    ".align 4\n"
+    ".global mlr_objc_msgSendSuper\n"
+    ".type mlr_objc_msgSendSuper, %function\n"
+    "mlr_objc_msgSendSuper:\n"
+    "  cbz x0, 2b\n"
+    "  ldr x16, [x0]\n"
+    "  cbz x16, 2b\n"
+    "  stp x29, x30, [sp, #-224]!\n"
+    "  mov x29, sp\n"
+    "  stp x0, x1, [sp, #16]\n"
+    "  stp x2, x3, [sp, #32]\n"
+    "  stp x4, x5, [sp, #48]\n"
+    "  stp x6, x7, [sp, #64]\n"
+    "  str x8, [sp, #80]\n"
+    "  stp q0, q1, [sp, #96]\n"
+    "  stp q2, q3, [sp, #128]\n"
+    "  stp q4, q5, [sp, #160]\n"
+    "  stp q6, q7, [sp, #192]\n"
+    "  bl  mlr_objc_lookup_super1_imp\n"
+    "  mov x16, x0\n"
+    "  ldp q6, q7, [sp, #192]\n"
+    "  ldp q4, q5, [sp, #160]\n"
+    "  ldp q2, q3, [sp, #128]\n"
+    "  ldp q0, q1, [sp, #96]\n"
+    "  ldr x8, [sp, #80]\n"
+    "  ldp x6, x7, [sp, #64]\n"
+    "  ldp x4, x5, [sp, #48]\n"
+    "  ldp x2, x3, [sp, #32]\n"
+    "  ldp x0, x1, [sp, #16]\n"
+    "  ldp x29, x30, [sp], #224\n"
+    "  ldr x0, [x0]\n" /* replace ObjcSuper* with receiver in x0 */
+    "  br  x16\n"
+
     /* IMP of unimplemented selectors. Reached by br from objc_msgSend / objc_msgSendSuper2, so x30 is the guest call
        site. Logs (mlr_objc_log_unimplemented, once per class + selector), then returns like a message to nil: 0 in
        x0 / x1 and d0-d3 whatever the method's return type. */
@@ -1337,9 +1653,24 @@ struct RawObjcClass {
 };
 
 // Base NSObject methods
-ObjcObject* ns_alloc(ObjcClass* cls, SEL) {
+// NSObject +allocWithZone: (the zone is ignored, as in objc4).
+ObjcObject* ns_alloc_with_zone(ObjcClass* cls, SEL, void*) {
     ObjcClass* norm = normalize_class(cls);
     return alloc_object(norm, norm ? norm->instance_size : sizeof(ObjcObject));
+}
+// NSObject +alloc: with the object life cycle on, a game class that overrides +allocWithZone: gets it (objc4
+// _objc_rootAlloc -> [cls allocWithZone:nil] for a class with custom AWZ).
+ObjcObject* ns_alloc(ObjcClass* cls, SEL) {
+    ObjcClass* norm = normalize_class(cls);
+    if (norm && norm->custom_alloc_with_zone && g_lifecycle.load(std::memory_order_relaxed)) {
+        static const SEL s_awz = register_selector("allocWithZone:");
+        return static_cast<ObjcObject*>(mlr_objc_msgSend(cls, s_awz, nullptr));
+    }
+    return ns_alloc_with_zone(cls, nullptr, nullptr);
+}
+// objc_alloc / objc_opt_new: a game class with its own +alloc gets the message (objc4 callAlloc with custom AWZ).
+bool sends_alloc(ObjcClass* norm) {
+    return norm && (norm->custom_alloc || norm->custom_alloc_with_zone) && g_lifecycle.load(std::memory_order_relaxed);
 }
 ObjcObject* ns_init(ObjcObject* self, SEL) { return self; }
 // +new is +alloc then -init sent to the instance: a class's own -init (MTLRenderPassDescriptor's makes its attachment
@@ -1347,7 +1678,10 @@ ObjcObject* ns_init(ObjcObject* self, SEL) { return self; }
 // makes its descriptors with +new: -colorAttachments was nil and the first render pass crashed).
 ObjcObject* ns_new(ObjcClass* cls, SEL s) {
     static const SEL s_init = register_selector("init");
-    return static_cast<ObjcObject*>(mlr_objc_msgSend(ns_alloc(cls, s), s_init));
+    static const SEL s_alloc = register_selector("alloc");
+    ObjcClass* norm = normalize_class(cls);
+    void* obj = sends_alloc(norm) ? mlr_objc_msgSend(cls, s_alloc) : ns_alloc(cls, s);
+    return static_cast<ObjcObject*>(mlr_objc_msgSend(obj, s_init));
 }
 ObjcObject* ns_retain(ObjcObject* self, SEL) { retain_object(self); return self; }
 void ns_release(ObjcObject* self, SEL) { release_object(self); }
@@ -1452,6 +1786,10 @@ void* rt_objc_alloc(ObjcClass* cls) {
     ObjcClass* norm = normalize_class(cls);
     // objc4's objc_alloc sends +alloc when the class overrides it, as NSAutoreleasePool does here (nspool_alloc).
     if (norm && norm == g_pool_class && !legacy()) return pool_object_alloc(norm);
+    if (sends_alloc(norm)) {
+        static const SEL s_alloc = register_selector("alloc");
+        return mlr_objc_msgSend(cls, s_alloc);
+    }
     return alloc_object(norm, norm ? norm->instance_size : sizeof(ObjcObject));
 }
 void* rt_objc_alloc_init(ObjcClass* cls) {
@@ -1463,7 +1801,21 @@ void* rt_objc_retain(void* obj) {
     retain_object(static_cast<ObjcObject*>(obj));
     return obj;
 }
-void rt_objc_release(void* obj) { release_object(static_cast<ObjcObject*>(obj)); }
+// objc4's objc_release sends -release to a class with its own retain/release, as NSAutoreleasePool has: clang turns
+// `[pool release]` into an objc_release call (Palworld, UE 5). Freeing the pool object without popping its pool left
+// every object autoreleased in it waiting for an outer pop that never came: 0.1.62 log 162337, "autorelease ... 79770
+// waiting", MlrMTLRenderCommandEncoder +27 live per frame, "NSAutoreleasePool objects 0.0/frame reused".
+void rt_objc_release(void* obj) {
+    auto* o = static_cast<ObjcObject*>(obj);
+    if (g_pool_class && is_valid_heap_objc_ptr(o)) {
+        const HostObjHeader* hdr = header_of(o);
+        if (hdr->magic == kHostObjMagic && hdr->cls == g_pool_class) {
+            nspool_drain(static_cast<NSAutoreleasePoolObj*>(o), nullptr);
+            return;
+        }
+    }
+    release_object(o);
+}
 // The return-value pair: on the legacy paths it is not elided (the callee's reference goes to the pool, the caller
 // takes its own; same net result, a pool pop later). On the new paths (runtime audit O10) objc4's handshake: when the
 // caller carries the `mov x29, x29` marker, the callee's reference is handed over and both halves are skipped (see
@@ -1509,6 +1861,41 @@ IMP rt_class_getMethodImplementation(ObjcClass* cls, SEL sel) {
         if (auto it = c->methods.find(std::string_view(sel)); it != c->methods.end()) return it->second;
     }
     return unimplemented_imp();
+}
+// --- Classes made at run time (first user: Unity's Mono, Songs of Conquest 0.1.95: mono_threads_init_dead_letter
+// makes "MonoDeadLetter", a subclass of NSObject with its own -dealloc that calls [super dealloc] through
+// objc_msgSendSuper). The class is usable as soon as objc_allocateClassPair returns; objc_registerClassPair only
+// confirms it. extraBytes widen the instances as in objc4.
+ObjcClass* rt_objc_allocateClassPair(ObjcClass* superclass, const char* name, size_t extra_bytes) {
+    if (!name) return nullptr;
+    if (lookup_class(name)) {
+        MLR_LOGW(kTag, "objc_allocateClassPair(\"%s\"): a class of that name exists -> nil (as objc4)", name);
+        return nullptr;
+    }
+    ObjcClass* super = superclass ? normalize_class(superclass) : nullptr;
+    const size_t size = (super ? super->instance_size : sizeof(ObjcObject)) + extra_bytes;
+    ObjcClass* cls = register_class(name, super, size);
+    MLR_LOGI(kTag, "objc_allocateClassPair(%s, \"%s\", extra %zu) -> %p (instance size %zu), caller=%p",
+             super && super->name ? super->name : "nil", name, extra_bytes, static_cast<void*>(cls), size,
+             __builtin_return_address(0));
+    return cls;
+}
+void rt_objc_registerClassPair(ObjcClass* cls) {
+    MLR_LOGI(kTag, "objc_registerClassPair(%s)", cls && cls->name ? cls->name : "nil");
+}
+// class_addMethod: NO when the class itself already implements the selector (a superclass's method is overridden).
+bool rt_class_addMethod(ObjcClass* cls, SEL sel, IMP imp, const char* types) {
+    ObjcClass* c = cls ? normalize_class(cls) : nullptr;
+    if (!c || !sel || !imp) return false;
+    {
+        std::lock_guard lock(g_objc_mtx);
+        if (c->methods.find(std::string_view(sel)) != c->methods.end()) return false;
+        c->methods.emplace(sel, imp);
+    }
+    imp_cache_invalidate();
+    MLR_LOGI(kTag, "class_addMethod(%s%s, %s, %p, \"%s\")", c->is_metaclass ? "meta " : "", c->name ? c->name : "?", sel,
+             imp, types ? types : "");
+    return true;
 }
 size_t rt_class_getInstanceSize(ObjcClass* cls) {
     const ObjcClass* c = cls ? normalize_class(cls) : nullptr;
@@ -1771,8 +2158,47 @@ void register_macho_objc_metadata(const loader::LoadedImage& img) {
                 load_raw_method_list(pc.host->isa, meta_ro->base_methods);
             }
         }
+        {
+            std::lock_guard lock(g_objc_mtx);
+            auto own = [&](const char* sel) -> IMP {
+                auto it = pc.host->methods.find(std::string_view(sel));
+                return it != pc.host->methods.end() ? it->second : nullptr;
+            };
+            pc.host->own_cxx_construct = own(".cxx_construct");
+            pc.host->own_cxx_destruct = own(".cxx_destruct");
+            pc.host->own_dealloc = own("dealloc");
+            pc.host->from_game = true;
+            if (pc.host->isa) pc.host->isa->from_game = true;
+        }
         MLR_LOGI(kTag, "Registered guest ObjC class: %s (inst=%u)", pc.host->name, pc.ro->instance_size);
     }
+    // Whether an instance needs the object life cycle (constructors at +alloc, -dealloc and destructors at the last
+    // release): any class from it up to the root has one of them. Superclasses of other images are linked already.
+    size_t with_lifecycle = 0, with_custom_alloc = 0;
+    for (const auto& pc : pending) {
+        bool any = false;
+        for (const ObjcClass* c = pc.host; c; c = c->superclass) {
+            if (c->own_cxx_construct || c->own_cxx_destruct || c->own_dealloc) { any = true; break; }
+        }
+        pc.host->lifecycle_in_chain = any;
+        with_lifecycle += any ? 1 : 0;
+        // Class methods of the game's classes in the chain (host classes below never count: their +alloc is ours).
+        bool alloc = false, awz = false;
+        {
+            std::lock_guard lock(g_objc_mtx);
+            for (const ObjcClass* c = pc.host; c && c != g_ns_object_class; c = c->superclass) {
+                if (!c->isa || !c->from_game) continue;
+                alloc = alloc || c->isa->methods.count("alloc") != 0;
+                awz = awz || c->isa->methods.count("allocWithZone:") != 0;
+            }
+        }
+        pc.host->custom_alloc = alloc;
+        pc.host->custom_alloc_with_zone = awz;
+        with_custom_alloc += (alloc || awz) ? 1 : 0;
+    }
+    MLR_LOGI(kTag, "Guest classes with .cxx_construct / .cxx_destruct / -dealloc in their chain: %zu of %zu, with their "
+             "own +alloc / +allocWithZone: %zu (object life cycle %s)", with_lifecycle, pending.size(),
+             with_custom_alloc, object_lifecycle() ? "on" : "off");
     // Pass 2b: categories (__objc_catlist), after every class of the image is known. Lies of P (UE4) adds methods to
     // host classes this way (NSThread +gameThread / -isGameThread, NSWindow, NSApplication, NSString helpers), and to
     // its own classes. category_t: name, cls, instanceMethods, classMethods, protocols, instanceProperties. cls is a
@@ -1875,10 +2301,16 @@ void register_objc_runtime(loader::SymbolResolver& resolver) {
 
         register_class_method(g_ns_object_class, "alloc", reinterpret_cast<IMP>(&ns_alloc));
         register_class_method(g_ns_object_class, "new", reinterpret_cast<IMP>(&ns_new));
+        // +allocWithZone: of NSObject: frameworks_core_extra.inl replaces this one (it sends +alloc to the runtime's
+        // own classes).
+        register_class_method(g_ns_object_class, "allocWithZone:", reinterpret_cast<IMP>(&ns_alloc_with_zone));
         register_method(g_ns_object_class, "init", reinterpret_cast<IMP>(&ns_init));
         register_method(g_ns_object_class, "retain", reinterpret_cast<IMP>(&ns_retain));
         register_method(g_ns_object_class, "release", reinterpret_cast<IMP>(&ns_release));
         register_method(g_ns_object_class, "autorelease", reinterpret_cast<IMP>(&ns_autorelease));
+        // The end of a game class's [super dealloc] chain: the destructors run there and the runtime frees the memory
+        // after -dealloc returned (release_object, run_dealloc).
+        register_method(g_ns_object_class, "dealloc", reinterpret_cast<IMP>(&ns_dealloc));
         register_method(g_ns_object_class, "class", reinterpret_cast<IMP>(&ns_class));
         register_method(g_ns_object_class, "isKindOfClass:", reinterpret_cast<IMP>(&ns_is_kind_of));
         register_method(g_ns_object_class, "respondsToSelector:", reinterpret_cast<IMP>(&ns_responds_to));
@@ -1903,9 +2335,19 @@ void register_objc_runtime(loader::SymbolResolver& resolver) {
 
     reg("_OBJC_CLASS_$_NSObject", g_ns_object_class);
     reg("_OBJC_METACLASS_$_NSObject", g_ns_object_meta);
+    // Foundation's class, implemented here: libRenoirCore (Control) makes its pools with [NSAutoreleasePool new] by
+    // class reference, not by name (unresolved in 0.1.67 log 174258).
+    if (g_pool_class) {
+        resolver.register_host_symbol("_OBJC_CLASS_$_NSAutoreleasePool", g_pool_class);
+        resolver.register_host_symbol("_OBJC_METACLASS_$_NSAutoreleasePool", g_pool_class->isa);
+    }
     reg("__objc_empty_cache", g_empty_cache);
     reg("_objc_msgSend", &mlr_objc_msgSend);
     reg("_objc_msgSendSuper2", &mlr_objc_msgSendSuper2);
+    reg("_objc_msgSendSuper", &mlr_objc_msgSendSuper);
+    reg("_objc_allocateClassPair", &rt_objc_allocateClassPair);
+    reg("_objc_registerClassPair", &rt_objc_registerClassPair);
+    reg("_class_addMethod", &rt_class_addMethod);
     reg("_objc_alloc", &rt_objc_alloc);
     reg("_objc_alloc_init", &rt_objc_alloc_init);
     // objc4's objc_opt_new: [cls new] (first seen: Stray 1.5 makes its objects with it; unresolved, they were nil and
@@ -1930,6 +2372,39 @@ void register_objc_runtime(loader::SymbolResolver& resolver) {
     reg("_objc_autoreleasePoolPush", &rt_objc_autoreleasePoolPush);
     reg("_objc_autoreleasePoolPop", &rt_objc_autoreleasePoolPop);
     reg("_objc_storeStrong", &rt_objc_storeStrong);
+    // __weak variables (Control's input.dylib imports them; until 0.1.69 they were unresolved).
+    reg("_objc_storeWeak", +[](void** slot, void* obj) -> void* { return weak_store(slot, obj); });
+    reg("_objc_storeWeakOrNil", +[](void** slot, void* obj) -> void* { return weak_store(slot, obj); });
+    reg("_objc_initWeak", +[](void** slot, void* obj) -> void* {
+        if (!slot) return nullptr;
+        *slot = nullptr;  // the variable is not initialised yet: its old content is no object
+        return weak_store(slot, obj);
+    });
+    reg("_objc_initWeakOrNil", +[](void** slot, void* obj) -> void* {
+        if (!slot) return nullptr;
+        *slot = nullptr;
+        return weak_store(slot, obj);
+    });
+    reg("_objc_loadWeakRetained", +[](void** slot) -> void* { return weak_load_retained(slot); });
+    reg("_objc_loadWeak", +[](void** slot) -> void* {
+        void* o = weak_load_retained(slot);
+        return o ? rt_objc_autorelease(static_cast<ObjcObject*>(o)) : nullptr;
+    });
+    reg("_objc_destroyWeak", +[](void** slot) { weak_destroy(slot); });
+    reg("_objc_copyWeak", +[](void** dst, void** src) {
+        if (!dst) return;
+        *dst = nullptr;
+        void* o = weak_load_retained(src);
+        weak_store(dst, o);
+        if (o) release_object(static_cast<ObjcObject*>(o));
+    });
+    reg("_objc_moveWeak", +[](void** dst, void** src) {
+        if (!dst) return;
+        *dst = nullptr;
+        weak_move(dst, src);
+    });
+    // objc_retainBlock: a stack block is copied to the heap, a heap block gets a reference (Block_copy).
+    reg("_objc_retainBlock", +[](void* blk) -> void* { return blk ? darwin_Block_copy(blk) : nullptr; });
     reg("_objc_opt_class", &rt_objc_opt_class);
     reg("_objc_opt_isKindOfClass", &rt_objc_opt_isKindOfClass);
     reg("_objc_opt_respondsToSelector", &rt_objc_opt_respondsToSelector);
@@ -1941,6 +2416,35 @@ void register_objc_runtime(loader::SymbolResolver& resolver) {
     reg("_objc_getProperty", &rt_objc_getProperty);
     reg("_objc_setProperty_atomic", &rt_objc_setProperty_atomic);
     reg("_objc_setProperty_nonatomic", &rt_objc_setProperty_nonatomic);
+    // The "copy" forms keep the given object itself (retained) instead of a copy of it: right for the immutable
+    // strings and blocks such properties are given, an alias where a mutable object is passed.
+    reg("_objc_setProperty_atomic_copy", &rt_objc_setProperty_atomic);
+    reg("_objc_setProperty_nonatomic_copy", &rt_objc_setProperty_nonatomic);
+    // @synchronized(obj): a recursive lock kept for the object's address (Palworld, UE 5, imports both). The locks
+    // are never freed: a game synchronizes on a handful of long-lived objects.
+    struct SyncLocks {
+        std::mutex mtx;
+        std::unordered_map<void*, std::unique_ptr<std::recursive_mutex>> table;
+        std::recursive_mutex* get(void* obj, bool create) {
+            std::lock_guard lock(mtx);
+            auto it = table.find(obj);
+            if (it != table.end()) return it->second.get();
+            if (!create) return nullptr;
+            return (table[obj] = std::make_unique<std::recursive_mutex>()).get();
+        }
+    };
+    static SyncLocks sync_locks;
+    reg("_objc_sync_enter", +[](void* obj) -> int {
+        if (obj) sync_locks.get(obj, true)->lock();
+        return 0;
+    });
+    reg("_objc_sync_exit", +[](void* obj) -> int {
+        if (!obj) return 0;
+        std::recursive_mutex* m = sync_locks.get(obj, false);
+        if (!m) return -1;  // OBJC_SYNC_NOT_OWNING_THREAD_ERROR: never entered
+        m->unlock();
+        return 0;
+    });
     reg("_objc_getAssociatedObject", &rt_objc_getAssociatedObject);
     reg("_objc_setAssociatedObject", &rt_objc_setAssociatedObject);
     reg("_objc_copyStruct", &rt_objc_copyStruct);

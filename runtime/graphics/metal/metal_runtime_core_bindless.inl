@@ -322,6 +322,7 @@ bool ensure_bindless_infra() {
         // The size translated shaders run at: the device's subgroupSize, or 64 where the pipelines pin it (Adreno
         // 6xx / 7xx report 128; vk_context.cpp "Wave size" line).
         const uint32_t wave = g_vk->translated_subgroup_size();
+        set_translated_wave_size(wave);  // per-shader "Subgroups@<size>" lines below 64 lanes (diagnostics only)
         if ((sgp.supportedOperations & kUsed) != kUsed || (sgp.supportedStages & kStages) != kStages ||
             wave != vk::VkContext::kTranslatorWave) {
             // The translation models a 64-lane wave as two 32-lane SIMD-groups and uses these operations in
@@ -337,6 +338,7 @@ bool ensure_bindless_infra() {
     // kernels get no UBOs). Must be known before the first shader is translated (its own cache variant).
     set_ubo_cbuffers(g_vk->ubo_cbuffers());
     set_clip_distance_emulated(g_vk->clip_distance_emulated());  // Mali: no shaderClipDistance
+    set_aligned_word_loads(device::gpu_vendor_id() == 0x13B5);  // Mali: vector loads need the alignment stated
     VkDescriptorSetLayout set_layouts[3] = {g_bindless_set_layout, VK_NULL_HANDLE, VK_NULL_HANDLE};
     uint32_t n_set_layouts = 1;
     if (g_vk->ubo_cbuffers()) {
@@ -373,6 +375,40 @@ bool ensure_bindless_infra() {
         MLR_LOGE(kTag, "vkCreatePipelineLayout (shared bindless) failed");
         return false;
     }
+    {
+        // Framebuffer fetch layout: the shared layout's set layouts (sets 1 / 2 empty where it has none) and push
+        // constants, so sets 0..2 bound with the shared layout stay bound for fetch pipelines, plus set kFetchSet: one
+        // input attachment per color attachment index.
+        static_assert(kFetchSet == 3, "the fetch layout appends set 3 to the shared sets 0..2");
+        VkDescriptorSetLayout fl[4] = {set_layouts[0], set_layouts[1], set_layouts[2], VK_NULL_HANDLE};
+        VkDescriptorSetLayoutCreateInfo empty{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        bool ok = true;
+        for (uint32_t s = 1; s < 3 && ok; ++s) {
+            if (fl[s] == VK_NULL_HANDLE) ok = vkCreateDescriptorSetLayout(dev, &empty, nullptr, &fl[s]) == VK_SUCCESS;
+        }
+        VkDescriptorSetLayoutBinding ib[kMaxColorAttachments]{};
+        for (uint32_t i = 0; i < kMaxColorAttachments; ++i) {
+            ib[i].binding = i;
+            ib[i].descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+            ib[i].descriptorCount = 1;
+            ib[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        }
+        VkDescriptorSetLayoutCreateInfo fsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        fsl.bindingCount = kMaxColorAttachments;
+        fsl.pBindings = ib;
+        ok = ok && vkCreateDescriptorSetLayout(dev, &fsl, nullptr, &g_fetch_set_layout) == VK_SUCCESS;
+        fl[3] = g_fetch_set_layout;
+        VkPipelineLayoutCreateInfo fpl = plci;
+        fpl.setLayoutCount = 4;
+        fpl.pSetLayouts = fl;
+        ok = ok && vkCreatePipelineLayout(dev, &fpl, nullptr, &g_fetch_pipeline_layout) == VK_SUCCESS;
+        if (!ok) {
+            g_fetch_pipeline_layout = VK_NULL_HANDLE;
+            MLR_LOGE(kTag, "Framebuffer fetch: pipeline layout failed; fragment functions reading color attachments "
+                     "will not get pipelines");
+        }
+        g_fetch_raster_order = g_vk->raster_order_color_enabled();
+    }
 
     if (!g_vk->create_buffer(
             kArgsRingBytes,
@@ -383,7 +419,8 @@ bool ensure_bindless_infra() {
         MLR_LOGE(kTag, "create_buffer (args ring) failed");
         return false;
     }
-    register_buffer_range(g_args_ring.device_address, g_args_ring.size, "args-ring");
+    // With its host mapping: setBytes data is written once at the call, so diagnostics may read it on the CPU.
+    register_buffer_range(g_args_ring.device_address, g_args_ring.size, "args-ring", g_args_ring.mapped);
     // The shader pointer guard (air_lower_memory.cpp guard_addr) adds the redirect offset (< 512 KiB) to the LOW 32
     // bits of null_bda only, so null_bda must be kNullBufAlign-aligned: the buffer is over-allocated by one alignment
     // unit and null_bda points at the first aligned address inside it.
@@ -408,7 +445,10 @@ bool ensure_bindless_infra() {
         g_tbuf_table_bda = g_tbuf_table.device_address;
         register_buffer_range(g_tbuf_table_bda, sizeof(TexBufEntry) * kMaxBindlessTextures, "texture-buffer-table");
     } else {
-        MLR_LOGW(kTag, "Texture-buffer table unavailable: texture_buffer shader access reads zero");
+        // Translated shaders read the table without a guard (0.2.17): never hand them 0. The null buffer's zero region
+        // gives empty entries (elems 0: every element reads zero) for the slots it covers.
+        g_tbuf_table_bda = g_null_bda;
+        MLR_LOGW(kTag, "Texture-buffer table unavailable: texture_buffer shader access reads zero (table -> null buffer)");
     }
     if (!g_vk->create_buffer(kBcSlots * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
@@ -417,11 +457,13 @@ bool ensure_bindless_infra() {
         g_breadcrumb_buf = {};
     } else {
         std::memset(g_breadcrumb_buf.mapped, 0, kBcSlots * 4);
-        // Adreno 830 (Odin3 / 8 Elite shadow-pass DEVICE_LOST at a random time, docs/workarounds.md): every run is a
-        // forensic run, so the first crash already names the draw (the user's wish: no second run to reproduce it).
+        // Adreno 830 used to get a forensic run every time (8 Elite shadow-pass DEVICE_LOST hunt). The hang was the
+        // Turnip indexed-draw bug (Mesa issue 17166), now split around ("Indexed draw split"); CyPort 0.1.298 on an
+        // RMX5010 ran 22 min with it and no DEVICE_LOST. Forensic breadcrumbs (per-draw markers, slower) are again the
+        // launcher's Debug switch only.
         if (!g_bc_forensic && device::gpu_model_code() == 0x830) {
-            g_bc_forensic = true;
-            MLR_LOGI(kTag, "GPU breadcrumbs: forensic in every run on Adreno 830 (open DEVICE_LOST hunt; slower)");
+            MLR_LOGI(kTag, "GPU breadcrumbs: Adreno 830 runs without forensic breadcrumbs (on Turnip the indexed draw "
+                     "split fixes its hang); the launcher's Debug switch turns them on");
         }
         if (g_perf_diag || g_bc_forensic) {
             init_gpu_timestamps(dev);
@@ -430,7 +472,15 @@ bool ensure_bindless_infra() {
         }
         // Per-draw breadcrumbs (metal_runtime_diag_gpu.inl): forensic runs on drivers with VK_AMD_buffer_marker.
         if (g_bc_forensic) {
-            if (!g_vk->write_buffer_marker()) {
+            if (!g_vk->write_buffer_marker() && device::gpu_vendor_id() == 0x13B5 && g_debug_opts.mali_draw_records) {
+                // ARM Mali (metal_runtime_diag_gpu.inl, g_draw_bc_record_only): CPU records only.
+                g_draw_bc_info = new std::vector<DrawBcInfo>(kDrawBcSlots);
+                g_draw_bc_on = true;
+                g_draw_bc_record_only = true;
+                MLR_LOGI(kTag, "Per-draw records: on, CPU only (ARM Mali has no VK_AMD_buffer_marker, %u slots): a "
+                               "DEVICE_LOST report lists the suspect pass's pipelines and the draws whose buffers held a "
+                               "bad pointer (marker machlator_no_mali_draw_records turns this off)", kDrawBcSlots);
+            } else if (!g_vk->write_buffer_marker()) {
                 MLR_LOGI(kTag, "Per-draw GPU breadcrumbs: unavailable (the driver has no VK_AMD_buffer_marker): a "
                                "DEVICE_LOST report names the render pass, not the draw");
             } else if (!g_vk->create_buffer(kDrawBcSlots * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -648,6 +698,94 @@ bool ensure_bindless_infra() {
     return true;
 }
 
+// Framebuffer fetch: the input attachment set (kFetchSet) of a fetch framebuffer, made on its first pass and kept
+// with it (release_fetch_set when the framebuffer is destroyed). color_views[i]: the view of color attachment i, or
+// null for an unused slot (its binding then names another attachment of the pass: a shader reading a slot the pass
+// does not have reads something defined, as on Metal it reads undefined values).
+VkDescriptorSet fetch_set_for_fb(VkFramebuffer fb, const VkImageView* color_views, uint32_t n) {
+    if (fb == VK_NULL_HANDLE || g_fetch_set_layout == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    std::lock_guard lock(g_fetch_pool_mtx);
+    if (auto it = g_fetch_sets.find(fb); it != g_fetch_sets.end()) return it->second.first;
+    VkImageView any = VK_NULL_HANDLE;
+    for (uint32_t i = 0; i < n && any == VK_NULL_HANDLE; ++i) any = color_views[i];
+    if (any == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    VkDevice dev = g_vk->device();
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    VkDescriptorPool from = VK_NULL_HANDLE;
+    for (int attempt = 0; attempt < 2 && set == VK_NULL_HANDLE; ++attempt) {
+        if (attempt == 1 || g_fetch_pools.empty()) {
+            constexpr uint32_t kSets = 512;
+            VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, kSets * kMaxColorAttachments};
+            VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+            pci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+            pci.maxSets = kSets;
+            pci.poolSizeCount = 1;
+            pci.pPoolSizes = &ps;
+            VkDescriptorPool pool = VK_NULL_HANDLE;
+            if (vkCreateDescriptorPool(dev, &pci, nullptr, &pool) != VK_SUCCESS) break;
+            g_fetch_pools.push_back(pool);
+            MLR_LOGI(kTag, "Framebuffer fetch: input attachment descriptor pool #%zu (%u sets)", g_fetch_pools.size(), kSets);
+        }
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = g_fetch_pools.back();
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &g_fetch_set_layout;
+        if (vkAllocateDescriptorSets(dev, &ai, &set) == VK_SUCCESS) {
+            from = ai.descriptorPool;
+        } else {
+            set = VK_NULL_HANDLE;
+        }
+    }
+    if (set == VK_NULL_HANDLE) {
+        static std::atomic<uint32_t> s_warn{0};
+        if (s_warn.fetch_add(1, std::memory_order_relaxed) < 4) {
+            MLR_LOGE(kTag, "Framebuffer fetch: no input attachment set for a pass (pool allocation failed): fetch "
+                     "draws in it are dropped");
+        }
+        return VK_NULL_HANDLE;
+    }
+    VkDescriptorImageInfo ii[kMaxColorAttachments]{};
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    for (uint32_t i = 0; i < kMaxColorAttachments; ++i) {
+        ii[i].imageView = (i < n && color_views[i] != VK_NULL_HANDLE) ? color_views[i] : any;
+        ii[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;  // the subpass's layout of its color / input attachments
+    }
+    w.dstSet = set;
+    w.dstBinding = 0;
+    w.descriptorCount = kMaxColorAttachments;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+    w.pImageInfo = ii;
+    vkUpdateDescriptorSets(dev, 1, &w, 0, nullptr);
+    g_fetch_sets.emplace(fb, std::make_pair(set, from));
+    return set;
+}
+
+// The framebuffer is being destroyed (no command buffer that used it is pending): its input attachment set goes too.
+void release_fetch_set(VkFramebuffer fb) {
+    std::lock_guard lock(g_fetch_pool_mtx);
+    auto it = g_fetch_sets.find(fb);
+    if (it == g_fetch_sets.end()) return;
+    vkFreeDescriptorSets(g_vk->device(), it->second.second, 1, &it->second.first);
+    g_fetch_sets.erase(it);
+}
+
+// Without rasterization-order access: what earlier draws of the pass wrote to the color attachments becomes visible
+// to the input attachment reads of the next fetch draw (the subpass's by-region self-dependency allows the barrier).
+// Fragments of one draw that overlap still race, as Vulkan gives no order without the extension.
+void fetch_barrier_locked(VkCommandBuffer cmd) {
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         VK_DEPENDENCY_BY_REGION_BIT, 1, &mb, 0, nullptr, 0, nullptr);
+}
+
+// The subpass self-dependency of a fetch pass (fetch_barrier_locked and the ordering of attachment writes before
+// input attachment reads).
+constexpr VkSubpassDependency kFetchSelfDep{0, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                            VK_ACCESS_INPUT_ATTACHMENT_READ_BIT, VK_DEPENDENCY_BY_REGION_BIT};
+
 // Writes the sampled descriptor (binding 0) and, for ShaderWrite textures, the storage descriptor
 // (binding 2) at the same slot. `layout` is the texture's home layout (tex_home_layout()).
 void register_bindless_texture_id(uint64_t gpu_id, VkImageView array_view,
@@ -660,9 +798,20 @@ void register_bindless_texture_id(uint64_t gpu_id, VkImageView array_view,
     if (slot >= table) {
         MLR_LOGW(kTag, "bindless texture slot %u exceeds binding %u table (%u); texture unbound",
                  slot, sampled_binding, table);
+        std::lock_guard lock(g_bindless_mtx);
+        if (SlotDiag* d = slot_diag_locked(gpu_id)) d->sampled_binding = 0xFF;
         return;
     }
+    if (sampled_binding == 4 && g_dbg_black_cubes.load(std::memory_order_relaxed) && g_fallback_view_cube != VK_NULL_HANDLE) {
+        // Launcher Debug "Black cube maps" (texture garbage hunt): every cube texture reads the zeroed fallback cube
+        // (reflection captures, sky light). The view keeps its own layout rule: the fallback is GENERAL.
+        array_view = g_fallback_view_cube;
+        layout = VK_IMAGE_LAYOUT_GENERAL;
+        storage_view = VK_NULL_HANDLE;
+    }
     std::lock_guard lock(g_bindless_mtx);
+    SlotDiag* sdiag = slot_diag_locked(gpu_id);
+    if (sdiag) sdiag->sampled_binding = static_cast<uint8_t>(sampled_binding + 1);
     VkDescriptorImageInfo di[2]{};
     di[0].imageView = array_view;
     di[0].imageLayout = layout;
@@ -689,9 +838,11 @@ void register_bindless_texture_id(uint64_t gpu_id, VkImageView array_view,
             w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
             w[1].pImageInfo = &di[1];
             count = 2;
+            if (sdiag) sdiag->storage_binding = static_cast<uint8_t>(storage_binding + 1);
         } else {
             MLR_LOGW(kTag, "storage image slot %u exceeds binding %u table (%u); shader writes dropped",
                      slot, storage_binding, storage_table);
+            if (sdiag) sdiag->storage_binding = 0xFF;
         }
     }
     vkUpdateDescriptorSets(g_vk->device(), count, w, 0, nullptr);
@@ -729,7 +880,8 @@ std::pair<uint32_t, uint32_t> texture_buffer_layout(uint64_t mtl_fmt) {
     return {0, 0};
 }
 
-void probe_log_draw(MlrMTLRenderCommandEncoder* enc, const char* what);  // frame probe (defined with cenc_dispatch)
+// Frame probe (defined with cenc_dispatch); true = drop the draw (machlator_skip_passes).
+bool probe_log_draw(MlrMTLRenderCommandEncoder* enc, const char* what);
 
 // Publishes texture buffer `tex` (backed by GPU memory at `addr`, `bytes` long) in the table.
 void register_texture_buffer(MlrMTLTexture* tex, uint64_t addr, uint8_t* host, uint64_t bytes) {
@@ -947,14 +1099,113 @@ void register_bindless_depth_texture_id(uint64_t gpu_id, VkImageView array_view,
     if (SlotDiag* d = slot_diag_locked(gpu_id)) d->depth_view = 1;
 }
 
-// `smp` -> binding 1, `cmp_smp` (compareEnable variant of the same MTLSamplerState) -> binding 7.
+void write_bindless_sampler_slot(uint32_t slot, VkSampler smp, VkSampler cmp_smp);
+
+// `smp` -> binding 1, `cmp_smp` (compareEnable variant of the same MTLSamplerState) -> binding 7. The slots from
+// kConstexprSamplerFirstSlot up belong to constexpr samplers (realize_constexpr_samplers): an MTLSamplerState id
+// reaching them stays unbound (logged once) rather than replacing a shader's built-in sampler.
 void register_bindless_sampler_id(uint64_t gpu_id, VkSampler smp, VkSampler cmp_smp) {
     if (!ensure_bindless_infra() || smp == VK_NULL_HANDLE || gpu_id < 0x20000001ULL) return;
     uint32_t slot = static_cast<uint32_t>(gpu_id - 0x20000001ULL);
-    if (slot >= kMaxBindlessSamplers) {
-        MLR_LOGW(kTag, "sampler slot %u exceeds bindless sampler table (%u); sampler unbound", slot, kMaxBindlessSamplers);
+    if (slot >= kConstexprSamplerFirstSlot) {
+        static std::atomic<bool> s_warned{false};
+        if (!s_warned.exchange(true)) {
+            MLR_LOGW(kTag, "sampler slot %u reaches the constexpr sampler slots (%u..%u) or beyond; sampler unbound "
+                     "(this and later ones)", slot, kConstexprSamplerFirstSlot, kMaxBindlessSamplers - 1);
+        }
         return;
     }
+    write_bindless_sampler_slot(slot, smp, cmp_smp);
+}
+
+// Constexpr samplers (constexpr_sampler.hpp): every state the translator registered gets a VkSampler (and a compare
+// twin) in its reserved slot. Called after each shader translation and before pipelines are built, so a shader's
+// slots are filled before its first draw. States loaded from the cache file are realized on the first call.
+void realize_constexpr_samplers() {
+    static std::mutex s_mtx;
+    static VkDevice s_dev = VK_NULL_HANDLE;
+    static size_t s_done = 0;
+    if (!g_vk || g_vk->device() == VK_NULL_HANDLE) return;
+    std::lock_guard lk(s_mtx);
+    if (constexpr_sampler_count() == s_done && s_dev == g_vk->device()) return;
+    if (!ensure_bindless_infra()) return;
+    const VkDevice dev = g_vk->device();
+    if (s_dev != dev) {
+        s_dev = dev;
+        s_done = 0;
+    }
+    uint64_t bits = 0;
+    uint32_t slot = 0;
+    while (constexpr_sampler_at(s_done, bits, slot)) {
+        ++s_done;
+        ConstexprSampler cs;
+        std::string why;
+        if (!decode_constexpr_sampler(bits, cs, why)) {
+            MLR_LOGW(kTag, "Constexpr sampler 0x%016llx (slot %u): %s: left as the default sampler",
+                     static_cast<unsigned long long>(bits), slot, why.c_str());
+            continue;
+        }
+        auto addr = [](uint32_t a) {
+            switch (a) {
+                case 0: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;  // clamp_to_zero: transparent black border
+                case 2: return VK_SAMPLER_ADDRESS_MODE_REPEAT;
+                case 3: return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
+                case 4: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+                default: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            }
+        };
+        VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        sci.magFilter = cs.mag_filter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+        sci.minFilter = cs.min_filter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+        sci.mipmapMode = cs.mip_filter == 2 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sci.addressModeU = addr(cs.s_address);
+        sci.addressModeV = addr(cs.t_address);
+        sci.addressModeW = addr(cs.r_address);
+        const bool border = cs.s_address == 4 || cs.t_address == 4 || cs.r_address == 4;
+        sci.borderColor = !border || cs.border_color == 0 ? VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK
+                          : cs.border_color == 1       ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK
+                                                       : VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+        const bool aniso = !cs.pixel_coord && cs.max_anisotropy > 1 && g_vk->sampler_anisotropy_enabled();
+        sci.anisotropyEnable = aniso ? VK_TRUE : VK_FALSE;
+        sci.maxAnisotropy = aniso ? std::min(static_cast<float>(cs.max_anisotropy), g_vk->max_sampler_anisotropy()) : 1.0f;
+        // mip_filter::none samples level 0 only (as MTLSamplerMipFilterNotMipmapped).
+        sci.minLod = cs.mip_filter == 0 ? 0.0f : cs.lod_min;
+        sci.maxLod = cs.mip_filter == 0 ? 0.0f : std::max(cs.lod_min, cs.lod_max);
+        if (cs.pixel_coord) {
+            // coord::pixel: Vulkan unnormalizedCoordinates constraints (VUID-01072..01077).
+            sci.unnormalizedCoordinates = VK_TRUE;
+            sci.magFilter = sci.minFilter;
+            sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            sci.minLod = sci.maxLod = 0.0f;
+            if (sci.addressModeU != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            if (sci.addressModeV != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        }
+        VkSampler smp = VK_NULL_HANDLE, cmp = VK_NULL_HANDLE;
+        if (vkCreateSampler(dev, &sci, nullptr, &smp) != VK_SUCCESS || smp == VK_NULL_HANDLE) {
+            MLR_LOGE(kTag, "Constexpr sampler 0x%016llx (slot %u): vkCreateSampler failed: default sampler used",
+                     static_cast<unsigned long long>(bits), slot);
+            continue;
+        }
+        if (!sci.unnormalizedCoordinates) {
+            // MSL compare_func: none, less, less_equal, greater, greater_equal, equal, not_equal, always, never.
+            static const VkCompareOp kCmp[] = {VK_COMPARE_OP_NEVER,         VK_COMPARE_OP_LESS,
+                                               VK_COMPARE_OP_LESS_OR_EQUAL, VK_COMPARE_OP_GREATER,
+                                               VK_COMPARE_OP_GREATER_OR_EQUAL, VK_COMPARE_OP_EQUAL,
+                                               VK_COMPARE_OP_NOT_EQUAL,     VK_COMPARE_OP_ALWAYS,
+                                               VK_COMPARE_OP_NEVER};
+            VkSamplerCreateInfo c = sci;
+            c.compareEnable = VK_TRUE;
+            c.compareOp = kCmp[cs.compare_func < 9 ? cs.compare_func : 0];
+            if (vkCreateSampler(dev, &c, nullptr, &cmp) != VK_SUCCESS) cmp = VK_NULL_HANDLE;
+        }
+        write_bindless_sampler_slot(slot, smp, cmp);
+        MLR_LOGI(kTag, "Constexpr sampler 0x%016llx -> slot %u: %s", static_cast<unsigned long long>(bits), slot,
+                 describe_constexpr_sampler(cs).c_str());
+    }
+}
+
+void write_bindless_sampler_slot(uint32_t slot, VkSampler smp, VkSampler cmp_smp) {
+    if (slot >= kMaxBindlessSamplers || smp == VK_NULL_HANDLE) return;
     std::lock_guard lock(g_bindless_mtx);
     VkDescriptorImageInfo di[2]{};
     di[0].sampler = smp;
@@ -1062,7 +1313,7 @@ bool args_ring_next_chunk() MLR_REQUIRES(g_bindless_mtx) {
                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, c.buf) &&
             c.buf.mapped && c.buf.device_address) {
             register_buffer_range(c.buf.device_address, c.buf.size,
-                                  "args-ring chunk " + std::to_string(g_args_chunks.size()));
+                                  "args-ring chunk " + std::to_string(g_args_chunks.size()), c.buf.mapped);
             g_args_chunks.push_back(c);
             pick = g_args_chunks.size() - 1;
             MLR_LOGI(kTag, "Args ring grew to %zu chunks (%llu MiB): earlier chunks are still in flight on the GPU",

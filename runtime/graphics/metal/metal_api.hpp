@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
+#include <vector>
 
 #include "../../loader/symbol_resolver.hpp"
 #include "../vulkan/vk_context.hpp"
@@ -31,6 +33,23 @@ struct MetalPerfStats {
 
 void get_perf_stats(MetalPerfStats& out);
 
+// Full-HUD "Pipelines" row: totals since start (the launcher makes the 5 s rates). Atomics only, cheap to read.
+struct PipelineHudStats {
+    int32_t building_gfx = 0;      // threads inside a graphics pipeline / library compile now
+    int32_t building_cs = 0;       // threads inside a compute pipeline compile now
+    uint32_t queue_urgent = 0;     // compute pipelines a dispatch is skipping until built
+    uint32_t queue_background = 0; // built ahead of use (compute ahead of first dispatch, full compiles) + render PSO pool
+    uint64_t done_cached = 0;      // pipelines the driver had in its cache
+    uint64_t done_compiled = 0;    // pipelines compiled from scratch
+    uint64_t translated = 0;       // AIR -> SPIR-V translations done this run (new to the shader cache)
+    uint64_t waits = 0;            // times a game thread waited for a pipeline (compiled at a dispatch, waited for the pool)
+    uint64_t wait_ns = 0;          // their waiting time
+    uint64_t skips = 0;            // dispatches skipped while their compute pipeline was built in the background
+    int64_t last_ms_x10 = 0;       // compile time of the last pipeline compiled from scratch, 0.1 ms
+    char last_name[96] = {};       // its shader name ("gfx <fragment fn>" / "cs <kernel>")
+};
+void get_pipeline_hud_stats(PipelineHudStats& out);
+
 // Android surface lifecycle (JNI). surface_lost(): the SurfaceView went away (app in the background); called from
 // surfaceDestroyed, it releases the swapchain before it returns (GPU idle first). Until surface_available() hands over
 // the new window (acquired by the caller, ownership passes to the Metal layer; it is swapped in on the render thread),
@@ -46,6 +65,11 @@ void surface_resized(uint32_t width, uint32_t height);
 // swapchain is rebuilt at the next drawable.
 void set_present_unlocked(bool on);
 bool present_unlocked_requested();  // the last set_present_unlocked value (the runner seeds VkContext with it)
+// In-game setting (2026-12-10): the present-time spatial upscaler for a game without a MetalFX upscaler. 0 = bilinear
+// (blit), 1 = AMD FSR 1 (EASU + RCAS), 2 = Qualcomm SGSR 1. It runs when the game's frame is smaller than the swapchain
+// (the launcher gives the surface the screen's own size while one is chosen). `sharpness` 0..1. Any thread, any time;
+// read at every present.
+void set_present_upscaler(uint32_t mode, float sharpness);
 
 // Shader bring-up diagnostics. Must be set before register_metal_framework().
 struct MetalDebugOptions {
@@ -70,7 +94,7 @@ struct MetalDebugOptions {
     bool bc_decode_force = false;
     // Performance diagnostics (launcher switch): sampled GPU timestamps ("GPU profile" / "GPU top" log lines),
     // driver shader statistics and ir3 dumps of hot pipelines. Off removes their GPU and CPU cost.
-    bool perf_diagnostics = true;
+    bool perf_diagnostics = false;  // launcher Debug tab (2026-12-08: off unless asked)
 
     // PSO library (empty = off): every pipeline state the game creates is recorded here, version independent,
     // so warm_up_pipelines() can rebuild them into the VkPipelineCache before the game starts.
@@ -90,6 +114,9 @@ struct MetalDebugOptions {
     // A/B (marker file machlator_clear_new_cubes, 0.1.69): new colour cube textures are cleared to zero when created.
     // Did not change LoP's reflection noise (run 235749); kept as an A/B switch.
     bool clear_new_cubes = false;
+    // Launcher Debug "Zero new textures" (0.1.60, Lies of P wall artifacts): every new colour texture that is not
+    // block-compressed is cleared to zero when created (cubes included). Tells uninitialized texture contents apart.
+    bool clear_new_textures = false;
     // Experiment (marker file machlator_rbuf_views, 0.1.58): read-only buffer loads of render shaders through texel views
     // (metal_shaders.hpp rbuf_views). A shader cache variant of its own: the first run with it translates again.
     bool rbuf_views = false;
@@ -115,6 +142,9 @@ struct MetalDebugOptions {
     // vkAllocateMemory each; a freed range is zeroed on the GPU before reuse. false = the marker file
     // machlator_no_texture_pool (one allocation per texture, as up to 0.1.188).
     bool texture_pool = true;
+    // machlator_no_linear_alias (A/B, 0.2.14): a 2D texture over a buffer gets its own image (as up to 0.2.13), not a
+    // linear image over the buffer's memory.
+    bool linear_alias = true;
     // A game function whose SPIR-V is in the shader disk cache does not keep its VkShaderModule: the driver's module
     // is a second copy of the SPIR-V (~90 MiB over 2600 functions). Pipelines are compiled from a module made from
     // the cache entry for that compile (fn_module_for_compile). false = the marker file machlator_keep_shader_modules
@@ -138,6 +168,32 @@ struct MetalDebugOptions {
     // for the function (or the most common size of this run), so the first dispatch finds them ready instead of
     // compiling on the render thread. false = the marker file machlator_no_compute_precompile.
     bool compute_precompile = true;
+    // A/B (marker file machlator_compute_skip, 0.1.87): with set_async_compute on, a dispatch whose pipeline is still
+    // compiling in the background is skipped (the behaviour up to 0.1.86). Off by default: every dispatch waits for its
+    // pipeline (metal_runtime_pso_library.inl, compute_variant).
+    bool compute_skip = false;
+    // 0.1.105: newFunctionWithName:constantValues: specialises the function with the MTLFunctionConstantValues
+    // (lib_new_function_with_constants). false = the marker file machlator_no_function_constants (A/B: the values are
+    // dropped and the plain function is returned, every function constant undefined, as up to 0.1.104).
+    bool function_constants = true;
+    // 0.1.93: MTLRenderPipelineDescriptor.alphaToCoverageEnabled becomes VkPipelineMultisampleStateCreateInfo::
+    // alphaToCoverageEnable (BlendStates::alpha_to_coverage). false = the marker file machlator_no_alpha_to_coverage
+    // (A/B: the flag is ignored again, as up to 0.1.92).
+    bool alpha_to_coverage = true;
+    // 2026-12-07 (perf): render pipelines of passes without color attachments get no fragment stage when the game's
+    // fragment shader cannot change anything there (no discard, no depth / stencil / sample-mask output, no memory
+    // writes or atomics: MlrMTLFunction::frag_no_effects), and no stub fragment stage when the game gave none. The
+    // depth-only passes (shadow maps, depth prepass) then run no fragment waves at all. false = the marker file
+    // machlator_keep_depth_fs (A/B: the fragment stages stay, as before).
+    bool depth_only_no_fs = true;
+    // 2026-12-07 (mip audit): +[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:width:height:mipmapped:] and
+    // textureCubeDescriptor...:mipmapped: with YES give the full mip chain, floor(log2(max side)) + 1 levels, as Metal
+    // does; until now they gave 4. false = the marker file machlator_mipmapped_4 (A/B: 4 levels, as before). Games that
+    // call setMipmapLevelCount: afterwards (Unreal does) are not affected.
+    bool full_mip_chain = true;
+    // 2026-12-07, DIAGNOSTIC (marker machlator_vis_all_visible): every occlusion query slot is written "visible"
+    // (Boolean 1, Counting 65536) instead of the GPU's count. Not a fix.
+    bool vis_all_visible = false;
     // DIAGNOSTIC (marker file machlator_sync_test, idle black silhouettes, docs/optimization-audit-4.md P6): sites of
     // an extra full barrier, bits 1 = before every render pass, 2 = after every render pass, 4 = before every
     // dispatch, 8 = before every blit copy (word "barriers" = all four); 16 = at every render pass start only what the
@@ -148,6 +204,17 @@ struct MetalDebugOptions {
     // DIAGNOSTIC (marker file machlator_args_ring_delay, 2026-12-05, Adreno 830 DEVICE_LOST hunt): an args ring chunk is
     // reused only this many presents after its retire ticket was made (0 = as soon as the GPU finished with it).
     uint32_t args_ring_delay = 0;
+    // DIAGNOSTIC (launcher Debug "Draw bounds check", EXP 0x40000000, Adreno 830 DEVICE_LOST hunt, from CyPort 0.1.297):
+    // the CPU checks every draw's vertex / index / indirect reads against the bound buffers' sizes and logs
+    // "DRAW BOUNDS" lines. Off by default; costs CPU time while on.
+    bool draw_bounds_check = false;
+    // DIAGNOSTIC (marker file machlator_slot_quarantine [N], 0.1.75, texture garbage in Lies of P / Stray): a bindless
+    // texture slot the GPU is done with is given to a new texture only N presents later (0 = at once, as before).
+    uint32_t slot_quarantine = 0;
+    // DIAGNOSTICS (launcher Debug, 0.1.76, texture garbage hunt): every sampler reads only the largest mip; every cube
+    // texture reads a black fallback cube.
+    bool top_mip_only = false;
+    bool black_cubes = false;
     // DIAGNOSTIC (marker file machlator_no_depth_clamp, 0.1.195, black strands over trees on Turnip only):
     // setDepthClipMode:Clamp is ignored and geometry outside the depth range is clipped, as on Qualcomm's driver
     // (it has no dynamic depth clamp). Pipelines stay the same (the state is still dynamic, only its value is off).
@@ -158,6 +225,19 @@ struct MetalDebugOptions {
     // Fog and lighting are wrong on Turnip and right on Qualcomm (2026-11-26); this tells whether Turnip's variant of
     // the translation is the cause. 0 = what the driver needs (Turnip: none of them).
     uint32_t force_shader_quirks = 0;
+    // A/B (marker file machlator_translator_ab, 0.1.96): kTranslatorAb* bits of metal_shaders.hpp; a set bit translates
+    // as before the fix ("legacy_varyings" = 1, "legacy_sample_mask" = 2). 0 = every fix on.
+    uint32_t translator_ab = 0;
+    // Workaround for Mesa issue 17166 (Adreno 830 + Turnip: a large direct indexed draw hangs the GPU, "RBBM: GPC
+    // error"): the launcher's Debug switch (RunnerConfig::split_indexed_draws; the marker file is retired). 0 = decided at
+    // register_metal_framework by the GPU and driver (indexed_draw_split.hpp, draw_split::decide), 1 = off, 2 = forced
+    // on with a barrier between chunks, 3 = forced on without it. Threshold in indices, 0 = 6144.
+    uint32_t split_indexed_draws = 0;
+    uint32_t split_indexed_threshold = 0;
+    // ARM Mali only: forensic runs (GPU breadcrumbs) record each draw's buffer arguments on the CPU (Mali has no
+    // VK_AMD_buffer_marker, so no per-draw GPU breadcrumbs), and a DEVICE_LOST fault address found in game memory is
+    // traced to the draws that were given it. false = marker file machlator_no_mali_draw_records.
+    bool mali_draw_records = true;
     // A/B switch for the recording lock (docs/runtime-audit.md, R1 step 2.1, 2026-11-30): blit encoder copies, buffer ->
     // texture uploads and mipmap generation record in recording mode (shared lock + their command buffer) and no
     // longer stop every other recording thread. true = they take the lock exclusively again, exactly as up to 0.1.214
@@ -220,12 +300,40 @@ void get_startup_progress(int& stage, uint32_t& done, uint32_t& total);
 // 1/fps apart. Any thread, before or while the game runs; takes effect at the next frame.
 void set_fps_limit(uint32_t fps);
 
+// Thermal guard (on unless turned off): while the system's thermal headroom forecast says the phone is about to
+// throttle, game frames are held to 30 fps (frame pacing in nextDrawable, as set_fps_limit); released with margin.
+void set_thermal_guard(bool on);
+
+// Marker machlator_rt_family (off by default): MTLDevice supportsFamily: answers yes for Apple8 / Apple9 (1008 / 1009)
+// while Vulkan ray query is enabled, so games that gate ray tracing on the GPU family offer it. Before the game starts.
+void set_rt_gpu_family(bool on);
+
+// HDR output (before the game starts). `allowed`: the panel and the Vulkan surface take HDR10 and the marker
+// machlator_no_hdr is absent. A layer the game then sets to wantsExtendedDynamicRangeContent + RGBA16Float (scRGB) gets
+// an HDR10 swapchain (A2B10G10R10, ST 2084 PQ, BT.2020); its frame is encoded with scRGB 1.0 = `sdr_white_nits` and
+// clipped at `max_nits`. Not allowed: every layer stays SDR as before.
+void set_hdr_output(bool allowed, float sdr_white_nits, float max_nits);
+// The current swapchain is HDR10 (the launcher puts its window into the HDR color mode while it is: without that
+// some phones compose the HDR10 layer tone-mapped into SDR, and turning HDR on in the game changes nothing visible).
+bool hdr_output_on();
+
 // Low latency without frame generation (launcher / in-game panel; off by default since 0.1.198, before that on unless
 // the marker file machlator_no_low_latency existed): the game's next frame starts only as early as the GPU can begin
 // it (the committing thread sleeps after each present by a delay learned from how long the frame's first GPU work
 // queued), so its input is not a GPU frame old when the GPU draws it. Costs fps when the GPU is the limit (logs
 // 204159 / 204758: ~6 fps). Any thread, before or while the game runs; takes effect at the next frame.
 void set_low_latency(bool on);
+
+// "Do not wait for pipeline compiles" (launcher switch, off by default; 2026-12-08). On: render pipelines are compiled
+// by background threads, and a draw of a recurring scene pass whose pipeline is not ready yet is skipped instead of
+// stopping the frame for the compile (150-1300 ms each on a cold cache). The object shows up a few frames later.
+// Full-screen passes, passes without a depth attachment, passes seen for the first time and compute dispatches wait as
+// before. Any thread, before the game starts (a change while it runs applies to pipelines created afterwards).
+void set_render_pipelines_no_wait(bool on);
+// "Do not wait for shader compiles": a compute pipeline that is not built yet compiles on a background thread and the
+// dispatches that need it are skipped until it is ready (no stall of the frame; what the shader computes appears a
+// moment late the first time). A per-game setting of the launcher; before or while the game runs.
+void set_async_compute(bool on);
 
 // The game's own frame generation (its "MetalFX" Frame Generation setting; docs/metalfx_frame_interpolation.md,
 // section 9), launcher / in-game panel, any thread, before or while the game runs; takes effect at the next frame.
@@ -234,24 +342,56 @@ void set_low_latency(bool on);
 //   1 = camera reprojection (the camera matrices and depth; objects that move by themselves stay where they are);
 //   2 = the game's motion vectors (taken from the MetalFX upscaler; camera reprojection when there are none);
 //   3 = LSFG (the player's Lossless.dll) on the game's frame without the interface; frames it cannot make (no DLL,
-//       engine not ready) are made by motion vectors or the camera.
+//       engine not ready) are made by motion vectors or the camera;
+//   4 = AMD FSR 3.1 frame generation (built in: metal_runtime_mtlfx_fsrfg.inl) on the game's frame without the
+//       interface, from the game's motion vectors and depth plus optical flow; frames it cannot make (no vectors,
+//       unsupported formats) are made by motion vectors or the camera.
 // Every generator interpolates: the frame between the previous and the real frame, shown before it (half a game frame
 // of latency, no guessing). The extrapolation mode (0.1.162-0.1.234) was removed in 0.1.235.
 void set_game_fg(uint32_t engine);
+
+// Frame generation at present (for games without a frame generation of their own): which engine makes the frames
+// while framegen::set_live's multiplier is 2 or 3. Launcher / in-game panel, any thread, before or while the game runs.
+//   0 = LSFG (graphics/framegen/lsfg_host.hpp; needs the player's Lossless.dll at launch);
+//   1 = AMD FSR 3.1 frame generation (built in). One frame per game frame (x3 counts as x2). It needs the game's
+//       motion vectors and depth, which the runtime sees only while the game runs the MetalFX temporal upscaler;
+//       without them, or when the game is faster than half the display rate, no frame is made (the status line says
+//       why). The final frame is interpolated with its interface, which AMD's passes cannot tell from the scene.
+void set_present_fg_engine(uint32_t engine);
+uint32_t present_fg_engine();
+// Two independent UI stabilization switches for FSR 3.1 frame generation at present (both off by default; toggled live
+// from the in-game overlay for A/B testing):
+//   * hudless: captures the tone-mapped scene before the first UI Load render pass and enables AMD's HUDLess composition;
+//   * shader_guard: shader-side UI stabilization (optical-flow disocclusion/reset trust + per-pixel static HUD mask).
+void set_present_fg_fsr_ui(bool hudless, bool shader_guard);
+// The engine was 1 the last time it was set: the runner then asks for two more swapchain images at the start (an
+// engine switched on later works with what the swapchain has and may leave frames out).
+bool present_fg_fsr_chosen();
+// One line for the in-game panel about engine 1; "!" first marks a failure.
+std::string present_fg_fsr_status_text();
+// What the player should be told about engine 1 (the launcher's notice): 0 nothing, 1 the game gives no motion vectors
+// and LSFG makes the frames meanwhile, 2 no motion vectors and no frames (no LSFG), 3 vectors arrive but no frame is
+// made (a fault: the log says why). 0 while another engine is chosen.
+int present_fg_fsr_hint();
+// LSFG makes the generated frames in FSR 3.1's place (no motion vectors from the game).
+bool present_fg_lsfg_standing_in();
 // One line for the in-game panel: which generator made the recent generated frames, "" when the game's frame
 // generation has not run in this session.
 std::string game_fg_status_text();
 
 
-// The game's MetalFX temporal upscaler (its "MetalFX" resolution scaling) has two implementations (0.1.237):
+// The game's MetalFX temporal upscaler (its "MetalFX" resolution scaling) has three implementations (0.1.237):
 // 0 = ours (TAAU + RCAS, shaders/mtlfx_upscale.comp + mtlfx_rcas.comp), 1 = Snapdragon Game Super Resolution 2
-// (shaders/sgsr2_*.comp). Launcher / in-game panel, any thread, before or while the game runs; the next encode switches
-// and starts the new implementation's history afresh.
+// (shaders/sgsr2_*.comp), 2 = AMD FSR 3.1 (runtime/third_party/fsr3, shaders/fsr3_*.spv.inc), 3 = FSR 4: FSR 3.1 followed
+// by the port's INT8 network (graphics/nn/nn_vk.hpp; FSR 3.1 alone when it cannot run). Launcher / in-game panel,
+// any thread, before or while the game runs; the next encode switches and starts the new implementation's history
+// afresh.
 void set_mtlfx_upscaler(uint32_t impl);
 struct MtlfxUpscaleState {
     uint32_t chosen = 0;     // set_mtlfx_upscaler
     bool active = false;     // a temporal encode within the last 2 s (the game uses the MetalFX upscaler)
-    uint32_t impl = 0;       // implementation of the last temporal encode (SGSR 2 falls back to ours without vectors)
+    uint32_t impl = 0;       // implementation of the last temporal encode (SGSR 2 / FSR 3 fall back to ours when they
+                             // cannot run: no vectors; for FSR 3 also no depth)
     uint32_t in_w = 0, in_h = 0, out_w = 0, out_h = 0;  // its frame -> output size
 };
 void get_mtlfx_upscale_state(MtlfxUpscaleState& out);
@@ -281,6 +421,48 @@ void on_memory_trim(int level);
 // entries and flushes the log. Blocks until both are on disk (bounded by the cache write); the caller then ends
 // the process.
 void shutdown_flush();
+// The game panel's Debug "Frame probe" button: probes the next frame with draws (metal_runtime_frame_probe.inl: PROBE,
+// PROBETEX and PIXELS lines in the log, the sampled texels in <log_dir>/machlator_probe_f<frame>_<label>.txt). Works
+// without the Debug tab's diagnostics. False when a probe is already pending.
+bool request_frame_probe(const std::string& label, const std::string& log_dir);
+
+// --- Scheduled shader-input diagnostics (a game profile sets them up in image_ready; off otherwise) -----------------
+// Selected fields of one buffer a shader is given, read at its draws / dispatches during short windows of frames and
+// logged as "DIAGWATCH" lines, compared with the same-named fields of the reference watch's first hit of the same frame
+// (and, for a field named "Prev<X>", with <X> of the reference in the frame before). Draws are read on the CPU at the
+// draw (the buffer's host mapping); dispatches by a GPU copy right after the dispatch (CPU mapping for setBytes data).
+enum class DiagKind : uint8_t { F32 = 0, U32 = 1, I32 = 2, Mat4 = 3 };
+struct DiagField {
+    const char* name = "";  // short; equal names are compared across watches ("TWtoClip")
+    uint32_t offset = 0;    // bytes into the element
+    DiagKind kind = DiagKind::F32;
+    uint8_t count = 1;      // values (1..8; Mat4: 16 floats, count ignored)
+};
+struct DiagWatch {
+    std::string label;              // log name, e.g. "cull5"
+    std::vector<std::string> tags;  // shader tags as the log prints them: "cs:3b6aff00c43e"
+    char stage = 'c';               // 'v' vertex, 'f' fragment, 'c' compute: whose buffer / textures are read
+    uint32_t buffer = 0;            // buffer index of that stage; ~0u: no buffer
+    uint32_t stride = 0;            // bytes between elements (0: one element)
+    uint32_t elements = 1;          // elements read (at most 4, and what the buffer holds)
+    std::vector<DiagField> fields;
+    bool reference = false;         // the watch others are compared with (one)
+    bool textures = false;          // also list the bound textures (slot, image, size, levels, view levels)
+    uint32_t per_frame = 2;         // hits logged per frame (at most 8)
+};
+struct DiagSchedule {
+    uint32_t first_frame = 600;   // the first window opens at this present (0: only when request_diag_window asks)
+    uint32_t again_after_s = 30;  // the second window this many seconds after the first (0: no second one)
+    uint32_t frames = 3;          // frames per window (at most 8)
+    std::string tex_dump_tag;     // a texture dump (TEXDUMP lines) of this shader at the start of every window
+    bool tex_history = true;      // per-level write history of textures (TEXHIST lines next to TEXDUMP)
+};
+// At most 16 watches; only before the first frame (later calls are logged and ignored).
+void add_diag_watch(DiagWatch w);
+void set_diag_schedule(const DiagSchedule& s);
+// Opens a window at the next present (when none is open; at most 4 windows in a run), e.g. once the profile sees the
+// game in play: a fixed present number can fall into a menu or a loading screen (Palworld log 190020). Any thread.
+void request_diag_window(const char* why);
 
 // Maps Apple MTLPixelFormat enum to VkFormat (unmapped formats log once and return RGBA8Unorm).
 VkFormat mtl_pixel_format_to_vk(uint64_t mtl_fmt);

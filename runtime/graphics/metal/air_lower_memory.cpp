@@ -35,6 +35,20 @@ void AirLowering::split_u64(uint32_t v64, uint32_t& lo, uint32_t& hi) {
     }
 }
 
+// u32 -> u64 zero extension (see zext_by_join in air_lower.hpp): {v32, 0} joined by OpBitcast uvec2 -> u64, the form
+// the driver self-test checks (packUint2x32), or OpUConvert where the driver handles 64-bit values correctly.
+uint32_t AirLowering::zext_u64(uint32_t v32) {
+    const uint32_t r = spv.alloc_id();
+    if (!zext_by_join) {
+        spv.emit_op(113 /* OpUConvert */, {t_u64, r, v32});
+        return r;
+    }
+    const uint32_t v2 = spv.alloc_id();
+    spv.emit_op(80 /* OpCompositeConstruct */, {t_v2u32, v2, v32, spv.const_u32(0)});
+    spv.emit_op(124 /* OpBitcast */, {t_u64, r, v2});
+    return r;
+}
+
 uint32_t AirLowering::guard_addr(uint32_t addr_u64, uint32_t* mask_out) {
     auto op = [&](uint32_t opcode, uint32_t type, std::initializer_list<uint32_t> args) {
         uint32_t id = spv.alloc_id();
@@ -245,8 +259,17 @@ uint32_t AirLowering::emit_stage_args_load(uint32_t spv_val_type, uint64_t align
 // the 32-bit dynamic offset as the offset of load_global_offset (ldg base + register offset, no 64-bit add).
 // `read_only` (constant memory): the words are addressed as OpAccessChain(Block { NonWritable uint[] }, 0, i)
 // instead (see ro_block_ptr_type); the deref chain is the same cast + array offset for Turnip.
-uint32_t AirLowering::emit_root_load(uint32_t air_t, uint32_t res_t, uint32_t root, uint32_t off, uint32_t dyn, bool read_only) {
+// `align`: what the AIR load promises for the address of word 0; used only with aligned_word_loads() (Mali), where word
+// k states the largest power of two dividing both it and 4k (at most 16), so the driver may join the words.
+uint32_t AirLowering::emit_root_load(uint32_t air_t, uint32_t res_t, uint32_t root, uint32_t off, uint32_t dyn, bool read_only,
+                                     uint64_t align) {
     if (root == 0 || (off & 3u) != 0 || air_t >= mod.types.size()) return 0;
+    const uint64_t a0 = aligned_word_loads() ? std::clamp<uint64_t>(align & (~align + 1), 4, 16) : 4;
+    auto word_align = [a0](uint32_t k) -> uint32_t {
+        if (k == 0) return static_cast<uint32_t>(a0);
+        const uint32_t b = 4u * k;
+        return static_cast<uint32_t>(std::min<uint64_t>(a0, b & (~b + 1)));
+    };
     const AirType& at = mod.types[air_t];
     uint32_t words = 0;
     if ((at.kind == AirType::Float || at.kind == AirType::Int) && at.bits == 32) {
@@ -329,7 +352,19 @@ uint32_t AirLowering::emit_root_load(uint32_t air_t, uint32_t res_t, uint32_t ro
         spv.emit_op(120 /* OpConvertUToPtr */, {t_ptr_psb_u32_s4, base_ptr, root});
     }
     std::vector<uint32_t> w;
+    uint32_t w_ptr0 = 0;
+    // A dynamic index: words 1..N-1 at constant offsets of word 0's pointer (kTranslatorAbLegacyRootLoad restores one
+    // signed root + (dyn + k) index per word, which Turnip neither vectorizes nor shares the 64-bit add of).
+    const bool chain = dyn != 0 && words > 1 && !(translator_ab() & kTranslatorAbLegacyRootLoad);
     for (uint32_t k = 0; k < words; ++k) {
+        if (chain && k > 0) {
+            const uint32_t elem_ptr = spv.alloc_id();
+            spv.emit_op(67 /* OpPtrAccessChain */, {t_ptr_psb_u32_s4, elem_ptr, w_ptr0, spv.const_u32(k)});
+            const uint32_t v = spv.alloc_id();
+            spv.emit_op(61 /* OpLoad */, {t_u32, v, elem_ptr, 0x2 /* Aligned */, word_align(k)});
+            w.push_back(v);
+            continue;
+        }
         uint32_t idx = spv.const_u32(off / 4 + k);
         if (dyn != 0) {
             const uint32_t sum = spv.alloc_id();
@@ -342,8 +377,9 @@ uint32_t AirLowering::emit_root_load(uint32_t air_t, uint32_t res_t, uint32_t ro
         } else {
             spv.emit_op(67 /* OpPtrAccessChain */, {t_ptr_psb_u32_s4, elem_ptr, base_ptr, idx});
         }
+        if (k == 0) w_ptr0 = elem_ptr;
         const uint32_t v = spv.alloc_id();
-        spv.emit_op(61 /* OpLoad */, {t_u32, v, elem_ptr, 0x2 /* Aligned */, 4});
+        spv.emit_op(61 /* OpLoad */, {t_u32, v, elem_ptr, 0x2 /* Aligned */, word_align(k)});
         w.push_back(v);
     }
     uint32_t raw = w[0];
@@ -423,10 +459,17 @@ void AirLowering::emit_rbuf_fn(uint32_t words) {
     const uint32_t base_ptr = spv.alloc_id();
     spv.emit_op(120 /* OpConvertUToPtr */, {t_ptr_psb_u32_s4, base_ptr, root});
     std::vector<uint32_t> w;
+    const bool chain = !(translator_ab() & kTranslatorAbLegacyRootLoad);  // as in emit_root_load
+    uint32_t ep0 = 0;
     for (uint32_t k = 0; k < words; ++k) {
-        const uint32_t idx = k == 0 ? widx : op2(128, t_u32, widx, spv.const_u32(k));
         const uint32_t ep = spv.alloc_id();
-        spv.emit_op(67 /* OpPtrAccessChain */, {t_ptr_psb_u32_s4, ep, base_ptr, idx});
+        if (chain && k > 0) {
+            spv.emit_op(67 /* OpPtrAccessChain */, {t_ptr_psb_u32_s4, ep, ep0, spv.const_u32(k)});
+        } else {
+            const uint32_t idx = k == 0 ? widx : op2(128, t_u32, widx, spv.const_u32(k));
+            spv.emit_op(67 /* OpPtrAccessChain */, {t_ptr_psb_u32_s4, ep, base_ptr, idx});
+        }
+        if (k == 0) ep0 = ep;
         const uint32_t v = spv.alloc_id();
         spv.emit_op(61 /* OpLoad */, {t_u32, v, ep, 0x2 /* Aligned */, 4});
         w.push_back(v);
@@ -535,6 +578,7 @@ std::string AirLowering::multi_shape(const std::vector<uint32_t>& vals, MultiLoc
 // of local pointers.
 uint32_t AirLowering::static_local_root(uint32_t vid, int depth) {
     if (vid >= mod.values.size() || depth > 64) return ~0u;
+    if (auto sp = same_ptr_phis.find(vid); sp != same_ptr_phis.end()) return static_local_root(sp->second, depth + 1);
     if (lp_root_memo.empty()) lp_root_memo.assign(mod.values.size(), ~2u);
     if (lp_root_memo[vid] != ~2u) return lp_root_memo[vid];
     lp_root_memo[vid] = ~0u;  // cycle guard (loop phis): provisionally "not local"
@@ -1220,8 +1264,7 @@ void AirLowering::lower_gep(const AirInst& inst) {
                     spv.emit_op(128 /* OpIAdd */,
                                 {t_u32, off32, sh, spv.const_u32(static_cast<uint32_t>(total_const))});
                 }
-                const uint32_t off64 = spv.alloc_id();
-                spv.emit_op(113 /* OpUConvert */, {t_u64, off64, off32});
+                const uint32_t off64 = zext_u64(off32);
                 a64 = spv.alloc_id();
                 spv.emit_op(128 /* OpIAdd */, {t_u64, a64, bv.guarded_root, off64});
             } else {
@@ -1434,6 +1477,44 @@ void AirLowering::lower_load(const AirInst& inst) {
                     return;
                 }
             }
+            if (std::vector<std::pair<std::vector<uint32_t>, uint32_t>> lanes;
+                !same_width(et, res_t) && r_air < mod.types.size() && mod.types[r_air].kind == AirType::Int &&
+                mod.types[r_air].bits == 64 && l_air < mod.types.size() &&
+                (mod.types[l_air].kind == AirType::Struct || mod.types[l_air].kind == AirType::Array) &&
+                local_lanes32(l_air, 2, lanes)) {
+                // An i64 load from the start of a local struct / array (0.2.61, Resident Evil Village's
+                // BitonicSort256CS / MergeCS swap a threadgroup { float key, uint value } as one i64): the two 32-bit
+                // scalars at byte offsets 0 and 4, packed low word first. A missing second scalar (padding) reads 0.
+                const uint32_t v2t = spv.type_vector(t_u32, 2);
+                std::vector<uint32_t> cc{v2t, spv.alloc_id()};
+                for (const auto& [lp, lair] : lanes) {
+                    if (lair == ~0u) {
+                        cc.push_back(spv.const_u32(0));
+                        continue;
+                    }
+                    const uint32_t st = map_type(lair);
+                    uint32_t sp = local_ptrs[pvi].spv_ptr;
+                    if (!lp.empty()) {
+                        sp = spv.alloc_id();
+                        std::vector<uint32_t> ops{spv.type_pointer(local_ptrs[pvi].storage, st), sp, local_ptrs[pvi].spv_ptr};
+                        for (uint32_t i : lp) ops.push_back(spv.const_u32(i));
+                        spv.emit_op(65 /* OpAccessChain */, ops);
+                    }
+                    uint32_t v = spv.alloc_id();
+                    spv.emit_op(61 /* OpLoad */, {st, v, sp});
+                    if (st != t_u32) {
+                        const uint32_t b = spv.alloc_id();
+                        spv.emit_op(124 /* OpBitcast */, {t_u32, b, v});
+                        v = b;
+                    }
+                    cc.push_back(v);
+                }
+                spv.emit_op(80 /* OpCompositeConstruct */, cc);
+                spv.emit_op(124 /* OpBitcast */, {res_t, out_id, cc[1]});
+                mod.values[inst.val_idx].spv_id = out_id;
+                mod.values[inst.val_idx].spv_type = res_t;
+                return;
+            }
             if (!same_width(et, res_t)) {
                 fail_reason = "Mismatched local load type (local " + std::to_string(spv.numeric_type_bits(et)) +
                               " bits, load " + std::to_string(spv.numeric_type_bits(res_t)) + " bits, local AIR kind " +
@@ -1465,9 +1546,9 @@ void AirLowering::lower_load(const AirInst& inst) {
             const AirValue& pv = mod.values[pvi];  // emit_root_load does not touch mod.values
             root_id = pv.guarded_dyn_signed
                           ? emit_root_load(inst.explicit_type, res_t, pv.guarded_dyn_base, pv.guarded_off, 0,
-                                           ro)
+                                           ro, align)
                           : emit_root_load(inst.explicit_type, res_t, pv.guarded_root, pv.guarded_off,
-                                           pv.guarded_dyn, ro);
+                                           pv.guarded_dyn, ro, align);
         }
         if (root_id != 0) {
             out_id = root_id;
@@ -1570,7 +1651,40 @@ void AirLowering::lower_store(const AirInst& inst) {
                 spv.emit_op(62 /* OpStore */, {dst_ptr, narrow});
                 return;
             }
-            if (dst_et == val_spv_t) {
+            std::vector<std::pair<std::vector<uint32_t>, uint32_t>> lanes64;
+            const bool i64_into_lanes = dst_et != val_spv_t && !(db != 0 && db == vb) && v_air < mod.types.size() &&
+                                        mod.types[v_air].kind == AirType::Int && mod.types[v_air].bits == 64 &&
+                                        d_air < mod.types.size() &&
+                                        (mod.types[d_air].kind == AirType::Struct ||
+                                         mod.types[d_air].kind == AirType::Array) &&
+                                        local_lanes32(d_air, 2, lanes64);
+            if (i64_into_lanes) {
+                // An i64 stored at the start of a local struct / array (the store half of the swap in
+                // BitonicSort256CS / MergeCS, see the load): low word -> offset 0, high word -> offset 4.
+                // The words by split_u64: OpBitcast u64 -> uvec2 loses 16 bits of the low word on Qualcomm's
+                // compiler (driver self-test), where split_u64 converts and shifts instead.
+                uint32_t words[2] = {};
+                split_u64(val_id, words[0], words[1]);
+                for (uint32_t k = 0; k < 2; ++k) {
+                    const auto& [lp, lair] = lanes64[k];
+                    if (lair == ~0u) continue;
+                    const uint32_t st = map_type(lair);
+                    uint32_t lane = words[k];
+                    if (st != t_u32) {
+                        const uint32_t bc = spv.alloc_id();
+                        spv.emit_op(124 /* OpBitcast */, {st, bc, lane});
+                        lane = bc;
+                    }
+                    uint32_t sp = local_ptrs[pvi].spv_ptr;
+                    if (!lp.empty()) {
+                        sp = spv.alloc_id();
+                        std::vector<uint32_t> ops{spv.type_pointer(local_ptrs[pvi].storage, st), sp, local_ptrs[pvi].spv_ptr};
+                        for (uint32_t i : lp) ops.push_back(spv.const_u32(i));
+                        spv.emit_op(65 /* OpAccessChain */, ops);
+                    }
+                    spv.emit_op(62 /* OpStore */, {sp, lane});
+                }
+            } else if (dst_et == val_spv_t) {
                 spv.emit_op(62 /* OpStore */, {dst_ptr, val_id});
             } else if (db != 0 && db == vb) {
                 uint32_t bc = spv.alloc_id();
@@ -1734,6 +1848,7 @@ void AirLowering::setup_memory_guard() {
     // returns only 16 bits of the low word for a value loaded from a push constant or from memory (metal_runtime's
     // driver self-test sets u64_split_by_bitcast_ok), so there it is a truncating convert and a shift.
     split_by_bitcast = u64_split_by_bitcast_ok();
+    zext_by_join = !split_by_bitcast && !(translator_ab() & kTranslatorAbLegacyAddr64);
     split_u64(null_bda, null_lo, null_hi);
     static_assert(0x7FFFFu + 4u * kDynNullWordMask + kMaxGuardedOffsetDyn < kWriteSinkOffset,
                   "dynamic guarded offsets must stay in the null buffer's zero region");

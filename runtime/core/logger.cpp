@@ -26,7 +26,7 @@ namespace {
 
 std::mutex g_log_mutex;
 LogSinkFn g_custom_sink = nullptr;
-LogLevel g_min_level = LogLevel::Info;
+std::atomic<LogLevel> g_min_level{LogLevel::Info};  // read by every log_msg call, without a lock
 std::atomic<int> g_log_fd{-1};
 bool g_also_logcat = true;
 
@@ -195,10 +195,9 @@ void set_log_sink(LogSinkFn sink) {
     g_custom_sink = sink;
 }
 
-void set_min_log_level(LogLevel level) {
-    std::lock_guard lock(g_log_mutex);
-    g_min_level = level;
-}
+void set_min_log_level(LogLevel level) { g_min_level.store(level, std::memory_order_relaxed); }
+
+LogLevel min_log_level() { return g_min_level.load(std::memory_order_relaxed); }
 
 bool enable_file_logging(const char* file_path, bool also_logcat) {
     if (!file_path || !*file_path) return false;
@@ -266,10 +265,11 @@ bool log_first_time(const char* key) {
 }
 
 void log_msg(LogLevel level, const char* tag, const char* fmt, ...) {
-    if (static_cast<int>(level) < static_cast<int>(g_min_level)) {
+    if (static_cast<int>(level) < static_cast<int>(g_min_level.load(std::memory_order_relaxed))) {
         return;
     }
     char buf[2048];
+    buf[0] = '\0';  // a format error (vsnprintf < 0) logs an empty line, not stack bytes
     va_list args;
     va_start(args, fmt);
     std::vsnprintf(buf, sizeof(buf), fmt, args);

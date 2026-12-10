@@ -157,6 +157,52 @@ private fun testMachO() {
     check("an empty file is not Mach-O", !MachO.probe(ByteArray(4096), 0).isMachO)
 }
 
+// A thin arm64 Mach-O header of the given file type (2 = MH_EXECUTE, 6 = MH_DYLIB), padded.
+private fun thinArm64(fileType: Int): ByteArray {
+    fun le32(v: Int) = byteArrayOf(v.toByte(), (v ushr 8).toByte(), (v ushr 16).toByte(), (v ushr 24).toByte())
+    return le32(0xFEEDFACF.toInt()) + le32(MachO.CPU_ARM64) + le32(0) + le32(fileType) + ByteArray(64)
+}
+
+// Aspyr's Game Guide (Civilization VI): CFBundleExecutable is a launcher that execv()s GameGuide's play executable.
+private fun testGameGuide(tmp: File) {
+    println("-- Game Guide launcher (synthetic bundle)")
+    tmp.deleteRecursively()
+    val app = File(tmp, "Civ6.app")
+    val macos = File(app, "Contents/MacOS").apply { mkdirs() }
+    fun plist(guide: String) = File(app, "Contents/Info.plist").writeText(
+        """<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
+        <key>CFBundleExecutable</key><string>Civ6_Exe</string><key>CFBundleIdentifier</key><string>com.aspyr.civ6.steam</string>
+        $guide</dict></plist>""")
+    plist("""<key>GameGuide</key><dict><key>AppStorePlayExecutable</key><string>/Contents/MacOS/Civ6_Exe_Child</string>
+        <key>SteamDefaultPlayExecutable</key><string>/Contents/MacOS/Civ6_Exe_Child</string></dict>""")
+    File(macos, "Civ6_Exe").writeBytes(thinArm64(MachO.MH_EXECUTE))
+    // Universal x86_64 + arm64, the arm64 slice at 0x1000.
+    val fat = be32(0xCAFEBABE.toInt()) + be32(2) +
+        be32(MachO.CPU_X86_64) + be32(3) + be32(0x800) + be32(80) + be32(12) +
+        be32(MachO.CPU_ARM64) + be32(0) + be32(0x1000) + be32(80) + be32(12)
+    File(macos, "Civ6_Exe_Child").writeBytes(fat + ByteArray(0x1000 - fat.size) + thinArm64(MachO.MH_EXECUTE))
+    File(macos, "libtbb.dylib").writeBytes(thinArm64(6))
+    File(macos, "GameCore_XP2.dll").writeBytes(thinArm64(6))
+    eq("arm64 file type of a universal executable", MachO.arm64FileType(File(macos, "Civ6_Exe_Child")), MachO.MH_EXECUTE)
+    eq("arm64 file type of a dylib", MachO.arm64FileType(File(macos, "libtbb.dylib")), 6)
+    val b = MacBundles.inspect(app)
+    eq("Game Guide: the game's executable", b?.executable?.name, "Civ6_Exe_Child")
+    eq("Game Guide: problem", b?.problem, null)
+    eq("Game Guide: launcher", MacBundles.gameGuideLauncher(app)?.name, "Civ6_Exe")
+    eq("Game Guide: what can be started (no launcher, no libraries)", MacBundles.launchTargets(app).map { it.file.name },
+        listOf("Civ6_Exe_Child"))
+    // The play executable missing: the bundle's own executable, as before.
+    File(macos, "Civ6_Exe_Child").delete()
+    eq("Game Guide without its play executable", MacBundles.inspect(app)?.executable?.name, "Civ6_Exe")
+    eq("no launcher then", MacBundles.gameGuideLauncher(app), null)
+    // No GameGuide dictionary: CFBundleExecutable; libraries are still not offered.
+    File(macos, "Other").writeBytes(thinArm64(MachO.MH_EXECUTE))
+    plist("")
+    eq("no Game Guide", MacBundles.inspect(app)?.executable?.name, "Civ6_Exe")
+    eq("no Game Guide: what can be started", MacBundles.launchTargets(app).map { it.file.name }, listOf("Civ6_Exe", "Other"))
+    tmp.deleteRecursively()
+}
+
 private fun testIcns() {
     println("-- icns")
     check("not an icns", Icns.bestPng("hello, this is not an icon".toByteArray()) == null)
@@ -172,6 +218,7 @@ fun main(args: Array<String>) {
     testMachO()
     testIcns()
     testGeneratedPlists(generated)
+    testGameGuide(File(generated, "gameguide"))
     var games = 0
     for (arg in args.drop(1)) {
         val (key, path) = arg.split("=", limit = 2)

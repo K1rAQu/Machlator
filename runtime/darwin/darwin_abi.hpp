@@ -239,14 +239,34 @@ struct DarwinPthreadOnce {
     char opaque[8];
 };
 
+// darwin_signals.cpp. For the runtime's crash handler, first thing: a hardware fault in the guest's MAP_JIT code is
+// handed to the guest's own handler for that signal (kept aside by darwin_sigaction), in Darwin's siginfo / ucontext
+// layouts. true = the guest handled it and the context was updated: return from the signal. Async-signal-safe.
+bool guest_fault_dispatch(int linux_sig, void* siginfo, void* ucontext);
+
 int linux_errno_to_darwin(int linux_err);
 int darwin_errno_to_linux(int darwin_err);
 int* darwin_errno_ptr();
 void sync_darwin_errno_from_host();
 
+// Descriptors the game owns (darwin_errno_fs.cpp). Every shim that hands the game a new descriptor passes it through
+// guest_fd_adopt (returns fd; negative values pass through, errno untouched); the game's close() closes only adopted
+// descriptors and answers EBADF (logged) for any other number, so a double close or a stale handle never closes one
+// of Android's. guest_fd_to_stdio: the game gave fd to fdopen(). guest_fd_check_replace: false (EBADF set, logged)
+// when dup2 onto `to` would close an open descriptor the game does not hold. guest_fd_stdio_seen: fd belongs to a FILE
+// the game holds (fopen, fileno): read / write / lseek / fstat on it are not refused even if the game once closed an
+// earlier descriptor with this number.
+int guest_fd_adopt(int fd);
+void guest_fd_to_stdio(int fd);
+void guest_fd_stdio_seen(int fd);
+bool guest_fd_check_replace(int to, const void* caller);
+
 // Path remapping (macOS bundle / sandbox paths -> Android game/save paths)
 void set_path_mappings(const std::string& app_bundle_dir, const std::string& user_data_dir);
 std::string remap_darwin_path(const char* path);
+// A macOS install path of the game ("/Applications/<name>/") that the game opens by its full name: served from the
+// game folder (set_path_mappings' app_bundle_dir). Profiles name it; logged once.
+void add_game_path_alias(const std::string& macos_dir);
 // Serves host_path (a file the runtime wrote into its own data folder) for every game path that ends with suffix
 // (ASCII case-insensitive), so a game file can be changed without touching the read-only game folder. Logged once per
 // suffix when first served.
@@ -255,5 +275,12 @@ void set_game_file_override(const std::string& suffix, const std::string& host_p
 // archive/mac can both exist where the storage tells case apart) and per archive folder the number of entries and
 // .archive files, with the names of the .archive files. Evidence for runs where the game opens only some archives.
 void log_game_archive_tree(const std::string& game_root);
+
+// File I/O journal (darwin_errno_fs.cpp): failed and short reads of the game's files, and the files it opened last.
+// write_file_io_report: one summary line ("File reads: N failed, M short in K file(s)"); with `details` (a crash on
+// the game's own check) also the last read problems, the files opened last and a conclusion. Async-signal-tolerant:
+// fixed arrays, no allocation; `emit` gets one finished line at a time.
+void journal_open(const char* path);
+void write_file_io_report(void (*emit)(const char*), bool details);
 
 }  // namespace machlator::darwin

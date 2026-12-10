@@ -5,6 +5,8 @@ import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ActivityInfo
+import android.os.Build
 import android.graphics.Color
 import android.os.Bundle
 import android.os.Handler
@@ -15,11 +17,6 @@ import android.os.Process
 import android.os.SystemClock
 import android.system.Os
 import android.system.OsConstants
-import android.text.SpannableStringBuilder
-import android.text.Spanned
-import android.text.TextUtils
-import android.text.style.ForegroundColorSpan
-import android.graphics.Typeface
 import android.hardware.input.InputManager
 import android.view.Gravity
 import android.view.KeyEvent
@@ -32,8 +29,6 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.FrameLayout
-import android.widget.LinearLayout
-import android.widget.TextView
 import android.widget.Toast
 import java.io.File
 import java.util.Locale
@@ -55,6 +50,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         const val EXTRA_LOG_PATH = "log_path"
         const val EXTRA_ALARM_SEC = "alarm_sec"
         const val EXTRA_DEBUG_LOG = "debug_log"
+        const val EXTRA_DEBUG_MODE = "debug_mode"             // the Debug tab's switch: Debug-only choices (FSR 4) apply
         const val EXTRA_SHADER_DEBUG = "shader_debug"
         const val EXTRA_PSO_WARMUP_ONLY = "pso_warmup_only"
         const val EXTRA_RENDER_WIDTH = "render_width"
@@ -68,9 +64,14 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         const val EXTRA_PSO_WARMUP = "pso_warmup"
         const val EXTRA_PERF_DIAG = "perf_diagnostics"
         const val EXTRA_GPU_BREADCRUMBS = "gpu_breadcrumbs"
+        const val EXTRA_SPLIT_DRAWS = "split_indexed_draws"   // MachlatorJni.SPLIT_DRAWS_*: Debug switch, 0 = Auto
+        const val EXTRA_PIPELINES_NO_WAIT = "pipelines_no_wait"  // skip draws whose pipeline is still compiling
         const val EXTRA_AB_FLAGS = "ab_flags"
         const val EXTRA_LSFG_DLL = "lsfg_dll"                 // path of the player's Lossless.dll, "" = no frame gen
         const val EXTRA_GAME_RAM_MB = "game_ram_mb"           // memory the game is told the machine has; 0 = real
+        // "Steam" mode: the app id to sign the Steam host in for on the start screen (steamSignIn); 0 = offline.
+        const val EXTRA_STEAM_APP_ID = "steam_app_id"
+        const val EXTRA_DISCORD_STUB = "discord_stub"         // a bundled Discord SDK replaced by the runtime's stub
         const val EXTRA_FILES_CHECK = "files_check"           // the launcher's game file check of this start, for the log
 
         /** Render width for `height` at the screen's aspect ratio (a multiple of 8). */
@@ -100,6 +101,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
          * cooling devices, limits-management and hotplug / isolation zones, trip set points, virtual (skin-model)
          * zones. Matched against the lower-case zone type.
          */
+        // A sensor this far above the next hottest of its kind is a momentary misreading (maxTempC).
+        private const val TEMP_SPIKE_C = 25.0
         private val NOT_A_SENSOR = listOf("step", "cdev", "cooling", "lmh", "limit", "hotplug", "isolat", "trip", "throttl", "virt")
     }
 
@@ -137,21 +140,27 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private var launched: Boolean
         get() = gameRunning
         set(v) { gameRunning = v }
-    private lateinit var overlayText: TextView
-    private val logRows = ArrayList<TextView>()
+    // The HUD card over the game (GameHud): its rows are filled here, from the runtime's counters and the phone's sensors.
+    private lateinit var hud: GameHud
     private val perfHandler = Handler(Looper.getMainLooper())
     // [4]: frames added by frame generation (cumulative), [5]: stub shaders, [6]: GPU busy ns seen from the CPU
     private val perfStats = LongArray(7)
-    private lateinit var stubText: TextView  // red row while shaders run as stubs after GPU faults
     private var stubToastShown = false
     private var fgWindowMs = 0L
     private var fgWindowFrames = 0L
     private var fgRate = 0.0
-    private lateinit var loadText: TextView
+    // Detailed HUD: pipelines being built, queued and done (two rows; the second only while something happens).
+    private val pipeStats = LongArray(11)
+    // Detailed HUD with FSR 4 chosen: its conv path and GPU time, or why FSR 3.1 runs alone.
+    private val fsr4State = IntArray(9)
+    // Detailed HUD, a game from a PC: transfer rate and how many reads the phone's cache answered (runtime/vfs).
+    private val netStats = LongArray(7)
+    private var netPrev = LongArray(3)  // bytes fetched, hits, misses at the previous sample
+    private var netPrevAt = 0L
+    // Totals of the last 5 s, one sample per 0.5 s (waits, wait ns, skips): the rates of the row.
+    private val pipeHistory = ArrayDeque<LongArray>()
     private var cpuTempZones: List<File>? = null  // thermal_zone*/temp of CPU / GPU sensors, found on first use
     private var gpuTempZones: List<File>? = null
-    // CPU / GPU / battery temperatures, coloured by how hot each is; shown after the FPS (full HUD modes).
-    private var tempsText: CharSequence = ""
     private var lastThermalStatus = -1  // PowerManager.currentThermalStatus last written to the log
     private var lastBatteryKey = ""     // battery band / charging / power saver last written to the log
     private var lastGpuQueueNs = 0L
@@ -176,11 +185,18 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private var votedSurface: Surface? = null
     private var votedSurfaceHz = 0f
     // Runtime GPU timestamps (the HUD GPU-load fallback needs them).
-    private var perfDiag = true
+    private var perfDiag = false
     private var abFlags = 0  // MachlatorJni.AB_*: A/B switches of the runtime audit (launcher debug mode)
     // Values the settings panel changes while the game runs (shared with the launcher through a file).
     private lateinit var live: LiveSettings
-    private lateinit var hudBox: LinearLayout
+
+    /**
+     * What the launcher found about MetalFX in the game's files (MetalFxProbe, its cache in the game's data folder);
+     * null = not searched yet. Decides the overlay's upscaler and frame generation choices and the engine that runs.
+     */
+    private val metalFx: MetalFxProbe.Support? by lazy {
+        GameLibrary.current?.let { MetalFxProbe.cached(File(GameLibrary.dataDir(this, it.id), "metalfx.txt")) }
+    }
     private lateinit var settingsPanel: GameSettingsPanel
     // The PSO compile screen has no game picture: its progress is the log, so the full HUD always shows there.
     private var psoWarmupOnly = false
@@ -335,25 +351,48 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         null
     }
 
-    private fun maxTempC(zones: List<File>?): Double? = zones?.mapNotNull { readTempC(it) }?.maxOrNull()
+    /**
+     * The hottest sensor of a kind, without a lone spike: one Snapdragon core sensor can read ~105 °C for a moment
+     * while its neighbours sit at 50-60 °C and the system's thermal status stays "none" (user report, 0.2.82, CPU at
+     * 8 %). A reading more than [TEMP_SPIKE_C] above the next hottest of at least three is skipped (logged, rarely);
+     * a real heat-up moves the neighbouring cores too and is shown.
+     */
+    private fun maxTempC(zones: List<File>?): Double? {
+        val all = zones?.mapNotNull { readTempC(it) }?.sortedDescending() ?: return null
+        if (all.isEmpty()) return null
+        if (all.size >= 3 && all[0] - all[1] > TEMP_SPIKE_C) {
+            val now = SystemClock.uptimeMillis()
+            if (now - lastSpikeLogAt > 60_000L) {
+                lastSpikeLogAt = now
+                MachlatorJni.nativeLogLine(String.format(Locale.US,
+                    "HUD: temperature spike skipped: one sensor at %.1f C, the next hottest at %.1f C (%d sensors; logged once a minute)",
+                    all[0], all[1], all.size))
+            }
+            return all[1]
+        }
+        return all[0]
+    }
+    private var lastSpikeLogAt = Long.MIN_VALUE / 2
 
     /**
-     * Colour of a temperature: green, yellow, orange, red. Chip sensors (CPU / GPU) by where Snapdragon parts start
-     * and keep throttling (~85-95 °C); the battery by Android's own limits for charging and warnings (~40-45 °C).
+     * A temperature as a HUD value: plain while it is fine, amber when hot, red when about to throttle. Chip sensors
+     * (CPU / GPU) by where Snapdragon parts start and keep throttling (~85-95 °C); the battery by Android's own limits
+     * for charging and warnings (~42-45 °C).
      */
-    private fun tempColor(c: Double, battery: Boolean): Int {
-        val (warm, hot, crit) = if (battery) Triple(38.0, 42.0, 45.0) else Triple(70.0, 85.0, 95.0)
+    private fun tempValue(c: Double?, battery: Boolean): CharSequence {
+        if (c == null) return "—"
+        val text = String.format(Locale.US, "%.0f°", c)
+        val (hot, crit) = if (battery) 42.0 to 45.0 else 85.0 to 95.0
         return when {
-            c >= crit -> 0xFFFF4A5A.toInt()
-            c >= hot -> 0xFFFF9F1C.toInt()
-            c >= warm -> 0xFFFCEE0A.toInt()
-            else -> 0xFF9CFF57.toInt()
+            c >= crit -> hud.colored(text, Ui.DANGER)
+            c >= hot -> hud.colored(text, Ui.WARN)
+            else -> text
         }
     }
 
     /**
-     * CPU / GPU / battery temperatures for the FPS line, each in its own colour. The system thermal status is not
-     * shown; it goes to the log when it changes.
+     * CPU / GPU / battery temperatures for the detailed HUD. The system thermal status is not shown; it goes to the
+     * log when it changes.
      */
     private fun updateTemps() {
         if (cpuTempZones == null) {
@@ -363,22 +402,12 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val battery = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val battTenths = battery?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE) ?: Int.MIN_VALUE
         val cpu = maxTempC(cpuTempZones)
+        // The background shader compiles (PSO warm-up) slow down as the CPU heats up (compile_gov).
+        if (cpu != null) MachlatorJni.nativeSetCpuTemp(cpu.toFloat())
         val gpu = maxTempC(gpuTempZones)
         val batt = if (battTenths != Int.MIN_VALUE) battTenths / 10.0 else null
-        val sb = SpannableStringBuilder()
-        fun add(label: String, c: Double?, isBattery: Boolean) {
-            sb.append(if (sb.isEmpty()) "  " else " ").append(label).append(' ')
-            if (c == null) {
-                sb.append("—")
-                return
-            }
-            val start = sb.length
-            sb.append(String.format(Locale.US, "%.0f°", c))
-            sb.setSpan(ForegroundColorSpan(tempColor(c, isBattery)), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        }
-        add("CPU", cpu, false)
-        add("GPU", gpu, false)
-        add(tr("BAT", "АКБ"), batt, true)
+        val parts = arrayListOf<Pair<String, CharSequence>>(
+            "CPU" to tempValue(cpu, false), "GPU" to tempValue(gpu, false), tr("Battery", "Батарея") to tempValue(batt, true))
         // Battery charge: on a nearly empty battery the phone's battery limiter lowers GPU / CPU clocks with no thermal
         // status at all (log 20261201_160858: 2 %, every shader 20-25 % slower than an hour before on a hotter phone).
         val level = battery?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
@@ -387,12 +416,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val plugged = (battery?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         val saver = pm.isPowerSaveMode
-        if (pct in 0..15 && !plugged) {
-            val start = sb.length
-            sb.append(" $pct%")
-            sb.setSpan(ForegroundColorSpan(0xFFFF4A5A.toInt()), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        }
-        tempsText = sb
+        if (pct in 0..15 && !plugged) parts += tr("charge", "заряд") to hud.colored("$pct%", Ui.DANGER)
+        hud.temps.text = hud.line(*parts.toTypedArray())
         val batteryKey = "${when { pct < 0 -> -1; pct <= 5 -> 5; pct <= 10 -> 10; pct <= 15 -> 15; pct <= 20 -> 20; else -> 100 }}" +
             "/$plugged/$saver"
         if (batteryKey != lastBatteryKey) {
@@ -432,6 +457,37 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         0L
     }
 
+    // The game's threads' CPU time at the last look (tid -> utime + stime, clock ticks) and when that was.
+    private var threadTicks = HashMap<Int, Long>()
+    private var threadTicksMs = 0L
+    private val clockTicks = runCatching { Os.sysconf(OsConstants._SC_CLK_TCK) }.getOrDefault(100L).coerceAtLeast(1L)
+
+    /**
+     * The busiest thread of this process over the time since the last call, in percent of one core (0..100); -1 on the
+     * first call or when /proc/self/task cannot be read. A process may read its own threads' stat files.
+     */
+    private fun busiestThreadPct(nowMs: Long): Int {
+        val tasks = File("/proc/self/task").listFiles() ?: return -1
+        val ticks = HashMap<Int, Long>(tasks.size * 2)
+        var top = 0L
+        for (t in tasks) {
+            val tid = t.name.toIntOrNull() ?: continue
+            val s = runCatching { File(t, "stat").readText() }.getOrNull() ?: continue
+            // Fields after the name in parentheses (the name may hold spaces): state is field 3, utime 14, stime 15.
+            val f = s.substring(s.lastIndexOf(')') + 2).split(' ')
+            val v = (f.getOrNull(11)?.toLongOrNull() ?: continue) + (f.getOrNull(12)?.toLongOrNull() ?: 0L)
+            ticks[tid] = v
+            val before = threadTicks[tid] ?: continue
+            if (v - before > top) top = v - before
+        }
+        val dt = nowMs - threadTicksMs
+        val first = threadTicksMs == 0L
+        threadTicks = ticks
+        threadTicksMs = nowMs
+        if (first || dt <= 0) return -1
+        return (top * 1000L * 100L / clockTicks / dt).coerceIn(0L, 100L).toInt()
+    }
+
     /** CPU / GPU / RAM line, refreshed once a second (rates over that second). */
     private fun updateLoadLine() {
         val now = SystemClock.elapsedRealtime()
@@ -439,10 +495,15 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val gpuBusyNs = perfStats[3]
         val gpuQueueNs = perfStats[6]
         val dtMs = now - lastLoadWallMs
+        // The busiest thread: read only while the detailed HUD shows it (a hundred-odd small files a second).
+        val topThreadPct = if (hud.detailed) busiestThreadPct(now) else { threadTicksMs = 0L; -1 }
         if (lastLoadWallMs != 0L && dtMs > 0) {
-            // Apps cannot read /proc/stat since Android 8: CPU is this process's load over all cores.
-            val cpuPct = ((cpuMs - lastCpuMs) * 100L / (dtMs * cores)).coerceIn(0L, 100L)
-            val coresBusy = (cpuMs - lastCpuMs).toDouble() / dtMs
+            // Apps cannot read /proc/stat since Android 8: CPU is this process's load (all its threads' CPU time,
+            // CLOCK_PROCESS_CPUTIME_ID) over the cores it may run on: all of them, or the ones left by the "CPU cores
+            // for the game" setting (2026-12-10: up to then always all of them, so a game held to 4 cores never
+            // showed more than 50 %).
+            val usable = if (live.cpuMask != 0L) java.lang.Long.bitCount(live.effectiveCpuMask()).coerceIn(1, cores) else cores
+            val cpuPct = ((cpuMs - lastCpuMs) * 100L / (dtMs * usable)).coerceIn(0L, 100L)
             // GPU load: kgsl sysfs (system-wide) where the device lets apps read it; otherwise how long our own
             // command buffers kept the GPU busy over wall time: GPU timestamps with performance diagnostics on, the
             // submit -> completion spans the runtime always tracks otherwise.
@@ -450,16 +511,21 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             val tsNs = gpuBusyNs - lastGpuBusyNs
             val busyNs = if (perfDiag && tsNs > 0L) tsNs else gpuQueueNs - lastGpuQueueNs
             val gpuPct = kgsl?.toLong() ?: (busyNs / 10_000L / dtMs).coerceIn(0L, 100L)
-            val gpuStr = "$gpuPct%"
             activityManager.getMemoryInfo(memInfo)
             val usedB = memInfo.totalMem - memInfo.availMem
-            val ramPct = if (memInfo.totalMem > 0) usedB * 100L / memInfo.totalMem else 0L
             val gb = 1024.0 * 1024.0 * 1024.0
-            loadText.text = String.format(
-                Locale.US,
-                tr("Game CPU: %d%% (%.1f cores) | GPU: %s | RAM: %d%% (%.1f/%.1f GB, game %.1f GB)", "CPU игры: %d%% (%.1f ядра) | GPU: %s | ОЗУ: %d%% (%.1f/%.1f ГБ, игра %.1f ГБ)"),
-                cpuPct, coresBusy, gpuStr, ramPct, usedB / gb, memInfo.totalMem / gb, readProcessRss() / gb,
-            )
+            // The row is built only while it is on screen; the counters below stay current either way.
+            if (hud.detailed) {
+                hud.load.text = hud.line(
+                    "CPU" to "$cpuPct%",
+                    // The busiest thread's share of one core: a game held back by one thread (its main or render
+                    // thread at 100 %) shows a low total above.
+                    tr("thread", "поток") to (if (topThreadPct >= 0) "$topThreadPct%" else "—"),
+                    "GPU" to "$gpuPct%",
+                    tr("RAM", "ОЗУ") to String.format(Locale.US, tr("%.1f / %.1f GB", "%.1f / %.1f ГБ"), usedB / gb, memInfo.totalMem / gb),
+                    tr("game", "игра") to String.format(Locale.US, tr("%.1f GB", "%.1f ГБ"), readProcessRss() / gb),
+                )
+            }
         }
         lastLoadWallMs = now
         lastCpuMs = cpuMs
@@ -467,8 +533,12 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         lastGpuQueueNs = gpuQueueNs
     }
 
-    private lateinit var startupText: TextView
-    private val startupProgress = IntArray(3)
+    private lateinit var loadingView: LoadingView
+    /** The start screen shows the store's sign-in (before the runtime starts): its progress is not the runtime's. */
+    @Volatile private var storeSigningIn = false
+    /** "Start without Steam" pressed while the Steam host signs in. */
+    @Volatile private var steamSkipped = false
+    private val startupProgress = IntArray(4)  // stage, done, total, compile heat level
     private var startupSinceMs = 0L
     private var gfxApplied = false
 
@@ -506,11 +576,13 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
-    /** The centred note of the start-up phase; gone for good once the game has presented a frame. */
+    /** The loading screen of the start-up phase; gone for good once the game has presented a frame. */
     private fun updateStartupNote(frames: Long) {
-        if (startupText.visibility != View.VISIBLE) return
+        if (loadingView.visibility != View.VISIBLE || loadingView.alpha < 1f) return
+        // The store's sign-in has the screen (and its own clock) until it is done.
+        if (storeSigningIn) return
         if (frames > 0) {
-            startupText.visibility = View.GONE
+            loadingView.finish()
             reportGameState(loading = false)
             return
         }
@@ -521,14 +593,73 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val secs = (SystemClock.elapsedRealtime() - startupSinceMs) / 1000
         MachlatorJni.nativeGetStartupProgress(startupProgress)
         val (stage, done, total) = startupProgress
-        val pct = if (total > 0) " ${done * 100L / total} %" else ""
-        startupText.text = when (stage) {
-            1 -> tr("Shader warm-up: preparing $done / $total$pct\nnot frozen: the driver is compiling ahead of time", "Прогрев шейдеров: подготовка $done / $total$pct\nэто не зависание — драйвер компилирует заранее")
-            2 -> tr("Shader warm-up: compiling $done / $total$pct\nnot frozen: the game will run without stutter afterwards", "Прогрев шейдеров: компиляция $done / $total$pct\nэто не зависание — потом игра пойдёт без рывков")
-            3 -> tr("Loading the game into memory…", "Загрузка игры в память…")
-            4 -> tr("The game is starting… $secs s", "Игра запускается… $secs с")
-            else -> tr("Starting… $secs s", "Запуск… $secs с")
+        loadingView.set(stage, done, total, secs, startupProgress[3])
+    }
+
+    /**
+     * HDR output (0.1.110 test, Control on the owner's phone: the HDR10 swapchain was made and its window dataspace
+     * confirmed, yet turning HDR on in the game changed nothing visible). Android composes an HDR10 layer at the
+     * display's current HDR/SDR ratio: without a request from the app the system may keep it at 1 (the PQ picture is
+     * tone-mapped into the SDR range). While the game's swapchain is HDR10 the window asks for HDR
+     * (Window.colorMode = COLOR_MODE_HDR); it goes back to the default when the game turns HDR off. The ratio the system
+     * gives (Display.getHdrSdrRatio, API 34) goes into the log at the switch, 2 s later and on every change.
+     */
+    private var hdrWindow = false
+    private var hdrRatioLogs = 0
+    private var hdrRatioListener: java.util.function.Consumer<android.view.Display>? = null
+
+    private fun hdrRatioText(): String {
+        if (Build.VERSION.SDK_INT < 34) return "HDR/SDR ratio: not reported before Android 14"
+        val d = display ?: return "HDR/SDR ratio: no display"
+        return if (d.isHdrSdrRatioAvailable) String.format(Locale.US, "HDR/SDR ratio %.2f", d.hdrSdrRatio)
+        else "HDR/SDR ratio: not available on this display"
+    }
+
+    private fun updateHdrWindowMode() {
+        val on = MachlatorJni.nativeIsHdrOutput()
+        if (on == hdrWindow) return
+        hdrWindow = on
+        window.colorMode = if (on) ActivityInfo.COLOR_MODE_HDR else ActivityInfo.COLOR_MODE_DEFAULT
+        MachlatorJni.nativeLogLine("HDR window: game swapchain ${if (on) "HDR10" else "SDR"} -> window color mode " +
+            "${if (on) "HDR" else "default"} (now ${window.colorMode}); ${hdrRatioText()}")
+        perfHandler.postDelayed({
+            MachlatorJni.nativeLogLine("HDR window 2 s after the switch (${if (hdrWindow) "HDR" else "SDR"}): ${hdrRatioText()}")
+        }, 2000L)
+        if (Build.VERSION.SDK_INT >= 34 && hdrRatioListener == null) {
+            val d = display
+            if (d != null && d.isHdrSdrRatioAvailable) {
+                val l = java.util.function.Consumer<android.view.Display> { disp ->
+                    if (hdrRatioLogs < 20) {
+                        hdrRatioLogs++
+                        MachlatorJni.nativeLogLine(String.format(Locale.US,
+                            "HDR window: display HDR/SDR ratio changed to %.2f (game HDR %s)", disp.hdrSdrRatio,
+                            if (hdrWindow) "on" else "off"))
+                    }
+                }
+                d.registerHdrSdrRatioChangedListener(mainExecutor, l)
+                hdrRatioListener = l
+            }
         }
+    }
+
+    // FSR 3.1 frame generation that cannot work (FsrFgHint): told once per new reason, as a long toast, so the player
+    // knows to turn on the game's MetalFX upscaler (or to send the log). The same reason again only after a minute.
+    private var fsrHint = FsrFgHint.NONE
+    private var fsrHintShownCode = FsrFgHint.NONE
+    private var fsrHintShownMs = 0L
+
+    private fun checkFsrFgHint() {
+        val code = MachlatorJni.nativeGetFsrFgHint()
+        val prev = fsrHint
+        fsrHint = code
+        if (code == prev) return  // told already while this reason lasts
+        val text = FsrFgHint.text(code) ?: return
+        val now = SystemClock.elapsedRealtime()
+        // A reason that comes and goes is told again only after a minute.
+        if (code == fsrHintShownCode && now - fsrHintShownMs < 60_000L) return
+        fsrHintShownCode = code
+        fsrHintShownMs = now
+        Toast.makeText(this, text, Toast.LENGTH_LONG).show()
     }
 
     private val perfUpdater = object : Runnable {
@@ -547,24 +678,29 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 fgWindowFrames = perfStats[4]
                 fgWindowMs = nowMs
             }
-            val fgStr = if (fgRate > 0.5) String.format(Locale.US, tr(" → %.1f with LSFG", " → %.1f с LSFG"), fpsX10 / 10.0 + fgRate) else ""
+            if (tick % 4 == 0) checkFsrFgHint()
+            // LSFG stands in for FSR 3.1 while the game gives no motion vectors (fsrHint 1).
+            val fgName = if (LiveSettings.effectiveFgEngine(live.fgEngine, metalFx) == LiveSettings.FG_ENGINE_FSR &&
+                fsrHint != FsrFgHint.NO_VECTORS_LSFG) "FSR" else "LSFG"
+            val fgStr = if (fgRate > 0.5) String.format(Locale.US, tr("%.1f with $fgName", "%.1f с $fgName"), fpsX10 / 10.0 + fgRate) else ""
             val mode = hudMode
             // Temperatures (every 2 s) also when the HUD is off: their thermal-status log line keeps working.
             if (tick % 8 == 0) updateTemps()
-            if (mode != LiveSettings.HUD_OFF) {
-                // Frame count and draws per second are in the log ("Present frame" lines), not on screen.
-                val fps = "FPS: $fpsStr$fgStr ($msStr)"
-                overlayText.text = if (mode == LiveSettings.HUD_FPS) fps else SpannableStringBuilder(fps).append(tempsText)
-            }
+            // Frame count and draws per second are in the log ("Present frame" lines), not on screen.
+            if (mode != LiveSettings.HUD_OFF) hud.setFps(fpsStr, msStr, fgStr)
             showShaderStubs(perfStats[5])
             updateStartupNote(frames)
             updatePreferredDisplayMode()
             checkDisplayRate()
+            updateHdrWindowMode()
             // The saved presets of the game's graphics groups go in once the game can take them (its config system
             // exists and it draws); the runtime keeps them if the game applies its own settings later.
             if (!gfxApplied && frames > 0 && tick % 4 == 0) gfxApplied = GameGraphics.applyAll(live)
             // The load line keeps its counters current even while hidden (its rates are differences).
             if (tick % 4 == 0) updateLoadLine()
+            if (tick % 2 == 0 && hud.showsPipelines) updatePipelineRows()
+            if (tick % 2 == 0) updateFsr4Row(mode >= LiveSettings.HUD_FULL)
+            if (tick % 4 == 0 && mode >= LiveSettings.HUD_FULL) updateNetRow()
             tick++
             if (mode == LiveSettings.HUD_FULL_LOG) showRecentLog()
             perfHandler.postDelayed(this, 250L)
@@ -582,6 +718,16 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         if (kotlin.math.abs(hz - sentDisplayHz) < 0.5f) return
         sentDisplayHz = hz
         MachlatorJni.nativeSetDisplayRate(hz)
+    }
+
+    /** The screen's HDR capabilities for the runtime log (evidence for HDR output; the game still sees SDR). */
+    @Suppress("DEPRECATION")  // supportedHdrTypes: the replacement (Display.Mode.supportedHdrTypes) needs API 34
+    private fun sendDisplayHdr() {
+        val caps = try { display?.hdrCapabilities } catch (_: Throwable) { null }
+        var types = 0
+        caps?.supportedHdrTypes?.forEach { t -> if (t in 1..4) types = types or (1 shl (t - 1)) }
+        MachlatorJni.nativeSetDisplayHdr(types, caps?.desiredMaxLuminance ?: 0f,
+            caps?.desiredMaxAverageLuminance ?: 0f, caps?.desiredMinLuminance ?: 0f)
     }
 
     /**
@@ -641,12 +787,109 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
+    /**
+     * Full-HUD "Pipelines" rows, every 0.5 s. Busy: what is being built (graphics / compute), what waits in the queues
+     * (urgent = compute a dispatch is skipping; background = built ahead of use), done (from the driver's cache /
+     * compiled, AIR->SPIR-V translations), waits and skips over the last 5 s, and the last compile with its time.
+     * Quiet: one short row, "Pipelines: idle, N built".
+     */
+    private fun updatePipelineRows() {
+        val s = pipeStats
+        val last = MachlatorJni.nativeGetPipelineStats(s)
+        pipeHistory.addLast(longArrayOf(s[7], s[8], s[9]))
+        while (pipeHistory.size > 11) pipeHistory.removeFirst()  // 10 steps of 0.5 s = 5 s
+        val old = pipeHistory.first()
+        val waits = s[7] - old[0]
+        val waitMs = (s[8] - old[1]) / 1_000_000
+        val skips = s[9] - old[2]
+        val building = s[0] + s[1]
+        val queued = s[2] + s[3]
+        val built = s[4] + s[5]
+        if (building == 0L && queued == 0L && waits == 0L && skips == 0L) {
+            hud.pipe.text = hud.line(tr("Pipelines", "Пайплайны") to String.format(Locale.US, tr("idle, %d built", "простой, собрано %d"), built))
+            hud.pipe2.visibility = android.view.View.GONE
+            return
+        }
+        hud.pipe.text = hud.line(
+            tr("Pipelines: building", "Пайплайны: строятся") to String.format(Locale.US, tr("%d gfx + %d compute", "%d гр. + %d выч."), s[0], s[1]),
+            tr("queue", "очередь") to String.format(Locale.US, tr("%d urgent + %d background", "%d срочно + %d фон"), s[2], s[3]),
+            tr("done", "готово") to String.format(Locale.US, tr("%d cached + %d new, %d translated", "%d кэш + %d новых, %d перев."), s[4], s[5], s[6]),
+        )
+        val parts = arrayListOf<Pair<String, CharSequence>>(
+            tr("Last 5 s: waits", "За 5 с: ожиданий") to String.format(Locale.US, tr("%d (%d ms)", "%d (%d мс)"), waits, waitMs),
+            tr("skips", "пропусков") to "$skips",
+        )
+        if (last.isNotEmpty()) parts += tr("last", "последний") to String.format(Locale.US, tr("%s %.1f ms", "%s %.1f мс"), last, s[10] / 10.0)
+        hud.pipe2.text = hud.line(*parts.toTypedArray())
+        hud.pipe2.visibility = android.view.View.VISIBLE
+    }
+
+    /**
+     * Full-HUD FSR 4 row, every 0.5 s, while FSR 4 is the chosen MetalFX upscaler: "FSR4 <path> <µs> мкс" while the
+     * network runs (path dot = OpSDot, plain = unpacked products; "calibrating" while both are measured), or why FSR 3.1
+     * runs alone.
+     */
+    private fun updateFsr4Row(full: Boolean) {
+        val fsr4Text = hud.fsr4
+        if (!full || live.upscalerInUse() != LiveSettings.MTLFX_FSR4) {
+            fsr4Text.visibility = android.view.View.GONE
+            return
+        }
+        MachlatorJni.nativeGetMtlfxState(fsr4State)
+        val state = fsr4State[6]
+        val us = fsr4State[7]
+        val path = fsr4State[8] and 15
+        val bench = if (fsr4State[8] and 16 != 0) tr(" (speed test)", " (тест скорости)") else ""
+        val pathName = when (path) {
+            1 -> "dot"
+            2 -> "plain"
+            else -> tr("calibrating", "калибровка")
+        }
+        fsr4Text.text = when (state) {
+            1 -> if (us > 0) "FSR4 $pathName $us " + tr("µs", "мкс") + bench else "FSR4 $pathName$bench"
+            2 -> "FSR4 → FSR 3.1: " + MachlatorJni.nativeGetFsr4Reason()
+            else -> tr("FSR4: waiting for the game's MetalFX upscaler", "FSR4: ждёт апскейлер MetalFX игры")
+        }
+        fsr4Text.setTextColor(if (state == 2) Ui.WARN else Ui.MUTED)
+        fsr4Text.visibility = android.view.View.VISIBLE
+    }
+
+    /**
+     * Full-HUD network row of a game from a PC, every second: MB/s received from the PC, the share of block reads the
+     * phone's cache answered (over the last second), the cache's fill and errors. Hidden for a game on the phone.
+     */
+    private fun updateNetRow() {
+        val netText = hud.net
+        if (!MachlatorJni.nativeGetNetStats(netStats)) {
+            netText.visibility = android.view.View.GONE
+            return
+        }
+        val now = android.os.SystemClock.elapsedRealtime()
+        val dt = if (netPrevAt == 0L) 0L else now - netPrevAt
+        val bytes = netStats[0] - netPrev[0]
+        val hits = netStats[1] - netPrev[1]
+        val misses = netStats[2] - netPrev[2]
+        netPrev = longArrayOf(netStats[0], netStats[1], netStats[2])
+        netPrevAt = now
+        val mbs = if (dt > 0) bytes / 1e6 / (dt / 1000.0) else 0.0
+        val hitPct = if (hits + misses > 0) hits * 100 / (hits + misses) else 100L
+        val totalPct = if (netStats[1] + netStats[2] > 0) netStats[1] * 100 / (netStats[1] + netStats[2]) else 100L
+        val parts = arrayListOf<Pair<String, CharSequence>>(
+            tr("PC", "ПК") to String.format(Locale.US, tr("%.1f MB/s", "%.1f МБ/с"), mbs),
+            tr("from cache", "из кэша") to String.format(Locale.US, tr("%d%% (all %d%%)", "%d%% (всего %d%%)"), hitPct, totalPct),
+            tr("cache", "кэш") to String.format(Locale.US, tr("%.1f / %.1f GB", "%.1f / %.1f ГБ"), netStats[4] / 1e9, netStats[5] / 1e9),
+        )
+        if (netStats[6] > 0) parts += tr("errors", "ошибок") to hud.colored("${netStats[6]}", Ui.WARN)
+        netText.text = hud.line(*parts.toTypedArray())
+        netText.visibility = android.view.View.VISIBLE
+    }
+
     /** Last runtime log lines into the HUD rows; the newest line is always in the bottom row. */
     private fun showRecentLog() {
         val lines = MachlatorJni.nativeGetRecentLog(LOG_ROWS).split('\n')
         for (i in 0 until LOG_ROWS) {
             val src = i - (LOG_ROWS - lines.size)
-            logRows[i].text = if (src >= 0) lines[src] else ""
+            hud.log[i].text = if (src >= 0) lines[src] else ""
         }
     }
 
@@ -656,11 +899,12 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // Which game: before any setting is read (live settings and the control layout are filed per game).
         GameLibrary.select(this, intent.getStringExtra(EXTRA_GAME_ID))
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        perfDiag = intent.getBooleanExtra(EXTRA_PERF_DIAG, true)
+        perfDiag = intent.getBooleanExtra(EXTRA_PERF_DIAG, false)
         abFlags = intent.getIntExtra(EXTRA_AB_FLAGS, 0)
         psoWarmupOnly = intent.getBooleanExtra(EXTRA_PSO_WARMUP_ONLY, false)
         live = LiveSettings.load(this)
-        activityManager = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        live.debugMode = intent.getBooleanExtra(EXTRA_DEBUG_MODE, false)  // FSR 4 and its speed test are Debug-only
+        activityManager =getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -676,11 +920,11 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // picture fills the whole width. It is a real wider view (the game supports ultrawide), not a stretch; the
         // height stays what the launcher chose, the width grows.
         baseGameWidth = gameWidth
-        if (!psoWarmupOnly && live.widescreen) setWideSize(true)
+        if (!psoWarmupOnly && live.aspectMode != LiveSettings.ASPECT_16_9) setAspectSize(live.aspectMode)
         surfaceView = AspectSurfaceView(this, gameWidth, gameHeight)
-        // The surface has the render size: the phone scales it, the game draws straight into it. (The present-time
-        // FSR 1 / SGSR 1 upscalers that gave it a larger output size were removed in 0.1.271.)
-        surfaceView.holder.setFixedSize(gameWidth, gameHeight)
+        // The surface has the render size: the phone scales it, the game draws straight into it. With FSR 1 / SGSR 1
+        // chosen (a game without a MetalFX upscaler) it has the screen's own size and the runtime enlarges the frame.
+        applySurfaceSize()
         surfaceView.holder.addCallback(this)
         root.addView(
             surfaceView,
@@ -691,63 +935,36 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             ),
         )
 
-        // No backdrop: the rows sit straight on the game picture, a dark outline-like shadow keeps them readable.
-        val overlay = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(24, 12, 24, 12)
-        }
-        fun makeRow(color: Int, size: Float): TextView = TextView(this).apply {
-            setTextColor(color)
-            textSize = size
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            setShadowLayer(4f, 1.5f, 1.5f, 0xF0000000.toInt())
-            maxLines = 1
-            isSingleLine = true
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        overlayText = makeRow(0xFF00F0FF.toInt(), 12f).apply { text = "FPS: 0.0 | Machlator // ${GameLibrary.current?.name ?: ""}" }
-        overlay.addView(overlayText)
-        stubText = makeRow(0xFFFF4A5A.toInt(), 11f).apply { visibility = android.view.View.GONE }
-        overlay.addView(stubText)
-        loadText = makeRow(0xFF9CFF57.toInt(), 11f).apply { text = tr("Game CPU: — | GPU: — | RAM: —", "CPU игры: — | GPU: — | ОЗУ: —") }
-        overlay.addView(loadText)
-        repeat(LOG_ROWS) {
-            val row = makeRow(0xFFB8C4D0.toInt(), 10f)
-            logRows.add(row)
-            overlay.addView(row)
-        }
-        hudBox = overlay
-        val overlayLp = FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.TOP or Gravity.START,
-        )
-        root.addView(overlay, overlayLp)
+        // The HUD: one small card (GameHud) under the controls, so it never takes a touch. Its place, opacity and size
+        // are the player's (applyHudMode).
+        hud = GameHud(this)
+        hud.setFps("0.0", tr("— ms", "— мс"), "")
+        hud.load.text = hud.line("CPU" to "—", "GPU" to "—", tr("RAM", "ОЗУ") to "—")
+        hud.pipe.text = hud.line(tr("Pipelines", "Пайплайны") to "—")
+        val overlay = hud.root
+        root.addView(overlay, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT))
         applyHudMode()
 
-        // What the runtime is busy with until the first frame: without it a long PSO warm-up or the game's own
-        // start-up is a black screen that looks like a hang. Shown whatever the HUD mode is.
-        startupText = TextView(this).apply {
-            setTextColor(0xFFFCEE0A.toInt())
-            textSize = 15f
-            typeface = Typeface.MONOSPACE
-            gravity = Gravity.CENTER
-            setBackgroundColor(0xB00B0E14.toInt())
-            setPadding(36, 24, 36, 24)
-            text = tr("Starting…", "Запуск…")
+        // What the runtime is busy with until the first frame (LoadingView): without it a long PSO warm-up or the
+        // game's own start-up is a black screen that looks like a hang. Under the HUD (the warm-up run shows the log
+        // there), over the game's surface.
+        // It opens on the store's sign-in when the game has one; the shaders and the game follow.
+        loadingView = LoadingView(this, GameLibrary.current?.name ?: "", GameLibrary.current?.let { GameLibrary.iconFile(this, it.id) },
+            store = launchStore())
+        // The sign-in's buttons take touches over the on-screen controls until it is done (finishStoreStep).
+        if (launchStore().isNotEmpty()) {
+            storeSigningIn = true
+            loadingView.translationZ = 1000f
         }
         root.addView(
-            startupText,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER,
-            ),
+            loadingView,
+            root.indexOfChild(overlay),
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
         )
 
         // On-screen controls over the whole window: one view that runs the layout chosen for this game (a virtual
         // gamepad, keyboard and mouse, or the player's own; ControlProfiles). Its gear opens the settings panel.
-        controls = ControlProfiles.load(this)
+        controls = ControlStore.load(this)
         controlsView = ControlsView(this)
         controlsView.toGame = { x, y ->
             // The picture is the surface view (centred, its aspect kept): the touch as a fraction of it.
@@ -759,27 +976,60 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             controlsView,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
         )
+        gyroAim = GyroAim(this) { yaw, pitch, dt -> controlsView.gyro(yaw, pitch, dt) }
         applyPadSettings()
         controlsView.onGearTap = { openSettings() }
+        controlsView.onSwitchLayout = { switchLayout() }
+        // The keyboard button: the Android keyboard types into the game's focused text field. It opens over the game
+        // (ADJUST_NOTHING: the surface keeps its size, the game is not resized or paused).
+        textInput = GameTextInput(this)
+        root.addView(textInput, FrameLayout.LayoutParams(1, 1, Gravity.TOP or Gravity.START))
+        window.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING or
+            android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN)
+        controlsView.onKeyboardTap = { textInput.toggle() }
         editor = ControlsEditor(this) { finishLayoutEditor() }
         root.addView(
             editor.root,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
         )
 
+        // What this run was started with: the overlay offers what can change now and reports the rest as facts that
+        // take a restart (OverlayModel).
+        val facts = OverlayFacts(
+            profileId = intent.getStringExtra(EXTRA_PROFILE_ID) ?: "",
+            // LSFG can be switched on in a run that shows the game and got a Lossless.dll from the launcher. (The
+            // built-in FSR 3.1 engine needs nothing from the launch: the frame generation card offers it in any run.)
+            frameGenLaunched = !psoWarmupOnly && !intent.getStringExtra(EXTRA_LSFG_DLL).isNullOrEmpty(),
+            warmupRun = psoWarmupOnly,
+            renderWidth = gameWidth,
+            renderHeight = gameHeight,
+            driver = intent.getStringExtra(EXTRA_VK_DRIVER_LIB) ?: "",
+            gameRamMb = intent.getIntExtra(EXTRA_GAME_RAM_MB, 0),
+            version = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "",
+            logPath = intent.getStringExtra(EXTRA_LOG_PATH) ?: "",
+            gameName = GameLibrary.current?.name ?: "",
+            debugMode = live.debugMode,
+            mfxKnown = metalFx != null,
+            mfxUpscaler = metalFx?.upscaler == true,
+            mfxFrameGen = metalFx?.frameInterpolation == true,
+        )
         settingsPanel = GameSettingsPanel(
             this,
             live,
-            onWidescreen = { on -> applyWidescreen(on) },
-            // Frame generation is LSFG only (0.1.235): it can be switched on in a run that shows the game and got a
-            // Lossless.dll from the launcher.
-            frameGenLaunched = !psoWarmupOnly && !intent.getStringExtra(EXTRA_LSFG_DLL).isNullOrEmpty(),
+            facts,
+            onAspect = { mode -> applyAspect(mode) },
             controls = { controls },
             onPadChanged = { applyPadSettings() },
             onEditLayout = { startLayoutEditor() },
+            onSwitchLayout = { switchLayout() },
             onHudChanged = { applyHudMode() },
+            onUpscaler = { applySpatialUpscaler() },
             onExit = { quitGame() },
-            onClosed = { controlsView.wake() },
+            onVisibility = { shown ->
+                if (!shown) controlsView.wake()
+                applyGameFocus()
+            },
+            onFrameProbe = { label -> requestFrameProbe(label) },
         )
         root.addView(
             settingsPanel.root,
@@ -796,6 +1046,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private lateinit var surfaceView: AspectSurfaceView
+    private lateinit var textInput: GameTextInput
     /** Widescreen: the screen's aspect ratio the game renders at (0 = off, 16:9 sizes). */
     private var screenAspect = 0.0
     private var lastSurfaceW = 0
@@ -804,35 +1055,76 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     /** The launcher's 16:9 width for the chosen render height (gameWidth is wider with widescreen on). */
     private var baseGameWidth = 1920
 
-    /** Sets gameWidth / screenAspect for widescreen on or off. False when the screen is not wider than 16:9. */
-    private fun setWideSize(on: Boolean): Boolean {
-        if (on) {
-            val b = windowManager.currentWindowMetrics.bounds
-            val aspect = maxOf(b.width(), b.height()).toDouble() / minOf(b.width(), b.height()).coerceAtLeast(1)
-            if (aspect <= 16.0 / 9.0 + 0.01) return false
-            screenAspect = aspect
-            gameWidth = wideWidth(gameHeight, aspect)
-        } else {
+    /**
+     * Sets gameWidth / screenAspect for an aspect mode (LiveSettings.ASPECT_*): the height stays, the width follows the
+     * ratio (16:9 = the launcher's own width). False only for ASPECT_SCREEN on a screen that is not wider than 16:9.
+     */
+    private fun setAspectSize(mode: Int): Boolean {
+        if (mode == LiveSettings.ASPECT_16_9) {
             screenAspect = 0.0
             gameWidth = baseGameWidth
+            return true
         }
+        val b = windowManager.currentWindowMetrics.bounds
+        val screen = maxOf(b.width(), b.height()).toDouble() / minOf(b.width(), b.height()).coerceAtLeast(1)
+        if (mode == LiveSettings.ASPECT_SCREEN && screen <= 16.0 / 9.0 + 0.01) return false
+        val aspect = LiveSettings.aspectRatio(mode, screen)
+        screenAspect = aspect
+        gameWidth = wideWidth(gameHeight, aspect)
         return true
     }
 
     /**
-     * The panel's widescreen switch while the game runs: the view and the surface take the new shape and the runtime
+     * The panel's aspect choice while the game runs: the view and the surface take the new shape and the runtime
      * tells the game that its screen changed size (as macOS does on a window resize). A game that does not follow
      * keeps rendering the old size, fitted into the new surface with bars; the setting then applies at the next start.
      */
-    private fun applyWidescreen(on: Boolean): Boolean {
-        if (!setWideSize(on)) {
+    private fun applyAspect(mode: Int): Boolean {
+        if (!setAspectSize(mode)) {
             Toast.makeText(this, tr("The screen is not wider than 16:9: nothing to change", "Экран не шире 16:9: менять нечего"), Toast.LENGTH_SHORT).show()
             return false
         }
         surfaceView.setAspect(gameWidth, gameHeight)
-        surfaceView.holder.setFixedSize(gameWidth, gameHeight)
+        applySurfaceSize()
         MachlatorJni.nativeSetDisplaySize(gameWidth, gameHeight)
         return true
+    }
+
+    /** The spatial upscaler that runs: the player's choice, for a game without a MetalFX upscaler (it has its own). */
+    private fun spatialUpscalerInUse(): Int =
+        if (psoWarmupOnly || metalFx?.upscaler == true) LiveSettings.SPATIAL_OFF else live.spatialUpscaler
+
+    /**
+     * The size of the surface's buffers: the render size (the phone's compositor scales it), or with FSR 1 / SGSR 1 the
+     * screen's own pixels at the game's aspect ratio, so the runtime enlarges the frame with the upscaler. The game's
+     * screen stays the render size either way. No enlargement when the render size already fills the screen.
+     */
+    private fun surfaceSize(): Pair<Int, Int> {
+        if (spatialUpscalerInUse() == LiveSettings.SPATIAL_OFF) return gameWidth to gameHeight
+        val b = windowManager.currentWindowMetrics.bounds
+        val sw = maxOf(b.width(), b.height())
+        val sh = minOf(b.width(), b.height())
+        var w = sw
+        var h = (sw.toLong() * gameHeight / gameWidth.coerceAtLeast(1)).toInt()
+        if (h > sh) {
+            h = sh
+            w = (sh.toLong() * gameWidth / gameHeight.coerceAtLeast(1)).toInt()
+        }
+        w = w and 1.inv()
+        h = h and 1.inv()
+        return if (w <= gameWidth || h <= gameHeight) gameWidth to gameHeight else w to h
+    }
+
+    /** Gives the surface the size [surfaceSize] says (a change rebuilds the swapchain: surfaceChanged). */
+    private fun applySurfaceSize() {
+        val (w, h) = surfaceSize()
+        surfaceView.holder.setFixedSize(w, h)
+    }
+
+    /** The overlay changed the spatial upscaler or its sharpness: the runtime and the surface follow at once. */
+    private fun applySpatialUpscaler() {
+        MachlatorJni.nativeSetPresentUpscaler(spatialUpscalerInUse(), live.spatialSharpness)
+        applySurfaceSize()
     }
 
     /**
@@ -842,8 +1134,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
      */
     private fun showShaderStubs(count: Long) {
         if (count <= 0L) return
-        stubText.text = tr("⚠ Shaders stubbed after GPU faults: $count — the picture is incomplete (reset: launcher → Game graphics)", "⚠ Шейдеров-заглушек после сбоев GPU: $count — картинка неполная (сброс: лаунчер → Графика игры)")
-        stubText.visibility = android.view.View.VISIBLE
+        // Shown with the HUD off too.
+        hud.warn(tr("Shaders stubbed after GPU faults: $count — the picture is incomplete (reset: launcher → Game graphics)", "Шейдеров-заглушек после сбоев GPU: $count — картинка неполная (сброс: лаунчер → Графика игры)"))
         if (!stubToastShown) {
             stubToastShown = true
             Toast.makeText(this, tr("Shaders disabled after GPU faults: $count — the picture is incomplete. Reset: " +
@@ -853,17 +1145,18 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     /**
-     * HUD rows by mode: off / the FPS line / + temperatures and the CPU / GPU / RAM load / + the last log lines. (The
-     * per-core load and clock row of FULL was removed in 0.1.246 at the player's request.)
+     * The HUD card by the player's settings: rows by mode (off / compact: fps and frame time / detailed: + load,
+     * temperatures, pipelines; the shader warm-up run adds the last log lines), its place, opacity and size. With the
+     * HUD off the card stays only for the stub-shader warning (showShaderStubs) and the app's own messages: a run with
+     * shaders stubbed after GPU faults is never shown without saying so.
      */
     private fun applyHudMode() {
-        val mode = hudMode
-        hudBox.visibility = if (mode == LiveSettings.HUD_OFF) android.view.View.GONE else android.view.View.VISIBLE
-        val full = if (mode >= LiveSettings.HUD_FULL) android.view.View.VISIBLE else android.view.View.GONE
-        loadText.visibility = full
-        val log = if (mode == LiveSettings.HUD_FULL_LOG) android.view.View.VISIBLE else android.view.View.GONE
-        for (row in logRows) row.visibility = log
+        // The warm-up run shows the log: its card is wide and stays at the top left.
+        if (psoWarmupOnly) hud.apply(hudMode, GameHud.POS_TOP_LEFT, 100, 100)
+        else hud.apply(hudMode, live.hudPos, live.hudOpacity, live.hudScale, live.hudPipelines)
     }
+
+    private lateinit var gyroAim: GyroAim
 
     private fun applyPadSettings() {
         // The layout chosen in the panel; whatever the previous one held is released by the view.
@@ -875,6 +1168,31 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val hideMs = live.padAutoHideSec * 1000L
         controlsView.autoHideMs = if (physicalConnected && hideMs == 0L) 3000L else hideMs
         controlsView.baseAlpha = live.padOpacity / 100f
+        controlsView.scale = live.padScale / 100f
+        controlsView.hapticLevel = live.padHaptics
+        controlsView.setGyro(live.gyroMode, live.gyroSens, live.gyroInvertX, live.gyroInvertY)
+        applyGyro()
+    }
+
+    /** The gyroscope is listened to only while aiming with it is on, the game is in front and no real controller plays. */
+    private fun applyGyro() {
+        if (!::gyroAim.isInitialized) return
+        val on = live.gyroMode != ControlsEngine.GYRO_OFF && live.padEnabled && !physicalConnected && resumed && !psoWarmupOnly
+        if (on) gyroAim.start() else gyroAim.stop()
+    }
+
+    private var resumed = false
+
+    /** The "next layout" button of the on-screen controls: the game's next layout comes on screen and is remembered. */
+    private fun switchLayout() {
+        if (controls.profiles.size < 2) {
+            Toast.makeText(this, tr("This game has one layout: add another in the settings", "У игры одна раскладка: добавьте вторую в настройках"), Toast.LENGTH_SHORT).show()
+            return
+        }
+        val p = controls.selectNext()
+        ControlStore.save(this, controls)
+        applyPadSettings()
+        Toast.makeText(this, tr("Layout: ${p.name}", "Раскладка: ${p.name}"), Toast.LENGTH_SHORT).show()
     }
 
     private fun openSettings() {
@@ -897,7 +1215,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         if (!editor.isShown) return
         editor.hide()
         controlsView.editing = false
-        controls.save(this)
+        ControlStore.save(this, controls)
         applyPadSettings()
     }
 
@@ -959,6 +1277,10 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onDestroy() {
         (getSystemService(Context.INPUT_SERVICE) as InputManager).unregisterInputDeviceListener(inputListener)
+        if (Build.VERSION.SDK_INT >= 34) hdrRatioListener?.let { l -> runCatching { display?.unregisterHdrSdrRatioChangedListener(l) } }
+        // The HUD updater re-posts itself every 250 ms and holds this Activity: it stops with the window (a recreated
+        // window starts its own in surfaceCreated). The process-exit timers stay: they are posted when the game ends.
+        perfHandler.removeCallbacks(perfUpdater)
         super.onDestroy()
     }
 
@@ -985,7 +1307,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val dataDir = intent.getStringExtra(EXTRA_DATA_DIR)
             ?: GameLibrary.dataDir(this, GameLibrary.current?.id ?: "unknown").absolutePath
         val logPath = intent.getStringExtra(EXTRA_LOG_PATH) ?: ""
-        val alarmSec = intent.getIntExtra(EXTRA_ALARM_SEC, 15)
+        val alarmSec = intent.getIntExtra(EXTRA_ALARM_SEC, 0)
         val debugLog = intent.getBooleanExtra(EXTRA_DEBUG_LOG, false)
         val shaderDebug = intent.getBooleanExtra(EXTRA_SHADER_DEBUG, false)
         val psoWarmupOnly = this.psoWarmupOnly
@@ -1001,23 +1323,75 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val displayHz = (display?.refreshRate ?: 60f).let { if (it >= 24f && it <= 480f) it else 60f }
         sentDisplayHz = displayHz  // the start value goes through nativeRunGame; changes through checkDisplayRate
         MachlatorJni.nativeSetFpsLimit(if (psoWarmupOnly) 0 else live.fpsLimit)
+        MachlatorJni.nativeSetThermalGuard(!psoWarmupOnly && live.thermalGuard)
+        MachlatorJni.nativeSetCompileMode(live.compileMode)
         MachlatorJni.nativeSetLowLatency(!psoWarmupOnly && live.lowLatency)
+        MachlatorJni.nativeSetAsyncCompute(!psoWarmupOnly && live.asyncCompute)
         MachlatorJni.nativeSetPresentUnlocked(!psoWarmupOnly && live.unlockRefresh)
         MachlatorJni.nativeSetGameFg(live.gameFgEngine)
-        MachlatorJni.nativeSetMtlfxUpscaler(live.mtlfxUpscaler)
+        // The engine of frame generation at present, before the run: with the built-in FSR 3.1 chosen the swapchain is
+        // made with the two extra images its generated frames need (LSFG gets them through its DLL).
+        MachlatorJni.nativeSetFrameGenEngine(if (psoWarmupOnly) LiveSettings.FG_ENGINE_LSFG else LiveSettings.effectiveFgEngine(live.fgEngine, metalFx))
+        MachlatorJni.nativeSetFsrUiFix(!psoWarmupOnly && live.fsrUiHudless, !psoWarmupOnly && live.fsrUiShader)
+        // FSR 4 and its speed test apply only in debug mode (outside it a saved FSR 4 runs as FSR 3.1).
+        MachlatorJni.nativeSetMtlfxUpscaler(live.upscalerInUse())
+        // The spatial upscaler (a game without a MetalFX upscaler): the surface already has the screen's size for it.
+        MachlatorJni.nativeSetPresentUpscaler(spatialUpscalerInUse(), live.spatialSharpness)
+        // FSR 4's network: the installed package (read and checked by the runtime now: MLR_FSR4 lines) and the speed test.
+        MachlatorJni.nativeSetFsr4(Components.fsr4Package(this).takeIf { it.isFile }?.absolutePath ?: "", live.fsr4BenchmarkInUse())
         MachlatorJni.nativeSetAdpf(if (psoWarmupOnly) LiveSettings.ADPF_OFF else live.adpf)
         // Before the game reads hw.memsize: how much memory it is told the machine has (its pools scale with it).
         MachlatorJni.nativeSetReportedMemoryMb(intent.getIntExtra(EXTRA_GAME_RAM_MB, 0))
+        MachlatorJni.nativeSetDiscordStub(intent.getBooleanExtra(EXTRA_DISCORD_STUB, true))
+        MachlatorJni.nativeSetIndexedDrawSplit(intent.getIntExtra(EXTRA_SPLIT_DRAWS, MachlatorJni.SPLIT_DRAWS_AUTO))
+        // Not in the PSO warm-up: it compiles everything itself, on its own threads.
+        MachlatorJni.nativeSetPipelinesNoWait(!psoWarmupOnly && intent.getBooleanExtra(EXTRA_PIPELINES_NO_WAIT, false))
+        // The game's HTTP(S) and certificate checks (NSURLConnection, SecTrust: online services such as Epic's) go to
+        // Android's network stack (HostNet). The PSO warm-up runs no game code that would use it.
+        MachlatorJni.nativeSetHostNet(!psoWarmupOnly)
+        sendDisplayHdr()
         // Core restriction before the game's threads exist: they inherit it from this thread. The CPU count the game is
         // told is the number of cores left (runtime: device::usable_cpu_count).
         if (live.cpuMask != 0L) MachlatorJni.nativeSetCpuAffinity(live.effectiveCpuMask())
         // The phone's SoC by name for the log and for the CPU name the game reads (one table: SocNames.kt).
         MachlatorJni.nativeSetSocName(SocNames.brand())
+        // The game's controller rumble (CoreHaptics) on the phone's vibrator; none = the controller has no haptics.
+        MachlatorJni.attachVibrator(this)
+        if (!psoWarmupOnly) MachlatorJni.attachUrlOpener(this)
         perfHandler.postDelayed(perfUpdater, 250L)
         // Keeps the game process from being reclaimed first when another app comes to the front.
-        if (!psoWarmupOnly) GameKeepAliveService.start(this)
+        if (!psoWarmupOnly) GameKeepAliveService.start(this, GameLibrary.current)
 
         Thread({
+            // A game started through a launch script (launcher.sh / Launch.sh): what the library read from it, as data.
+            GameLibrary.current?.takeIf { it.launchArgs.isNotEmpty() || it.launchEnv.isNotEmpty() || it.launchCwd.isNotEmpty() }?.let {
+                if (!psoWarmupOnly) MachlatorJni.nativeSetLaunchScript(it.launchArgs.toTypedArray(), it.launchEnv.toTypedArray(), it.launchCwd)
+            }
+            // 1. The store's sign-in, on the start screen (user, 2026-12-10), before anything is compiled: a game
+            // installed from Epic starts the way Epic's launcher starts it, signed in with a fresh one-time code; a game
+            // started with Steam waits for the Steam host. The player may start without it, or close.
+            if (!psoWarmupOnly && !storeSignIn(appBundle, logPath)) {
+                GameKeepAliveService.stop(this)
+                runOnUiThread { finish(); Process.killProcess(Process.myPid()) }
+                return@Thread
+            }
+            // 2. The shaders and pipelines, then 3. the game: both inside nativeRunGame (runtime start-up stages).
+            // A game from a PC (runtime/vfs): the runtime mirrors its folder and fetches the files from that PC.
+            val netGame = GameLibrary.current?.takeIf { it.isNet }
+            if (netGame != null) {
+                val h = NetHosts.find(this, netGame.netHost)
+                val ok = h != null && MachlatorJni.nativeSetNetGame(h.addr, h.port, h.clientId, h.keyHex, netGame.netRoot,
+                    netGame.netBase, GameLibrary.gameDir(this, netGame.id).absolutePath, NetHosts.cacheLimitMb(this).toLong())
+                if (!ok) {
+                    GameKeepAliveService.stop(this)
+                    runOnUiThread {
+                        hud.say(tr("The PC of this game is not paired any more.",
+                            "ПК этой игры больше не сопряжён."))
+                        perfHandler.postDelayed({ finish(); Process.killProcess(Process.myPid()) }, 3000L)
+                    }
+                    return@Thread
+                }
+            }
             val code = MachlatorJni.nativeRunGame(
                 holder.surface,
                 width,
@@ -1057,13 +1431,13 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                     // Leave the summary (last log lines) on screen for a moment.
                     launched = false
                     showRecentLog()
-                    overlayText.text = if (code == 0) tr("PSO compilation finished", "Компиляция PSO завершена") else tr("PSO compilation: error ($code)", "Компиляция PSO: ошибка ($code)")
+                    hud.say(if (code == 0) tr("PSO compilation finished", "Компиляция PSO завершена") else tr("PSO compilation: error ($code)", "Компиляция PSO: ошибка ($code)"))
                     perfHandler.postDelayed({
                         finish()
                         Process.killProcess(Process.myPid())
                     }, 4000L)
                 } else {
-                    overlayText.text = tr("Exited with code $code — the log is saved.", "Завершено с кодом: $code — лог сохранён.")
+                    hud.say(tr("Exited with code $code — the log is saved.", "Завершено с кодом: $code — лог сохранён."))
                     GameKeepAliveService.stop(this)
                     finish()
                     Process.killProcess(Process.myPid())
@@ -1087,14 +1461,36 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // Fingers lifted while backgrounded never deliver ACTION_UP: release everything in the game.
         if (::controlsView.isInitialized) controlsView.reset()
         // A layout being edited is kept even if the app is closed from the background.
-        if (::editor.isInitialized && editor.isShown) controls.save(this)
+        if (::editor.isInitialized && editor.isShown) ControlStore.save(this, controls)
         if (launched) physicalPad.reset()
-        if (launched) MachlatorJni.nativeSetAppFocused(false)
+        resumed = false
+        applyGameFocus()
+        applyGyro()
     }
 
     override fun onResume() {
         super.onResume()
-        if (launched) MachlatorJni.nativeSetAppFocused(true)
+        resumed = true
+        applyGameFocus()
+        applyGyro()
+    }
+
+    // What the game was last told about its focus (null: nothing yet).
+    private var focusSent: Boolean? = null
+
+    /**
+     * Tells the game whether its window has the focus (the runtime sends it the AppKit "became key" / "resigned key"
+     * events): it has while this activity is in front, unless the overlay is open and the player chose to pause the
+     * game while it is (LiveSettings.overlay.pauseOnOpen). A game that pauses by itself without the focus then
+     * pauses behind the panel, exactly as it does when the app goes to the background.
+     */
+    private fun applyGameFocus() {
+        if (!launched) return
+        val paused = ::settingsPanel.isInitialized && settingsPanel.isShown && live.overlay.pauseOnOpen && !psoWarmupOnly
+        val focused = resumed && !paused
+        if (focusSent == focused) return
+        focusSent = focused
+        MachlatorJni.nativeSetAppFocused(focused)
     }
 
     // Memory pressure (docs/runtime-audit.md V1): the GPU allocator frees its empty blocks. The call only wakes the
@@ -1110,7 +1506,182 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         if (launched && !gameReturned) MachlatorJni.nativeSurfaceLost()
     }
 
+    /** The store this start signs in to first, as the start screen names it; "" = none (the warm-up run never does). */
+    private fun launchStore(): String {
+        if (psoWarmupOnly) return ""
+        if (intent.getIntExtra(EXTRA_STEAM_APP_ID, 0) > 0) return "Steam"
+        val bundle = intent.getStringExtra(EXTRA_APP_BUNDLE) ?: ""
+        if (bundle.isNotEmpty() && runCatching { EpicStore.installedFor(this, bundle) }.getOrNull() != null) return "Epic Games"
+        return ""
+    }
+
+    private enum class StoreAnswer { RETRY, WITHOUT, CLOSE }
+
+    /**
+     * A choice on the start screen (from the game thread): the buttons of [choices], the first one the main one. Waits
+     * for the tap; CLOSE when the window goes away meanwhile. Until 2026-12-09 the Epic dialog's wait never ended when
+     * the dialog did not come up or the window closed under it: here the window is checked twice a second.
+     */
+    private fun askOnStartScreen(stage: String, detail: String, hint: String, choices: List<Pair<String, StoreAnswer>>): StoreAnswer {
+        val answer = java.util.concurrent.LinkedBlockingQueue<StoreAnswer>()
+        runOnUiThread {
+            if (isFinishing || isDestroyed) { answer.offer(StoreAnswer.CLOSE); return@runOnUiThread }
+            loadingView.signIn(stage, detail, hint, choices.map { (label, a) -> label to { answer.offer(a); Unit } })
+        }
+        while (true) {
+            answer.poll(500, java.util.concurrent.TimeUnit.MILLISECONDS)?.let { return it }
+            if (isDestroyed) return StoreAnswer.CLOSE
+        }
+    }
+
+    private fun showSignIn(stage: String, detail: String, hint: String = "", choices: List<Pair<String, () -> Unit>> = emptyList()) =
+        runOnUiThread { if (!isDestroyed) loadingView.signIn(stage, detail, hint, choices) }
+
+    /** The store's step is over: the start screen goes on to the shaders, the runtime's own stages take over. */
+    private fun finishStoreStep() = runOnUiThread {
+        storeSigningIn = false
+        if (isDestroyed) return@runOnUiThread
+        loadingView.translationZ = 0f
+        loadingView.signedIn()
+    }
+
+    /**
+     * Step 1 of a start (user, 2026-12-10: on the start screen, before the pipelines are compiled; up to then on the
+     * game's page in the launcher): the store's sign-in, on this (game) thread before the runtime starts. False: the
+     * player chose to close. A game without a store: nothing to do, true.
+     */
+    private fun storeSignIn(appBundle: String, logPath: String): Boolean {
+        val ok = when {
+            intent.getIntExtra(EXTRA_STEAM_APP_ID, 0) > 0 -> steamSignIn(intent.getIntExtra(EXTRA_STEAM_APP_ID, 0), logPath)
+            appBundle.isNotEmpty() -> epicSignIn(appBundle)
+            else -> true
+        }
+        if (ok) finishStoreStep()
+        return ok
+    }
+
+    /**
+     * For a game the Epic store installed: asks Epic for a one-time sign-in code and hands the runtime the arguments
+     * Epic's launcher gives. Without the network, or when Epic refuses, the player is told so on the start screen and
+     * chooses: try again, start signed out (the game itself decides what it allows) or close. Nothing is faked.
+     */
+    private fun epicSignIn(appBundle: String): Boolean {
+        val inst = EpicStore.installedFor(this, appBundle) ?: return true
+        val title = LoadingView.signInTitle("Epic Games")
+        while (true) {
+            showSignIn(title, tr("Asking Epic for a one-time sign-in code…", "Запрашиваю у Epic одноразовый код входа…"))
+            val why = try {
+                MachlatorJni.nativeSetStoreArgs(EpicStore.launchArguments(this, inst).toTypedArray())
+                return true
+            } catch (e: Throwable) {
+                StoreLog.i("MLR_EPIC", "launch: ${inst.appName}: no sign-in code: $e")
+                e.message ?: e.toString()
+            }
+            when (askOnStartScreen(tr("Could not sign in to Epic Games", "Не удалось войти в Epic Games"), why,
+                tr("The game starts signed in to the account: that needs the network and a valid sign-in in the Stores tab. " +
+                    "Signed out, a game that needs the network will not let you in.",
+                    "Игра запускается со входом в аккаунт: нужны сеть и действующий вход на вкладке «Магазины». Без входа " +
+                        "игра, которой нужна сеть, дальше не пустит."),
+                listOf(tr("Try again", "Повторить") to StoreAnswer.RETRY, tr("Start signed out", "Запустить без входа") to StoreAnswer.WITHOUT,
+                    tr("Close", "Закрыть") to StoreAnswer.CLOSE))) {
+                StoreAnswer.RETRY -> continue
+                StoreAnswer.WITHOUT -> return true
+                StoreAnswer.CLOSE -> return false
+            }
+        }
+    }
+
+    /**
+     * "Steam" mode: the Steam host (process ":steam", Valve's client signed in with the launcher's Steam session) gets
+     * ready first; the game's own libsteam_api is then given Valve's client (steam_bridge.cpp), which reaches the host on
+     * loopback. While it signs in, "Start without Steam" ends the wait; when it cannot sign in, the player chooses: try
+     * again, start offline or close. Whether the account owns the game is Steam's answer alone.
+     */
+    private fun steamSignIn(app: Int, logPath: String): Boolean {
+        val title = LoadingView.signInTitle("Steam")
+        val hint = tr("The Steam account of the Stores tab. Achievements, friends and online play work through it.",
+            "Аккаунт Steam со вкладки «Магазины». Через него работают достижения, друзья и сетевая игра.")
+        val offlineHint = tr("Without Steam the game starts offline: no achievements, friends or online play.",
+            "Без Steam игра запустится офлайн: без достижений, друзей и сетевой игры.")
+        // The host's log next to the game's: machlator_<time>.log -> steam_host_<time>.log.
+        val hostLog = File(logPath).takeIf { logPath.isNotEmpty() }?.let { File(it.parentFile, it.name.replace("machlator_", "steam_host_")).path }
+        val t0 = SystemClock.elapsedRealtime()
+        while (true) {
+            steamSkipped = false
+            val cannot = SteamHost.start(this, app, hostLog)
+            val failed = cannot ?: run {
+                showSignIn(title, tr("Starting the Steam client…", "Запуск клиента Steam…"), hint,
+                    listOf(tr("Start without Steam", "Запустить без Steam") to { steamSkipped = true }))
+                SteamHost.waitReady(applicationContext, 60_000, { steamSkipped }) { stage ->
+                    val s = (SystemClock.elapsedRealtime() - t0) / 1000
+                    runOnUiThread { if (storeSigningIn && !isDestroyed) loadingView.signInDetail(tr("$stage · $s s", "$stage · $s с")) }
+                }
+            }
+            if (steamSkipped) {
+                MachlatorJni.nativeLogLine("Steam: skipped on the start screen, the game starts offline")
+                return true
+            }
+            if (failed == null) {
+                val lib = SteamRuntime.libDir(this)?.absolutePath
+                if (lib != null) {
+                    setSteamEnv(lib, app)
+                    MachlatorJni.nativeLogLine("Steam: signed in in ${(SystemClock.elapsedRealtime() - t0) / 1000} s, the game starts with Steam")
+                    return true
+                }
+            }
+            val why = failed ?: tr("The Steam client is not downloaded.", "Клиент Steam не скачан.")
+            MachlatorJni.nativeLogLine("Steam: not signed in: $why")
+            // "Try again" only where it can help: not for a missing client or a missing sign-in (the launcher's job).
+            val choices = buildList {
+                if (cannot == null) add(tr("Try again", "Повторить") to StoreAnswer.RETRY)
+                add(tr("Start without Steam", "Запустить без Steam") to StoreAnswer.WITHOUT)
+                add(tr("Close", "Закрыть") to StoreAnswer.CLOSE)
+            }
+            when (askOnStartScreen(tr("Could not sign in to Steam", "Не удалось войти в Steam"), why, offlineHint, choices)) {
+                StoreAnswer.RETRY -> {
+                    // A host that failed may still be on its way out: it goes first, the next start is a fresh one.
+                    SteamHost.stop(this)
+                    val until = SystemClock.elapsedRealtime() + 5000
+                    while (SteamHost.alive(this) && SystemClock.elapsedRealtime() < until) Thread.sleep(200)
+                }
+                StoreAnswer.WITHOUT -> return true
+                StoreAnswer.CLOSE -> return false
+            }
+        }
+    }
+
+    /** What the runtime needs to give the game Valve's client; set before the runtime starts. */
+    private fun setSteamEnv(lib: String, appId: Int) {
+        val app = appId.toString()
+        runCatching {
+            android.system.Os.setenv("MACHLATOR_STEAM_LIBDIR", lib, true)
+            android.system.Os.setenv("SteamAppId", app, true)
+            android.system.Os.setenv("SteamGameId", app, true)
+            android.system.Os.setenv("Steam3Master", SteamHost.MASTER, true)
+            android.system.Os.setenv("SteamClientService", SteamHost.SERVICE, true)
+            android.system.Os.setenv("STEAM_SSL_CERT_FILE", File(SteamRuntime.root(this), "home/cacert.pem").path, true)
+        }.onFailure { android.util.Log.w("MLR_STEAM", "steam env: $it") }
+    }
+
     private var lastBackMs = 0L
+
+    /**
+     * Debug: asks the runtime for an on-demand frame probe (metal_runtime_frame_probe.inl): it watches
+     * <log folder>/machlator_probe, probes the next frame, writes "PROBE ..." lines to the log and the sampled texels to
+     * machlator_probe_f<frame>_<label>.txt next to it, then deletes the command file. The log folder is the folder of
+     * this run's log file.
+     */
+    private fun requestFrameProbe(label: String): Boolean {
+        val logPath = intent.getStringExtra(EXTRA_LOG_PATH) ?: ""
+        val dir = File(logPath).parentFile ?: return false
+        // 0.2.27: asked of the runtime directly. The command file is watched only with the Debug tab's diagnostics on,
+        // so up to 0.2.26 the button did nothing in a run without them.
+        try {
+            return MachlatorJni.nativeRequestFrameProbe(label, dir.absolutePath)
+        } catch (_: UnsatisfiedLinkError) {
+        }
+        return runCatching { File(dir, "machlator_probe").writeText(label + "\n"); true }.getOrDefault(false)
+    }
 
     @Volatile
     private var gameReturned = false
@@ -1124,7 +1695,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private fun quitGame() {
         if (quitting) return
         quitting = true
-        overlayText.text = tr("Quitting: saving the shader cache and the log…", "Выход: сохраняю кэш шейдеров и лог…")
+        hud.say(tr("Quitting: saving the shader cache and the log…", "Выход: сохраняю кэш шейдеров и лог…"))
         perfHandler.postDelayed({ Process.killProcess(Process.myPid()) }, 6000L)
         Thread({
             try {

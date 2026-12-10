@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -113,7 +114,24 @@ struct AirParamMeta {
     bool interp_no_perspective = false;
     bool interp_centroid = false;
     bool interp_sample = false;
+    // [[buffer(n)]] argument buffer (air.indirect_buffer): its members as air.struct_type_info lists them, for
+    // MTLArgumentEncoder (metal_runtime_arg_encoder.inl). size / align: air.arg_type_size / air.arg_type_align_size.
+    struct ArgBufMember {
+        uint32_t offset = 0;    // byte offset in the argument buffer
+        uint32_t size = 0;      // bytes of one element
+        uint32_t id = UINT32_MAX;  // [[id(n)]] (air.location_index of its air.indirect_argument); UINT32_MAX = plain data
+        uint32_t count = 1;     // array length: element i has id + i, at offset + i * size
+        std::string kind;       // "air.buffer", "air.texture", "air.sampler", ... ("" = plain data)
+        std::string name;
+    };
+    std::vector<ArgBufMember> arg_members;
+    uint32_t arg_size = 0;
+    uint32_t arg_align = 0;
 };
+
+// The layout of the argument buffer a function reads at [[buffer(index)]]: false when the function has no argument
+// buffer there (a plain buffer, or nothing) or its bitcode cannot be decoded (`err`).
+bool air_argument_buffer_layout(const MetallibFunction& fn, uint32_t buffer_index, AirParamMeta& out, std::string& err);
 
 struct AirOutputMeta {
     uint32_t field_idx = 0;
@@ -153,6 +171,17 @@ struct AirModule {
     std::vector<AirOutputMeta> output_meta;
     // [[early_fragment_tests]] on the fragment function (a string after the inputs node of !air.fragment).
     bool early_fragment_tests = false;
+    // Post-tessellation vertex function: !{!"air.patch", !"triangle"|"quad", !"air.patch_control_point", i32 N}
+    // after the inputs node of !air.vertex (patch_type 1 = triangle, 2 = quad; 0 = a plain vertex function), and
+    // the fields of its patch_control_point_input in list order -- the order of the struct MTL_CONTROL_POINT_FN
+    // returns (Lies of P: 211 functions in LiesofP_Chunk0 SM5.3).
+    uint32_t patch_type = 0;
+    uint32_t patch_cps = 0;
+    struct PatchCpInput {
+        uint32_t location = 0;
+        std::string type_name;
+    };
+    std::vector<PatchCpInput> patch_cp_inputs;
 
     uint32_t num_bbs = 0;
     std::vector<AirInst> insts;
@@ -163,6 +192,18 @@ struct AirModule {
     // but is laid out after it): the record carries the operand's type, kept here until the value exists.
     std::unordered_map<uint32_t, uint32_t> fwd_ref_types;
     bool has_fwd_ref = false;  // a non-phi operand references a later value: emit in dominator order
+
+    // Function constants. !air.function_constants lists them as {global, !"type", !"name", i32 index, i1}; the global
+    // (`<name>.MTL_FC_INIT_<index>_<type>`, addrspace(2), externally_initialized, undef) is what the code loads and
+    // what air.is_function_constant_defined(ptr) asks about. fc_values: the values of a specialised function
+    // (make_specialized_function, metal_shaders.hpp); fc_defined: the globals that got one.
+    std::vector<FunctionConstantValue> fc_values;
+    std::unordered_set<uint32_t> fc_globals;
+    std::unordered_set<uint32_t> fc_defined;
+    // Globals whose initializer is replaced, as bit patterns of their scalar / vector components: the function
+    // constants (their value, or 0 when undefined) and the globals the module's static initializer (a function in
+    // section "air.static_init", run by Metal when the function is created) stores to, evaluated here.
+    std::unordered_map<uint32_t, std::vector<uint64_t>> global_init_words;
 };
 
 // Decodes the function's bitcode (fn.air_bitcode) into `mod`; false with the reason in out_error.
@@ -182,3 +223,13 @@ bool rt_link(AirModule& k, const std::vector<const MetallibFunction*>& linked, s
              std::vector<uint32_t>* linked_uses);
 
 }  // namespace machlator::gfx::metal::air
+
+namespace machlator::gfx::metal {
+
+// Lowers a module that was built, not decoded (the MSL source compiler, msl_to_air.hpp) to SPIR-V: the same passes as
+// lower_air_bitcode_to_spirv (metal_shaders.hpp) after the decode step. fn gives the function's name and stage
+// (its bitcode is not read).
+bool lower_air_module_to_spirv(const MetallibFunction& fn, const air::AirModule& mod, std::vector<uint32_t>& out_spirv,
+                               std::string& out_error);
+
+}  // namespace machlator::gfx::metal

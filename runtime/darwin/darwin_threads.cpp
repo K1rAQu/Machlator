@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -322,6 +323,15 @@ extern "C" int darwin_pthread_rwlock_unlock(DarwinPthreadRwlock* rw) {
     return linux_errno_to_darwin(pthread_rwlock_unlock(ensure_rwlock(rw)));
 }
 
+// try-locks: 0 when taken, EBUSY (16 on both systems) when not.
+extern "C" int darwin_pthread_rwlock_tryrdlock(DarwinPthreadRwlock* rw) {
+    return linux_errno_to_darwin(pthread_rwlock_tryrdlock(ensure_rwlock(rw)));
+}
+
+extern "C" int darwin_pthread_rwlock_trywrlock(DarwinPthreadRwlock* rw) {
+    return linux_errno_to_darwin(pthread_rwlock_trywrlock(ensure_rwlock(rw)));
+}
+
 // --- pthread once ---
 extern "C" int darwin_pthread_once(DarwinPthreadOnce* once, void (*init_routine)(void)) {
     constexpr int64_t kOncePending = 1;
@@ -363,7 +373,9 @@ extern "C" int darwin_pthread_attr_init(DarwinPthreadAttr* attr) {
     return linux_errno_to_darwin(pthread_attr_init(reinterpret_cast<pthread_attr_t*>(attr->opaque)));
 }
 
+extern "C" void darwin_qos_forget_attr(const DarwinPthreadAttr* attr);
 extern "C" int darwin_pthread_attr_destroy(DarwinPthreadAttr* attr) {
+    darwin_qos_forget_attr(attr);
     return linux_errno_to_darwin(pthread_attr_destroy(reinterpret_cast<pthread_attr_t*>(attr->opaque)));
 }
 
@@ -376,6 +388,31 @@ extern "C" int darwin_pthread_attr_setdetachstate(DarwinPthreadAttr* attr, int s
     // Bionic: PTHREAD_CREATE_JOINABLE=0, PTHREAD_CREATE_DETACHED=1
     int bstate = (state == 2) ? PTHREAD_CREATE_DETACHED : PTHREAD_CREATE_JOINABLE;
     return linux_errno_to_darwin(pthread_attr_setdetachstate(reinterpret_cast<pthread_attr_t*>(attr->opaque), bstate));
+}
+
+extern "C" int darwin_pthread_attr_getstacksize(const DarwinPthreadAttr* attr, size_t* sz) {
+    if (!attr || !sz) return kDarwinEINVAL;
+    return linux_errno_to_darwin(pthread_attr_getstacksize(reinterpret_cast<const pthread_attr_t*>(attr->opaque), sz));
+}
+
+extern "C" int darwin_pthread_attr_getdetachstate(const DarwinPthreadAttr* attr, int* state) {
+    if (!attr || !state) return kDarwinEINVAL;
+    int bstate = PTHREAD_CREATE_JOINABLE;
+    const int r = pthread_attr_getdetachstate(reinterpret_cast<const pthread_attr_t*>(attr->opaque), &bstate);
+    if (r != 0) return linux_errno_to_darwin(r);
+    *state = bstate == PTHREAD_CREATE_DETACHED ? 2 : 1;  // Darwin: JOINABLE 1, DETACHED 2
+    return 0;
+}
+
+// pthread_getname_np(thread, buf, len): Darwin truncates to len; Bionic refuses a buffer under 16 bytes (ERANGE).
+extern "C" int darwin_pthread_getname_np(pthread_t thr, char* buf, size_t len) {
+    if (!buf || len == 0) return kDarwinEINVAL;
+    char name[16] = {};
+    const int r = pthread_getname_np(thr, name, sizeof(name));
+    if (r != 0) return linux_errno_to_darwin(r);
+    std::strncpy(buf, name, len - 1);
+    buf[len - 1] = '\0';
+    return 0;
 }
 
 extern "C" int darwin_pthread_attr_setinheritsched(DarwinPthreadAttr* /*attr*/, int /*inherit*/) {
@@ -471,7 +508,11 @@ struct CpuLayout {
     int cpus = 0;             // cpuN directories present (cpu0 .. cpu(N-1))
     cpu_set_t big{};          // every core of a faster class than the slowest one (empty with a single class)
     int big_count = 0;
-    bool by_khz = true;       // classes by cpuinfo_max_freq; false = by cpu_capacity (the clock files are closed)
+    cpu_set_t mid{};          // every core of a class between the slowest and the fastest (empty with < 3 classes)
+    int mid_count = 0;
+    cpu_set_t top{};          // every core of the fastest class (empty with a single class)
+    int top_count = 0;
+    bool by_khz = true;     // classes by cpuinfo_max_freq; false = by cpu_capacity (the clock files are closed)
     char classes[256] = "";  // "0-1 2.02 GHz, 5-6 2.80 GHz, 2-4 3.01 GHz, 7 3.21 GHz" (slowest first)
     char big_list[64] = "";  // "2-7"
 };
@@ -519,6 +560,7 @@ const CpuLayout& cpu_layout() {
     std::call_once(s_once, [] {
         CpuLayout& l = s_layout;
         CPU_ZERO(&l.big);
+        CPU_ZERO(&l.mid);
         std::vector<std::pair<int, uint64_t>> cpus;  // (cpu, key)
         char path[96];
         for (int c = 0; c < 64; ++c) {
@@ -567,7 +609,15 @@ const CpuLayout& cpu_layout() {
             if (key != 0 && key != keys.front()) {
                 for (int c : members) CPU_SET(c, &l.big);
             }
+            if (key != 0 && key != keys.front() && key != keys.back()) {
+                for (int c : members) CPU_SET(c, &l.mid);
+            }
+            if (key != 0 && keys.size() >= 2 && key == keys.back()) {
+                for (int c : members) CPU_SET(c, &l.top);
+            }
         }
+        l.mid_count = CPU_COUNT(&l.mid);
+        l.top_count = CPU_COUNT(&l.top);
         l.big_count = CPU_COUNT(&l.big);
         cpu_set_text(l.big, l.big_list, sizeof(l.big_list));
     });
@@ -746,6 +796,92 @@ bool reported_cpu_count_is_override() { return g_cpu_count_override.load(std::me
 
 extern "C" int darwin_reported_cpu_count() { return reported_cpu_count(); }
 
+int compile_core_count() {
+    cpu_set_t base, mid;
+    base_mask(&base);
+    CPU_AND(&mid, &base, &cpu_layout().mid);
+    return CPU_COUNT(&mid);
+}
+
+const char* apply_compile_thread_policy(const char* role, int nice) {
+    static char s_cores[64] = "unbound";
+    const CpuLayout& l = cpu_layout();
+    cpu_set_t base, mid;
+    base_mask(&base);
+    CPU_AND(&mid, &base, &l.mid);
+    const pid_t tid = gettid();
+    setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nice);
+    static std::atomic<uint32_t> s_logs{0};
+    if (CPU_COUNT(&mid) == 0) {
+        if (s_logs.fetch_add(1, std::memory_order_relaxed) == 0) {
+            MLR_LOGI("MLR_THR", "Compile threads ('%s'): no middle core class among %s; left unbound, nice %d", role,
+                     l.classes[0] ? l.classes : "unreadable cores", nice);
+        }
+        return s_cores;
+    }
+    const int rc = sched_setaffinity(0, sizeof(mid), &mid);
+    const int err = rc != 0 ? errno : 0;
+    char txt[64];
+    cpu_set_text(mid, txt, sizeof(txt));
+    if (rc == 0) std::snprintf(s_cores, sizeof(s_cores), "%s", txt);
+    if (s_logs.fetch_add(1, std::memory_order_relaxed) < 4) {
+        if (rc == 0) {
+            MLR_LOGI("MLR_THR", "Compile thread '%s' (tid %d): cores %s (middle classes of %s), nice %d", role,
+                     static_cast<int>(tid), txt, l.classes, nice);
+        } else {
+            MLR_LOGW("MLR_THR", "Compile thread '%s' (tid %d): sched_setaffinity(cores %s) failed: errno %d %s; unbound",
+                     role, static_cast<int>(tid), txt, err, std::strerror(err));
+        }
+    }
+    return s_cores;
+}
+
+namespace {
+// The cores a bulk compile may use: those the process may use, without the fastest class when that class is a small
+// "prime" group (at most a quarter of the cores: 8s Gen 4 core 7) and something is left. A larger fastest class
+// (4 + 4 phones) stays in: leaving it out would halve the compile speed.
+void bulk_mask(cpu_set_t* out) {
+    const CpuLayout& l = cpu_layout();
+    base_mask(out);
+    if (l.top_count == 0 || l.top_count * 4 > std::max(1, l.cpus)) return;
+    cpu_set_t without = *out;
+    for (int c = 0; c < CPU_SETSIZE; ++c) {
+        if (CPU_ISSET(c, &l.top)) CPU_CLR(c, &without);
+    }
+    if (CPU_COUNT(&without) > 0) *out = without;
+}
+}  // namespace
+
+int bulk_compile_core_count() {
+    cpu_set_t m;
+    bulk_mask(&m);
+    return std::max(1, CPU_COUNT(&m));
+}
+
+const char* apply_bulk_compile_thread_policy(const char* role, int nice) {
+    static char s_cores[64] = "unbound";
+    cpu_set_t m;
+    bulk_mask(&m);
+    const pid_t tid = gettid();
+    setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nice);
+    const int rc = sched_setaffinity(0, sizeof(m), &m);
+    const int err = rc != 0 ? errno : 0;
+    char txt[64];
+    cpu_set_text(m, txt, sizeof(txt));
+    if (rc == 0) std::snprintf(s_cores, sizeof(s_cores), "%s", txt);
+    static std::atomic<uint32_t> s_logs{0};
+    if (s_logs.fetch_add(1, std::memory_order_relaxed) == 0) {
+        if (rc == 0) {
+            MLR_LOGI("MLR_THR", "Bulk compile threads ('%s'): cores %s (all usable but a small fastest class; classes "
+                     "%s), nice %d", role, txt, cpu_layout().classes, nice);
+        } else {
+            MLR_LOGW("MLR_THR", "Bulk compile thread '%s' (tid %d): sched_setaffinity(cores %s) failed: errno %d %s; "
+                     "unbound", role, static_cast<int>(tid), txt, err, std::strerror(err));
+        }
+    }
+    return s_cores;
+}
+
 void apply_runtime_thread_policy(const char* role) {
     log_thread_policy_once();
     g_rt_threads.fetch_add(1, std::memory_order_relaxed);
@@ -821,6 +957,89 @@ void reset_inherited_affinity() {
     }
 }
 
+// --- QoS on thread attributes and per thread (Control rl.dylib: pthread_attr_set_qos_class_np, pthread_get_qos_class_np)
+// Darwin keeps the class in pthread_attr_t's own bytes; here the 56 bytes after the signature hold Bionic's attribute
+// object whole, so the class is kept beside it, keyed by the attribute's address (an attribute is a few per thread
+// pool; the entry goes with pthread_attr_destroy). The class each thread runs at is kept by kernel tid.
+extern "C" int darwin_pthread_set_qos_class_self_np(int qos_class, int relative_priority);
+namespace {
+std::mutex g_qos_attr_mtx;
+std::unordered_map<const void*, std::pair<int, int>> g_qos_by_attr;
+std::unordered_map<pid_t, std::pair<int, int>> g_qos_by_tid;
+pid_t g_qos_main_tid = 0;
+
+bool known_qos_class(int qos) {
+    return qos == 0x21 || qos == 0x19 || qos == 0x15 || qos == 0x11 || qos == 0x09 || qos == 0x00;
+}
+bool attr_qos_lookup(const void* attr, int* qos, int* rel) {
+    std::lock_guard lock(g_qos_attr_mtx);
+    auto it = g_qos_by_attr.find(attr);
+    if (it == g_qos_by_attr.end()) return false;
+    *qos = it->second.first;
+    *rel = it->second.second;
+    return true;
+}
+struct QosStart {
+    void* (*fn)(void*);
+    void* arg;
+    int qos;
+    int rel;
+};
+void* qos_start_trampoline(void* p) {
+    QosStart s = *static_cast<QosStart*>(p);
+    delete static_cast<QosStart*>(p);
+    darwin_pthread_set_qos_class_self_np(s.qos, s.rel);
+    return s.fn(s.arg);
+}
+}  // namespace
+
+extern "C" void darwin_qos_note_main_thread() { g_qos_main_tid = gettid(); }
+
+extern "C" int darwin_pthread_attr_set_qos_class_np(DarwinPthreadAttr* attr, int qos, int rel) {
+    if (!attr || !known_qos_class(qos) || rel > 0 || rel < -15) return kDarwinEINVAL;
+    std::lock_guard lock(g_qos_attr_mtx);
+    g_qos_by_attr[attr] = {qos, rel};
+    return 0;
+}
+
+extern "C" int darwin_pthread_attr_get_qos_class_np(const DarwinPthreadAttr* attr, int* qos, int* rel) {
+    if (!attr) return kDarwinEINVAL;
+    int q = 0x15, r = 0;  // an attribute without a class: QOS_CLASS_DEFAULT
+    attr_qos_lookup(attr, &q, &r);
+    if (qos) *qos = q;
+    if (rel) *rel = r;
+    return 0;
+}
+
+extern "C" void darwin_qos_forget_attr(const DarwinPthreadAttr* attr) {
+    std::lock_guard lock(g_qos_attr_mtx);
+    g_qos_by_attr.erase(attr);
+}
+
+// pthread_get_qos_class_np(thread, *qos, *relpri): the class the thread last set, QOS_CLASS_DEFAULT for one that never
+// did, QOS_CLASS_USER_INTERACTIVE for the game's main thread (as macOS starts it).
+extern "C" int darwin_pthread_get_qos_class_np(pthread_t thr, int* qos, int* rel) {
+    const pid_t tid = (thr == 0 || pthread_equal(thr, pthread_self())) ? gettid() : pthread_gettid_np(thr);
+    int q = tid == g_qos_main_tid ? 0x21 : 0x15, r = 0;
+    {
+        std::lock_guard lock(g_qos_attr_mtx);
+        auto it = g_qos_by_tid.find(tid);
+        if (it != g_qos_by_tid.end()) {
+            q = it->second.first;
+            r = it->second.second;
+        }
+    }
+    if (qos) *qos = q;
+    if (rel) *rel = r;
+    return 0;
+}
+
+extern "C" int darwin_qos_class_self() {
+    int q = 0;
+    darwin_pthread_get_qos_class_np(pthread_self(), &q, nullptr);
+    return q;
+}
+
 extern "C" int darwin_pthread_create(
     pthread_t* thread,
     const DarwinPthreadAttr* attr,
@@ -847,7 +1066,18 @@ extern "C" int darwin_pthread_create(
             }
         }
     }
-    int rc = pthread_create(thread, nattr, start_routine, arg);
+    // A QoS class set on the attributes (pthread_attr_set_qos_class_np) is applied by the new thread itself before its
+    // start routine runs, as Darwin's libpthread does in _pthread_start.
+    int attr_qos = 0, attr_rel = 0;
+    const bool with_qos = attr && attr_qos_lookup(attr, &attr_qos, &attr_rel);
+    int rc;
+    if (with_qos) {
+        auto* start = new QosStart{start_routine, arg, attr_qos, attr_rel};
+        rc = pthread_create(thread, nattr, &qos_start_trampoline, start);
+        if (rc != 0) delete start;
+    } else {
+        rc = pthread_create(thread, nattr, start_routine, arg);
+    }
     if (rebind) {
         if (sched_setaffinity(0, sizeof(bound), &bound) != 0) {
             t_big_bound = false;  // left on the base mask
@@ -855,7 +1085,14 @@ extern "C" int darwin_pthread_create(
         }
         if (rc == 0) g_children_unbound.fetch_add(1, std::memory_order_relaxed);
     }
-    MLR_LOGI("MLR_THR", "pthread_create(start=%p) -> rc=%d", reinterpret_cast<void*>(start_routine), rc);
+    // The creator's FPCR: Linux gives the new thread a copy of it (rounding mode, flush-to-zero, default NaN), as Darwin
+    // does; a guest thread that set FZ / DN / a rounding mode shows here (2026-12-07, Palworld physics check).
+    uint64_t fpcr = 0;
+#if defined(__aarch64__)
+    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+#endif
+    MLR_LOGI("MLR_THR", "pthread_create(start=%p) -> rc=%d (creator fpcr=0x%llx)", reinterpret_cast<void*>(start_routine),
+             rc, static_cast<unsigned long long>(fpcr));
     return linux_errno_to_darwin(rc);
 }
 
@@ -890,6 +1127,10 @@ extern "C" int darwin_pthread_set_qos_class_self_np(int qos_class, int relative_
     const int nice_val = qos_to_nice(qos_class, &known);
     const bool disabled = !g_qos_enabled.load(std::memory_order_relaxed);
     const pid_t tid = static_cast<pid_t>(syscall(SYS_gettid));
+    {
+        std::lock_guard lock(g_qos_attr_mtx);
+        g_qos_by_tid[tid] = {qos_class, relative_priority};
+    }
     int rc = 0;
     int err = 0;
     if (known && !disabled) {
@@ -1365,6 +1606,31 @@ extern "C" int darwin_clock_gettime(int clk_id, DarwinTimespec* tp) {
     return 0;
 }
 
+// clock_getres (0.2.17: Resident Evil Village calls it at start; was an unresolved import). Same clock ids as
+// darwin_clock_gettime; an unknown id is EINVAL, as on Darwin.
+extern "C" int darwin_clock_getres(int clk_id, DarwinTimespec* res) {
+    clockid_t lclk;
+    switch (clk_id) {
+        case 0: lclk = CLOCK_REALTIME; break;
+        case 4: case 5: case 6: case 8: case 9: lclk = CLOCK_MONOTONIC; break;
+        case 12: lclk = CLOCK_PROCESS_CPUTIME_ID; break;
+        case 16: lclk = CLOCK_THREAD_CPUTIME_ID; break;
+        default:
+            *darwin_errno_ptr() = 22;  // EINVAL
+            return -1;
+    }
+    timespec ts{};
+    if (clock_getres(lclk, &ts) < 0) {
+        sync_darwin_errno_from_host();
+        return -1;
+    }
+    if (res) {
+        res->tv_sec = ts.tv_sec;
+        res->tv_nsec = ts.tv_nsec;
+    }
+    return 0;
+}
+
 // Mach semaphores: semaphore_create / destroy / signal / wait are all the game imports (checked in the binary and in
 // its four dylibs). Until 0.1.95 every semaphore_signal / semaphore_wait took one process-wide mutex to look the name
 // up. Now the table is read without a lock: fixed-size chunks of atomic slots that are allocated under the mutex and
@@ -1543,6 +1809,48 @@ extern "C" int darwin_mach_semaphore_wait(uint32_t sem_id) {
     const uint32_t gen = s->generation.load(std::memory_order_acquire);
     s->fsem.wait();
     return s->generation.load(std::memory_order_acquire) == gen ? kKernSuccess : kKernTerminated;
+}
+
+// semaphore_timedwait(sem, mach_timespec_t): the time to wait at most, relative; { unsigned tv_sec; int tv_nsec } comes in
+// one register. KERN_OPERATION_TIMED_OUT (49) when it passed without a signal.
+extern "C" int darwin_mach_semaphore_timedwait(uint32_t sem_id, uint64_t wait_time) {
+    MachSemaphore* s = sem_lookup(sem_id);
+    if (!s) return sem_bad_name("semaphore_timedwait", sem_id, __builtin_return_address(0));
+    g_sem_waits.fetch_add(1, std::memory_order_relaxed);
+    const int64_t ns = static_cast<int64_t>(static_cast<uint32_t>(wait_time)) * 1000000000LL +
+                       static_cast<int32_t>(wait_time >> 32);
+    constexpr int kTimedOut = 49;
+    if (s->legacy.load(std::memory_order_relaxed)) {
+        timespec deadline{};
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        deadline.tv_sec += static_cast<time_t>(ns / 1000000000LL);
+        deadline.tv_nsec += static_cast<long>(ns % 1000000000LL);
+        if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec += 1; deadline.tv_nsec -= 1000000000L; }
+        for (;;) {
+            if (sem_timedwait(&s->legacy_sem, &deadline) == 0) return kKernSuccess;
+            if (errno != EINTR) return kTimedOut;
+        }
+    }
+    const uint32_t gen = s->generation.load(std::memory_order_acquire);
+    if (!s->fsem.wait_for_ns(ns)) return kTimedOut;
+    return s->generation.load(std::memory_order_acquire) == gen ? kKernSuccess : kKernTerminated;
+}
+
+// semaphore_signal_all: every thread waiting now goes on; the count is not raised for later waiters.
+extern "C" int darwin_mach_semaphore_signal_all(uint32_t sem_id) {
+    MachSemaphore* s = sem_lookup(sem_id);
+    if (!s) return sem_bad_name("semaphore_signal_all", sem_id, __builtin_return_address(0));
+    g_sem_signals.fetch_add(1, std::memory_order_relaxed);
+    if (s->legacy.load(std::memory_order_relaxed)) {
+        static std::atomic<uint32_t> s_logs{0};
+        if (s_logs.fetch_add(1, std::memory_order_relaxed) < 4) {
+            MLR_LOGW("MLR_THR", "semaphore_signal_all(%u) on the legacy semaphore path: one waiter is released, not all", sem_id);
+        }
+        sem_post(&s->legacy_sem);
+        return kKernSuccess;
+    }
+    s->fsem.signal_all();
+    return kKernSuccess;
 }
 
 // thread_policy_set flavors (THREAD_EXTENDED_POLICY 1, TIME_CONSTRAINT 2, PRECEDENCE 3, AFFINITY 4, ...) have no

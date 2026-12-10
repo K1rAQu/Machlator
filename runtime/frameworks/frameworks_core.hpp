@@ -19,6 +19,19 @@ struct DisplayConfig {
 void set_display_config(const DisplayConfig& cfg);
 // The screen the game sees (NSScreen / NSWindow / CGDisplay); CAMetalLayer drawables default to this size.
 DisplayConfig get_display_config();
+// The phone screen's HDR capabilities (android.view.Display.HdrCapabilities): `hdr_types` bit (type - 1) per
+// supported type (1 Dolby Vision, 2 HDR10, 3 HLG, 4 HDR10+), luminances in nits. Sent by the launcher before the run.
+void set_display_hdr(uint32_t hdr_types, float max_nits, float max_avg_nits, float min_nits);
+// What set_display_hdr stored; false when the launcher sent nothing.
+bool get_display_hdr(uint32_t& hdr_types, float& max_nits, float& max_avg_nits, float& min_nits);
+// NSScreen maximum(Potential)ExtendedDynamicRangeColorComponentValue (1.0 = SDR only, the default). The runner sets
+// peak nits / SDR white only when HDR output is possible (gfx::metal::set_hdr_output). Before the game starts.
+void set_screen_edr(float edr);
+// Transfer function of a CGColorSpaceRef made by CGColorSpaceCreateWithName (CAMetalLayer colorspace): which encoding
+// the game's frame holds. Unknown: not one of ours (DeviceRGB, a null colour space): presented as before.
+enum class CgTransfer : uint8_t { Unknown, Srgb, ExtendedLinear, Pq, Hlg, Other };
+CgTransfer cg_colorspace_transfer(const void* cs);
+const char* cg_transfer_name(CgTransfer t);
 void set_app_paths(const std::string& bundle_dir, const std::string& docs_dir);
 // What the game is told about itself: -[NSBundle bundleIdentifier], and the executable's file name
 // (-[NSBundle executablePath], NSProcessInfo, getprogname). Set by the runner before the frameworks are registered.
@@ -70,10 +83,27 @@ void push_mouse_button(int button, bool down);
 void push_mouse_scroll(float dx, float dy);
 // macOS virtual key code (kVK_*). Shift / Control / Option / Command / Caps Lock become flagsChanged: events.
 void push_key(uint16_t mac_key_code, bool down);
+// Text typed on the Android keyboard (UTF-8, any script): one key press per character carrying it as -characters,
+// so a text field gets it through NSTextInputContext (-insertText:) or the key event, as from a Mac keyboard.
+void push_text(const std::string& utf8);
 // What the game did with the cursor last: kCursorUnknown (no CGAssociateMouseAndMouseCursorPosition call yet),
 // kCursorFree (menus: the cursor follows the mouse) or kCursorLocked (gameplay: the mouse turns the camera).
 enum CursorMode : int { kCursorUnknown = 0, kCursorFree = 1, kCursorLocked = 2 };
 int cursor_mode();
+
+// The phone's vibrator for CoreHaptics (core_haptics.cpp): vibrate at `amplitude` 1..255 for `duration_ms`, replacing
+// what runs; amplitude 0 = stop. Any thread (the haptics mixer's). Set by the Android side before the game starts;
+// nullptr = no vibrator, and the virtual controller then has no haptics (-[GCController haptics] nil).
+using HapticsSink = void (*)(int amplitude, int duration_ms);
+void set_haptics_sink(HapticsSink sink);
+// -[NSWorkspace openURL:] with an http / https link: the Android side opens it in the phone's browser (the game goes to
+// the background like any app the player leaves, and goes on when they come back). true = handed over. Any thread.
+// Set before the game starts; nullptr (the default) = links are not opened and the game is told NO.
+using OpenUrlSink = bool (*)(const char* url);
+void set_open_url_sink(OpenUrlSink sink);
+// GCDeviceHaptics, CHHapticEngine, CHHapticPattern, CHHapticEvent, the parameters and pattern players, played on the
+// sink. Registered with the compat shims (games without a profile), after register_framework_shims.
+void register_core_haptics(loader::SymbolResolver& resolver);
 
 // --- CoreFoundation object helpers (also used by frameworks_ext.cpp) ---------------------------------------------
 // String objects are host NSStrings (UTF-8 inside) and constant CFStrings in Apple's layout (8-bit or UTF-16, the
@@ -103,7 +133,13 @@ bool cf_number_value(const void* obj, CfNumberValue* out);  // false: not a numb
 // shim handed an object it does not handle. `what` must be a string literal (it is part of the key).
 void cf_log_once_per_class(const char* what, const void* obj, const void* caller);
 
-// --- The main thread's run loop, for other shims (engine modules) ---------------------------------------------------
+// The one object of an AppKit / Foundation string constant, by its name without the leading underscore
+// ("NSWindowDidResizeNotification"): what the game's imported symbol holds, and the name of every notification the
+// runtime posts under it. Games compare notification names with == against the constant (UE5
+// FMacApplication::ProcessEvent, Palworld 0x103ee0308), so a new string with the same text is no notification to them.
+void* framework_string_constant(const char* name);
+
+// --- The main thread's run loop, for other shims (engine modules)---------------------------------------------------
 // fn runs on the main thread at every turn of the main run loop (-[NSApplication run], nextEventMatchingMask:, ...),
 // after the main dispatch queue: the CFRunLoop sources of the main thread are performed there.
 void set_main_run_loop_extra_tick(void (*fn)());

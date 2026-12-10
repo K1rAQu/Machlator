@@ -11,6 +11,7 @@ void cb_present_drawable(MlrMTLCommandBuffer* cb, objc::SEL, MlrCAMetalDrawable*
                  static_cast<void*>(cb), static_cast<void*>(drw), static_cast<int>(gettid()));
     }
     if (!cb || !drw) return;
+    objc::autorelease_frame_presented();  // this thread's frame pool (if an engine module switched them on) is renewed
     ExclusiveRec lock(g_vk_cmd_mtx, kExPresentDrawable);  // the drawable's acquire semaphore and swapchain image state
     if (cb->pending_present && cb->pending_present != drw) g_stat_present_replaced.fetch_add(1, std::memory_order_relaxed);
     cb->pending_present = drw;
@@ -219,8 +220,7 @@ void cb_commit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
                       const RecOrExclusive& lock) MLR_REQUIRES_SHARED(g_vk_cmd_mtx);
 
 void cb_commit(MlrMTLCommandBuffer* cb, objc::SEL) {
-    if (!cb || !g_vk || cb->committed) return;
-    cb->committed = true;
+    if (!cb || !g_vk || cb->committed.exchange(true, std::memory_order_acq_rel)) return;
     cb->commit_call_ns = mono_now_ns();
     cb->commit_tid = static_cast<int32_t>(gettid());
     cb->lock_wait_at_commit_ns = stage0::rec_lock_wait_ns();
@@ -258,8 +258,11 @@ void cb_number_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES(g_submit_mtx) {
     g_last_submitted_seq.store(cb->submit_seq, std::memory_order_relaxed);
     ev_order::on_commit(cb, cb->submit_seq);
     cb->submit_ns = mono_now_ns();
+    host_read_on_commit(cb);  // its copies for the CPU now carry this number (getBytes: waits for it)
     low_latency::note_commit(cb->submit_seq, cb->submit_ns, cb->pending_present != nullptr);
     frame_probe::on_commit(cb);
+    tex_dump::on_commit(cb);
+    diag_watch::on_commit(cb);
     if (cb->cube_traced.exchange(false, std::memory_order_relaxed) && cube_trace::take_line()) {
         MLR_LOGI(kTag, "CubeTrace commit cb=%p as #%llu (frame %llu)", static_cast<void*>(cb),
                  static_cast<unsigned long long>(cb->submit_seq),
@@ -278,12 +281,14 @@ void cb_commit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
     if (!lock.exclusive()) {
         // Recording mode: only this command buffer (commit_needs_exclusive said it has no swapchain work).
         if (cb->cmd != VK_NULL_HANDLE) {
-            flush_compute_writes_locked(cb);  // host reads / later command buffers see the last dispatches
+            flush_compute_writes_locked(cb);  // later command buffers see the last dispatches
+            cb_host_barrier_locked(cb);       // and the host everything this command buffer wrote
             vkEndCommandBuffer(cb->cmd);
         }
         SubmitLock order;
         cb_number_locked(cb);
         if (cb->cmd == VK_NULL_HANDLE) {
+            cb_drop_unsubmitted(cb);  // a pool whose command buffer could not be allocated, its fence
             enqueue_completion(cb, VK_NULL_HANDLE);
             return;
         }
@@ -294,11 +299,14 @@ void cb_commit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
     SubmitLock order;
     cb_number_locked(cb);
     if (cb->cmd == VK_NULL_HANDLE) {
+        // plan() acquired nothing for a command buffer without cmd; its own acquire semaphore, pool and fence go here.
+        cb_drop_unsubmitted(cb);
         enqueue_completion(cb, VK_NULL_HANDLE);
         return;
     }
-    flush_compute_writes_locked(cb);  // host reads / later command buffers see the last dispatches
+    flush_compute_writes_locked(cb);  // later command buffers see the last dispatches
     cb_record_present_locked(cb, fg_frame);
+    cb_host_barrier_locked(cb);  // the host sees everything this command buffer wrote
     vkEndCommandBuffer(cb->cmd);
     cb_submit_locked(cb, pp, fg_frame);
 }
@@ -469,26 +477,24 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
                 scan_buffers_for_fault_pointers(std::move(wild));
                 // A lost device never recovers here, and the Adreno driver crashes (SIGSEGV inside
                 // vulkan.adreno.so) a few seconds later when the game keeps using it. End the run cleanly
-                // instead: the log is complete and the faulting shader is already disabled for the next launch.
-                MLR_LOGE(kTag, "GPU device lost: ending the run now (exit code 75). Start the game again; the "
-                         "shader blamed above runs as a stub from the next launch.");
-                // Without breadcrumbs nothing above names the faulting unit: ask the next run to record them
-                // (game/runner_markers.cpp reads and removes this file, which sits next to the logs).
+                // instead: the log is complete. What the next launch changes depends on the dump above
+                // (g_fault_blame_strikes): a shader blamed often enough runs as a stub, otherwise nothing changes.
+                if (g_fault_blame_strikes >= kGpuFaultStrikes) {
+                    MLR_LOGE(kTag, "GPU device lost: ending the run now (exit code 75). Start the game again; the "
+                             "shader blamed above runs as a stub from the next launch.");
+                } else if (g_fault_blame_strikes != 0) {
+                    MLR_LOGE(kTag, "GPU device lost: ending the run now (exit code 75). The shader blamed above still "
+                             "runs for real on the next launch (strike %u of %u); the same crash may come again.",
+                             g_fault_blame_strikes, kGpuFaultStrikes);
+                } else {
+                    MLR_LOGE(kTag, "GPU device lost: ending the run now (exit code 75). No shader was blamed, so the "
+                             "next launch runs the same way and the same crash may come again.");
+                }
+                // Without breadcrumbs nothing above names the faulting unit. Up to 0.2.22 the runtime left a marker
+                // file that made the next run forensic; since the 2026-12-08 clean-up that is the Debug switch only.
                 if (!g_bc_forensic) {
-                    std::string dir;
-                    {
-                        std::lock_guard dlock(g_dump_mtx);
-                        dir = g_debug_opts.dump_dir;
-                    }
-                    const size_t slash = dir.rfind('/');
-                    if (slash != std::string::npos && slash > 0) {
-                        const std::string once = dir.substr(0, slash) + "/machlator_breadcrumbs_next_run";
-                        if (FILE* f = std::fopen(once.c_str(), "w")) {
-                            std::fclose(f);
-                            MLR_LOGW(kTag, "The next launch records forensic GPU breadcrumbs (one run): repeat the "
-                                     "same steps and its log names the faulting pass or dispatch");
-                        }
-                    }
+                    MLR_LOGW(kTag, "To find the faulting pass or dispatch: launcher Debug -> \"GPU breadcrumbs\", then "
+                             "repeat the same steps");
                 }
                 flush_log();
                 const int log_fd = get_log_file_fd();
@@ -501,6 +507,8 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
                     flush_log();
                     if (log_fd >= 0) ::fsync(log_fd);
                 }
+                // _exit skips the atexit handlers: KEEP AWAKE (KGSL_PROP_PWRCTRL = 0) outlives the process otherwise.
+                vk::restore_gpu_power_signal_safe();
                 _exit(75);
             }
         } else if ((nfail & (nfail - 1)) == 0) {
@@ -577,10 +585,12 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
 bool present_image_now(uint32_t image_index, uint64_t swap_gen, VkSemaphore wait_sem, uint64_t submit_seq,
                        bool gpu_done = false) {
     bool ok = false;
+    bool waited = false;  // the present itself waits on wait_sem
     {
         std::lock_guard slock(g_swapchain_op_mtx);  // against an acquire on another thread (frame generation)
         std::lock_guard qlock(g_vk->queue_mutex());
         if (swap_gen == g_swapchain_gen.load(std::memory_order_relaxed)) {
+            waited = !gpu_done && wait_sem != VK_NULL_HANDLE;
             ok = g_vk->present(image_index, gpu_done ? VK_NULL_HANDLE : wait_sem);
         } else {
             static std::atomic<uint32_t> s_stale{0};
@@ -594,6 +604,16 @@ bool present_image_now(uint32_t image_index, uint64_t swap_gen, VkSemaphore wait
         RetiredCmdBatch sem_only;
         sem_only.render_done_sem = wait_sem;
         sem_only.seq = submit_seq;
+        if (waited) {
+            // The present waits on it (no gpu_done: LSFG, or the GPU wait timed out). Its own submission's fence can
+            // signal before that wait has run (VUID-vkDestroySemaphore-semaphore-01137; on Turnip the present is a queue
+            // submission of its own, vk_common_QueueSignalReleaseImageANDROID), so the semaphore lives until the first
+            // submission numbered after this present - one taken after the call returned, so it is queued behind it.
+            // g_last_submitted_seq is read without g_submit_mtx (lock order); one number of margin covers a commit that
+            // took its number just before this read. With no later submission it is destroyed at exit only.
+            const uint64_t next = g_last_submitted_seq.load(std::memory_order_acquire) + 2;
+            sem_only.seq = std::max(submit_seq, next);
+        }
         // Destroyed, never reused (R6 recycles acquire semaphores only): without VK_EXT_swapchain_maintenance1 nothing
         // in the API says when a present's wait on it has finished (a later submission's fence does not cover a
         // present), and the common present waits on none (gpu_done), so it stays signalled.
@@ -1068,6 +1088,7 @@ void present_after_commit(const PendingPresent& pp) {
         std::lock_guard slock(s_present_stats_mtx);
         uint64_t fnum = g_present_count.fetch_add(1, std::memory_order_relaxed) + 1;
         frame_probe::on_present(fnum, g_total_draw_count.load(std::memory_order_relaxed));
+        ui_audit::on_present(fnum);  // after the probe: sees the frame it armed
         flash_probe::process();
         static std::atomic<int64_t> last_fps_ns{0};
         static uint64_t last_frames = 0;
@@ -1096,6 +1117,7 @@ void present_after_commit(const PendingPresent& pp) {
         maybe_save_pipeline_cache();
         log_frame_pacing(fnum, g_total_draw_count.load(std::memory_order_relaxed));
         skin_stats::maybe_log(now_ns, fnum);
+        geo_stats::maybe_log(now_ns, fnum);
         lrz_stats::maybe_log(now_ns, fnum);
         cs_tg_stats::maybe_log(now_ns, fnum);
         if (!ok || fnum <= 5 || (fnum % 120) == 0) {

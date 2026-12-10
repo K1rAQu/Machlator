@@ -53,6 +53,132 @@ void maybe_log(int64_t now_ns, uint64_t present_count) {
 }
 }  // namespace skin_stats
 
+// Geometry per mesh (0.2.16, performance diagnostics only): Palworld draws ~27 M indices a frame at its Low settings
+// (13.7 M in G-buffer passes, 13.7 M depth-only) and is vertex-bound. Each indexed draw is keyed by index buffer +
+// offset + index count + vertex shader (one mesh section at one LOD: UE gives every LOD its own index range), counted
+// with its instances; every 10 s the top meshes by indices with their pass kinds, and for each one's index buffer the
+// other index ranges drawn from it (a buffer drawn with one large count only, near and far alike, suggests LOD 0
+// everywhere). Plus the share of instanced draws (foliage / HISM) in the total.
+namespace geo_stats {
+struct Key {
+    const void* ib;
+    uint64_t off;
+    uint32_t count;
+    const void* vs;
+    bool operator==(const Key& o) const { return ib == o.ib && off == o.off && count == o.count && vs == o.vs; }
+};
+struct KeyHash {
+    size_t operator()(const Key& k) const {
+        uint64_t h = reinterpret_cast<uintptr_t>(k.ib) * 0x9E3779B97F4A7C15ull;
+        h ^= (k.off + 0x632BE59BD9B4E019ull + (h << 6) + (h >> 2));
+        h ^= (static_cast<uint64_t>(k.count) * 0xC2B2AE3D27D4EB4Full + (h << 6) + (h >> 2));
+        h ^= (reinterpret_cast<uintptr_t>(k.vs) + (h << 6) + (h >> 2));
+        return static_cast<size_t>(h);
+    }
+};
+struct Agg {
+    uint64_t draws = 0, inst = 0, idx = 0, max_inst = 0;
+    uint64_t idx_kind[3]{};
+    uint64_t ib_addr = 0;
+    std::string vs_tag;
+};
+std::mutex g_mtx;
+std::unordered_map<Key, Agg, KeyHash> g_map;  // guarded by g_mtx; emptied by every log
+uint64_t g_dropped = 0;                      // guarded by g_mtx: draws of new keys past kMaxKeys
+
+inline void count_indexed(const MlrMTLRenderCommandEncoder* enc, const MlrMTLBuffer* ib, uint64_t off, uint64_t count,
+                          uint64_t inst) {
+    if (!g_perf_diag || !ib) return;
+    constexpr size_t kMaxKeys = 20000;
+    const MlrMTLFunction* vs = enc->active_pso ? enc->active_pso->vertex_fn : nullptr;
+    const uint64_t n = std::max<uint64_t>(1, inst);
+    const int k = enc->pass_kind < 3 ? enc->pass_kind : 0;
+    const Key key{ib, off, static_cast<uint32_t>(count), vs};
+    std::lock_guard lk(g_mtx);
+    auto it = g_map.find(key);
+    if (it == g_map.end()) {
+        if (g_map.size() >= kMaxKeys) {
+            ++g_dropped;
+            return;
+        }
+        it = g_map.emplace(key, Agg{}).first;
+        it->second.ib_addr = ib->vk_buf.device_address;
+        it->second.vs_tag = vs ? trace_fn_tag(vs) : std::string("vs:?");
+    }
+    Agg& a = it->second;
+    ++a.draws;
+    a.inst += n;
+    a.idx += count * n;
+    a.idx_kind[k] += count * n;
+    a.max_inst = std::max(a.max_inst, n);
+}
+
+void maybe_log(int64_t now_ns, uint64_t present_count) {
+    static int64_t s_last_ns = 0;
+    static uint64_t s_last_frames = 0;
+    if (s_last_ns == 0) {
+        s_last_ns = now_ns;
+        s_last_frames = present_count;
+        return;
+    }
+    if (now_ns - s_last_ns < 10'000'000'000LL) return;
+    const double frames = static_cast<double>(std::max<uint64_t>(1, present_count - s_last_frames));
+    const double secs = static_cast<double>(now_ns - s_last_ns) / 1e9;
+    s_last_ns = now_ns;
+    s_last_frames = present_count;
+    std::vector<std::pair<Key, Agg>> v;
+    uint64_t dropped = 0;
+    {
+        std::lock_guard lk(g_mtx);
+        v.reserve(g_map.size());
+        for (auto& [k, a] : g_map) v.emplace_back(k, std::move(a));
+        g_map.clear();
+        dropped = g_dropped;
+        g_dropped = 0;
+    }
+    if (v.empty() || !g_perf_diag) return;
+    uint64_t total = 0, inst_idx = 0, draws = 0, kind[3]{};
+    // Per index buffer: its index ranges (count -> draws), to see whether more than one LOD of a mesh is drawn.
+    std::unordered_map<const void*, std::map<uint32_t, uint64_t>> per_ib;
+    for (const auto& [k, a] : v) {
+        total += a.idx;
+        draws += a.draws;
+        if (a.max_inst > 1) inst_idx += a.idx;
+        for (int i = 0; i < 3; ++i) kind[i] += a.idx_kind[i];
+        per_ib[k.ib][k.count] += a.draws;
+    }
+    std::sort(v.begin(), v.end(), [](const auto& x, const auto& y) { return x.second.idx > y.second.idx; });
+    uint64_t top_sum = 0;
+    for (size_t i = 0; i < v.size() && i < 16; ++i) top_sum += v[i].second.idx;
+    MLR_LOGI(kTag, "Geometry %.1fs, per frame: %.0fk indices in %.0f indexed draws of %zu meshes (index range + vertex "
+             "shader) | G-buffer %.0fk, depth-only %.0fk, other %.0fk | instanced draws carry %.0f%% | top 16 meshes "
+             "%.0f%% of all%s", secs, total / frames / 1e3, draws / frames, v.size(), kind[1] / frames / 1e3,
+             kind[2] / frames / 1e3, kind[0] / frames / 1e3, total ? 100.0 * inst_idx / total : 0.0,
+             total ? 100.0 * top_sum / total : 0.0, dropped ? " (some draws not counted: too many meshes)" : "");
+    for (size_t i = 0; i < v.size() && i < 16; ++i) {
+        const Key& k = v[i].first;
+        const Agg& a = v[i].second;
+        std::string ranges;
+        const auto& r = per_ib[k.ib];
+        size_t shown = 0;
+        for (auto it = r.rbegin(); it != r.rend() && shown < 8; ++it, ++shown) {
+            char item[48];
+            std::snprintf(item, sizeof(item), "%s%u:%.1f", ranges.empty() ? "" : " ", it->first, it->second / frames);
+            ranges += item;
+        }
+        if (r.size() > shown) ranges += " ...";
+        MLR_LOGI(kTag, "  Geometry top %2zu: %7.0fk indices/frame (%4.1f%%) = %.1f draws x %.1f instances (max %llu) x "
+                 "%u indices | %s | index buffer 0x%llx +%llu | G-buffer %.0f%% depth-only %.0f%% | ranges drawn from "
+                 "this buffer (indices:draws/frame) %zu: %s", i + 1, a.idx / frames / 1e3,
+                 total ? 100.0 * a.idx / total : 0.0, a.draws / frames,
+                 a.draws ? static_cast<double>(a.inst) / a.draws : 0.0, static_cast<unsigned long long>(a.max_inst),
+                 k.count, a.vs_tag.c_str(), static_cast<unsigned long long>(a.ib_addr),
+                 static_cast<unsigned long long>(k.off), a.idx ? 100.0 * a.idx_kind[1] / a.idx : 0.0,
+                 a.idx ? 100.0 * a.idx_kind[2] / a.idx : 0.0, r.size(), ranges.c_str());
+    }
+}
+}  // namespace geo_stats
+
 // Why Turnip turns LRZ writes off in the G-buffer pass (log 184010: "incompatible stencil writes based on depth test
 // in s/r chain or secondary" from about draw 743 of ~1500). tu_lrz.cc keeps LRZ writes on in a render pass with
 // depth-dependent stencil writes only while every depth-writing draw "tags" stencil: compare ALWAYS, pass REPLACE,
@@ -99,6 +225,35 @@ inline void count_draw(MlrMTLRenderCommandEncoder* enc) {
         mask = static_cast<uint8_t>(face_tag(ds.front) ? ds.front.write_mask : ds.back.write_mask);
     } else {
         cls = 4;
+        // Which stencil states make a G-buffer pass lose LRZ writes (Stray 0.1.94: 71 such draws a frame, 103 of 228
+        // passes): the first distinct ones, once each. Ops: 0 Keep 1 Zero 2 Replace 3 IncrClamp 4 DecrClamp 5 Invert
+        // 6 IncrWrap 7 DecrWrap; compare 0 Never .. 7 Always (Metal numbering).
+        static std::atomic<uint32_t> s_logged{0};
+        if (enc->pass_kind == 1 && s_logged.load(std::memory_order_relaxed) < 12) {
+            static std::mutex s_mtx;
+            static std::unordered_set<uint64_t> s_seen;
+            auto pack = [](const StencilFace& f) -> uint64_t {
+                return (static_cast<uint64_t>(f.cmp & 7u)) | (static_cast<uint64_t>(f.fail & 7u) << 3) |
+                       (static_cast<uint64_t>(f.depth_fail & 7u) << 6) | (static_cast<uint64_t>(f.pass & 7u) << 9) |
+                       (static_cast<uint64_t>(f.write_mask & 0xFFu) << 12);
+            };
+            const uint64_t key = pack(ds.front) | (pack(ds.back) << 20) | (static_cast<uint64_t>(r.cull & 3u) << 40) |
+                                 (static_cast<uint64_t>(depth_write) << 42);
+            bool fresh = false;
+            {
+                std::lock_guard lk(s_mtx);
+                fresh = s_seen.insert(key).second;
+            }
+            if (fresh && s_logged.fetch_add(1, std::memory_order_relaxed) < 12) {
+                MLR_LOGI(kTag, "LRZ stencil: G-buffer draw state that turns LRZ writes off: front cmp=%u fail=%u "
+                         "zfail=%u pass=%u wmask=0x%02x | back cmp=%u fail=%u zfail=%u pass=%u wmask=0x%02x | cull=%u "
+                         "depth write=%d | vs=%s fs=%s", ds.front.cmp, ds.front.fail, ds.front.depth_fail,
+                         ds.front.pass, ds.front.write_mask & 0xFFu, ds.back.cmp, ds.back.fail, ds.back.depth_fail,
+                         ds.back.pass, ds.back.write_mask & 0xFFu, static_cast<unsigned>(r.cull), depth_write ? 1 : 0,
+                         enc->active_pso ? trace_fn_tag(enc->active_pso->vertex_fn).c_str() : "-",
+                         enc->active_pso ? trace_fn_tag(enc->active_pso->fragment_fn).c_str() : "-");
+            }
+        }
     }
     ++enc->lrz_cls[cls];
     if (mask != 0) {

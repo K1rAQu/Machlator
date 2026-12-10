@@ -9,7 +9,10 @@
 // are written into a temporary buffer and copied into the image as before. Nothing here runs when the driver has BC:
 // emulated() is false on every Adreno unless the launcher A/B switch "Decode BC textures on the GPU" forces it (a test
 // of this path on a phone that has BC). Costs: decoded textures take 2-8 times the memory of the BC data, and every
-// upload one dispatch plus one barrier pair.
+// upload one dispatch plus one barrier pair. Where the driver samples ASTC 4x4 (every Mali), BC1 / BC2 / BC3 / BC7 are
+// re-encoded to ASTC 4x4 by the same dispatch instead of being stored as RGBA8 (2026-12-09, a Mali-G720 log: 580 MiB
+// of BC data had become 2073 MiB of texels): the BC size again (BC1: twice), and a quarter of the bandwidth of every
+// sample. Re-encoding loses a little (shaders/astc_encode.glsl; on photos 45-61 dB PSNR against the BC decode).
 namespace bcn {
 
 constexpr uint32_t kDecodeSpv[] = {
@@ -17,14 +20,32 @@ constexpr uint32_t kDecodeSpv[] = {
 };
 
 // What a BC MTLPixelFormat becomes: shader mode (bcn_decode.comp kMode*), BC block size, decoded texel size, format.
+// astc: written as ASTC 4x4 blocks (16 bytes per BC block) instead of texels.
 struct Kind {
     uint32_t mode = 0;
     uint32_t block_bytes = 0;
     uint32_t texel_bytes = 0;
     VkFormat decoded = VK_FORMAT_UNDEFINED;
+    bool astc = false;
 };
 
+constexpr uint32_t kAstcOut = 0x100;  // bcn_decode.comp kAstcOut
+// The RGBA8 BC formats are stored as ASTC 4x4 where the driver samples it (decided in emulated()): 1 byte a texel
+// instead of 4, the size of BC2 / BC3 / BC7 and twice that of BC1 (shaders/astc_encode.glsl re-encodes each block).
+std::atomic<bool> g_astc{false};
+
+bool kind_of_raw(uint64_t mtl_fmt, Kind& k);
 bool kind_of(uint64_t mtl_fmt, Kind& k) {
+    if (!kind_of_raw(mtl_fmt, k)) return false;
+    if (k.texel_bytes == 4 && g_astc.load(std::memory_order_relaxed)) {
+        const bool srgb = k.decoded == VK_FORMAT_R8G8B8A8_SRGB;
+        k.decoded = srgb ? VK_FORMAT_ASTC_4x4_SRGB_BLOCK : VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
+        k.astc = true;
+    }
+    return true;
+}
+
+bool kind_of_raw(uint64_t mtl_fmt, Kind& k) {
     switch (mtl_fmt) {
         case 130: k = {1, 8, 4, VK_FORMAT_R8G8B8A8_UNORM}; return true;    // BC1_RGBA
         case 131: k = {1, 8, 4, VK_FORMAT_R8G8B8A8_SRGB}; return true;     // BC1_RGBA_sRGB
@@ -89,15 +110,28 @@ bool emulated() {
                  "decoder needs: BC textures stay BC and will not work");
         decode = false;
     }
+    // ASTC 4x4 for the RGBA8 BC formats: needs everything the texture images ask of their format.
+    bool astc = false;
+    if (decode) {
+        const VkFormatFeatureFlags need_astc = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+                                               VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+                                               VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        astc = f.textureCompressionASTC_LDR == VK_TRUE &&
+               (vk_format_features(VK_FORMAT_ASTC_4x4_UNORM_BLOCK) & need_astc) == need_astc &&
+               (vk_format_features(VK_FORMAT_ASTC_4x4_SRGB_BLOCK) & need_astc) == need_astc;
+        g_astc.store(astc, std::memory_order_relaxed);
+    }
     if (!decode) {
         MLR_LOGI(kTag, "BC textures: sampled natively by the driver (textureCompressionBC)");
     } else {
-        MLR_LOGW(kTag, "BC textures: DECODED ON THE GPU (%s): BC1/2/3/7 -> RGBA8, BC4 -> R8, BC5 -> RG8, BC6H -> RGBA16F; "
-                 "textures need 2-8x the memory of their BC data, every upload runs a decode dispatch",
+        MLR_LOGW(kTag, "BC textures: DECODED ON THE GPU (%s): BC1/2/3/7 -> %s, BC4 -> R8, BC5 -> RG8, BC6H -> RGBA16F; "
+                 "every upload runs a decode dispatch",
                  force && native ? "forced by the launcher A/B switch; the driver has BC"
                  : f.textureCompressionBC != VK_TRUE
                      ? "the driver has no textureCompressionBC"
-                     : ("formats without SAMPLED/TRANSFER_DST: " + missing).c_str());
+                     : ("formats without SAMPLED/TRANSFER_DST: " + missing).c_str(),
+                 astc ? "ASTC 4x4 (re-encoded on the GPU: 1 byte a texel, as BC2/3/7)"
+                      : "RGBA8 (4 bytes a texel: the driver has no usable ASTC 4x4)");
     }
     // What else a non-Adreno GPU (Mali) lacks that the port relies on: one line, so a friend's first log says it.
     {
@@ -123,13 +157,13 @@ bool emulated() {
 VkFormat decoded_format(uint64_t mtl_fmt, VkFormat vk) {
     if (mtl_fmt < 130 || mtl_fmt > 153) return vk;  // cheap test first: called for every format lookup
     Kind k;
-    return kind_of(mtl_fmt, k) && emulated() ? k.decoded : vk;
+    return emulated() && kind_of(mtl_fmt, k) ? k.decoded : vk;  // emulated() first: it decides g_astc
 }
 
 // The texture's uploads go through the decoder (its MTLPixelFormat is BC and BC is emulated).
 bool upload_kind(const MlrMTLTexture* t, Kind& k) {
-    return t && t->mtl_pixel_format >= 130 && t->mtl_pixel_format <= 153 && kind_of(t->mtl_pixel_format, k) &&
-           emulated() && t->vk_img.format == k.decoded;
+    return t && t->mtl_pixel_format >= 130 && t->mtl_pixel_format <= 153 && emulated() &&
+           kind_of(t->mtl_pixel_format, k) && t->vk_img.format == k.decoded;
 }
 
 // Compute pipeline of bcn_decode.comp on the shared pipeline layout (push range VK_SHADER_STAGE_ALL, 168 bytes; the
@@ -215,9 +249,15 @@ uint64_t plan(const Kind& k, uint64_t src_addr, uint64_t bpr, uint64_t bpi, uint
     j.src_addr = src_addr;
     j.src_row = static_cast<uint32_t>(row);
     j.src_slice = static_cast<uint32_t>(slice);
-    j.dst_row = j.blocks_x * 4u * k.texel_bytes;
-    j.dst_slice = j.dst_row * j.blocks_y * 4u;
-    j.mode = k.mode;
+    if (k.astc) {  // one 16-byte ASTC block per BC block: dst_row = bytes between block rows
+        j.dst_row = j.blocks_x * 16u;
+        j.dst_slice = j.dst_row * j.blocks_y;
+        j.mode = k.mode | kAstcOut;
+    } else {
+        j.dst_row = j.blocks_x * 4u * k.texel_bytes;
+        j.dst_slice = j.dst_row * j.blocks_y * 4u;
+        j.mode = k.mode;
+    }
     return uint64_t(j.dst_slice) * j.depth;
 }
 
@@ -243,9 +283,10 @@ void note(const char* path, const Kind& k, const Job& j, uint64_t in_bytes, uint
     g_stat_bytes_in.fetch_add(in_bytes, std::memory_order_relaxed);
     g_stat_bytes_out.fetch_add(out_bytes, std::memory_order_relaxed);
     if (n <= 5 || (n & (n - 1)) == 0) {
-        MLR_LOGI(kTag, "BC decode #%llu (%s): mode %u, %ux%u blocks x %u, %llu -> %llu bytes (totals: %llu blits, %llu "
+        MLR_LOGI(kTag, "BC decode #%llu (%s): mode %u%s, %ux%u blocks x %u, %llu -> %llu bytes (totals: %llu blits, %llu "
                  "replaceRegion, %llu MiB -> %llu MiB, %llu skipped)", static_cast<unsigned long long>(n), path,
-                 k.mode, j.blocks_x, j.blocks_y, j.depth, static_cast<unsigned long long>(in_bytes),
+                 k.mode, k.astc ? " -> ASTC 4x4" : "", j.blocks_x, j.blocks_y, j.depth,
+                 static_cast<unsigned long long>(in_bytes),
                  static_cast<unsigned long long>(out_bytes),
                  static_cast<unsigned long long>(g_stat_blits.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_stat_replace.load(std::memory_order_relaxed)),

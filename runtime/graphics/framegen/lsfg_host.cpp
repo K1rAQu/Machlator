@@ -171,6 +171,8 @@ void set_live(uint32_t multiplier, uint32_t flow_percent, bool performance) {
     }
 }
 
+uint32_t multiplier() { return g_multiplier.load(std::memory_order_relaxed); }
+
 bool armed() { return g_lsfg_armed.load(std::memory_order_acquire); }
 
 bool wanted() {

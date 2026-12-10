@@ -19,6 +19,8 @@
 #include <fcntl.h>
 #include <iterator>
 #include <link.h>
+#include <malloc.h>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <poll.h>
@@ -43,11 +45,15 @@
 #include "../core/trampoline_pool.hpp"
 #include "../darwin/darwin_abi.hpp"
 #include "../darwin/darwin_crt.hpp"
+#include "../darwin/darwin_libsystem_ext.hpp"
 #include "../darwin/darwin_sync.hpp"
 #include "../darwin/libcxx_bridge.hpp"
 #include "../darwin/thread_policy.hpp"
+#include "../frameworks/darwin_compat_shims.hpp"
+#include "../frameworks/discord_stub.hpp"
 #include "../frameworks/frameworks_core.hpp"
 #include "../frameworks/frameworks_ext.hpp"
+#include "../frameworks/host_net.hpp"
 #include "../graphics/metal/metal_api.hpp"
 #include "../graphics/metal/metal_shaders.hpp"
 #include "../graphics/framegen/lsfg_host.hpp"
@@ -58,12 +64,15 @@
 #include "../loader/dyld_compat.hpp"
 #include "../loader/symbol_resolver.hpp"
 #include "../objc/objc_runtime.hpp"
+#include "../vfs/net_vfs.hpp"
 
 extern "C" void darwin_set_reported_memory(uint64_t bytes);  // darwin_sysctl_env.cpp
 extern "C" uint64_t darwin_reported_memory_override();       // darwin_sysctl_env.cpp: 0 = the device's RAM
 
 extern "C" void darwin_set_qos_mapping_enabled(bool enabled);  // darwin_threads.cpp
 extern "C" void darwin_set_game_services_enabled(bool enabled);  // darwin_sysctl_env.cpp
+extern "C" void darwin_set_epic_exchange_code(const char* code);  // darwin_sysctl_env.cpp (eos_login)
+extern "C" void darwin_set_program_args(int argc, char** argv, char** envp);  // darwin_sysctl_env.cpp
 
 // Calls fn(arg) with the stack pointer at stack_top (16-byte aligned) and returns on the caller's stack. An ordinary
 // out-of-line call for the compiler (every caller-saved register, v0-v31 included, is clobbered as by any call;
@@ -109,6 +118,33 @@ namespace machlator::game {
 namespace {
 
 constexpr const char* kTag = "MLR_RUN";
+
+std::mutex g_store_args_mtx;
+std::vector<std::string> g_store_args;  // set_store_args: for the next start only
+
+std::vector<std::string> take_store_args() {
+    std::lock_guard lk(g_store_args_mtx);
+    std::vector<std::string> out;
+    out.swap(g_store_args);
+    return out;
+}
+// set_launch_script (0.2.17): what the bundle's launch script (launcher.sh / Launch.sh) asks for, as the launcher read
+// it (LaunchScript.kt: parsed as data, never run). For the next start only.
+struct LaunchScriptSettings {
+    std::vector<std::string> args;
+    std::vector<std::pair<std::string, std::string>> env;
+    std::string cwd;
+};
+LaunchScriptSettings g_launch_script;  // guarded by g_store_args_mtx
+std::vector<std::string> g_script_args;  // this start's launch-script arguments (set before main, read once)
+// This start's log file (RunnerConfig::log_file_path): Unity players get their own log next to it (run_game_main).
+std::string g_run_log_path;
+LaunchScriptSettings take_launch_script() {
+    std::lock_guard lk(g_store_args_mtx);
+    LaunchScriptSettings out;
+    std::swap(out, g_launch_script);
+    return out;
+}
 loader::DyldRuntime* g_dyld_for_crash = nullptr;
 char g_crash_dump_dir[512] = {};  // folder of the log file: crash_*.spv go there (set before handlers)
 
@@ -214,6 +250,195 @@ bool crash_probe_read16(uintptr_t addr, uintptr_t out[2]) {
     return w == 16 && r == 16;
 }
 
+// A short text at `p` for the crash report: 8-bit, UTF-16 or UTF-32 (a Mac build's wchar_t; Unreal's TCHAR is one
+// of the two wide forms), at least 4 printable characters. Names of the engine's objects (render graph resources and
+// passes, uobjects) are reached this way from the registers. Async-signal-safe: reads through the probe pipe.
+bool crash_probe_text(uintptr_t p, char* out, size_t out_size) {
+    uint8_t b[64];
+    for (int i = 0; i < 4; ++i) {
+        if (!crash_probe_read16(p + 16 * i, reinterpret_cast<uintptr_t*>(b + 16 * i))) {
+            if (i == 0) return false;
+            std::memset(b + 16 * i, 0, sizeof(b) - 16 * static_cast<size_t>(i));
+            break;
+        }
+    }
+    auto printable = [](uint32_t c) { return c >= 0x20 && c < 0x7f; };
+    for (int width : {1, 2, 4}) {
+        size_t n = 0;
+        bool ok = true;
+        for (size_t i = 0; i + static_cast<size_t>(width) <= sizeof(b) && n + 1 < out_size; i += static_cast<size_t>(width)) {
+            uint32_t c = b[i];
+            for (int k = 1; k < width; ++k) c |= static_cast<uint32_t>(b[i + static_cast<size_t>(k)]) << (8 * k);
+            if (c == 0) break;
+            if (!printable(c)) {
+                ok = false;
+                break;
+            }
+            out[n++] = static_cast<char>(c);
+        }
+        if (ok && n >= 4) {
+            out[n] = '\0';
+            return true;
+        }
+    }
+    return false;
+}
+
+// Memory behind the general registers that hold readable pointers: 8 words each, and for every word that points into
+// a Mach-O image (a vtable: the object's class) or at a text (an object's name) what it points at. A null field
+// dereferenced by the game (Frostpunk 2, 0.1.78: SIGSEGV at 0x58 reading [x2 + 0x58] with x2 = [x1 + 0x30] in the
+// render graph's pass parameter walk) then shows whose field it was. Data faults only (SEGV, BUS); bounded output.
+void dump_register_memory(const ucontext_t* uc) {
+#if defined(__aarch64__)
+    uintptr_t seen[29];
+    int n_seen = 0, dumped = 0;
+    emit_crash_line("  Memory at the registers (8 words; '-> image+off' = vtable or code, \"..\" = text):\n");
+    for (int r = 0; r <= 28 && dumped < 14; ++r) {
+        const uintptr_t v = (static_cast<uintptr_t>(uc->uc_mcontext.regs[r]) & g_va_mask) & ~uintptr_t{7};
+        if (v < 0x10000) continue;
+        bool dup = false;
+        for (int i = 0; i < n_seen; ++i) dup = dup || seen[i] == v;
+        if (dup) continue;
+        seen[n_seen++] = v;
+        uintptr_t q[8];
+        int words = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (!crash_probe_read16(v + 16 * i, q + 2 * i)) break;
+            words += 2;
+        }
+        if (words == 0) continue;
+        ++dumped;
+        char line[320];
+        {
+            char own[64];
+            if (crash_probe_text(v, own, sizeof(own)) && std::strstr(own, "PASSWORD=")) {
+                std::snprintf(line, sizeof(line), "  [x%d] 0x%llx: (a text with a secret, not shown)\n", r,
+                              static_cast<unsigned long long>(v));
+                emit_crash_line(line);
+                continue;
+            }
+        }
+        int n = std::snprintf(line, sizeof(line), "  [x%d] 0x%llx:", r, static_cast<unsigned long long>(v));
+        for (int i = 0; i < words && n > 0 && static_cast<size_t>(n) < sizeof(line); ++i) {
+            n += std::snprintf(line + n, sizeof(line) - static_cast<size_t>(n), " %llx",
+                               static_cast<unsigned long long>(q[i]));
+        }
+        if (n > 0 && static_cast<size_t>(n) < sizeof(line)) std::snprintf(line + n, sizeof(line) - static_cast<size_t>(n), "\n");
+        emit_crash_line(line);
+        for (int i = 0; i < words; ++i) {
+            const uintptr_t w = q[i] & g_va_mask;
+            if (w < 0x10000) continue;
+            uintptr_t base = 0;
+            const char* img = nullptr;
+            if (g_dyld_for_crash && g_dyld_for_crash->find_image_for_address(w, base, img)) {
+                const char* slash = img ? std::strrchr(img, '/') : nullptr;
+                std::snprintf(line, sizeof(line), "      +0x%02x -> %s+0x%llx\n", i * 8,
+                              slash ? slash + 1 : (img ? img : "<macho>"), static_cast<unsigned long long>(w - base));
+                emit_crash_line(line);
+                continue;
+            }
+            char text[64];
+            if (crash_probe_text(w, text, sizeof(text))) {
+                // Secrets among the game's arguments (the store's one-time sign-in code, -AUTH_PASSWORD=...: the
+                // 0.1.87 crash report showed it through argv) stay out of the log.
+                if (const char* eq = std::strstr(text, "PASSWORD=")) {
+                    const size_t at = static_cast<size_t>(eq - text) + 9;
+                    std::snprintf(text + at, sizeof(text) - at, "<hidden>");
+                }
+                std::snprintf(line, sizeof(line), "      +0x%02x -> \"%s\"\n", i * 8, text);
+                emit_crash_line(line);
+            }
+        }
+    }
+#else
+    (void)uc;
+#endif
+}
+
+// A trap or abort is usually the game's own assert: its message was just formatted into a buffer and a register
+// still points into it (Cyberpunk 2077 2026-12-07, vivo I2405: brk in baseEngineInit.cpp, x4 = 0x107eb7ef1 inside
+// the assert reporter's 1 KiB buffer at 0x107eb7ec8, "Not all Gathered Resources were loaded!\r\n%hs" with the list
+// of resources). For each register pointing at 8-bit text: the whole text around it (back to its start, up to 1 KiB
+// before; up to 900 characters), control characters shown as \r \n \t. Async-signal-safe: probe pipe reads only.
+void dump_register_texts(const ucontext_t* uc) {
+#if defined(__aarch64__)
+    uintptr_t seen[29];
+    int n_seen = 0, shown = 0;
+    bool header = false;
+    for (int r = 0; r <= 28 && shown < 6; ++r) {
+        const uintptr_t v = static_cast<uintptr_t>(uc->uc_mcontext.regs[r]) & g_va_mask;
+        if (v < 0x10000) continue;
+        auto text_byte = [](uint8_t c) { return (c >= 0x20 && c < 0x7f) || c == '\r' || c == '\n' || c == '\t'; };
+        // The register's own byte must be text (or the NUL ending one).
+        uintptr_t blk[2];
+        if (!crash_probe_read16(v & ~uintptr_t{15}, blk)) continue;
+        const uint8_t own = reinterpret_cast<const uint8_t*>(blk)[v & 15];
+        if (!text_byte(own)) continue;
+        // Back to the start: 16-byte blocks, up to 1 KiB.
+        uintptr_t start = v;
+        for (uintptr_t blk_at = v & ~uintptr_t{15}; blk_at + 1024 > v && blk_at >= 0x10000; blk_at -= 16) {
+            uintptr_t q[2];
+            if (!crash_probe_read16(blk_at, q)) break;
+            const auto* b = reinterpret_cast<const uint8_t*>(q);
+            int i = blk_at == (v & ~uintptr_t{15}) ? static_cast<int>(v & 15) : 15;
+            bool stop = false;
+            for (; i >= 0; --i) {
+                if (!text_byte(b[i])) {
+                    stop = true;
+                    break;
+                }
+                start = blk_at + static_cast<uintptr_t>(i);
+            }
+            if (stop) break;
+        }
+        bool dup = false;
+        for (int i = 0; i < n_seen; ++i) dup = dup || seen[i] == start;
+        if (dup) continue;
+        seen[n_seen++] = start;
+        // Forward from the start: up to 900 characters, escaped.
+        char line[1100];
+        int n = std::snprintf(line, sizeof(line), "  [x%d] text at 0x%llx: \"", r, static_cast<unsigned long long>(start));
+        int chars = 0;
+        bool done = false;
+        for (uintptr_t at = start & ~uintptr_t{15}; !done && chars < 900; at += 16) {
+            uintptr_t q[2];
+            if (!crash_probe_read16(at, q)) break;
+            const auto* b = reinterpret_cast<const uint8_t*>(q);
+            for (int i = at < start ? static_cast<int>(start & 15) : 0; i < 16 && chars < 900; ++i) {
+                const uint8_t c = b[i];
+                if (!text_byte(c)) {
+                    done = true;
+                    break;
+                }
+                if (static_cast<size_t>(n) + 4 >= sizeof(line)) {
+                    done = true;
+                    break;
+                }
+                if (c == '\r' || c == '\n' || c == '\t') {
+                    line[n++] = '\\';
+                    line[n++] = c == '\r' ? 'r' : c == '\n' ? 'n' : 't';
+                } else {
+                    line[n++] = static_cast<char>(c);
+                }
+                ++chars;
+            }
+        }
+        if (chars < 8) continue;  // a few bytes that happen to be printable
+        line[n] = '\0';
+        if (std::strstr(line, "PASSWORD=")) continue;  // the store's sign-in secret stays out of the log
+        if (!header) {
+            emit_crash_line("  Texts at the registers (a game's assert message is usually among them):\n");
+            header = true;
+        }
+        std::snprintf(line + n, sizeof(line) - static_cast<size_t>(n), "\"%s\n", chars >= 900 ? " (cut)" : "");
+        emit_crash_line(line);
+        ++shown;
+    }
+#else
+    (void)uc;
+#endif
+}
+
 // The fatal signals we report on. Their previous actions (debuggerd's handler as bionic and ART's sigchain hand
 // them back) are kept: after our report the signal goes on to that handler, which writes the tombstone and ends the
 // process with the original signal, as without us.
@@ -252,6 +477,25 @@ void chain_to_previous(int sig, siginfo_t* info, void* uctx) {
 void crash_handler(int sig, siginfo_t* info, void* uctx_raw) {
     const int saved_errno = errno;
     auto* uc = static_cast<ucontext_t*>(uctx_raw);
+#if defined(__aarch64__)
+    // A call into the zeroed data slot of an unresolved import (a function the image only took the address of): not
+    // a crash, the call goes to the logging trampoline ("CALL UNRESOLVED ...", returns 0) with its own return address.
+    if (uc && (sig == SIGSEGV || sig == SIGILL || sig == SIGBUS)) {
+        uint64_t x16 = 0, new_pc = 0;
+        if (redirect_data_slot_call(static_cast<uintptr_t>(uc->uc_mcontext.pc), &x16, &new_pc)) {
+            uc->uc_mcontext.regs[16] = x16;
+            uc->uc_mcontext.pc = new_pc;
+            errno = saved_errno;
+            return;
+        }
+    }
+#endif
+    // A fault in the guest's JIT code that the guest's own handler turns into an exception (Mono: a managed
+    // NullReferenceException): not a crash either.
+    if (darwin::guest_fault_dispatch(sig, info, uctx_raw)) {
+        errno = saved_errno;
+        return;
+    }
     const auto self = static_cast<pid_t>(gettid());
     // The KGSL power setting outlives the process: put it back first, whatever happens below.
     gfx::vk::restore_gpu_power_signal_safe();
@@ -344,6 +588,19 @@ void crash_handler(int sig, siginfo_t* info, void* uctx_raw) {
         describe_addr(ret_lr, tag);
         if (next_fp <= fp) break;
         fp = next_fp;
+    }
+    if (uc && (sig == SIGSEGV || sig == SIGBUS)) dump_register_memory(uc);
+    if (sig == SIGTRAP || sig == SIGABRT) {
+        // In plain words for whoever reads the log: the game ended itself; its message and what happened to its files.
+        emit_crash_line(sig == SIGTRAP
+                            ? "\n  The game stopped on its own check (a breakpoint in its code, usually a failed assert). "
+                              "Its message is among the texts below.\n"
+                            : "\n  The game aborted itself (abort(): a failed check or an unhandled error). Its message "
+                              "is among the texts below, if it left one.\n");
+        if (uc) dump_register_texts(uc);
+        darwin::write_file_io_report(&emit_crash_line, true);
+    } else if (sig != SIGALRM) {
+        darwin::write_file_io_report(&emit_crash_line, false);
     }
     // A fault inside the Vulkan driver's shader compiler: name the pipeline(s) and dump the SPIR-V.
     gfx::metal::report_pipelines_in_flight(static_cast<int>(self), g_crash_dump_dir, emit_crash_line);
@@ -508,6 +765,17 @@ void dump_all_thread_stacks(double stall_s, uint64_t frame, bool compiling) {
     uint32_t shown = 0, silent = 0;
     for (pid_t tid : tids) {
         if (tid == self) continue;
+        // ART's own threads (garbage collector, JIT, finalizers) are left alone: they never run game code, and a
+        // signal into the collector mid-mark is not worth the risk (0.1.59, after an ART GC abort in Stray, 151412).
+        {
+            const std::string n = thread_name(tid);
+            if (n.rfind("HeapTaskDaemon", 0) == 0 || n.rfind("Finalizer", 0) == 0 ||
+                n.rfind("ReferenceQueueD", 0) == 0 || n.rfind("Jit thread pool", 0) == 0 ||
+                n.rfind("Signal Catcher", 0) == 0 || n.rfind("Profile Saver", 0) == 0 ||
+                n.rfind("Runtime worker", 0) == 0 || n.rfind("ADB-JDWP", 0) == 0 || n.rfind("perfetto", 0) == 0) {
+                continue;
+            }
+        }
         // Drain stale bytes a late handler might have left in the probe pipe.
         uintptr_t junk[2];
         while (::read(g_probe_pipe[0], junk, sizeof(junk)) > 0) {}
@@ -932,6 +1200,28 @@ GamePaths prepare_process(const RunnerConfig& cfg, GameProfile* profile) {
     if (::chdir(cfg.game_root.c_str()) != 0) {
         MLR_LOGW(kTag, "chdir('%s') failed (errno=%d)", cfg.game_root.c_str(), errno);
     }
+    {
+        // The bundle's launch script (launcher.sh, Launch.sh), read by the launcher as data: its variables, working
+        // folder and arguments. Variables are set in this process (the game's own); DYLD_* ones are logged only: the
+        // runtime's loader finds a game's libraries next to its executable and in its bundle by itself.
+        LaunchScriptSettings ls = take_launch_script();
+        for (const auto& [k, v] : ls.env) {
+            if (k.rfind("DYLD_", 0) == 0) {
+                MLR_LOGI(kTag, "Launch script: %s=%s (handled by the runtime's loader, not set)", k.c_str(), v.c_str());
+                continue;
+            }
+            setenv(k.c_str(), v.c_str(), 1);
+            MLR_LOGI(kTag, "Launch script: %s=%s", k.c_str(), v.c_str());
+        }
+        if (!ls.cwd.empty()) {
+            if (::chdir(ls.cwd.c_str()) != 0) {
+                MLR_LOGW(kTag, "Launch script: chdir('%s') failed (errno=%d)", ls.cwd.c_str(), errno);
+            } else {
+                MLR_LOGI(kTag, "Launch script: working folder %s", ls.cwd.c_str());
+            }
+        }
+        g_script_args = std::move(ls.args);
+    }
 
     darwin::set_path_mappings(cfg.game_root, cfg.data_dir);
     frameworks::set_app_paths(paths.bundle_dir, cfg.data_dir);
@@ -958,6 +1248,10 @@ GamePaths prepare_process(const RunnerConfig& cfg, GameProfile* profile) {
 // ObjC runtime and the Darwin layer are registered.
 void apply_marker_switches(const MarkerSettings& m) {
     if (m.no_autorelease) objc::set_autorelease_enabled(false);
+    if (!m.objc_lifecycle) {
+        MLR_LOGW(kTag, "machlator_no_objc_lifecycle exists: no effect since 0.1.77 (the object life cycle is off unless "
+                 "the launcher's Debug switch turns it on)");
+    }
     if (m.no_qos) darwin_set_qos_mapping_enabled(false);
     if (m.raw_galaxy) darwin_set_game_services_enabled(true);
 }
@@ -984,9 +1278,16 @@ void apply_ab_switches(const RunnerConfig& cfg, gfx::metal::MetalDebugOptions& m
     gfx::vk::set_device_dispatch(!bit(RunnerConfig::kAbLegacyVkDispatch));
     // O4/O10: the old ObjC paths; read when the ObjC runtime is registered.
     objc::set_legacy_paths(bit(RunnerConfig::kAbLegacyObjc));
+    // 0.1.77: the guest object life cycle (-dealloc / .cxx_construct / .cxx_destruct) and the UE frame autorelease
+    // pools are a test switch, off by default (they crashed Palworld in 0.1.74-0.1.76: a guest -dealloc freed memory
+    // of ours through the game's allocator). Read when the game's images are registered, after this.
+    if (bit(RunnerConfig::kExpObjcLifecycle)) {
+        objc::set_object_lifecycle(true);
+        MLR_LOGW(kTag, "Debug (launcher): ObjC object life cycle + frame autorelease pools ON (test)");
+    }
     // M1/M3 (old = own allocations + P10) is set on the VkContext in init_vulkan.
 
-    auto old_new = [&bit](uint32_t b) { return bit(b) ? "OLD" : "new"; };
+    if (f == 0) return;  // a normal run: nothing to say
     auto on_off = [&bit](uint32_t b) { return bit(b) ? "ON" : "off"; };
     const uint32_t cpus = RunnerConfig::exp_cpu_count(f);
     char cpu_text[24];
@@ -995,21 +1296,10 @@ void apply_ab_switches(const RunnerConfig& cfg, gfx::metal::MetalDebugOptions& m
     } else {
         std::snprintf(cpu_text, sizeof(cpu_text), "system");
     }
-    MLR_LOGI("MLR_RUN", "Runtime A/B (launcher debug mode, flags 0x%x): recording lock %s, its shared mode %s "
-             "(rwlock = OLD), Darwin semaphores and os_unfair_lock %s, recording paths %s, ObjC paths %s, "
-             "ADPF measure %s, runtime thread priority %s, audio output %s, Vulkan dispatch %s, Private "
-             "buffers %s, memory allocation %s, shader module identifiers %s | experiments: "
-             "big-core affinity %s, staged sched_yield %s, robustImageAccess off %s, 8 GB phone simulation %s, "
-             "CPU count told to the game %s",
-             f, old_new(RunnerConfig::kAbLegacyRecordingLock), old_new(RunnerConfig::kAbLegacyRwlock),
-             old_new(RunnerConfig::kAbLegacyDarwinSync), old_new(RunnerConfig::kAbLegacyRecordPaths),
-             old_new(RunnerConfig::kAbLegacyObjc), old_new(RunnerConfig::kAbLegacyAdpfMeasure),
-             old_new(RunnerConfig::kAbLegacyRuntimeThreads), old_new(RunnerConfig::kAbLegacySpatialAudio),
-             old_new(RunnerConfig::kAbLegacyVkDispatch), old_new(RunnerConfig::kAbLegacyPrivateMapped),
-             old_new(RunnerConfig::kAbLegacyAllocation), old_new(RunnerConfig::kAbLegacyModuleIds),
-             on_off(RunnerConfig::kExpBigCoreAffinity),
-             on_off(RunnerConfig::kExpStagedYield),
-             on_off(RunnerConfig::kExpNoRobustImage), on_off(RunnerConfig::kExpRam8Gb), cpu_text);
+    MLR_LOGW("MLR_RUN", "Debug switches (launcher, flags 0x%x): 8 GB phone simulation %s, robustBufferAccess %s, "
+             "draw bounds check %s, ray tracing GPU family %s, CPU count told to the game %s",
+             f, on_off(RunnerConfig::kExpRam8Gb), on_off(RunnerConfig::kExpRobustBuffer),
+             on_off(RunnerConfig::kExpDrawBounds), on_off(RunnerConfig::kExpRtGpuFamily), cpu_text);
 }
 
 // Options of the Metal layer: shader dump folder, launcher switches, A/B switches, markers, the RelaxedPrecision
@@ -1027,12 +1317,8 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
     mdo.perf_diagnostics = cfg.perf_diagnostics;
     apply_ab_switches(cfg, mdo);
 
-    mdo.gpu_breadcrumbs = cfg.gpu_breadcrumbs || m.breadcrumbs_next_run;
-    MLR_LOGI(kTag, "GPU breadcrumbs: %s", cfg.gpu_breadcrumbs ? "forensic, every run (launcher Debug switch; slower)"
-                                          : m.breadcrumbs_next_run
-                                              ? "forensic, this run only (the previous run lost the GPU device; slower)"
-                                              : "off (timestamps in 1 of 8 frames; launcher Debug -> \"GPU breadcrumbs\" "
-                                                "for DEVICE_LOST hunting)");
+    mdo.gpu_breadcrumbs = cfg.gpu_breadcrumbs;
+    if (cfg.gpu_breadcrumbs) MLR_LOGW(kTag, "GPU breadcrumbs: forensic, every run (launcher Debug switch; slower)");
     mdo.gbuffer_null_fs = m.gbuffer_null_fs;
     mdo.gbuffer_null_vs = m.gbuffer_null_vs;
     mdo.heap_placement = m.heap_placement;
@@ -1044,20 +1330,62 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
         mdo.heap_placement = true;
         mdo.heap_aliasing = true;
         mdo.heap_small_blocks = true;
-        MLR_LOGI(kTag, "Low-memory mode: MTLHeap placement + aliasing on, 16 MiB heap blocks (marker "
-                 "machlator_heap_placement with \"off\" turns it off)");
+        MLR_LOGI(kTag, "Low-memory mode: MTLHeap placement + aliasing on, 16 MiB heap blocks");
     }
     mdo.texture_pool = m.texture_pool;
+    mdo.linear_alias = m.linear_alias;
     mdo.shader_modules_on_disk = m.shader_modules_on_disk;
     mdo.async_render_pso = m.async_render_pso;
     mdo.pipeline_library = m.pipeline_library;
     mdo.compute_precompile = m.compute_precompile;
+    mdo.compute_skip = m.compute_skip;
+    mdo.function_constants = m.function_constants;
+    mdo.alpha_to_coverage = m.alpha_to_coverage;
+    mdo.depth_only_no_fs = m.depth_only_no_fs;
+    mdo.full_mip_chain = m.full_mip_chain;
+    mdo.vis_all_visible = m.vis_all_visible;
+
     mdo.sync_test_sites = m.sync_test_sites;
     mdo.sync_test_serial = m.sync_test_serial;
+    // Launcher Debug switches for texture artifacts (0.1.60, Lies of P walls): a full barrier at every blit / copy and
+    // render pass start, and zeroed new textures. Both are diagnostics; they cost frame time.
+    if (cfg.ab_flags & RunnerConfig::kExpSyncFullBlit) mdo.sync_test_sites |= 1u /*kRpBegin*/ | 8u /*kBlit*/;
+    mdo.clear_new_textures = (cfg.ab_flags & RunnerConfig::kExpZeroNewTextures) != 0;
+    if (cfg.ab_flags & (RunnerConfig::kExpSyncFullBlit | RunnerConfig::kExpZeroNewTextures)) {
+        MLR_LOGW(kTag, "Debug (launcher): full barrier at blits and render pass starts %s, zero new textures %s",
+                 (cfg.ab_flags & RunnerConfig::kExpSyncFullBlit) ? "ON" : "off",
+                 (cfg.ab_flags & RunnerConfig::kExpZeroNewTextures) ? "ON" : "off");
+    }
     mdo.args_ring_delay = m.args_ring_delay;
+    // Launcher Debug "Draw bounds check" (Adreno 830 DEVICE_LOST hunt): logged by the Metal layer when it turns on.
+    mdo.draw_bounds_check = (cfg.ab_flags & RunnerConfig::kExpDrawBounds) != 0;
+    mdo.slot_quarantine = m.slot_quarantine;
+    // 0.1.76 launcher Debug switches of the texture garbage hunt (Lies of P / Stray).
+    if (cfg.ab_flags & RunnerConfig::kExpBarriersAll) mdo.sync_test_sites |= 15u;  // rpbegin, rpend, dispatch, blit
+    if ((cfg.ab_flags & RunnerConfig::kExpSlotQuarantine) && mdo.slot_quarantine == 0) mdo.slot_quarantine = 300;
+    mdo.top_mip_only = (cfg.ab_flags & RunnerConfig::kExpTopMipOnly) != 0;
+    mdo.black_cubes = (cfg.ab_flags & RunnerConfig::kExpBlackCubes) != 0;
+    if (cfg.ab_flags & RunnerConfig::kExpBarriersAll) {
+        MLR_LOGW(kTag, "Debug (launcher): full barriers at every render pass start / end, dispatch and blit");
+    }
     mdo.depth_clamp = m.depth_clamp;
     mdo.force_shader_quirks = m.shader_quirks;
-    gfx::metal::set_relaxed_precision(m.relaxed_precision, m.relaxed_shaders.c_str());
+    mdo.translator_ab = m.translator_ab;
+    // The launcher's Debug switch (Auto / Off / On); logged by the Metal layer once the GPU is known.
+    mdo.split_indexed_draws = cfg.split_indexed_draws <= 2 ? cfg.split_indexed_draws : 0;
+    mdo.split_indexed_threshold = m.split_indexed_threshold;
+    mdo.mali_draw_records = m.mali_draw_records;  // ARM Mali only (ensure_bindless_infra)
+    if (m.relaxed_marker) {
+        gfx::metal::set_relaxed_precision(m.relaxed_precision, m.relaxed_shaders.c_str());
+    } else if (const char* list = profile ? profile->relaxed_precision_shaders() : nullptr; list && *list) {
+        gfx::metal::set_relaxed_precision(true, list);
+    }  // otherwise off (the translator's default), and nothing is logged
+    // The launcher sets the guard from the game's settings; the debugging marker turns it off over that.
+    if (!m.thermal_guard) {
+        MLR_LOGW(kTag, "machlator_no_thermal_guard exists: the thermal guard is off whatever the game's settings say");
+        gfx::metal::set_thermal_guard(false);
+    }
+    if (cfg.ab_flags & RunnerConfig::kExpRtGpuFamily) gfx::metal::set_rt_gpu_family(true);
     MLR_LOGI("MLR_RUN", "MetalFX Frame Interpolation is reported as supported; the generator is a launcher / in-game "
              "setting (\"Game frame generation\" lines), every generator interpolates");
 
@@ -1127,7 +1455,7 @@ gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSe
             } else {
                 tu_debug += tu_debug.empty() ? "sysmem" : ",sysmem";
                 MLR_LOGI(kTag, "Turnip: render passes in sysmem (TU_DEBUG +sysmem): its GMEM path leaves single-frame "
-                         "dark objects on v27 A8xx; the marker machlator_turnip_gmem turns this off");
+                         "dark objects on v27 A8xx; Debug -> Turnip flag gmem or TU_AUTOTUNE gives the choice back");
             }
         }
     }
@@ -1143,6 +1471,13 @@ gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSe
     }
     if (!m.vk_validation.empty()) {
         ::setenv("MACHLATOR_VK_VALIDATION", m.vk_validation.c_str(), 1);  // read by VkContext::create_instance
+    }
+    if (!m.wave64_pin.empty()) {
+        ::setenv("MACHLATOR_WAVE64_PIN", m.wave64_pin.c_str(), 1);  // read by VkContext (wave size)
+    }
+    if (const size_t slash = m.cvar_commands.rfind('/'); slash != std::string::npos) {
+        // <log dir>/machlator_ue_cvars.txt: console variables an engine module may apply (UE: saved Engine.ini).
+        ::setenv("MACHLATOR_UE_CVARS", (m.cvar_commands.substr(0, slash) + "/machlator_ue_cvars.txt").c_str(), 1);
     }
     if (!tu_debug.empty()) {
         ::setenv("TU_DEBUG", tu_debug.c_str(), 1);
@@ -1179,6 +1514,41 @@ void configure_frame_generation(const RunnerConfig& cfg) {
     gfx::framegen::configure(fgc);
 }
 
+// HDR output: possible when the phone panel reports HDR10 with a peak above SDR white, the Vulkan surface offers
+// A2B10G10R10 + HDR10_ST2084 (known after the first swapchain) and the marker machlator_no_hdr is absent. Then the game
+// is told an EDR headroom of peak / SDR white (NSScreen), and a layer it sets to EDR + RGBA16Float gets an HDR10
+// swapchain. Otherwise EDR stays 1.0 and nothing changes for any game. SDR white: 203 nits (ITU-R BT.2408 reference
+// white; Android gives no SDR white level to an app without a SurfaceControl).
+void configure_hdr_output(const MarkerSettings& m, gfx::vk::VkContext& vk_ctx) {
+    constexpr float kSdrWhiteNits = 203.0f;
+    uint32_t types = 0;
+    float max_nits = 0, max_avg = 0, min_nits = 0;
+    const bool known = frameworks::get_display_hdr(types, max_nits, max_avg, min_nits);
+    const bool panel_hdr10 = known && (types & 2u) != 0;
+    const bool panel_bright = max_nits > kSdrWhiteNits * 1.05f;
+    const bool surface_hdr10 = vk_ctx.hdr10_surface();
+    const char* why = !m.hdr               ? "HDR off"
+                      : !known             ? "the launcher sent no display HDR capabilities"
+                      : !panel_hdr10       ? "the panel does not report HDR10"
+                      : !panel_bright      ? "the panel's peak luminance is not above SDR white"
+                      : !surface_hdr10     ? "the Vulkan surface offers no A2B10G10R10 + HDR10_ST2084"
+                                           : nullptr;
+    const bool allowed = why == nullptr;
+    const float edr = allowed ? max_nits / kSdrWhiteNits : 1.0f;
+    vk_ctx.set_hdr_luminance(max_nits, max_avg, min_nits);
+    gfx::metal::set_hdr_output(allowed, kSdrWhiteNits, allowed ? max_nits : kSdrWhiteNits);
+    frameworks::set_screen_edr(edr);
+    if (allowed) {
+        MLR_LOGI(kTag, "HDR output: available (NSScreen EDR %.2f = peak %.0f nits / SDR white %.0f nits; max average "
+                 "%.0f, min %.3f nits); used when the game's layer asks for EDR with RGBA16Float: swapchain VkFormat 64 "
+                 "(A2B10G10R10), color space 1000104008 (HDR10 ST2084)", static_cast<double>(edr),
+                 static_cast<double>(max_nits), static_cast<double>(kSdrWhiteNits), static_cast<double>(max_avg),
+                 static_cast<double>(min_nits));
+    } else {
+        MLR_LOGI(kTag, "HDR output: off (%s); NSScreen EDR 1.0, SDR swapchain", why);
+    }
+}
+
 // Creates the Vulkan device and the swapchain on the window.
 bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, const gfx::vk::VkDriverConfig& vk_driver,
                  gfx::vk::VkContext& vk_ctx) {
@@ -1191,9 +1561,14 @@ bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, const gfx::vk
     if (ray_query_requested) {
         MLR_LOGI(kTag, "Ray tracing: requested from the driver unconditionally (no self-test); the game's setting decides");
     }
-    // Two or three presents per game frame, each image held until the display took it.
-    if (gfx::framegen::armed()) vk_ctx.set_extra_swapchain_images(2);
+    // Two or three presents per game frame, each image held until the display took it: LSFG with its library loaded,
+    // or the built-in FSR 3.1 frame generation when it is the engine chosen at the start (it needs no library; chosen
+    // later in the game, it works with the swapchain as it is and may leave frames out).
+    if (gfx::framegen::armed() || (!cfg.pso_warmup_only && gfx::metal::present_fg_fsr_chosen())) {
+        vk_ctx.set_extra_swapchain_images(2);
+    }
     vk_ctx.set_ray_query_requested(ray_query_requested);
+    vk_ctx.set_mali_ray_query(m.mali_rt);  // ARM Mali: ray query stays off without machlator_mali_rt (VkContext::init)
     vk_ctx.set_prerotate(m.prerotate);
     vk_ctx.set_present_unlocked(gfx::metal::present_unlocked_requested());  // in-game setting, sent before the start
     // docs/runtime-audit.md M1/M3: buffers and images in the GPU allocator's blocks (A/B bit: own allocations + P10).
@@ -1201,23 +1576,55 @@ bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, const gfx::vk
     // DXVK / vkd3d-proton review item 1: pipelines named by module identifier (A/B bit: always from SPIR-V).
     vk_ctx.set_module_identifiers_requested((cfg.ab_flags & RunnerConfig::kAbLegacyModuleIds) == 0);
     vk_ctx.set_robust_image_off((cfg.ab_flags & RunnerConfig::kExpNoRobustImage) != 0);
+    vk_ctx.set_robust_buffer_on((cfg.ab_flags & RunnerConfig::kExpRobustBuffer) != 0);
+    vk_ctx.set_ubo_cbuffers_requested((cfg.ab_flags & RunnerConfig::kExpNoUboCbuffers) == 0);
+    if ((cfg.ab_flags & RunnerConfig::kExpNoUboCbuffers) != 0) {
+        MLR_LOGW(kTag, "Debug switch: constant buffers through device addresses, no push-descriptor UBOs (A/B)");
+    }
     if (!vk_ctx.init(cfg.window, cfg.width, cfg.height, &vk_driver)) {
         MLR_LOGE(kTag, "VkContext init failed (window=%p)", static_cast<void*>(cfg.window));
         return false;
     }
+    configure_hdr_output(m, vk_ctx);
     return true;
 }
 
 // Host implementations of what the game imports: Darwin libc, libc++, the ObjC runtime, frameworks, audio, Metal.
 void register_host_symbols(loader::SymbolResolver& resolver, loader::DyldRuntime& dyld, const std::string& exe_path,
-                           gfx::vk::VkContext& vk_ctx) {
+                           gfx::vk::VkContext& vk_ctx, bool discord_stub) {
     darwin::register_darwin_symbols(resolver, &dyld, exe_path.c_str());
     darwin::register_libcxx_symbols(resolver);
     objc::register_objc_runtime(resolver);
     frameworks::register_framework_shims(resolver);
     frameworks::register_extended_framework_shims(resolver);
+    frameworks::register_discord_stub(resolver, dyld, discord_stub);
     audio::register_audio_shims(resolver);
     gfx::metal::register_metal_framework(resolver, &vk_ctx);
+}
+
+// Android (targetSdk 30+) gives every malloc() pointer a tag in the top byte (0xb4..., "tagged pointers", TBI); on
+// macOS heap pointers have a zero top byte, and code that keeps pointers NaN-boxed in 64-bit values depends on it.
+// JavaScriptCore does (JSVALUE64: a cell is a value with no bit of 0xffff000000000002 set; anything with top bits
+// set is a double). 0.1.84: Control's UI (Coherent GT) evaluated its scripts with every JS cell at 0xb4000075...
+// (Scudo), and died in WebCore::scriptExecutionContextFromExecState (libCoherentGTCore + 0xab2ac, [x0 + 0x588] with
+// x0 = the callee's Structure->globalObject = null) right after JSC::profiledEvaluate. Bionic lets a process lower
+// the level to NONE at any time; blocks tagged before stay valid and can still be freed. Everything the game
+// allocates from here on has a zero top byte, as on a Mac.
+void disable_heap_pointer_tags() {
+    constexpr int kSetHeapTaggingLevel = -204;  // M_BIONIC_SET_HEAP_TAGGING_LEVEL
+    constexpr int kHeapTaggingNone = 0;         // M_HEAP_TAGGING_LEVEL_NONE
+    void* before = std::malloc(64);
+    const int rc = mallopt(kSetHeapTaggingLevel, kHeapTaggingNone);
+    void* after = std::malloc(64);
+    MLR_LOGI(kTag, "Heap pointer tags off (macOS heap pointers have a zero top byte; JavaScriptCore and other NaN-boxing "
+             "code need it): mallopt rc=%d, malloc before %p, after %p (top byte 0x%02x)", rc, before, after,
+             static_cast<unsigned>(reinterpret_cast<uintptr_t>(after) >> 56));
+    if ((reinterpret_cast<uintptr_t>(after) >> 56) != 0) {
+        MLR_LOGW(kTag, "Heap pointers still carry a tag after mallopt: NaN-boxing code in the game (JavaScriptCore) "
+                 "will misread them");
+    }
+    std::free(before);
+    std::free(after);
 }
 
 // Pipelines recorded by earlier runs go into the VkPipelineCache before the game starts: the game's own
@@ -1250,9 +1657,35 @@ bool warm_up_pso_library(const RunnerConfig& cfg) {
 // provides (AVPlayer, NSUserDefaults, ...) becomes a placeholder subclass of NSObject under that name instead of a
 // stub address. Messages to it then go through objc_msgSend, which logs the selector and answers nil, instead of
 // jumping through a class pointer that is really code. Cyberpunk 2077 runs without it, as it was tested.
+// Unresolved imports per library (the first binding of each name), for one summary line per image that brought new
+// ones: a run's log shows how many are left, library by library.
+std::mutex g_unres_mtx;
+std::map<std::string, std::pair<uint32_t, uint32_t>> g_unres_by_lib;  // lib -> (functions, data)
+uint32_t g_unres_total = 0;
+uint32_t g_unres_logged = 0;
+
+void count_unresolved(const std::string& lib, bool data) {
+    std::lock_guard lock(g_unres_mtx);
+    auto& c = g_unres_by_lib[lib.substr(lib.find_last_of('/') + 1)];
+    (data ? c.second : c.first)++;
+    ++g_unres_total;
+}
+
+void log_unresolved_summary() {
+    std::lock_guard lock(g_unres_mtx);
+    if (g_unres_total == g_unres_logged) return;
+    g_unres_logged = g_unres_total;
+    std::string s;
+    for (const auto& [lib, c] : g_unres_by_lib) {
+        s += (s.empty() ? "" : ", ") + lib + " " + std::to_string(c.first + c.second);
+        if (c.second) s += " (" + std::to_string(c.second) + " data)";
+    }
+    MLR_LOGI(kTag, "Unresolved imports so far: %u | %s", g_unres_total, s.c_str());
+}
+
 void log_unresolved_imports(loader::SymbolResolver& resolver, TrampolinePool& trampolines, bool placeholder_classes) {
-    resolver.set_unresolved_handler([&trampolines, placeholder_classes](const std::string& lib,
-                                                                        const std::string& sym) -> void* {
+    resolver.set_unresolved_handler([&trampolines, placeholder_classes](const std::string& lib, const std::string& sym,
+                                                                        loader::ImportUse use) -> void* {
         static std::mutex s_mtx;
         static std::unordered_set<std::string> s_seen;
         bool first = false;
@@ -1271,19 +1704,52 @@ void log_unresolved_imports(loader::SymbolResolver& resolver, TrampolinePool& tr
                     MLR_LOGW(kTag, "UNRESOLVED ObjC class [%s] %s: placeholder NSObject subclass (methods log, answer nil)",
                              lib.c_str(), name.c_str());
                 }
+                if (first && is_cls) count_unresolved(lib, true);
                 if (cls) return is_cls ? static_cast<void*>(cls) : static_cast<void*>(cls->isa);
+            }
+            // The image's own tables say the name is never called through a stub (__got / data only): a zeroed data
+            // slot, which also takes a call (a function pointer) to the logging trampoline. Disco Elysium's
+            // UnityPlayer.dylib (0.1.80 log 224030) had AVCaptureSessionPreset*, AVAudioTimePitchAlgorithm*,
+            // CGSizeZero, __dispatch_source_type_timer ... bound to stub addresses, and objc_retain of the first one
+            // in a static initializer faulted.
+            if (use == loader::ImportUse::kAddress) {
+                if (void* slot = trampolines.allocate_data_slot(lib, sym)) {
+                    if (first) {
+                        MLR_LOGW(kTag, "UNRESOLVED import (data, used only as an address) [%s] %s: bound to a zeroed "
+                                 "slot of its own (reads nil / 0; a call through it is logged and returns 0)",
+                                 lib.c_str(), sym.c_str());
+                        count_unresolved(lib, true);
+                    }
+                    return slot;
+                }
+            }
+            // An Apple constant (an NSString / CFString pointer, a number, a struct): a zeroed slot of its own, so
+            // the game reads nil / 0 instead of the first bytes of a stub's code. Only names that are surely data:
+            // a function bound here would jump into zeroes.
+            const bool ends_notification = sym.size() > 12 && sym.compare(sym.size() - 12, 12, "Notification") == 0;
+            const bool ends_key = sym.size() > 3 && sym.compare(sym.size() - 3, 3, "Key") == 0;
+            const bool k_const = sym.size() > 2 && sym[0] == '_' && sym[1] == 'k' &&
+                                 std::isupper(static_cast<unsigned char>(sym[2]));
+            if (use != loader::ImportUse::kCall && (ends_notification || ends_key || k_const)) {
+                if (first) {
+                    MLR_LOGW(kTag, "UNRESOLVED import (data) [%s] %s: bound to a zeroed slot of its own (reads nil / 0)",
+                             lib.c_str(), sym.c_str());
+                    count_unresolved(lib, true);
+                }
+                return std::calloc(1, 64);
             }
         }
         if (first) {
             // C++ typeinfo/vtables/VTT (__ZTI/__ZTV/__ZTT/__ZTS), facet ids (...2idE), ObjC classes and Apple
             // constants (kFoo, FooKey, FooNotification, GCProductCategory...) are data, not functions.
             auto starts = [&](const char* p) { return sym.rfind(p, 0) == 0; };
-            const bool data_like = starts("_OBJC_CLASS_$_") || starts("_OBJC_METACLASS_$_") || starts("__ZTI") ||
+            const bool data_like = use != loader::ImportUse::kCall && (starts("_OBJC_CLASS_$_") || starts("_OBJC_METACLASS_$_") || starts("__ZTI") ||
                                    starts("__ZTV") || starts("__ZTT") || starts("__ZTS") ||
                                    sym.find("2idE") != std::string::npos ||
                                    (sym.size() > 2 && sym[1] == 'k' && std::isupper(static_cast<unsigned char>(sym[2]))) ||
                                    sym.find("Key") != std::string::npos || sym.find("Notification") != std::string::npos ||
-                                   starts("_GCProductCategory");
+                                   starts("_GCProductCategory"));
+            count_unresolved(lib, data_like);
             if (data_like) {
                 MLR_LOGW(kTag, "UNRESOLVED import (data/class, bound to a stub address) [%s] %s", lib.c_str(),
                          sym.c_str());
@@ -1346,7 +1812,8 @@ void simulate_8gb_phone(gfx::vk::VkContext& vk_ctx) {
     uint64_t got = 0;
     const long page = sysconf(_SC_PAGESIZE) > 0 ? sysconf(_SC_PAGESIZE) : 4096;
     while (type != UINT32_MAX && got < want) {
-        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        VkMemoryAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
         ai.allocationSize = std::min<VkDeviceSize>(kChunk, want - got);
         ai.memoryTypeIndex = type;
         VkDeviceMemory mem = VK_NULL_HANDLE;
@@ -1381,6 +1848,7 @@ loader::LoadedImage* load_game_image(const std::string& exe_path, loader::DyldRu
         MLR_LOGE(kTag, "FAIL load_image: %s", err.c_str());
         return nullptr;
     }
+    frameworks::report_discord_stub_unknown(dyld.resolver());
     apply_cpu_compat_patches(main_img);
     GameImage gi;
     gi.image = main_img;
@@ -1414,6 +1882,69 @@ bool run_game_main(loader::LoadedImage* main_img, const std::string& exe_path, c
 
     std::string exe_copy = exe_path;
     std::vector<std::string> args = m.game_args;
+    for (std::string& a : g_script_args) {
+        MLR_LOGI(kTag, "Game argument from the launch script: %s", a.c_str());
+        args.push_back(std::move(a));
+    }
+    g_script_args.clear();
+    {
+        std::vector<std::string> store_args = take_store_args();
+        const bool exchange = std::find(store_args.begin(), store_args.end(), "-AUTH_TYPE=exchangecode") != store_args.end();
+        for (std::string& a : store_args) {
+            // The one-time sign-in code is a secret for a few minutes: not in the log.
+            const bool secret = a.rfind("-AUTH_PASSWORD=", 0) == 0;
+            MLR_LOGI(kTag, "Game argument from the store: %s", secret ? "-AUTH_PASSWORD=<hidden>" : a.c_str());
+            // Also for EOS games that do not read the argument themselves (darwin_sysctl_env.cpp, eos_login).
+            if (secret && exchange) darwin_set_epic_exchange_code(a.c_str() + std::strlen("-AUTH_PASSWORD="));
+            args.push_back(std::move(a));
+        }
+    }
+    // A Unity player (Contents/Frameworks/UnityPlayer.dylib) writes its own log, the one that says why a scene did not
+    // load or a shader was rejected, to ~/Library/Logs/<company>/<product>/Player.log: inside the app's private data,
+    // out of the player's reach (DREDGE / Road Redemption / Death Must Die black screens, 0.2.17). Unity's documented
+    // -logFile <path> puts it next to this log instead, as <log>_unity.log, unless the game was given its own -logFile.
+    if (!g_run_log_path.empty()) {
+        const size_t macos = exe_path.rfind("/MacOS/");
+        const bool unity = macos != std::string::npos &&
+                           access((exe_path.substr(0, macos) + "/Frameworks/UnityPlayer.dylib").c_str(), F_OK) == 0;
+        bool has_log_arg = false;
+        for (const std::string& a : args) has_log_arg |= a == "-logFile" || a == "-logfile";
+        if (unity && !has_log_arg) {
+            std::string unity_log = g_run_log_path;
+            if (unity_log.size() > 4 && unity_log.compare(unity_log.size() - 4, 4, ".log") == 0) unity_log.resize(unity_log.size() - 4);
+            unity_log += "_unity.log";
+            MLR_LOGI(kTag, "Unity player: its own log goes to %s (-logFile)", unity_log.c_str());
+            args.push_back("-logFile");
+            args.push_back(std::move(unity_log));
+        }
+        // An Unreal Engine game (Contents/UE or Contents/UE4) writes its log (LogOnline, LogEOS, LogNet: why a sign-in
+        // or a session failed) to Saved/Logs inside the app's private data. Unreal's -ABSLOG=<path> puts it next to
+        // this log, as <log>_ue.log (0.2.20: Palworld's EOS multiplayer), unless the game was given its own -ABSLOG.
+        const std::string contents = macos == std::string::npos ? std::string() : exe_path.substr(0, macos);
+        const bool unreal = !contents.empty() && (access((contents + "/UE").c_str(), F_OK) == 0 ||
+                                                  access((contents + "/UE4").c_str(), F_OK) == 0);
+        bool has_abslog = false;
+        for (const std::string& a : args) has_abslog |= a.rfind("-ABSLOG=", 0) == 0 || a.rfind("-abslog=", 0) == 0;
+        if (unreal && !has_abslog) {
+            std::string ue_log = g_run_log_path;
+            if (ue_log.size() > 4 && ue_log.compare(ue_log.size() - 4, 4, ".log") == 0) ue_log.resize(ue_log.size() - 4);
+            ue_log += "_ue.log";
+            MLR_LOGI(kTag, "Unreal Engine: asked to write its own log to %s (-ABSLOG); checked again in 60 s",
+                     ue_log.c_str());
+            args.push_back("-ABSLOG=" + ue_log);
+            // A Shipping build has file logging compiled out and never creates the file (Palworld, 0.2.21 log 074652:
+            // the line above named a _ue.log that did not exist). Say so once the engine has had time to open it.
+            std::thread([path = ue_log] {
+                std::this_thread::sleep_for(std::chrono::seconds(60));
+                if (access(path.c_str(), F_OK) == 0) {
+                    MLR_LOGI(kTag, "Unreal Engine log: %s is being written", path.c_str());
+                } else {
+                    MLR_LOGI(kTag, "Unreal Engine log: none after 60 s; this build writes no log of its own "
+                             "(a Shipping build has file logging compiled out), so there is no _ue.log for it");
+                }
+            }).detach();
+        }
+    }
     std::vector<char*> game_argv;
     game_argv.push_back(exe_copy.data());
     for (std::string& a : args) game_argv.push_back(a.data());
@@ -1422,16 +1953,36 @@ bool run_game_main(loader::LoadedImage* main_img, const std::string& exe_path, c
     char* envp[] = {nullptr};
     char* apple[] = {exe_copy.data(), nullptr};
 
+    darwin_set_program_args(game_argc, game_argv.data(), envp);  // for _NSGetArgc / _NSGetArgv, read before main()
     GameStart start{&dyld, &trampolines, entry, game_argc, game_argv.data(), envp, apple, -1};
+    // The game asks for its stack's bounds (IL2CPP's Boehm GC scans the main thread from sp up to
+    // pthread_get_stackaddr_np): they are this mapping's, not the thread's original stack.
+    uint8_t* const stack_lo = static_cast<uint8_t*>(stack_mem) + stack_pg;
+    darwin::set_thread_stack_override(stack_lo, static_cast<size_t>(stack_top - reinterpret_cast<uintptr_t>(stack_lo)));
     mlr_call_on_stack(&start, &run_game_on_stack, reinterpret_cast<void*>(stack_top));
+    darwin::set_thread_stack_override(nullptr, 0);
     ret = start.ret;
     return true;
 }
 
 }  // namespace
 
+void set_store_args(std::vector<std::string> args) {
+    std::lock_guard lk(g_store_args_mtx);
+    g_store_args = std::move(args);
+}
+
+void set_launch_script(std::vector<std::string> args, std::vector<std::pair<std::string, std::string>> env,
+                       std::string cwd) {
+    std::lock_guard lk(g_store_args_mtx);
+    g_launch_script.args = std::move(args);
+    g_launch_script.env = std::move(env);
+    g_launch_script.cwd = std::move(cwd);
+}
+
 int run_game(const RunnerConfig& cfg) {
     const std::string log_dir = start_logging(cfg);
+    g_run_log_path = cfg.log_file_path;
     GameProfile* const profile = find_profile(cfg.profile_id);
     set_active_profile(profile);
     const GamePaths paths = prepare_process(cfg, profile);
@@ -1439,6 +1990,9 @@ int run_game(const RunnerConfig& cfg) {
         MLR_LOGE(kTag, "No executable to start: the launcher passed neither a path nor a known game profile");
         return 1;
     }
+    // A game run from a PC (the launcher named it with vfs::set_net_game): its folder is mirrored and the executable
+    // and libraries fetched before anything reads them; a PC that cannot be reached stops the start here (logged).
+    if (!vfs::mount_net_game(paths.bundle_dir)) return 1;
     if (profile) profile->prepare(cfg);
     const MarkerSettings markers = read_marker_settings(cfg.game_root, log_dir);
     apply_marker_switches(markers);
@@ -1479,8 +2033,22 @@ int run_game(const RunnerConfig& cfg) {
         }
     } clear_dyld{world};
     // Stubs bound into an image become executable before its initializers run (TrampolinePool::seal).
-    dyld.set_before_initializers_hook([&trampolines] { trampolines.seal(); });
-    register_host_symbols(resolver, dyld, paths.exe_path, vk_ctx);
+    dyld.set_before_initializers_hook([&trampolines] {
+        trampolines.seal();
+        log_unresolved_summary();  // before the image's initializers: also in a log that ends in one of them
+    });
+    // ObjC classes, categories, selrefs and class refs of every bundled dylib (until 0.1.67 only the executable's:
+    // Palworld's libEOSSDK allocated one of its own classes, read as a host class with a garbage instance size and
+    // aborted, log 173257). Dependencies are mapped first, so their classes are known to the images that use them.
+    // The CPU compatibility patches too, for every dylib and bundle (until 0.1.88 only the executable's: Unity's code
+    // is all in UnityPlayer.dylib, whose 87 TPIDRRO_EL0 reads stayed unpatched and the first one ended Disco Elysium
+    // right after LC_MAIN, 0.1.87 log). Before the image's initializers, as for the executable.
+    dyld.set_image_mapped_hook([](loader::LoadedImage& img) {
+        apply_cpu_compat_patches(&img);
+        objc::register_macho_objc_metadata(img);
+        MLR_LOGI(kTag, "ObjC metadata of %s registered", img.parsed.path.c_str());
+    });
+    register_host_symbols(resolver, dyld, paths.exe_path, vk_ctx, cfg.discord_stub);
     // The engine module of this game, if its bundle is recognised: after the core's shims, it fills only the names
     // nobody else provides.
     EngineModule* const engine = find_engine_for(paths.bundle_dir);
@@ -1489,7 +2057,18 @@ int run_game(const RunnerConfig& cfg) {
         engine->register_host_symbols(resolver, dyld);
     } else {
         MLR_LOGI(kTag, "Engine module: none for this bundle");
+        if (!profile) {
+            // A game the runtime knows nothing about (Control, 0.1.67 log 174258): the core's whole set, the one the
+            // UE module registers for its games, so it does not start with a smaller one than the engines get.
+            objc::register_block_classes();
+            frameworks::register_foundation_extras(resolver);
+            frameworks::register_darwin_compat_shims(resolver, dyld);
+            MLR_LOGI(kTag, "No profile and no engine module: the core's full Foundation / libSystem set registered");
+        }
     }
+    // HTTP, certificate checks and the keychain on the host's network (frameworks_net.inl): last, so they replace the
+    // offline fallbacks of the same names above.
+    frameworks::register_host_net_shims(resolver);
     if (warm_up_pso_library(cfg)) return 0;
     if (!markers.no_shader_pretranslate) {
         // After the warm-up (which needs the cores) and in parallel with the game's start: every shader of the shader
@@ -1500,13 +2079,17 @@ int run_game(const RunnerConfig& cfg) {
     }
 
     if (cfg.ab_flags & RunnerConfig::kExpRam8Gb) simulate_8gb_phone(vk_ctx);
-    log_unresolved_imports(resolver, trampolines, engine != nullptr);
+    // Placeholder classes and zeroed data slots for an engine module's game and for any game without a profile
+    // (Control, 0.1.67 log 174258: no profile, no module, crashed on a constant bound to a stub address); Cyberpunk
+    // keeps the binding it was tested with.
+    log_unresolved_imports(resolver, trampolines, engine != nullptr || profile == nullptr);
     if (profile) {
         resolver.set_export_interceptor(
             [profile](const std::string& image_basename, const std::string& name, void* addr) {
                 return profile->intercept_export(image_basename, name, addr);
             });
     }
+    disable_heap_pointer_tags();
     install_crash_handlers(cfg.alarm_seconds);
     start_stall_sampler();
 
@@ -1517,6 +2100,10 @@ int run_game(const RunnerConfig& cfg) {
 
     MLR_LOGI(kTag, "Game main() returned %d (trampoline stubs: %zu); the game's images, stubs and the Vulkan context "
              "stay until the process ends", ret, trampolines.stub_count());
+    darwin::write_file_io_report(+[](const char* s) {
+        const size_t n = std::strlen(s);
+        MLR_LOGI(kTag, "%.*s", static_cast<int>(n > 0 && s[n - 1] == '\n' ? n - 1 : n), s);
+    }, false);
     // Deliberately never freed: see GameWorld above. The launcher ends the process right after this returns.
     (void)world.release();
     gfx::metal::shutdown_flush();  // pipeline cache + log

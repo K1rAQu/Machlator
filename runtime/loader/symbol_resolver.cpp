@@ -82,9 +82,23 @@ void SymbolResolver::register_host_library_symbol(
     const std::string& name,
     void* addr) {
     WriteLock lock(tables_lock_);
-    lib_symbols_[lib_basename][name] = addr;
-    // Also index in flat table if not already present
-    host_symbols_.try_emplace(name, addr);
+    void*& slot = lib_symbols_[lib_basename][name];
+    void* const replaced = slot;
+    slot = addr;
+    // The flat table (flat-namespace lookups, dlsym(RTLD_DEFAULT)): the first library to register a name keeps it, but
+    // a later registration by the SAME library replaces its own earlier entry there too, as it does in the library
+    // table. Without that, an image bound with -undefined dynamic_lookup got a library's first (fallback) version while
+    // two-level imports of that library got the later, real one. Songs of Conquest (Unity Mono, 0.1.95):
+    // libmonobdwgc-2.0.dylib resolves thread_suspend / thread_get_state flat and got the KERN_FAILURE fallbacks
+    // of darwin_compat_shims instead of the Mach thread suspension of darwin_libsystem_ext that replaces them.
+    auto [it, inserted] = host_symbols_.try_emplace(name, addr);
+    if (!inserted && replaced != nullptr && it->second == replaced) it->second = addr;
+}
+
+bool SymbolResolver::has_library(const std::string& lib_basename) const {
+    ReadLock lock(tables_lock_);
+    auto it = lib_symbols_.find(lib_basename);
+    return it != lib_symbols_.end() && !it->second.empty();
 }
 
 void SymbolResolver::reserve_macho_exports(size_t strong, size_t weak) {
@@ -170,12 +184,14 @@ bool SymbolResolver::lookup_tables(const std::string& base, const std::string& s
     return false;
 }
 
-void* SymbolResolver::resolve(const std::string& lib_name, const std::string& sym_name, bool weak_import) {
+void* SymbolResolver::resolve(const std::string& lib_name, const std::string& sym_name, bool weak_import,
+                              ImportUse use) {
     std::string base = dylib_basename(lib_name);
     if (void* found = nullptr; lookup_tables(base, sym_name, found)) return found;
 
     if (weak_import) {
-        MLR_LOGD(kTag, "Weak import unresolved (set to nullptr): %s (%s)", sym_name.c_str(), lib_name.c_str());
+        // Visible on purpose: a weak import nobody provides is null, and code that calls it unchecked jumps to 0.
+        MLR_LOGW(kTag, "Weak import unresolved (null): %s (%s)", sym_name.c_str(), lib_name.c_str());
         return nullptr;
     }
 
@@ -184,13 +200,24 @@ void* SymbolResolver::resolve(const std::string& lib_name, const std::string& sy
         unresolved_symbols_.push_back(base + ":" + sym_name);
     }
     if (unresolved_handler_) {
-        void* fallback = unresolved_handler_(lib_name, sym_name);
+        void* fallback = unresolved_handler_(lib_name, sym_name, use);
         if (fallback != nullptr) {
             return fallback;
         }
     }
     MLR_LOGW(kTag, "Unresolved import: %s (from %s)", sym_name.c_str(), lib_name.c_str());
     return nullptr;
+}
+
+void* SymbolResolver::resolve_missing_weak_call(const std::string& lib_name, const std::string& sym_name) {
+    {
+        std::lock_guard lock(unresolved_mtx_);
+        unresolved_symbols_.push_back(dylib_basename(lib_name) + ":" + sym_name);
+    }
+    void* stub = unresolved_handler_ ? unresolved_handler_(lib_name, sym_name, ImportUse::kCall) : nullptr;
+    MLR_LOGW(kTag, "Weak call target unresolved: %s (%s) -> %s", sym_name.c_str(), lib_name.c_str(),
+             stub ? "logging stub (returns 0)" : "null");
+    return stub;
 }
 
 }  // namespace machlator::loader

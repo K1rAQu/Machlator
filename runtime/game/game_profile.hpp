@@ -69,6 +69,11 @@ public:
     // resources in the heap's blocks by default.
     virtual bool low_memory_mode() { return false; }
 
+    // Shaders that get RelaxedPrecision (fp16 math, experiment P3) when no machlator_relaxed_precision marker says
+    // otherwise: words "fs", "cs" or tag prefixes such as "fs:8b3c". nullptr / empty = off. The tags are this game's
+    // shaders: a 4-digit prefix also matches unrelated shaders of other games.
+    virtual const char* relaxed_precision_shaders() const { return nullptr; }
+
     // Shader cache files of the game that are translated to SPIR-V in the background while it starts.
     virtual std::vector<std::string> shader_caches(const RunnerConfig& cfg) {
         (void)cfg;

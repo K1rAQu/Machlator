@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -20,6 +21,7 @@
 #include <vector>
 
 #include "../core/logger.hpp"
+#include "../darwin/darwin_libsystem_ext.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "frameworks_core.hpp"
 
@@ -40,8 +42,9 @@ AppleCFConstStr* make_cf_const(const char* s) {
     return o;
 }
 
-struct CFMutableArr : objc::ObjcObject {
+struct CFMutableArr : objc::ObjcObject {  // layout of frameworks_core.cpp's CFArrayObj
     std::vector<void*> items;
+    bool owns_values = false;  // an NSMutableArray made by the game through ObjC: it retains its values
 };
 struct CFMutableData : objc::ObjcObject {
     std::vector<uint8_t> bytes;
@@ -74,6 +77,30 @@ struct NSExceptionEhTypeTag {};  // non-polymorphic class: typeid() is a __cxxab
 ObjcEhType g_ns_exception_ehtype{};
 uint8_t g_cg_color_black[32] = {};
 uint8_t g_cg_colorspace_pq[32] = {};
+// CGColorSpaceCreateWithName: one opaque object per transfer function, so CAMetalLayer setColorspace: can tell what
+// encoding the game's frame holds (cg_colorspace_transfer). Up to 0.1.109 every name gave the PQ object and the layer
+// ignored it: Cyberpunk 2077's HDR10 output (kCGColorSpaceITUR_2100_PQ, its only colour space name) was PQ-encoded a
+// second time, or shown raw on an SDR swapchain - a pale, washed-out picture, the HUD included (A830 tester, 0.1.108).
+uint8_t g_cg_colorspace_srgb[32] = {};
+uint8_t g_cg_colorspace_linear[32] = {};
+uint8_t g_cg_colorspace_hlg[32] = {};
+uint8_t g_cg_colorspace_other[32] = {};
+
+void* cg_colorspace_create_with_name(void* name) {
+    if (name == g_cg_colorspace_pq) return g_cg_colorspace_pq;  // the value of our _kCGColorSpaceITUR_2100_PQ
+    std::string text = name ? cf_string_utf8(name) : std::string();
+    void* cs = g_cg_colorspace_other;
+    if (text.find("_PQ") != std::string::npos) cs = g_cg_colorspace_pq;
+    else if (text.find("_HLG") != std::string::npos) cs = g_cg_colorspace_hlg;
+    else if (text.find("ExtendedLinear") != std::string::npos) cs = g_cg_colorspace_linear;
+    else if (text == "kCGColorSpaceSRGB" || text == "kCGColorSpaceExtendedSRGB") cs = g_cg_colorspace_srgb;
+    static std::atomic<uint32_t> s_logs{0};
+    if (s_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+        MLR_LOGI(kTag, "CGColorSpaceCreateWithName(%s) -> %s", text.empty() ? "?" : text.c_str(),
+                 cg_transfer_name(cg_colorspace_transfer(cs)));
+    }
+    return cs;
+}
 
 // CoreFoundation missing helpers
 void* cf_retain(void* obj) {
@@ -84,6 +111,8 @@ void* cf_data_create(void*, const uint8_t* bytes, long len) {
     auto* cls = objc::lookup_class("NSData");
     auto* d = static_cast<CFMutableData*>(objc::alloc_object(cls, sizeof(CFMutableData)));
     new (&d->bytes) std::vector<uint8_t>();
+    // Its buffer goes with the object (frameworks_core.cpp, cf_data_obj_dtor: leaked until 2026-12-09).
+    objc::set_object_dtor(d, +[](objc::ObjcObject* o) { static_cast<CFMutableData*>(o)->bytes.~vector(); });
     if (bytes && len > 0) d->bytes.assign(bytes, bytes + len);
     return d;
 }
@@ -324,14 +353,19 @@ void* cf_array_create_mutable(void*, long, void*) {
     auto* cls = objc::lookup_class("NSMutableArray");
     auto* a = static_cast<CFMutableArr*>(objc::alloc_object(cls, sizeof(CFMutableArr)));
     new (&a->items) std::vector<void*>();
+    // Not owning (callbacks are ignored here): only its own vector goes with it (leaked until 2026-12-09).
+    objc::set_object_dtor(a, +[](objc::ObjcObject* o) { static_cast<CFMutableArr*>(o)->items.~vector(); });
     return a;
 }
 void cf_array_append(CFMutableArr* a, const void* val) {
-    if (a) a->items.push_back(const_cast<void*>(val));
+    if (!a) return;
+    if (a->owns_values && val) objc::retain_object(static_cast<objc::ObjcObject*>(const_cast<void*>(val)));
+    a->items.push_back(const_cast<void*>(val));
 }
 void* cf_locale_preferred_langs() {
     auto* a = static_cast<CFMutableArr*>(cf_array_create_mutable(nullptr, 1, nullptr));
-    a->items.push_back(make_cf_const("en-US"));
+    static const std::string s_tag = darwin::system_locale().tag;  // the phone's language (MACHLATOR_LOCALE)
+    a->items.push_back(make_cf_const(s_tag.c_str()));
     return a;
 }
 uint32_t cf_bundle_version_number(void*) { return 0x02508000u; }
@@ -355,7 +389,7 @@ long cf_string_get_bytes(void* s, long loc, long len, uint32_t enc, uint8_t loss
         loc = std::min(std::max(loc, 0L), size);
         len = std::min(std::max(len, 0L), size - loc);
     }
-    enum class Out { kUtf8, kAscii, kLatin1, kUtf16Le, kUtf16Be };
+    enum class Out { kUtf8, kAscii, kLatin1, kUtf16Le, kUtf16Be, kUtf32Le, kUtf32Be };
     Out mode = Out::kUtf8;
     bool bom = false;
     switch (enc) {
@@ -365,6 +399,11 @@ long cf_string_get_bytes(void* s, long loc, long len, uint32_t enc, uint8_t loss
         case 0x0100: mode = Out::kUtf16Le; bom = external; break;     // kCFStringEncodingUnicode / UTF16, host order
         case 0x10000100: mode = Out::kUtf16Be; break;                  // kCFStringEncodingUTF16BE
         case 0x14000100: mode = Out::kUtf16Le; break;                  // kCFStringEncodingUTF16LE
+        // UTF-32 (Unreal builds FString, 4-byte TCHAR, from an NSString this way): host order (with a BOM when
+        // isExternalRepresentation), BE, LE.
+        case 0x0c000100: mode = Out::kUtf32Le; bom = external; break;  // kCFStringEncodingUTF32
+        case 0x18000100: mode = Out::kUtf32Be; break;                  // kCFStringEncodingUTF32BE
+        case 0x1c000100: mode = Out::kUtf32Le; break;                  // kCFStringEncodingUTF32LE
         default:
             if (first_time("CFStringGetBytes encoding", enc)) {
                 MLR_LOGW(kTag, "CFStringGetBytes: encoding 0x%x not implemented (converted as UTF-8), called from %s",
@@ -382,8 +421,8 @@ long cf_string_get_bytes(void* s, long loc, long len, uint32_t enc, uint8_t loss
     };
     long i = loc;
     const long end = loc + len;
-    const uint8_t bom_bytes[2] = {0xFF, 0xFE};  // little-endian host
-    if (!bom || put(bom_bytes, 2)) {
+    const uint8_t bom_bytes[4] = {0xFF, 0xFE, 0, 0};  // little-endian host
+    if (!bom || put(bom_bytes, mode == Out::kUtf32Le ? 4 : 2)) {
         while (i < end) {
             const char16_t c = u[static_cast<size_t>(i)];
             uint8_t bytes[4];
@@ -431,6 +470,22 @@ long cf_string_get_bytes(void* s, long loc, long len, uint32_t enc, uint8_t loss
                     bytes[n++] = static_cast<uint8_t>(c >> 8);
                     bytes[n++] = static_cast<uint8_t>(c & 0xFF);
                     break;
+                case Out::kUtf32Le:
+                case Out::kUtf32Be: {
+                    uint32_t cp = c;
+                    const char16_t next = i + 1 < end ? u[static_cast<size_t>(i + 1)] : 0;
+                    if (c >= 0xD800 && c <= 0xDBFF && next >= 0xDC00 && next <= 0xDFFF) {
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (next - 0xDC00);
+                        units = 2;
+                    } else if (c >= 0xD800 && c <= 0xDFFF) {
+                        break;  // unpaired surrogate
+                    }
+                    for (int k = 0; k < 4; ++k) {
+                        const int shift = mode == Out::kUtf32Le ? 8 * k : 8 * (3 - k);
+                        bytes[n++] = static_cast<uint8_t>(cp >> shift);
+                    }
+                    break;
+                }
             }
             if (n == 0) {  // not representable in this encoding
                 if (loss_byte == 0) break;
@@ -480,20 +535,80 @@ void curl_slist_free_all_shim(void*) {}
 
 }  // namespace
 
+CgTransfer cg_colorspace_transfer(const void* cs) {
+    if (!cs) return CgTransfer::Unknown;
+    if (cs == g_cg_colorspace_pq) return CgTransfer::Pq;
+    if (cs == g_cg_colorspace_hlg) return CgTransfer::Hlg;
+    if (cs == g_cg_colorspace_linear) return CgTransfer::ExtendedLinear;
+    if (cs == g_cg_colorspace_srgb) return CgTransfer::Srgb;
+    if (cs == g_cg_colorspace_other) return CgTransfer::Other;
+    return CgTransfer::Unknown;
+}
+
+const char* cg_transfer_name(CgTransfer t) {
+    switch (t) {
+        case CgTransfer::Srgb: return "sRGB";
+        case CgTransfer::ExtendedLinear: return "extended linear sRGB (scRGB)";
+        case CgTransfer::Pq: return "BT.2100 PQ (HDR10)";
+        case CgTransfer::Hlg: return "BT.2100 HLG";
+        case CgTransfer::Other: return "other named";
+        default: return "unknown";
+    }
+}
+
 void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     // CoreFoundation
     auto reg_cf = [&](const char* name, auto ptr) {
         resolver.register_host_library_symbol("CoreFoundation", name, reinterpret_cast<void*>(ptr));
     };
     reg_cf("_CFRetain", &cf_retain);
+    reg_cf("_CFGetRetainCount", +[](const void* obj) -> long {
+        return static_cast<long>(objc::retain_count(static_cast<const objc::ObjcObject*>(obj)));
+    });
     reg_cf("_CFDataCreate", &cf_data_create);
     reg_cf("_CFDataGetBytePtr", &cf_data_get_ptr);
     reg_cf("_CFDataGetLength", &cf_data_get_len);
     reg_cf("_CFDataGetTypeID", &cf_data_type_id);
     reg_cf("_CFStringGetTypeID", +[]() -> uint64_t { return kTypeIdString; });
     reg_cf("_CFDictionaryGetTypeID", &cf_dict_type_id);
+    // The id CFGetTypeID gives an array (Civilization VI 1.4.6 compares them: unresolved until 0.2.89).
+    reg_cf("_CFArrayGetTypeID", +[]() -> uint64_t { return kTypeIdArray; });
     reg_cf("_CFDictionaryGetValue", &cf_dict_get_value);
+    // Frostpunk 2 (UE5) imports it; the count of a dictionary this runtime made, 0 for anything else.
+    reg_cf("_CFDictionaryGetCount", +[](void* d) -> long {
+        if (!d || cf_kind_of(d) != CfKind::kDictionary) return 0;
+        return static_cast<long>(static_cast<const CFDictShim*>(d)->kv.size());
+    });
     reg_cf("_CFNumberGetTypeID", &cf_number_type_id);
+    reg_cf("_CFBooleanGetTypeID", +[]() -> uint64_t { return kTypeIdBoolean; });
+    // CFAllocatorCreate(allocator, CFAllocatorContext*): RE Village makes its own allocator at start (0x1082ebdc0).
+    // The allocator keeps a copy of the context (version, info, retain, release, copyDescription, allocate,
+    // reallocate, deallocate, preferredSize) and retains info through the context's retain, as CoreFoundation does.
+    // It sits 32 zero bytes into its block, where a host object's header would be, so CFRetain / CFRelease find no
+    // header there and leave it alone (allocators live for the process). The CF calls of this runtime take no
+    // allocator into account: they allocate as kCFAllocatorDefault would.
+    reg_cf("_CFAllocatorCreate", +[](void*, const void* context) -> void* {
+        struct Context {
+            long version;
+            void* info;
+            const void* (*retain)(const void*);
+            void (*release)(const void*);
+            void* copy_description;
+            void* allocate;
+            void* reallocate;
+            void* deallocate;
+            void* preferred_size;
+        };
+        if (!context) return nullptr;
+        auto* raw = static_cast<uint8_t*>(std::calloc(1, 32 + sizeof(Context)));
+        if (!raw) return nullptr;
+        auto* copy = reinterpret_cast<Context*>(raw + 32);
+        std::memcpy(copy, context, sizeof(Context));
+        if (copy->retain && copy->info) copy->info = const_cast<void*>(copy->retain(copy->info));
+        MLR_LOGI(kTag, "CFAllocatorCreate: allocator %p (info %p, allocate %p, deallocate %p); the runtime's CF objects use the default allocator",
+                 static_cast<void*>(copy), copy->info, copy->allocate, copy->deallocate);
+        return copy;
+    });
     reg_cf("_CFNumberGetValue", &cf_number_get_value);
     reg_cf("_CFGetTypeID", &cf_get_type_id);
     reg_cf("_CFArrayCreateMutable", &cf_array_create_mutable);
@@ -538,6 +653,13 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     reg_fd("_NSPointInRect", +[](double px, double py, double rx, double ry, double rw, double rh) -> bool {
         return px >= rx && px <= rx + rw && py >= ry && py <= ry + rh;
     });
+    // NSMouseInRect(point, rect, flipped): x in [minX, maxX); y in [minY, maxY) when flipped, else (minY, maxY].
+    // SDL2's Cocoa_WindowListener mouseDown: drops a click outside the content view's frame with it: unresolved
+    // until 0.2.85, every click in Civilization VI was dropped (hover worked: mouseMoved: does not ask).
+    reg_fd("_NSMouseInRect", +[](double px, double py, double rx, double ry, double rw, double rh, bool flipped) -> bool {
+        if (rw <= 0 || rh <= 0 || px < rx || px >= rx + rw) return false;
+        return flipped ? (py >= ry && py < ry + rh) : (py > ry && py <= ry + rh);
+    });
 
     // AppKit constants
     auto reg_ak = [&](const char* name, auto ptr) {
@@ -547,8 +669,18 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
              "_NSApplicationDidChangeScreenParametersNotification", "_NSApplicationDidResignActiveNotification",
              "_NSFontAttributeName", "_NSForegroundColorAttributeName", "_NSImageHintInterpolation",
              "_NSWindowDidBecomeKeyNotification", "_NSWindowDidResignKeyNotification",
-             "_NSWindowDidResizeNotification", "_NSWindowWillCloseNotification", "_NSWindowWillExitFullScreenNotification"}) {
-        reg_ak(s, new void*(make_cf_const(s + 1)));
+             "_NSWindowDidResizeNotification", "_NSWindowWillCloseNotification", "_NSWindowWillExitFullScreenNotification",
+             // Until 0.1.65 these were registered by the UE4 module as new strings unrelated to the notifications the
+             // runtime posts: UE5 never saw its window enter fullscreen or resize (Palworld rendered its scene 8x8).
+             "_NSApplicationDidBecomeActiveNotification", "_NSApplicationWillResignActiveNotification",
+             "_NSViewBoundsDidChangeNotification", "_NSViewFrameDidChangeNotification",
+             "_NSWindowDidEndLiveResizeNotification", "_NSWindowDidEnterFullScreenNotification",
+             "_NSWindowDidExitFullScreenNotification", "_NSWindowDidMoveNotification", "_NSWindowWillMoveNotification",
+             "_NSWindowWillStartLiveResizeNotification", "_NSWindowWillEnterFullScreenNotification",
+             "_NSWindowDidChangeScreenNotification", "_NSWindowDidChangeOcclusionStateNotification",
+             "_NSWorkspaceActiveSpaceDidChangeNotification", "_NSWorkspaceSessionDidBecomeActiveNotification",
+             "_NSWorkspaceSessionDidResignActiveNotification"}) {
+        reg_ak(s, new void*(framework_string_constant(s + 1)));
     }
     reg_ak("_NSRectFill", +[](double, double, double, double) {});
 
@@ -562,12 +694,31 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     reg_cg("_kCGColorSpaceITUR_2100_PQ", &g_cg_colorspace_pq_ptr);
     reg_cg("_kCGDisplayShowDuplicateLowResolutionModes", new void*(make_cf_const("kCGDisplayShowDuplicateLowResolutionModes")));
     reg_cg("_CGColorGetConstantColor", +[](void*) -> void* { return g_cg_color_black; });
-    reg_cg("_CGColorSpaceCreateWithName", +[](void*) -> void* { return g_cg_colorspace_pq; });
+    reg_cg("_CGColorSpaceCreateWithName", &cg_colorspace_create_with_name);
     reg_cg("_CGColorSpaceRelease", +[](void*) {});
     reg_cg("_CGColorSpaceCopyICCData", +[](void*) -> void* { return nullptr; });
     reg_cg("_CGDisplayIOServicePort", +[](uint32_t) -> uint32_t { return 0; });
     reg_cg("_CGDisplayModeGetIOFlags", +[](void*) -> uint32_t { return 0x7u; });
     reg_cg("_CGDisplayModeIsUsableForDesktopGUI", +[](void*) -> bool { return true; });
+    // SDL2's Cocoa_InitModes (Civilization VI 1.4.6): CGGetOnlineDisplayList for the count, then per display
+    // CGDisplayIsMain / CGDisplayMirrorsDisplay, and per mode the pixel encoding. Unresolved up to 0.2.72, the count
+    // stayed unwritten and the encoding nil: no display was added, SDL_VideoInit failed and the game quit with
+    // Aspyr's "unrecoverable error" box. One display, id 1, as CGGetActiveDisplayList / CGMainDisplayID say.
+    reg_cg("_CGGetOnlineDisplayList", +[](uint32_t max_displays, uint32_t* displays, uint32_t* count) -> int32_t {
+        if (displays && max_displays >= 1) displays[0] = 1;
+        if (count) *count = (displays && max_displays == 0) ? 0 : 1;
+        return 0;  // kCGErrorSuccess
+    });
+    reg_cg("_CGDisplayIsMain", +[](uint32_t display) -> bool { return display == 1; });
+    reg_cg("_CGDisplayIsOnline", +[](uint32_t display) -> bool { return display == 1; });
+    reg_cg("_CGDisplayIsActive", +[](uint32_t display) -> bool { return display == 1; });
+    reg_cg("_CGDisplayMirrorsDisplay", +[](uint32_t) -> uint32_t { return 0; });  // kCGNullDirectDisplay: mirrors none
+    // The swapchain is 8-bit RGBA: IO32BitDirectPixels, which SDL maps to SDL_PIXELFORMAT_ARGB8888. Deprecated in
+    // macOS but still answered there. A constant string: the caller's CFRelease leaves it alone.
+    reg_cg("_CGDisplayModeCopyPixelEncoding", +[](void*) -> void* {
+        static void* s_enc = make_cf_const("--------RRRRRRRRGGGGGGGGBBBBBBBB");
+        return s_enc;
+    });
     reg_cg("_CGEventSourceCreate", +[](int32_t) -> void* { return reinterpret_cast<void*>(1); });
     reg_cg("_CGEventSourceSetLocalEventsSuppressionInterval", +[](void*, double) {});
 
@@ -612,6 +763,14 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     reg_curl("_curl_slist_free_all", &curl_slist_free_all_shim);
 
     // SystemConfiguration & Security & CommonCrypto (offline-safe)
+    // SCDynamicStoreCopyComputerName(store, CFStringEncoding* encoding): the computer name, as kern.hostname gives the
+    // host name ("machlator"), encoded UTF-8 (kCFStringEncodingUTF8). RE Village, DREDGE, Road Redemption, Disco
+    // Elysium ask it at start (a +1 string the caller releases).
+    resolver.register_host_library_symbol("SystemConfiguration", "_SCDynamicStoreCopyComputerName",
+                                          reinterpret_cast<void*>(+[](void*, uint32_t* encoding) -> void* {
+                                              if (encoding) *encoding = 0x08000100u;
+                                              return cf_make_string("Machlator");
+                                          }));
     resolver.register_host_library_symbol("SystemConfiguration", "_SCNetworkReachabilityCreateWithAddress",
                                           reinterpret_cast<void*>(+[](void*, const void*) -> void* { return reinterpret_cast<void*>(1); }));
     resolver.register_host_library_symbol("SystemConfiguration", "_SCNetworkReachabilityCreateWithName",
@@ -739,6 +898,18 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
                                           reinterpret_cast<void*>(+[](void*) -> int { return -5; }));
     resolver.register_host_library_symbol("libbz2.1.0.dylib", "_BZ2_bzDecompressEnd",
                                           reinterpret_cast<void*>(+[](void*) -> int { return 0; }));
+}
+
+void* framework_string_constant(const char* name) {
+    static std::mutex s_mtx;
+    static std::unordered_map<std::string, AppleCFConstStr*> s_consts;  // nodes are stable: c_str() outlives the call
+    std::lock_guard lock(s_mtx);
+    auto it = s_consts.find(name);
+    if (it == s_consts.end()) {
+        it = s_consts.emplace(name, nullptr).first;
+        it->second = make_cf_const(it->first.c_str());
+    }
+    return it->second;
 }
 
 }  // namespace machlator::frameworks

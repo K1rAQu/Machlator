@@ -152,6 +152,8 @@ uint64_t g_submit_skipped MLR_GUARDED_BY(g_turbo_mtx) = 0;
 // Timestamp the kernel gave the last NOP; valid once one was submitted.
 unsigned g_last_ts MLR_GUARDED_BY(g_turbo_mtx) = 0;
 bool g_last_ts_valid MLR_GUARDED_BY(g_turbo_mtx) = false;
+// The thermal guard holds the game to 30 fps: the chosen mode stays in g_mode but is not applied (gpu_turbo_thermal_hold).
+bool g_thermal_hold MLR_GUARDED_BY(g_turbo_mtx) = false;
 
 std::atomic<int64_t> g_last_present_ns{0};
 // Lock-free copies for the signal-safe restore: the descriptor (never closed once open) and whether KEEP AWAKE is on.
@@ -265,7 +267,7 @@ void refresher_main() {
     UniqueLock lock(g_turbo_mtx);
     uint64_t consecutive_failures = 0;
     while (!g_refresher_stop) {
-        if (g_mode != kGpuTurboMaxClock) {
+        if (g_mode != kGpuTurboMaxClock || g_thermal_hold) {
             g_turbo_cv.wait(lock.std_lock());  // (a predicate lambda would hide the lock from the analysis)
             continue;
         }
@@ -293,6 +295,13 @@ void refresher_main() {
                 g_last_ts_valid = true;
                 ++g_submits;
                 consecutive_failures = 0;
+                // Proof in the log that the clock is being held (a game process is usually killed, so the exit line
+                // with the counters rarely appears): once after ~10 s of frames.
+                if (g_submits == 250) {
+                    MLR_LOGI(kTag, "MAX CLOCK holding: %llu constraint submissions, %llu failed, %llu skipped while "
+                             "the previous one was queued", (unsigned long long)g_submits,
+                             (unsigned long long)g_submit_failures, (unsigned long long)g_submit_skipped);
+                }
             } else {
                 ++g_submit_failures;
                 if (consecutive_failures++ == 0) {
@@ -300,7 +309,7 @@ void refresher_main() {
                              strerror(err), err, (long long)kRefreshPeriod.count());
                 }
             }
-            if (g_mode != kGpuTurboMaxClock) continue;
+            if (g_mode != kGpuTurboMaxClock || g_thermal_hold) continue;
         }
         // A notify (mode change, exit) ends the wait early; the loop head checks why.
         g_turbo_cv.wait_for(lock.std_lock(), kRefreshPeriod);
@@ -362,6 +371,17 @@ bool set_gpu_turbo(int mode) {
     }
     g_mode = mode;
     g_turbo_cv.notify_all();
+    if (g_thermal_hold && mode != kGpuTurboOff) {
+        // Chosen while the thermal guard holds the game to 30 fps: kept, applied when the guard lets go.
+        if (mode == kGpuTurboMaxClock) {
+            set_constraint_locked(false);
+        } else if (set_pwrctrl(g_kgsl_fd, 1u) == 0) {
+            g_keep_awake_on.store(false, std::memory_order_release);
+        }
+        MLR_LOGI(kTag, "GPU turbo: %s chosen while the thermal guard holds the game to 30 fps: applied when it lets go",
+                 mode_name(mode));
+        return true;
+    }
     if (mode == kGpuTurboMaxClock) {
         MLR_LOGI(kTag, "GPU turbo: max clock (KGSL power constraint PWR_MAX on context %u, refreshed every %lld ms "
                  "while frames are shown; capped by thermal / battery limits)", g_ctx, (long long)kRefreshPeriod.count());
@@ -374,6 +394,35 @@ bool set_gpu_turbo(int mode) {
                  (unsigned long long)g_submit_skipped);
     }
     return true;
+}
+
+void gpu_turbo_thermal_hold(bool hold) {
+    std::lock_guard lock(g_turbo_mtx);
+    if (hold == g_thermal_hold) return;
+    g_thermal_hold = hold;
+    g_turbo_cv.notify_all();
+    if (g_kgsl_fd < 0 || g_mode == kGpuTurboOff) return;  // no turbo chosen: nothing to suspend
+    int err = 0;
+    if (g_mode == kGpuTurboMaxClock) {
+        // Hold: the refresher stops submitting and the constraint goes now. Release: the constraint is set again and
+        // the refresher's next submission (within 40 ms while frames are shown) applies it.
+        err = set_constraint_locked(!hold);
+        if (!hold && err == 0) {
+            const int serr = submit_nop_locked();
+            if (serr == 0) ++g_submits;
+        }
+    } else if (g_mode == kGpuTurboKeepAwake) {
+        err = set_pwrctrl(g_kgsl_fd, hold ? 1u : 0u);
+        if (err == 0) g_keep_awake_on.store(!hold, std::memory_order_release);
+    }
+    if (err != 0) {
+        MLR_LOGW(kTag, "GPU turbo %s: %s for the thermal guard failed: %s (errno %d)", mode_name(g_mode),
+                 hold ? "suspending" : "resuming", strerror(err), err);
+    } else {
+        MLR_LOGW(kTag, "GPU turbo %s %s by the thermal guard (%s)", mode_name(g_mode), hold ? "suspended" : "resumed",
+                 hold ? "the kernel's governor picks the GPU clock while the game is held to 30 fps"
+                      : "the 30 fps hold is lifted");
+    }
 }
 
 void reset_stale_gpu_power() {

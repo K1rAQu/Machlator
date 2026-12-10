@@ -1,9 +1,10 @@
-﻿#pragma once
+#pragma once
 
 #include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -31,6 +32,38 @@ struct MetallibFunction {
 struct ParsedMetallib {
     std::vector<MetallibFunction> functions;
 };
+
+// One value of an MTLFunctionConstantValues: set by index (setConstantValue:type:atIndex:) or by name (withName:).
+struct FunctionConstantValue {
+    uint32_t index = UINT32_MAX;  // UINT32_MAX: set by name
+    std::string name;
+    uint32_t type = 0;            // MTLDataType (Bool 53, Int 29, UInt 33, Float 3, Half 16, ... and their vectors)
+    std::vector<uint8_t> bytes;   // the value as the game passed it
+};
+
+// A function specialised with function constant values (newFunctionWithName:constantValues:error:): the library's
+// function (AIR bitcode or a packed MSL function) with the values in front of its bytes, so that everything keyed by
+// the bytes (the SPIR-V disk cache, the PSO library, the logs' hash) tells the variants apart and the PSO library's
+// warm-up rebuilds the same variant. Layout: "MLRFCV01", u32 value count, per value u32 index, u32 type,
+// u32-length-prefixed name and bytes, then the inner function's bytes. With no values every constant is undefined
+// (is_function_constant_defined() false, its value 0).
+void make_specialized_function(const MetallibFunction& inner, const std::vector<FunctionConstantValue>& values,
+                               MetallibFunction& out);
+// Undoes make_specialized_function: false when fn is not a specialised function (values / inner untouched).
+bool split_specialized_function(const MetallibFunction& fn, std::vector<FunctionConstantValue>* values,
+                                MetallibFunction* inner);
+// Number of components of an MTLDataType function constant type (0 = a type function constants cannot have).
+uint32_t function_constant_components(uint32_t mtl_type);
+// Bytes a value of that type takes in setConstantValue: (components x component size; 0 = not such a type).
+uint32_t function_constant_bytes(uint32_t mtl_type);
+// Component `comp` of a value: as_float / as_int hold it for float / integer types (bool: 0 / 1). False when the
+// bytes are too short or the type is unknown.
+bool function_constant_component(const FunctionConstantValue& v, uint32_t comp, bool& is_float, double& as_float,
+                                 int64_t& as_int);
+// The value meant for a function constant declared with `index` and `name`: by index first, then by name (Metal
+// matches either). nullptr = undefined.
+const FunctionConstantValue* find_function_constant(const std::vector<FunctionConstantValue>& values, uint32_t index,
+                                                    const std::string& name);
 
 struct BitcodeSummary {
     uint32_t block_count = 0;
@@ -96,6 +129,12 @@ constexpr uint32_t kUboSet = 2;
 constexpr uint32_t kUboAlign = 256;
 constexpr uint32_t kUboWords = 16384;  // 64 KiB bound per slot
 constexpr uint32_t kUboFragmentBindingBase = 8;
+// Framebuffer fetch (Metal [[color(n)]] fragment parameters): input attachment n is set kFetchSet, binding n,
+// InputAttachmentIndex n (the subpass lists every color attachment as an input attachment at its own index). Only
+// pipelines of fragment shaders that read one use the fetch pipeline layout (metal_runtime_core_bindless.inl).
+constexpr uint32_t kFetchSet = 3;
+// Color attachments a module reads by framebuffer fetch (bit n = InputAttachmentIndex n).
+uint32_t spirv_fetch_attachment_mask(const std::vector<uint32_t>& words);
 void set_ubo_cbuffers(bool on);
 bool ubo_cbuffers();
 // Driver without shaderClipDistance (Mali): [[clip_distance]] is emulated with a varying at kClipEmulLocation and a
@@ -103,6 +142,51 @@ bool ubo_cbuffers();
 // Must be set before the first shader is translated.
 void set_clip_distance_emulated(bool on);
 bool clip_distance_emulated();
+// ARM Mali: the words of a vector read off a buffer root (AirLowering::emit_root_load) state the alignment the AIR load
+// promises (word k: the largest power of two dividing both it and 4k) instead of 4. Mali's compilers join neighbouring
+// loads into one 64 / 128-bit load only when the joined access is that aligned (Mesa bifrost_nir.c mem_vectorize_cb);
+// with Aligned 4 every float4 of a constant buffer cost four load/store instructions. Turnip joins them anyway, so the
+// other drivers keep the old SPIR-V. A cache variant of its own (_q256). Set before the first shader is translated.
+void set_aligned_word_loads(bool on);
+bool aligned_word_loads();
+// Diagnostics only (no effect on the SPIR-V or the cache): the subgroup size translated fragment / compute shaders run
+// at (VkContext::translated_subgroup_size; 64 on every Adreno). Below 64 (ARM Mali: 16) every translated shader
+// with subgroup operations is checked against the translator's 64-lane wave / 32-lane SIMD-group model and logged
+// once with what each operation does at that size ("Subgroups@16" lines). Set before the first translation.
+void set_translated_wave_size(uint32_t lanes);
+// A/B switches of single translator fixes (marker file machlator_translator_ab, words below; MetalDebugOptions::
+// translator_ab). A set bit restores the translation before the fix; a cache variant of its own (_a<mask>), so
+// switching it never mixes SPIR-V of the two translations. Set before the first shader is translated.
+//   kTranslatorAbLegacyVaryings ("legacy_varyings", 0.1.96): Direct3D semantic names of Metal shader converter output
+//     (normal0, tangent0, binormal0, color0/1, renderinstance0, ambient_light0, vc0, instanceid0, psize0; Control) get
+//     no fixed Location: each stage numbers them from kVaryingFallbackBase in its own order, and so it does every
+//     other name the table does not know (since 0.2.34 those take a Location derived from the name).
+//   kTranslatorAbLegacySampleMaskIn ("legacy_sample_mask", 0.1.96): [[sample_mask]] fragment inputs (SV_Coverage,
+//     Control's materialPS) read as 0 instead of BuiltIn SampleMask.
+//   kTranslatorAbNoClearUav ("no_clear_uav", 0.1.96): Control's clearUavInt source is not synthesized
+//     (build_clear_uav_int_spirv): its library stays empty and the clears are dropped, as up to 0.1.95. Not part of
+//     the cache variant (no translated shader changes).
+//   kTranslatorAbLegacyAddr64 ("legacy_addr64", 0.1.105): on drivers with the broken u64 -> uvec2 split (Qualcomm), the
+//     unguarded address arithmetic widens its 32-bit offsets with OpUConvert and multiplies in 64 bits again, as up to
+//     0.1.104 (AirLowering::zext_by_join). No effect where the split works (Turnip).
+//   kTranslatorAbLegacyRootLoad ("legacy_root_load", 0.2.17): a multi-word load at root + dynamic word index derives
+//     every word's pointer from the root with its own index (dyn + k), as up to 0.2.16. OpPtrAccessChain sign-extends
+//     that index, so NIR could not see the words as constant offsets of one address: no vectorization, one 64-bit
+//     add with carry per word (Palworld landscape vs:afc062497681: 29 scalar ldg). The fix chains words 1..N-1 off the
+//     first word's pointer (constant offsets 4k of one address).
+constexpr uint32_t kTranslatorAbLegacyVaryings = 1u;
+constexpr uint32_t kTranslatorAbLegacySampleMaskIn = 2u;
+constexpr uint32_t kTranslatorAbNoClearUav = 4u;
+constexpr uint32_t kTranslatorAbLegacyAddr64 = 8u;
+//   kTranslatorAbLegacyTexBufEntry ("legacy_tbuf_entry", 0.2.17): the texture-buffer table entry {addr, elems, meta}
+//     is read as three loads, each behind the wild-address guard, as up to 0.2.16 (now one read-only 16-byte load).
+constexpr uint32_t kTranslatorAbLegacyRootLoad = 16u;
+constexpr uint32_t kTranslatorAbLegacyTexBufEntry = 32u;
+constexpr uint32_t kTranslatorAbCacheBits = kTranslatorAbLegacyVaryings | kTranslatorAbLegacySampleMaskIn |
+                                            kTranslatorAbLegacyAddr64 | kTranslatorAbLegacyRootLoad |
+                                            kTranslatorAbLegacyTexBufEntry;
+void set_translator_ab(uint32_t mask);
+uint32_t translator_ab();
 // Native texel-buffer views (default on): a texture buffer whose format the device can read as a uniform texel buffer
 // gets a VkBufferView in bindless binding kTexelBufferBinding at its slot, and its table entry carries kTexBufViewFlag;
 // reads of such buffers are OpImageFetch (air_lower_textures.cpp tb_fetch_fn). Off when the device lacks update-after-
@@ -311,7 +395,27 @@ bool translate_air_to_spirv(
 //      instead of a device-address load and the decode switch (UE4 vertex factories: tangents / UVs per vertex).
 // v62: the fallback element address of a native-view read (base + coord * bpp, 64-bit) is computed inside
 //      tb_fetch_fn's device-address branch: the Turnip compiler kept it in the native path (vs:bd2ef819df8c).
-constexpr uint32_t kShaderCacheVersion = 62;
+// v63: post-tessellation vertex functions ([[patch(triangle, 3)]], 211 in LiesofP_Chunk0 SM5.3) become
+//      TessellationEvaluation modules instead of stubs; memcpy between locals of different types copies scalar by
+//      scalar (201 hull kernels: a whole FBasePassVSToDS into threadgroup FFlatTessellationHSToDS).
+// v64 (0.1.74): select of aggregates lowered per member (0.1.72; a {[1 x ptr]} select was OpSelect of a struct type
+//      with 64-bit address operands: invalid SPIR-V that crashes Turnip's compiler, Palworld cs:896f59a7ca89 at
+//      character creation - the phone kept the v63 module from before the fix), air.clz vectors, air.extract_bits,
+//      air.simd_prefix_exclusive_sum, spvFindUMSB/SMSB. Every game's cache is translated again once.
+// v65: pull-model interpolation (interpolant<T, P> parameters read by air.interpolate_{center,centroid,sample,offset}_
+//      {perspective,no_perspective}): Control's material pixel shaders (Metal Shader Converter) all fell back,
+//      "Unsupported call air.interpolate_sample_perspective.v2f32", and drew nothing into the G-buffer.
+constexpr uint32_t kShaderCacheVersion = 65;
+
+// Compute [[stage_in]] (a kernel fetching through the MTLStageInputOutputDescriptor of its pipeline: UE4's hull
+// kernels). The descriptor is pipeline state: specialization constants SpecId kStageInSpecBase + location * 4 + k:
+//   k = 0: format (bits 0..2 component count, 0 = attribute not described; bits 4..5: 0 float, 1 uint, 2 sint),
+//   k = 1: byte offset, k = 2: buffer index | step function << 8 | step rate << 16, k = 3: stride;
+// SpecId kStageInIndexSpec: index buffer index | (MTLIndexType + 1) << 8 (0 = none). Locations 0..15.
+constexpr uint32_t kStageInSpecBase = 64;
+constexpr uint32_t kStageInLocations = 16;
+constexpr uint32_t kStageInIndexSpec = kStageInSpecBase + kStageInLocations * 4;
+constexpr uint32_t kStageInSpecWords = kStageInLocations * 4 + 1;
 
 // Push-constant layout shared by the translator and metal_runtime's PushConstantsData: 5 u64 members (StageArgs
 // table addresses of VS / FS / CS, null buffer, texture-buffer table), then kPcInlineBufs u64 buffer addresses of
@@ -520,6 +624,9 @@ public:
     uint32_t add_label();
     void add_label_id(uint32_t id);
     void emit_op(uint16_t opcode, const std::vector<uint32_t>& operands);
+    // The braced form, emit_op(op, {a, b, c}), which nearly every call site uses: no temporary vector (one heap
+    // allocation per emitted instruction until this overload existed).
+    void emit_op(uint16_t opcode, std::initializer_list<uint32_t> operands);
     size_t emit_placeholder_op(uint16_t opcode, size_t operand_count);
     void patch_function_word(size_t idx, uint32_t val);
     void end_function();
@@ -535,7 +642,10 @@ public:
 
 private:
     static void push_word(std::vector<uint32_t>& out, uint16_t opcode, const std::vector<uint32_t>& words);
+    static void push_word(std::vector<uint32_t>& out, uint16_t opcode, std::initializer_list<uint32_t> words);
+    static void push_words(std::vector<uint32_t>& out, uint16_t opcode, const uint32_t* words, size_t count);
     static void push_str(std::vector<uint32_t>& out, const char* s);
+    void note_result_type(uint16_t opcode, const uint32_t* operands, size_t count);
 
     uint32_t next_id_ = 1;
     uint32_t version_ = 0x00010300u;
@@ -549,7 +659,9 @@ private:
     std::vector<uint32_t> annotations_;
     std::vector<uint32_t> types_consts_;
     std::vector<uint32_t> functions_;
-    std::unordered_map<uint32_t, uint32_t> fn_result_types_;
+    // Result type by result id of the instructions emit_op wrote (0 = unknown). Indexed by id: an unordered_map here
+    // cost one node allocation per emitted instruction.
+    std::vector<uint32_t> fn_result_types_;
 
     std::unordered_set<uint32_t> cap_set_;
     std::unordered_set<std::string> ext_set_;

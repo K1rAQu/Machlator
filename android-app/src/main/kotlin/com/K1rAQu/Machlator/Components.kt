@@ -95,7 +95,7 @@ object Components {
             activity.runOnUiThread {
                 if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
                 result.onSuccess { size ->
-                    Toast.makeText(activity, tr("$name installed (${size / 1024} KiB)", "$name установлен (${size / 1024} KiB)"),
+                    Toast.makeText(activity, tr("$name installed (${sizeText(size)})", "$name установлен (${sizeText(size)})"),
                         Toast.LENGTH_LONG).show()
                 }.onFailure { e ->
                     AlertDialog.Builder(activity).setTitle("Lossless.dll").setMessage("$name: ${e.message}")
@@ -108,5 +108,93 @@ object Components {
 
     fun deleteLsfg(ctx: Context) {
         GameLibrary.sharedLsfgDir(ctx).deleteRecursively()
+    }
+
+    /** Asks first, like the drivers: the file is the player's own and has to be found again to bring LSFG back. */
+    fun confirmDeleteLsfg(activity: Activity, then: () -> Unit) {
+        AlertDialog.Builder(activity)
+            .setTitle(tr("Delete Lossless.dll?", "Удалить Lossless.dll?"))
+            .setMessage(tr("The file and the shaders translated from it will be deleted from the app's storage. LSFG frame " +
+                "generation will be unavailable until the file is chosen again.",
+                "Файл и переведённые из него шейдеры будут удалены из памяти приложения. Генерация кадров LSFG будет " +
+                    "недоступна, пока файл не выбран снова."))
+            .setPositiveButton(tr("Delete", "Удалить")) { _, _ ->
+                deleteLsfg(activity)
+                then()
+            }
+            .setNegativeButton(tr("Cancel", "Отмена"), null)
+            .show()
+    }
+
+    /**
+     * The FSR 4 network package (.mlrnn: weights in the format of runtime/graphics/nn/nn_vk.hpp) the player installed,
+     * copied into the app's data. No weights ship with the app.
+     */
+    fun fsr4Package(ctx: Context): File = File(File(ctx.filesDir, "fsr4"), "fsr4.mlrnn")
+
+    /** FSR 4 can be chosen: a package is installed or its speed test (random weights) is on. */
+    fun fsr4Available(ctx: Context, live: LiveSettings): Boolean = live.fsr4Benchmark || fsr4Package(ctx).isFile
+
+    /** The package's name from its header ("" when the file is not a package). */
+    fun fsr4Name(f: File): String = runCatching {
+        val head = ByteArray(FSR4_HEADER)
+        f.inputStream().use { if (it.read(head) != FSR4_HEADER) return "" }
+        if (!head.copyOfRange(0, 8).contentEquals(FSR4_MAGIC)) return ""
+        val name = head.copyOfRange(20, 84)
+        String(name, 0, name.indexOf(0).let { if (it < 0) name.size else it }, Charsets.UTF_8)
+    }.getOrDefault("")
+
+    private val FSR4_MAGIC = byteArrayOf('M'.code.toByte(), 'L'.code.toByte(), 'R'.code.toByte(), 'N'.code.toByte(),
+        'N'.code.toByte(), '0'.code.toByte(), '1'.code.toByte(), 0)
+    private const val FSR4_HEADER = 84  // magic 8, version / tensors / layers 12, name 64
+
+    /**
+     * Copies the picked .mlrnn into the app's data after checking its signature and version (the runtime checks the
+     * rest when the game starts and writes the verdict to the log, MLR_FSR4); [then] on the UI thread.
+     */
+    fun installFsr4Package(activity: Activity, uri: Uri, then: () -> Unit) {
+        val name = displayName(activity, uri)
+        Thread {
+            val result = runCatching {
+                val target = fsr4Package(activity)
+                val dir = target.parentFile!!.apply { mkdirs() }
+                val tmp = File(dir, "fsr4.mlrnn.tmp")
+                activity.contentResolver.openInputStream(uri)?.use { input -> tmp.outputStream().use { input.copyTo(it) } }
+                    ?: error(tr("the file cannot be opened", "файл не открывается"))
+                val head = ByteArray(FSR4_HEADER)
+                val n = tmp.inputStream().use { it.read(head) }
+                val version = if (n == FSR4_HEADER) {
+                    (head[8].toInt() and 0xFF) or ((head[9].toInt() and 0xFF) shl 8) or
+                        ((head[10].toInt() and 0xFF) shl 16) or ((head[11].toInt() and 0xFF) shl 24)
+                } else -1
+                if (n != FSR4_HEADER || !head.copyOfRange(0, 8).contentEquals(FSR4_MAGIC)) {
+                    tmp.delete()
+                    error(tr("this is not an FSR 4 package (no MLRNN01 signature)", "это не пакет FSR 4 (нет подписи MLRNN01)"))
+                }
+                if (version != 1) {
+                    tmp.delete()
+                    error(tr("package version $version is not supported (this build reads 1)",
+                        "версия пакета $version не поддерживается (эта сборка читает 1)"))
+                }
+                target.delete()
+                if (!tmp.renameTo(target)) error(tr("could not save the file", "не удалось сохранить файл"))
+                target.length()
+            }
+            activity.runOnUiThread {
+                if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+                result.onSuccess { size ->
+                    Toast.makeText(activity, tr("$name installed (${sizeText(size)})", "$name установлен (${sizeText(size)})"),
+                        Toast.LENGTH_LONG).show()
+                }.onFailure { e ->
+                    AlertDialog.Builder(activity).setTitle("FSR 4").setMessage("$name: ${e.message}")
+                        .setPositiveButton("OK", null).show()
+                }
+                then()
+            }
+        }.start()
+    }
+
+    fun deleteFsr4Package(ctx: Context) {
+        fsr4Package(ctx).delete()
     }
 }

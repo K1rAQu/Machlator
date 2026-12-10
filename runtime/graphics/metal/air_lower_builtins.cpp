@@ -13,6 +13,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <unordered_map>
 
 #include "../../core/logger.hpp"
 
@@ -53,10 +54,10 @@ const AirLowering::Builtin AirLowering::kBuiltins[] = {
     {"air.sample_compare_depth_2d", &AirLowering::call_sample_compare_depth},
     {"air.sample_compare_depth_cube", &AirLowering::call_sample_compare_depth_cube},
     {"air.sample_depth_cube", &AirLowering::call_sample_depth_cube},
-    {"air.sample_texture_2d_array, air.sample_texture_2d", &AirLowering::call_sample_texture_2d},
+    {"air.sample_texture_2d_array, air.sample_texture_2d, air.sample_texture_1d_array, air.sample_texture_1d", &AirLowering::call_sample_texture_2d},
     {"air.read_texture_2d_array, air.read_texture_2d, air.read_texture_2d_ms, air.read_texture_1d", &AirLowering::call_read_texture_2d},
     {"air.is_function_constant_defined, air.get_num_samples_texture_2d_ms", &AirLowering::call_const_query},
-    {"air.write_texture_2d, air.write_texture_3d", &AirLowering::call_write_texture},
+    {"air.write_texture_2d, air.write_texture_3d, air.write_texture_1d", &AirLowering::call_write_texture},
     {"air.gather_texture_2d_array.v4f32, air.gather_texture_2d_array.u.v4i32, air.gather_texture_2d_array.s.v4i32, "
      "air.gather_texture_2d.v4f32, air.gather_texture_2d.u.v4i32, air.gather_texture_2d.s.v4i32", &AirLowering::call_gather_texture_2d},
     {"llvm.lifetime., llvm.dbg., llvm.assume, llvm.experimental.noalias, llvm.donothing", &AirLowering::call_ignored_intrinsic},
@@ -82,6 +83,9 @@ const AirLowering::Builtin AirLowering::kBuiltins[] = {
     {"air.popcount.", &AirLowering::call_popcount},
     {"llvm.bitreverse.", &AirLowering::call_llvm_bitreverse},
     {"air.clz.", &AirLowering::call_clz},
+    {"air.extract_bits.", &AirLowering::call_extract_bits},
+    {"air.simd_prefix_exclusive_sum.", &AirLowering::call_simd_prefix_exclusive_sum},
+    {"<fn>spvFindUMSB, <fn>spvFindSMSB", &AirLowering::call_spv_find_msb},
     {"air.simd_any, air.simd_all", &AirLowering::call_simd_any_all},
     {"llvm.fshl.i32, llvm.fshr.i32", &AirLowering::call_funnel_shift},
     {"air.store.device_coherent.i32", &AirLowering::call_store_coherent},
@@ -96,9 +100,11 @@ const AirLowering::Builtin AirLowering::kBuiltins[] = {
     // air.discard_fragment. Last, so the entries above keep the names they already lowered.
     {"air.convert.s., air.convert.u.", &AirLowering::call_convert_int},
     {"air.discard_fragment", &AirLowering::call_discard_fragment},
+    {"air.interpolate_", &AirLowering::call_interpolate},
     {"air.any., air.all.", &AirLowering::call_any_all},
     {"llvm.memset.", &AirLowering::call_llvm_memset},
     {"llvm.memcpy.", &AirLowering::call_llvm_memcpy},
+    {"<fn>.MTL_CONTROL_POINT_FN", &AirLowering::call_patch_control_point},
     {"air.<math>, air.fast_<math>, llvm.<math>", &AirLowering::call_generic_math},
 };
 
@@ -194,8 +200,9 @@ uint32_t AirLowering::sg_first_lane() {
 // widened to 32 bits and 64-bit ones split into two words (no shaderSubgroupExtendedTypes).
 // Also OpGroupNonUniformBroadcastFirst (338, `src` ignored: whole-wave first active lane).
 uint32_t AirLowering::sg_xfer(uint16_t op, uint32_t val, uint32_t rt, uint32_t air_t, uint32_t src) {
+    // ShuffleXor (346) belongs to GroupNonUniformShuffle with Shuffle; Up / Down (347, 348) to ...ShuffleRelative.
     spv.add_capability((op == 337 || op == 338) ? 64u /* GroupNonUniformBallot */
-                                 : (op == 345 ? 65u /* GroupNonUniformShuffle */ : 66u /* ...ShuffleRelative */));
+                       : (op == 345 || op == 346) ? 65u /* GroupNonUniformShuffle */ : 66u /* ...ShuffleRelative */);
     uint32_t elem_t = air_t, lanes = 1;
     if (elem_t < mod.types.size() && mod.types[elem_t].kind == AirType::Vector && !mod.types[elem_t].elems.empty()) {
         lanes = mod.types[elem_t].count;
@@ -755,9 +762,9 @@ bool AirLowering::call_dfdy(const AirInst& inst, const std::string& cname) {
 }
 
 // Queries whose answer the runtime fixes (cache v59):
-// - air.is_function_constant_defined: newFunctionWithName:constantValues: does not specialise functions, so no
-//   function constant is ever defined (Global cs Main_000026bf: SPIRV-Cross's spvLinearTextureAlignmentOverride,
-//   whose static initialiser then keeps its default 4).
+// - air.is_function_constant_defined(ptr @fc): whether the function was specialised with a value for that function
+//   constant (newFunctionWithName:constantValues:, AirModule::fc_defined; 0.1.105). Before, never (Global cs
+//   Main_000026bf: SPIRV-Cross's spvLinearTextureAlignmentOverride, whose static initialiser then keeps its default 4).
 // - air.get_num_samples_texture_2d_ms: multisampled textures are created single-sampled (Global fs Main_0000035a).
 bool AirLowering::call_const_query(const AirInst& inst, const std::string& cname) {
     const bool fc = cname.rfind("air.is_function_constant_defined", 0) == 0;
@@ -765,7 +772,14 @@ bool AirLowering::call_const_query(const AirInst& inst, const std::string& cname
     if (!fc && !ns) return false;
     if (inst.val_idx == ~0u || inst.val_idx >= mod.values.size()) return true;
     if (fc) {
-        mod.values[inst.val_idx].spv_id = spv.const_bool(false);
+        uint32_t g = inst.args.empty() ? ~0u : inst.args[0];
+        for (int depth = 0; depth < 4 && g < mod.values.size(); ++depth) {  // typed-pointer AIR: bitcast (@fc)
+            const AirValue& cv = mod.values[g];
+            if (cv.kind != AirValue::Const || cv.ce_rec_code != 11 /* CE_CAST */ || cv.elems.size() != 1) break;
+            g = cv.elems[0];
+        }
+        const bool defined = mod.fc_defined.count(g) != 0;
+        mod.values[inst.val_idx].spv_id = spv.const_bool(defined);
         mod.values[inst.val_idx].spv_type = t_bool;
     } else {
         mod.values[inst.val_idx].spv_id = spv.const_u32(1);
@@ -1075,20 +1089,130 @@ bool AirLowering::call_llvm_memset(const AirInst& inst, const std::string& cname
     const uint32_t pvi = inst.args[0];
     const AirValue& val = mod.values[inst.args[1]];
     const AirValue& len = mod.values[inst.args[2]];
-    if (val.kind != AirValue::Const || (!val.is_null && val.u_val != 0)) return fail("non-zero value");
+    if (val.kind != AirValue::Const) return fail("non-constant value");
     if (len.kind != AirValue::Const) return fail("dynamic length");
+    // The fill byte (0.2.61, Resident Evil Village's CS_BuildGroundNodeList: memset(local, 0xFF, 32) of a local
+    // uint2[4]): every leaf is stored as the constant whose bytes are all `fill`; zero stays OpConstantNull.
+    const uint8_t fill = val.is_null ? 0 : static_cast<uint8_t>(val.u_val & 0xFF);
+    bool fill_ok = true;
+    std::function<uint32_t(uint32_t, int)> fill_const = [&](uint32_t t, int depth) -> uint32_t {
+        if (fill == 0) return spv.const_null(map_type(t));
+        if (t >= mod.types.size() || depth > 8) { fill_ok = false; return 0; }
+        const AirType& at = mod.types[t];
+        const uint64_t rep = 0x0101010101010101ull * fill;
+        if (at.kind == AirType::Int) {
+            if (at.bits == 1) return spv.const_bool(true);
+            if (at.bits == 8) return spv.const_u8(fill);
+            if (at.bits == 16) return spv.const_u16(static_cast<uint16_t>(rep));
+            if (at.bits == 32) return spv.const_u32(static_cast<uint32_t>(rep));
+            if (at.bits == 64) return spv.const_u64(rep);
+        } else if (at.kind == AirType::Float) {
+            const uint64_t bs = air_type_byte_size(mod, t);
+            if (bs == 2) return spv.const_f16_bits(static_cast<uint16_t>(rep));
+            if (bs == 4) {
+                float f;
+                const uint32_t w = static_cast<uint32_t>(rep);
+                std::memcpy(&f, &w, 4);
+                return spv.const_f32(f);
+            }
+        } else if ((at.kind == AirType::Vector || at.kind == AirType::Array) && !at.elems.empty() && at.count > 0 &&
+                   at.count <= 4096) {
+            const uint32_t e = fill_const(at.elems[0], depth + 1);
+            if (!fill_ok) return 0;
+            return spv.const_composite(map_type(t), std::vector<uint32_t>(at.count, e));
+        } else if (at.kind == AirType::Struct) {
+            std::vector<uint32_t> parts;
+            for (uint32_t f : at.elems) {
+                parts.push_back(fill_const(f, depth + 1));
+                if (!fill_ok) return 0;
+            }
+            return spv.const_composite(map_type(t), parts);
+        }
+        fill_ok = false;
+        return 0;
+    };
+    const bool device = cname.rfind("llvm.memset.p1", 0) == 0;
+    if (device && !local_ptrs.count(pvi) && fill != 0) return fail("non-zero value into device memory");
+    if (device && !local_ptrs.count(pvi)) {
+        // Zeroing device memory (0.2.46: Resident Evil Village, 242 shaders): word by word through store_addr, as the
+        // device copies below. A length not in whole words still fails the translation.
+        if (len.u_val % 4 != 0 || len.u_val == 0 || len.u_val > 4096) return fail("device memory, a length not in words");
+        const uint32_t base = get_val(pvi);
+        const uint32_t pty = spv.type_pointer(kSpvStoragePhysicalStorageBuffer, t_u32);
+        const uint32_t zero = spv.const_u32(0);
+        for (uint64_t off = 0; off < len.u_val; off += 4) {
+            uint32_t a = base;
+            if (off != 0) {
+                a = spv.alloc_id();
+                spv.emit_op(128 /* OpIAdd */, {t_u64, a, base, spv.const_u64(off)});
+            }
+            const uint32_t sa = store_addr(a);
+            uint32_t p = spv.alloc_id();
+            spv.emit_op(120 /* OpConvertUToPtr */, {pty, p, sa});
+            spv.emit_op(62 /* OpStore */, {p, zero, 0x2 /* Aligned */, 4});
+        }
+        return true;
+    }
     if (!local_ptrs.count(pvi)) return fail("not a local variable");
     const LocalPtrRef& lp = local_ptrs[pvi];
     if (lp.elem_spv_type == 0 || lp.elem_air_type >= mod.types.size()) return fail("unknown local type");
     const uint64_t size = air_type_byte_size(mod, lp.elem_air_type);
+    // The bytes a value of AIR type t really occupies: a 3-element vector is 16 bytes in memory but LLVM's memset of a
+    // prefix ends after its 12 (0.2.55, Resident Evil Village: 571 compute shaders memset 44 bytes of threadgroup
+    // structs whose third member is a float3, or 236 bytes = 14 float4-sized float3 elements and the 12 of the 15th).
+    auto store_size = [&](uint32_t t) -> uint64_t {
+        if (t < mod.types.size() && mod.types[t].kind == AirType::Vector && mod.types[t].count == 3 &&
+            !mod.types[t].elems.empty()) {
+            return 3 * air_type_byte_size(mod, mod.types[t].elems[0]);
+        }
+        return air_type_byte_size(mod, t);
+    };
     if (size == 0 || len.u_val != size) {
+        // Whole elements of the array the pointer is an element of, from it onwards (the pointer is element i of a
+        // local array: zero elements i .. i + n - 1, the last one possibly up to its store size only).
+        if (size != 0 && len.u_val > size) {
+            const auto pit = local_paths.find(pvi);
+            const uint64_t ss = store_size(lp.elem_air_type);
+            uint64_t n = 0;
+            if (len.u_val % size == 0) {
+                n = len.u_val / size;
+            } else if (ss != 0 && ss < size && len.u_val > ss && (len.u_val - ss) % size == 0) {
+                n = (len.u_val - ss) / size + 1;
+            }
+            if (pit != local_paths.end() && n != 0 && pit->second.last_count != 0 && !pit->second.idxs.empty() &&
+                pit->second.idx_types.size() == pit->second.idxs.size() && n <= pit->second.last_count) {
+                const LocalPtrPath& p = pit->second;
+                const uint32_t first = index_u32(p.idxs.back(), p.idx_types.back());
+                const uint32_t pty = spv.type_pointer(lp.storage, lp.elem_spv_type);
+                const uint32_t zero = fill_const(lp.elem_air_type, 0);
+                if (!fill_ok) return fail("non-zero value into a member of an unsupported type");
+                for (uint64_t j = 0; j < n; ++j) {
+                    uint32_t idx = first;
+                    if (j != 0) {
+                        const uint32_t sum = spv.alloc_id();
+                        spv.emit_op(128 /* OpIAdd */, {t_u32, sum, first, spv.const_u32(static_cast<uint32_t>(j))});
+                        idx = spv.alloc_id();  // clamped to the array, as fold_last does for pointer arithmetic
+                        spv.emit_op(12 /* OpExtInst */,
+                                    {t_u32, idx, glsl_ext, 38 /* UMin */, sum, spv.const_u32(p.last_count - 1)});
+                    }
+                    std::vector<uint32_t> ops{pty, spv.alloc_id(), p.root};
+                    ops.insert(ops.end(), p.idxs.begin(), p.idxs.end() - 1);
+                    ops.push_back(idx);
+                    const uint32_t ac = ops[1];
+                    spv.emit_op(65 /* OpAccessChain */, ops);
+                    spv.emit_op(62 /* OpStore */, {ac, zero});
+                }
+                return true;
+            }
+        }
         // A prefix of the variable: zero its leading elements when they tile the length exactly.
         const AirType& t = mod.types[lp.elem_air_type];
         if (t.kind == AirType::Array && !t.elems.empty()) {
             const uint64_t es = air_type_byte_size(mod, t.elems[0]);
             if (es != 0 && len.u_val % es == 0 && len.u_val / es <= t.count) {
                 const uint32_t et = map_type(t.elems[0]);
-                const uint32_t zero = spv.const_null(et);
+                const uint32_t zero = fill_const(t.elems[0], 0);
+                if (!fill_ok) return fail("non-zero value into a member of an unsupported type");
                 for (uint64_t i = 0; i < len.u_val / es; ++i) {
                     const uint32_t ac = spv.alloc_id();
                     spv.emit_op(65 /* OpAccessChain */,
@@ -1098,9 +1222,175 @@ bool AirLowering::call_llvm_memset(const AirInst& inst, const std::string& cname
                 return true;
             }
         }
-        return fail("length is not the variable's size");
+        // Any other prefix (0.2.45: Resident Evil Village, 694 shaders whose memset covers the first members of a
+        // local struct): every leaf (scalar or vector, at its AIR byte offset) that lies wholly inside the length is
+        // stored zero through an access chain. A length past the variable, or one that cuts a leaf, still fails.
+        if (size != 0 && len.u_val < size) {
+            struct Leaf {
+                std::vector<uint32_t> path;
+                uint32_t air_t;
+            };
+            std::vector<Leaf> leaves;
+            bool ok = true;
+            std::vector<uint32_t> path;
+            std::function<void(uint32_t, uint64_t, int)> walk = [&](uint32_t t, uint64_t off, int depth) {
+                if (!ok || off >= len.u_val) return;
+                if (t >= mod.types.size() || depth > 8) { ok = false; return; }
+                const AirType& at = mod.types[t];
+                const uint64_t ts = air_type_byte_size(mod, t);
+                if (at.kind == AirType::Struct) {
+                    for (uint32_t f = 0; f < at.elems.size(); ++f) {
+                        path.push_back(f);
+                        walk(at.elems[f], off + air_struct_field_offset(mod, t, f), depth + 1);
+                        path.pop_back();
+                    }
+                } else if (at.kind == AirType::Array && !at.elems.empty()) {
+                    const uint64_t es = air_type_byte_size(mod, at.elems[0]);
+                    if (es == 0) { ok = false; return; }
+                    for (uint32_t i = 0; i < at.count && off + i * es < len.u_val; ++i) {
+                        path.push_back(i);
+                        walk(at.elems[0], off + i * es, depth + 1);
+                        path.pop_back();
+                    }
+                } else if (ts != 0 && off + store_size(t) <= len.u_val) {
+                    leaves.push_back({path, t});
+                } else {
+                    ok = false;  // the length ends inside this leaf
+                }
+            };
+            walk(lp.elem_air_type, 0, 0);
+            if (ok && !leaves.empty()) {
+                for (const Leaf& lf : leaves) {
+                    const uint32_t et = map_type(lf.air_t);
+                    std::vector<uint32_t> ops{spv.type_pointer(lp.storage, et), spv.alloc_id(), lp.spv_ptr};
+                    for (uint32_t ix : lf.path) ops.push_back(spv.const_u32(ix));
+                    const uint32_t ac = ops[1];
+                    const uint32_t fv = fill_const(lf.air_t, 0);
+                    if (!fill_ok) return fail("non-zero value into a member of an unsupported type");
+                    spv.emit_op(65 /* OpAccessChain */, ops);
+                    spv.emit_op(62 /* OpStore */, {ac, fv});
+                }
+                return true;
+            }
+        }
+        // A memset that starts at a member and runs on over the members after it (0.2.56, Resident Evil Village's 571
+        // UpdateCS / EmitCS: `memset(&_GpuBillboard.field4, 0, 44)` zeroes fields 4..9 of a threadgroup struct). The
+        // pointer is a constant GEP (through bitcasts) of a local root: the byte range [start, start + length) of the
+        // root is zeroed leaf by leaf, as the prefix case above. A range that cuts a leaf still fails.
+        {
+            uint32_t v = pvi;
+            uint64_t start = 0;
+            bool ok = true;
+            for (int depth = 0; ok && depth < 8; ++depth) {
+                const AirValue& av = mod.values[v];
+                if (av.kind == AirValue::Const && av.ce_rec_code == 11 && av.ce_opcode == 11 && !av.elems.empty()) {
+                    v = av.elems[0];  // bitcast
+                    continue;
+                }
+                if (av.kind == AirValue::Const && (av.ce_rec_code == 12 || av.ce_rec_code == 20) && av.elems.size() >= 2 &&
+                    av.ce_src_elem_ty < mod.types.size()) {
+                    uint32_t cur = av.ce_src_elem_ty;
+                    for (size_t k = 1; ok && k < av.elems.size(); ++k) {
+                        const AirValue& ix = mod.values[av.elems[k]];
+                        if (ix.kind != AirValue::Const || ix.ce_rec_code != 0 || ix.is_undef || ix.i_val < 0) {
+                            ok = false;
+                            break;
+                        }
+                        const uint64_t i = static_cast<uint64_t>(ix.i_val);
+                        if (k == 1) {
+                            start += i * air_type_byte_size(mod, cur);
+                        } else if (mod.types[cur].kind == AirType::Struct && i < mod.types[cur].elems.size()) {
+                            start += air_struct_field_offset(mod, cur, static_cast<uint32_t>(i));
+                            cur = mod.types[cur].elems[i];
+                        } else if ((mod.types[cur].kind == AirType::Array || mod.types[cur].kind == AirType::Vector) &&
+                                   !mod.types[cur].elems.empty()) {
+                            cur = mod.types[cur].elems[0];
+                            start += i * air_type_byte_size(mod, cur);
+                        } else {
+                            ok = false;
+                        }
+                        if (cur >= mod.types.size()) ok = false;
+                    }
+                    v = av.elems[0];
+                    continue;
+                }
+                break;
+            }
+            const auto rit = local_ptrs.find(v);
+            const auto pth = local_paths.find(v);
+            const bool is_root = ok && v != pvi && rit != local_ptrs.end() &&
+                                 (pth == local_paths.end() || pth->second.idxs.empty()) &&
+                                 mod.values[v].ce_rec_code == 0 && rit->second.elem_air_type < mod.types.size();
+            if (is_root) {
+                const LocalPtrRef root = rit->second;
+                const uint64_t lo = start, hi = start + len.u_val;
+                struct Leaf {
+                    std::vector<uint32_t> path;
+                    uint32_t air_t;
+                };
+                std::vector<Leaf> leaves;
+                std::vector<uint32_t> path;
+                bool fits = hi <= air_type_byte_size(mod, root.elem_air_type);
+                std::function<void(uint32_t, uint64_t, int)> walk = [&](uint32_t t, uint64_t off, int depth) {
+                    if (!fits || t >= mod.types.size() || depth > 8) { fits = false; return; }
+                    const uint64_t ts = air_type_byte_size(mod, t);
+                    if (off >= hi || off + ts <= lo) return;  // outside the range
+                    const AirType& at = mod.types[t];
+                    if (at.kind == AirType::Struct) {
+                        for (uint32_t f = 0; f < at.elems.size(); ++f) {
+                            path.push_back(f);
+                            walk(at.elems[f], off + air_struct_field_offset(mod, t, f), depth + 1);
+                            path.pop_back();
+                        }
+                    } else if (at.kind == AirType::Array && !at.elems.empty()) {
+                        const uint64_t es = air_type_byte_size(mod, at.elems[0]);
+                        if (es == 0) { fits = false; return; }
+                        for (uint32_t i = 0; i < at.count; ++i) {
+                            path.push_back(i);
+                            walk(at.elems[0], off + i * es, depth + 1);
+                            path.pop_back();
+                        }
+                    } else if (off >= lo && off + store_size(t) <= hi) {
+                        leaves.push_back({path, t});
+                    } else {
+                        fits = false;  // the range cuts this leaf
+                    }
+                };
+                walk(root.elem_air_type, 0, 0);
+                if (fits && !leaves.empty()) {
+                    for (const Leaf& lf : leaves) {
+                        const uint32_t et = map_type(lf.air_t);
+                        const uint32_t fv = fill_const(lf.air_t, 0);
+                        if (!fill_ok) return fail("non-zero value into a member of an unsupported type");
+                        if (lf.path.empty()) {
+                            spv.emit_op(62 /* OpStore */, {root.spv_ptr, fv});
+                            continue;
+                        }
+                        std::vector<uint32_t> ops{spv.type_pointer(root.storage, et), spv.alloc_id(), root.spv_ptr};
+                        for (uint32_t ix : lf.path) ops.push_back(spv.const_u32(ix));
+                        const uint32_t ac = ops[1];
+                        spv.emit_op(65 /* OpAccessChain */, ops);
+                        spv.emit_op(62 /* OpStore */, {ac, fv});
+                    }
+                    return true;
+                }
+            }
+        }
+        // The sizes in the reason (0.2.46): Resident Evil Village's 571 UpdateCS shaders fail here on threadgroup memory.
+        fail_reason = "Unsupported call " + cname + " (length is not the variable's size: length " +
+                      std::to_string(len.u_val) + ", variable " + std::to_string(size) + " bytes, AIR type kind " +
+                      std::to_string(static_cast<int>(mod.types[lp.elem_air_type].kind)) + ")";
+        return true;
     }
-    spv.emit_op(62 /* OpStore */, {lp.spv_ptr, spv.const_null(lp.elem_spv_type)});
+    if (fill == 0) {
+        spv.emit_op(62 /* OpStore */, {lp.spv_ptr, spv.const_null(lp.elem_spv_type)});
+        return true;
+    }
+    const uint32_t fv = fill_const(lp.elem_air_type, 0);
+    if (!fill_ok || map_type(lp.elem_air_type) != lp.elem_spv_type) {
+        return fail("non-zero value into a variable of an unsupported type");
+    }
+    spv.emit_op(62 /* OpStore */, {lp.spv_ptr, fv});
     return true;
 }
 
@@ -1212,6 +1502,101 @@ bool AirLowering::call_llvm_memcpy(const AirInst& inst, const std::string& cname
         }
         return true;
     }
+    const bool src_mem = cname.find(".p1i8.i") != std::string::npos || cname.find(".p2i8.i") != std::string::npos ||
+                         cname.find(".p1.i") != std::string::npos || cname.find(".p2.i") != std::string::npos;
+    if (src_mem && local_ptrs.count(inst.args[0]) && !local_ptrs.count(inst.args[1])) {
+        // Device / constant memory -> local variable (0.2.61, Resident Evil Village: MergeGlobalMemoryCS and
+        // RandomizeScreenSpaceEmitterCS read a struct out of a buffer into a thread variable, CS_BuildICB a constant
+        // one). The mirror of the local -> device copy above: every 32-bit scalar (and 64-bit integer / pointer) of
+        // the variable inside the copied length is loaded from its byte offset (AIR layout) through the null guard.
+        const LocalPtrRef dst = local_ptrs[inst.args[0]];
+        if (dst.elem_spv_type == 0 || dst.elem_air_type >= mod.types.size()) return fail("unknown local type");
+        if (len.u_val % 4 != 0 || len.u_val == 0 || len.u_val > 4096) return fail("memory -> local copy of a length not in words");
+        struct Leaf {
+            std::vector<uint32_t> path;
+            uint32_t air_t;
+            uint64_t off;
+            bool wide;
+        };
+        std::vector<Leaf> leaves;
+        bool ok = true;
+        std::vector<uint32_t> path;
+        std::function<void(uint32_t, uint64_t, int)> walk = [&](uint32_t t, uint64_t off, int depth) {
+            if (!ok || off >= len.u_val) return;
+            if (t >= mod.types.size() || depth > 8 || leaves.size() > 1024) { ok = false; return; }
+            const AirType& at = mod.types[t];
+            if (at.kind == AirType::Struct) {
+                for (uint32_t f = 0; f < at.elems.size(); ++f) {
+                    path.push_back(f);
+                    walk(at.elems[f], off + air_struct_field_offset(mod, t, f), depth + 1);
+                    path.pop_back();
+                }
+            } else if ((at.kind == AirType::Array || at.kind == AirType::Vector) && !at.elems.empty()) {
+                const uint64_t es = air_type_byte_size(mod, at.elems[0]);
+                if (es == 0) { ok = false; return; }
+                for (uint32_t i = 0; i < at.count && off + i * es < len.u_val; ++i) {
+                    path.push_back(i);
+                    walk(at.elems[0], off + i * es, depth + 1);
+                    path.pop_back();
+                }
+            } else if (at.kind == AirType::Float && air_type_byte_size(mod, t) == 4) {
+                leaves.push_back({path, t, off, false});
+            } else if (at.kind == AirType::Int && at.bits == 32) {
+                leaves.push_back({path, t, off, false});
+            } else if ((at.kind == AirType::Int && at.bits == 64) ||
+                       (at.kind == AirType::Pointer && map_type(t) == t_u64)) {
+                if (off + 8 > len.u_val) { ok = false; return; }
+                leaves.push_back({path, t, off, true});
+            } else {
+                ok = false;
+            }
+        };
+        walk(dst.elem_air_type, 0, 0);
+        if (!ok || leaves.empty()) return fail("memory -> local copy of a member that is not 32 / 64 bits");
+        const uint32_t base = get_val(inst.args[1]);
+        const uint32_t pty = spv.type_pointer(kSpvStoragePhysicalStorageBuffer, t_u32);
+        auto load_word = [&](uint64_t off) {
+            uint32_t a = base;
+            if (off != 0) {
+                a = spv.alloc_id();
+                spv.emit_op(128 /* OpIAdd */, {t_u64, a, base, spv.const_u64(off)});
+            }
+            const uint32_t g = guard_addr(a, nullptr);
+            uint32_t p = spv.alloc_id();
+            spv.emit_op(120 /* OpConvertUToPtr */, {pty, p, g});
+            uint32_t v = spv.alloc_id();
+            spv.emit_op(61 /* OpLoad */, {t_u32, v, p, 0x2 /* Aligned */, 4});
+            return v;
+        };
+        for (const Leaf& l : leaves) {
+            const uint32_t et = map_type(l.air_t);
+            uint32_t v = 0;
+            if (l.wide) {
+                const uint32_t lo = load_word(l.off), hi = load_word(l.off + 4);
+                const uint32_t v2t = spv.type_vector(t_u32, 2);
+                const uint32_t pair = spv.alloc_id();
+                spv.emit_op(80 /* OpCompositeConstruct */, {v2t, pair, lo, hi});
+                v = spv.alloc_id();
+                spv.emit_op(124 /* OpBitcast */, {et, v, pair});
+            } else {
+                v = load_word(l.off);
+                if (et != t_u32) {
+                    const uint32_t b = spv.alloc_id();
+                    spv.emit_op(124 /* OpBitcast */, {et, b, v});
+                    v = b;
+                }
+            }
+            uint32_t dp = dst.spv_ptr;
+            if (!l.path.empty()) {
+                dp = spv.alloc_id();
+                std::vector<uint32_t> ops{spv.type_pointer(dst.storage, et), dp, dst.spv_ptr};
+                for (uint32_t i : l.path) ops.push_back(spv.const_u32(i));
+                spv.emit_op(65 /* OpAccessChain */, ops);
+            }
+            spv.emit_op(62 /* OpStore */, {dp, v});
+        }
+        return true;
+    }
     if (!local_ptrs.count(inst.args[0]) || !local_ptrs.count(inst.args[1])) return fail("not between local variables");
     const LocalPtrRef dst = local_ptrs[inst.args[0]];
     const LocalPtrRef src = local_ptrs[inst.args[1]];
@@ -1243,7 +1628,78 @@ bool AirLowering::call_llvm_memcpy(const AirInst& inst, const std::string& cname
             return true;
         }
     }
-    return fail("locals of different types or a partial copy");
+    // Locals of different types: scalar by scalar over the copied bytes, each destination scalar from the source
+    // scalar at the same byte offset (AIR layout) and of the same type. Lies of P hull kernels copy a whole
+    // 128-byte FBasePassVSToDS out of a local array into the first member of a threadgroup FFlatTessellationHSToDS
+    // (201 kernels in LiesofP_Chunk0 SM5.3). Destination i8 bytes without a counterpart are padding and skipped;
+    // any other mismatch still fails.
+    struct Leaf {
+        std::vector<uint32_t> path;
+        uint32_t air_t;
+        uint64_t off;
+    };
+    auto leaves_of = [&](uint32_t root_t, std::vector<Leaf>& out) {
+        bool ok = true;
+        std::vector<uint32_t> path;
+        std::function<void(uint32_t, uint64_t, int)> walk = [&](uint32_t t, uint64_t off, int depth) {
+            if (!ok || off >= len.u_val) return;
+            if (t >= mod.types.size() || depth > 8 || out.size() > 4096) { ok = false; return; }
+            const AirType& at = mod.types[t];
+            if (at.kind == AirType::Struct) {
+                for (uint32_t f = 0; f < at.elems.size(); ++f) {
+                    path.push_back(f);
+                    walk(at.elems[f], off + air_struct_field_offset(mod, t, f), depth + 1);
+                    path.pop_back();
+                }
+            } else if ((at.kind == AirType::Array || at.kind == AirType::Vector) && !at.elems.empty()) {
+                const uint64_t es = air_type_byte_size(mod, at.elems[0]);
+                if (es == 0) { ok = false; return; }
+                for (uint32_t i = 0; i < at.count && off + i * es < len.u_val; ++i) {
+                    path.push_back(i);
+                    walk(at.elems[0], off + i * es, depth + 1);
+                    path.pop_back();
+                }
+            } else if (at.kind == AirType::Float || at.kind == AirType::Half || at.kind == AirType::Int ||
+                       at.kind == AirType::Bool) {
+                out.push_back({path, t, off});
+            } else {
+                ok = false;
+            }
+        };
+        walk(root_t, 0, 0);
+        return ok;
+    };
+    std::vector<Leaf> dl, sl;
+    if (!leaves_of(dst.elem_air_type, dl) || !leaves_of(src.elem_air_type, sl)) {
+        return fail("locals of different types or a partial copy");
+    }
+    std::unordered_map<uint64_t, size_t> src_at;
+    for (size_t i = 0; i < sl.size(); ++i) src_at.emplace(sl[i].off, i);
+    std::vector<std::pair<size_t, size_t>> pairs;
+    for (size_t i = 0; i < dl.size(); ++i) {
+        auto it = src_at.find(dl[i].off);
+        if (it != src_at.end() && map_type(sl[it->second].air_t) == map_type(dl[i].air_t)) {
+            pairs.emplace_back(i, it->second);
+        } else if (!(mod.types[dl[i].air_t].kind == AirType::Int && mod.types[dl[i].air_t].bits == 8)) {
+            return fail("locals of different types or a partial copy");
+        }
+    }
+    auto chain = [&](const LocalPtrRef& lp, const Leaf& l, uint32_t et) {
+        if (l.path.empty()) return lp.spv_ptr;
+        uint32_t p = spv.alloc_id();
+        std::vector<uint32_t> ops{spv.type_pointer(lp.storage, et), p, lp.spv_ptr};
+        for (uint32_t i : l.path) ops.push_back(spv.const_u32(i));
+        spv.emit_op(65 /* OpAccessChain */, ops);
+        return p;
+    };
+    for (const auto& [di, si] : pairs) {
+        const uint32_t et = map_type(dl[di].air_t);
+        const uint32_t sp = chain(src, sl[si], et);
+        uint32_t v = spv.alloc_id();
+        spv.emit_op(61 /* OpLoad */, {et, v, sp});
+        spv.emit_op(62 /* OpStore */, {chain(dst, dl[di], et), v});
+    }
+    return true;
 }
 
 // AIR type `air_type` is i1 / bool, or a vector of it.
@@ -1367,7 +1823,36 @@ bool AirLowering::call_generic_math(const AirInst& inst, const std::string& cnam
         }
         if (base == "fmod" && inst.args.size() >= 2) {  // x - y * trunc(x / y): the sign of x, = OpFRem
             const uint32_t r = spv.alloc_id();
-            spv.emit_op(141 /* OpFRem */, {rt, r, get_val(inst.args[0]), get_val(inst.args[1])});
+            // OpFRem is 140; until this fix 141 (OpFMod: the sign of y) was emitted here, so fmod with operands of
+            // different signs was off by y against Metal (fmod(-1.5, 1.0): -0.5 on a Mac, 0.5 here).
+            spv.emit_op(140 /* OpFRem */, {rt, r, get_val(inst.args[0]), get_val(inst.args[1])});
+            return finish(r);
+        }
+    }
+    if (base == "round" && !inst.args.empty()) {
+        // Metal's round() and llvm.round round halfway cases away from zero. GLSL.std.450 Round leaves the direction of
+        // a half to the implementation (Mesa rounds to even), so round(x + 0.5) of a pixel centre differed by one from
+        // a Mac. Spelled out: t = trunc(x); |x - t| >= 0.5 ? t + sign(x) : t. x - t is exact, so there is no error at
+        // large magnitudes or just below a half. Other types fall through to the table (Round).
+        const uint32_t half = float_splat(inst.explicit_type, 0.5f);
+        if (half != 0) {
+            uint32_t lanes = 1;
+            if (inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Vector) {
+                lanes = std::max(2u, mod.types[inst.explicit_type].count);
+            }
+            const uint32_t bt = lanes > 1 ? spv.type_vector(t_bool, lanes) : t_bool;
+            const uint32_t x = get_val(inst.args[0]);
+            const uint32_t t = ext(3 /* Trunc */, {x});
+            const uint32_t d = spv.alloc_id();
+            spv.emit_op(131 /* OpFSub */, {rt, d, x, t});
+            const uint32_t ad = ext(4 /* FAbs */, {d});
+            const uint32_t ge = spv.alloc_id();
+            spv.emit_op(190 /* OpFOrdGreaterThanEqual */, {bt, ge, ad, half});
+            const uint32_t sgn = ext(6 /* FSign */, {x});
+            const uint32_t away = spv.alloc_id();
+            spv.emit_op(129 /* OpFAdd */, {rt, away, t, sgn});
+            const uint32_t r = spv.alloc_id();
+            spv.emit_op(169 /* OpSelect */, {rt, r, ge, away, t});
             return finish(r);
         }
     }
@@ -1634,20 +2119,54 @@ bool AirLowering::call_simd_reduce(const AirInst& inst, const std::string& cname
     uint32_t rt = map_type(inst.explicit_type);
     uint32_t res = spv.alloc_id();
     const uint32_t val = get_val(inst.args[0]);
-    // Identity of the reduction for the types the game reduces (u32 / i32 as u32, f32); 0 = none.
+    // Identity of the reduction: 32 / 64-bit integers, float and half, scalar or vector (a vector gets its
+    // component's identity in every lane); 0 = none. Until 2026-12-09 only u32 and f32 scalars had one, and every other
+    // type took the clustered path below even on drivers without clustered operations (Qualcomm's compiler crashes on
+    // them).
     uint32_t ident = 0;
-    if (rt == t_u32 || rt == t_f32) {
-        switch (op) {
-            case 349: case 350: case 360: case 361: case 357: ident = spv.const_null(rt); break;
-            case 359: case 354: ident = spv.const_u32(0xFFFFFFFFu); break;           // and, umin
-            case 356: ident = spv.const_u32(0x80000000u); break;                     // smax
-            case 353: ident = spv.const_u32(0x7FFFFFFFu); break;                     // smin
-            case 358: ident = spv.const_f32(-std::numeric_limits<float>::infinity()); break;
-            case 355: ident = spv.const_f32(std::numeric_limits<float>::infinity()); break;
-            default: break;
+    {
+        uint32_t etid = inst.explicit_type;
+        uint32_t count = 1;
+        if (etid < mod.types.size() && mod.types[etid].kind == AirType::Vector && !mod.types[etid].elems.empty()) {
+            count = std::max(2u, mod.types[etid].count);
+            etid = mod.types[etid].elems[0];
+        }
+        const AirType::Kind kind = etid < mod.types.size() ? mod.types[etid].kind : AirType::Void;
+        const uint32_t bits = etid < mod.types.size() ? mod.types[etid].bits : 0;
+        const uint32_t st = map_type(etid);
+        uint32_t s = 0;  // the component's identity
+        const bool zero_ident = op == 349 || op == 350 || op == 360 || op == 361 || op == 357;  // sum, or, xor, umax
+        if (zero_ident && (kind == AirType::Float || kind == AirType::Half || (kind == AirType::Int && bits >= 32))) {
+            s = spv.const_null(st);
+        } else if (kind == AirType::Float) {
+            if (op == 358) s = spv.const_f32(-std::numeric_limits<float>::infinity());
+            if (op == 355) s = spv.const_f32(std::numeric_limits<float>::infinity());
+        } else if (kind == AirType::Half) {
+            if (op == 358) s = spv.const_f16_bits(0xFC00);  // -inf
+            if (op == 355) s = spv.const_f16_bits(0x7C00);  // +inf
+        } else if (kind == AirType::Int && bits == 32) {
+            if (op == 359 || op == 354) s = spv.const_u32(0xFFFFFFFFu);  // and, umin
+            if (op == 356) s = spv.const_u32(0x80000000u);               // smax
+            if (op == 353) s = spv.const_u32(0x7FFFFFFFu);               // smin
+        } else if (kind == AirType::Int && bits == 64) {
+            if (op == 359 || op == 354) s = spv.const_u64(~0ULL);
+            if (op == 356) s = spv.const_u64(0x8000000000000000ULL);
+            if (op == 353) s = spv.const_u64(0x7FFFFFFFFFFFFFFFULL);
+        }
+        if (s != 0 && st != t_void) {
+            ident = count == 1 ? s : spv.const_composite(rt, std::vector<uint32_t>(count, s));
         }
     }
     if (subgroup_clustered_supported() || ident == 0) {
+        if (!subgroup_clustered_supported()) {
+            // No identity for this type (8 / 16-bit integers): the clustered form is the only one left. Named, since
+            // this is what Qualcomm's compiler crashes on.
+            static std::atomic<uint32_t> s_warn{0};
+            if (s_warn.fetch_add(1, std::memory_order_relaxed) < 4) {
+                MLR_LOGW("AIR2SPV", "simd reduction %s: no identity for its type, emitted as a clustered reduction on a "
+                         "driver without clustered subgroup operations", cname.c_str());
+            }
+        }
         // Reduction over the 32-lane SIMD-group (consecutive wave lanes), see var_sg_lane.
         spv.add_capability(67 /* GroupNonUniformClustered */);
         spv.emit_op(op, {rt, res, spv.const_u32(3 /* Subgroup */), 3 /* ClusteredReduce */, val,
@@ -1701,19 +2220,82 @@ bool AirLowering::call_ctz(const AirInst& inst, const std::string& cname) {
         inst.val_idx != ~0u)) {
         return false;
     }
-    // FindILsb returns -1 for 0, Metal ctz returns the bit width: select it explicitly.
+    // FindILsb returns -1 for 0, Metal ctz returns the bit width: select it explicitly. FindILsb takes 32-bit
+    // components only (Vulkan): 16-bit values go through a 32-bit copy, 64-bit ones through their two halves. Until
+    // 2026-12-09 only a scalar u32 got the zero case, and 16 / 64-bit operands produced invalid SPIR-V.
     uint32_t rt = map_type(inst.explicit_type);
     uint32_t a = get_val(inst.args[0]);
-    uint32_t lsb = spv.alloc_id();
-    spv.emit_op(12 /* OpExtInst */, {rt, lsb, glsl_ext, 73 /* FindILsb */, a});
+    uint32_t etid = inst.explicit_type;
+    uint32_t count = 1;
+    if (etid < mod.types.size() && mod.types[etid].kind == AirType::Vector && !mod.types[etid].elems.empty()) {
+        count = std::max(2u, mod.types[etid].count);
+        etid = mod.types[etid].elems[0];
+    }
+    const uint32_t bits = etid < mod.types.size() ? mod.types[etid].bits : 32;
+    auto find_lsb = [&](uint32_t type, uint32_t x) {
+        const uint32_t r = spv.alloc_id();
+        spv.emit_op(12 /* OpExtInst */, {type, r, glsl_ext, 73 /* FindILsb */, x});
+        return r;
+    };
+    auto equal = [&](uint32_t bool_t, uint32_t x, uint32_t y) {
+        const uint32_t r = spv.alloc_id();
+        spv.emit_op(170 /* OpIEqual */, {bool_t, r, x, y});
+        return r;
+    };
+    auto select = [&](uint32_t type, uint32_t c, uint32_t x, uint32_t y) {
+        const uint32_t r = spv.alloc_id();
+        spv.emit_op(169 /* OpSelect */, {type, r, c, x, y});
+        return r;
+    };
+    auto convert = [&](uint32_t type, uint32_t x) {
+        const uint32_t r = spv.alloc_id();
+        spv.emit_op(113 /* OpUConvert */, {type, r, x});
+        return r;
+    };
+    uint32_t res = 0;
+    // Every step is its own statement: argument evaluation order would otherwise decide the ids (the scalar u32 form
+    // must stay word for word what it was: shader cache and regression baseline).
     if (rt == t_u32) {
+        uint32_t lsb = spv.alloc_id();
+        spv.emit_op(12 /* OpExtInst */, {rt, lsb, glsl_ext, 73 /* FindILsb */, a});
         uint32_t is0 = spv.alloc_id();
         spv.emit_op(170 /* OpIEqual */, {t_bool, is0, a, spv.const_u32(0)});
-        uint32_t res = spv.alloc_id();
+        res = spv.alloc_id();
         spv.emit_op(169 /* OpSelect */, {t_u32, res, is0, spv.const_u32(32), lsb});
-        lsb = res;
+    } else if (bits == 32 && count > 1) {
+        const uint32_t lsb = find_lsb(rt, a);
+        const uint32_t bvec = spv.type_vector(t_bool, count);
+        const uint32_t zero = spv.const_null(rt);
+        const uint32_t is0 = equal(bvec, a, zero);
+        const uint32_t c32 = spv.const_composite(rt, std::vector<uint32_t>(count, spv.const_u32(32)));
+        res = select(rt, is0, c32, lsb);
+    } else if (bits == 16 && count == 1) {
+        const uint32_t a32 = convert(t_u32, a);
+        const uint32_t lsb = find_lsb(t_u32, a32);
+        const uint32_t zero = spv.const_u32(0);
+        const uint32_t is0 = equal(t_bool, a32, zero);
+        const uint32_t c16 = spv.const_u32(16);
+        res = convert(rt, select(t_u32, is0, c16, lsb));
+    } else if (bits == 64 && count == 1) {
+        const uint32_t lo = convert(t_u32, a);
+        const uint32_t sh = spv.alloc_id();
+        const uint32_t c32_64 = spv.const_u64(32);
+        spv.emit_op(194 /* OpShiftRightLogical */, {t_u64, sh, a, c32_64});
+        const uint32_t hi = convert(t_u32, sh);
+        const uint32_t zero = spv.const_u32(0), c32 = spv.const_u32(32);
+        const uint32_t lsb_hi = find_lsb(t_u32, hi);
+        const uint32_t hi0 = equal(t_bool, hi, zero);
+        const uint32_t hi_n = select(t_u32, hi0, c32, lsb_hi);
+        const uint32_t hi_r = spv.alloc_id();
+        spv.emit_op(128 /* OpIAdd */, {t_u32, hi_r, hi_n, c32});  // 64 when both halves are 0
+        const uint32_t lsb_lo = find_lsb(t_u32, lo);
+        const uint32_t lo0 = equal(t_bool, lo, zero);
+        res = convert(t_u64, select(t_u32, lo0, hi_r, lsb_lo));
+    } else {
+        fail_reason = "Unsupported ctz operand type: " + cname;
+        res = find_lsb(rt, a);
     }
-    mod.values[inst.val_idx].spv_id = lsb;
+    mod.values[inst.val_idx].spv_id = res;
     mod.values[inst.val_idx].spv_type = rt;
     return true;
 }
@@ -1778,17 +2360,94 @@ bool AirLowering::call_llvm_bitreverse(const AirInst& inst, const std::string& c
 
 // air.clz.
 bool AirLowering::call_clz(const AirInst& inst, const std::string& cname) {
-    if (!(cname.rfind("air.clz.", 0) == 0 && !inst.args.empty() && inst.val_idx != ~0u &&
-        map_type(inst.explicit_type) == t_u32)) {
-        return false;
+    if (!(cname.rfind("air.clz.", 0) == 0 && !inst.args.empty() && inst.val_idx != ~0u)) return false;
+    // 32-bit scalars and vectors (air.clz.v2i32 ... in Palworld's global library: 33 compute shaders fell back).
+    const uint32_t rt = map_type(inst.explicit_type);
+    uint32_t c31 = 0;
+    if (rt == t_u32) {
+        c31 = spv.const_u32(31);
+    } else if (inst.explicit_type < mod.types.size()) {
+        const AirType& t = mod.types[inst.explicit_type];
+        if (t.kind == AirType::Vector && !t.elems.empty() && map_type(t.elems[0]) == t_u32) {
+            c31 = spv.const_composite(rt, std::vector<uint32_t>(std::max(2u, t.count), spv.const_u32(31)));
+        }
     }
+    if (c31 == 0) return false;
     // clz(x) = 31 - FindUMsb(x); FindUMsb(0) == -1 gives clz(0) == 32 as Metal requires.
     uint32_t msb = spv.alloc_id();
-    spv.emit_op(12 /* OpExtInst */, {t_u32, msb, glsl_ext, 75 /* FindUMsb */, get_val(inst.args[0])});
+    spv.emit_op(12 /* OpExtInst */, {rt, msb, glsl_ext, 75 /* FindUMsb */, get_val(inst.args[0])});
     uint32_t res = spv.alloc_id();
-    spv.emit_op(130 /* OpISub */, {t_u32, res, spv.const_u32(31), msb});
+    spv.emit_op(130 /* OpISub */, {rt, res, c31, msb});
+    mod.values[inst.val_idx].spv_id = res;
+    mod.values[inst.val_idx].spv_type = rt;
+    return true;
+}
+
+// air.extract_bits.u.i32 / air.extract_bits.s.i32 (value, offset, bits): OpBitFieldUExtract / SExtract, whose
+// count 0 gives 0 as Metal's extract_bits does. 20 compute shaders of Palworld's global library fell back on it.
+bool AirLowering::call_extract_bits(const AirInst& inst, const std::string& cname) {
+    if (!(cname.rfind("air.extract_bits.", 0) == 0 && inst.args.size() >= 3 && inst.val_idx != ~0u &&
+          map_type(inst.explicit_type) == t_u32)) {
+        return false;
+    }
+    const bool is_signed = cname.rfind("air.extract_bits.s.", 0) == 0;
+    uint32_t res = spv.alloc_id();
+    spv.emit_op(is_signed ? 202 /* OpBitFieldSExtract */ : 203 /* OpBitFieldUExtract */,
+                {t_u32, res, get_val(inst.args[0]), get_val(inst.args[1]), get_val(inst.args[2])});
     mod.values[inst.val_idx].spv_id = res;
     mod.values[inst.val_idx].spv_type = t_u32;
+    return true;
+}
+
+// spvFindUMSB / spvFindSMSB<T>(x): helpers that SPIRV-Cross puts into the MSL it generates (UE's shader pipeline),
+// left as calls by the Metal compiler: "select(clz(T(0)) - (clz(x) + T(1)), T(-1), x == T(0))" and the signed
+// variant, i.e. GLSL FindUMsb / FindSMsb. 32 compute shaders of Palworld's global library fell back on them.
+bool AirLowering::call_spv_find_msb(const AirInst& inst, const std::string& cname) {
+    const bool u = cname.find("spvFindUMSB") != std::string::npos;
+    const bool s = !u && cname.find("spvFindSMSB") != std::string::npos;
+    if (!((u || s) && cname.rfind("_Z", 0) == 0 && inst.args.size() == 1 && inst.val_idx != ~0u)) return false;
+    const uint32_t rt = map_type(inst.explicit_type);
+    // 32-bit integers and their vectors.
+    if (inst.explicit_type >= mod.types.size()) return false;
+    const AirType* et = &mod.types[inst.explicit_type];
+    if (et->kind == AirType::Vector && !et->elems.empty() && et->elems[0] < mod.types.size()) {
+        et = &mod.types[et->elems[0]];
+    }
+    if (et->kind != AirType::Int || et->bits != 32) return false;
+    uint32_t res = spv.alloc_id();
+    spv.emit_op(12 /* OpExtInst */, {rt, res, glsl_ext, u ? 75u /* FindUMsb */ : 74u /* FindSMsb */,
+                                     get_val(inst.args[0])});
+    mod.values[inst.val_idx].spv_id = res;
+    mod.values[inst.val_idx].spv_type = rt;
+    return true;
+}
+
+// air.simd_prefix_exclusive_sum.{u,s}.i32 / .f32: sum over the lower active lanes of this lane's 32-lane SIMD-group.
+// The wave is 64 lanes (two SIMD-groups, see var_sg_lane): each half scans its own values with the other half's lanes
+// as 0, and a lane takes the scan of its own half. 10 compute shaders of Palworld's global library fell back on it.
+bool AirLowering::call_simd_prefix_exclusive_sum(const AirInst& inst, const std::string& cname) {
+    if (!(cname.rfind("air.simd_prefix_exclusive_sum.", 0) == 0 && !inst.args.empty() && inst.val_idx != ~0u &&
+          fn.stage != ShaderStage::Vertex)) {
+        return false;
+    }
+    const uint32_t rt = map_type(inst.explicit_type);
+    if (rt != t_u32 && rt != t_f32) return false;
+    const uint16_t op = rt == t_f32 ? 350 /* OpGroupNonUniformFAdd */ : 349 /* OpGroupNonUniformIAdd */;
+    spv.add_capability(61 /* GroupNonUniform */);
+    spv.add_capability(63 /* GroupNonUniformArithmetic */);
+    const uint32_t val = get_val(inst.args[0]);
+    const uint32_t zero = spv.const_null(rt);
+    const uint32_t in0 = spv.alloc_id();
+    spv.emit_op(176 /* OpULessThan */, {t_bool, in0, sg_wave_lane(), spv.const_u32(32)});
+    const uint32_t m0 = spv.alloc_id(), m1 = spv.alloc_id();
+    spv.emit_op(169 /* OpSelect */, {rt, m0, in0, val, zero});
+    spv.emit_op(169 /* OpSelect */, {rt, m1, in0, zero, val});
+    const uint32_t s0 = spv.alloc_id(), s1 = spv.alloc_id(), res = spv.alloc_id();
+    spv.emit_op(op, {rt, s0, spv.const_u32(3 /* Subgroup */), 2 /* ExclusiveScan */, m0});
+    spv.emit_op(op, {rt, s1, spv.const_u32(3 /* Subgroup */), 2 /* ExclusiveScan */, m1});
+    spv.emit_op(169 /* OpSelect */, {rt, res, in0, s0, s1});
+    mod.values[inst.val_idx].spv_id = res;
+    mod.values[inst.val_idx].spv_type = rt;
     return true;
 }
 
@@ -1930,6 +2589,9 @@ bool AirLowering::call_simd_shuffle(const AirInst& inst, const std::string& cnam
             if (di->args.empty()) return 0;
             const AirInst* bi = def(di->args[0]);
             if (callee(bi).rfind("air.simd_ballot.", 0) != 0 || bi->args.empty()) return 0;
+            // The predicate is balloted again here: only the same set of active lanes gives the same mask, i.e. the
+            // ballot must sit in this block (one under another branch saw other lanes). Else: the general shuffle.
+            if (bi->bb_idx != inst.bb_idx) return 0;
             return get_val(bi->args[0]);
         };
         const auto& lv = mod.values[inst.args[1]];
@@ -1961,10 +2623,11 @@ bool AirLowering::call_simd_shuffle(const AirInst& inst, const std::string& cnam
             spv.emit_op(169 /* OpSelect */, {rt, res, inside, moved, x});
         }
     } else {
-        // xor with a mask < 32 stays inside the 32-lane cluster (quad masks are 1..3).
+        // xor with a mask < 32 stays inside the 32-lane cluster (quad masks are 1..3). Through sg_xfer like the other
+        // forms: half and 8 / 16-bit values are widened and 64-bit ones split (no shaderSubgroupExtendedTypes);
+        // until 2026-12-09 this path shuffled them as they were (invalid SPIR-V for f16 / i16 / i64).
         uint32_t m = (op == 346) ? sg_and(lane, 31u) : lane;
-        res = spv.alloc_id();
-        spv.emit_op(op, {rt, res, spv.const_u32(3 /* Subgroup */), get_val(inst.args[0]), m});
+        res = sg_xfer(op, get_val(inst.args[0]), rt, inst.explicit_type, m);
     }
     mod.values[inst.val_idx].spv_id = res;
     mod.values[inst.val_idx].spv_type = rt;

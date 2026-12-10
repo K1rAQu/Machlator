@@ -1,0 +1,363 @@
+package com.K1rAQu.Machlator
+
+import android.content.Context
+import java.io.File
+
+/**
+ * EXPERIMENTAL (branch experimental/steam): everything of the GOG store that outlives a screen - the tokens, the
+ * cached list of the account's Mac games - and its part of installing a game. The Store tab draws this state.
+ *
+ * NOT run against an account by the author: the parts that need one (signing in, the list, the chunks) follow the
+ * community's description of GOG's API. What was checked on a PC is in tests/test_steam (GogTest.kt).
+ *
+ * Kept on disk: the tokens GOG issued (private settings "machlator_gog"; the password is typed on GOG's own page and
+ * never reaches the launcher) and the list of games (files/store/gog_library.tsv).
+ */
+object GogStore {
+    enum class Auth { SIGNED_OUT, WEB, BUSY, SIGNED_IN }
+
+    class Prepared(val game: GogSession.Game, val gog: GogSession.Prepared, val exe: StoreDownload.Executable?,
+                   val wrapper: WrapperCheck.Found?, val room: Long, val free: Long, val remaining: Long) {
+        val plan: StoreDownload.Plan get() = gog.plan
+    }
+
+    @Volatile var auth = Auth.SIGNED_OUT; private set
+    @Volatile var error: String? = null
+    @Volatile var account: String? = null; private set
+    @Volatile var games: List<GogSession.Game> = emptyList(); private set
+    @Volatile var gamesOnAccount = 0; private set
+    @Volatile var updatedAt = 0L; private set
+    @Volatile var refreshing = false; private set
+    @Volatile var onChange: (() -> Unit)? = null
+
+    private val session = GogSession(::log)
+    private var tokens: GogSession.Tokens? = null
+    private var owned: Set<String> = emptySet()
+    private var loaded = false
+    private val logLines = ArrayList<String>()
+
+    private fun log(line: String) {
+        StoreLog.i("MLR_GOG", line)
+        synchronized(logLines) { logLines += line; if (logLines.size > 40) logLines.removeAt(0) }
+    }
+    fun recentLog(): String = synchronized(logLines) { logLines.joinToString("\n") }
+
+    private fun changed() { onChange?.invoke() }
+    private fun prefs(ctx: Context) = ctx.getSharedPreferences("machlator_gog", Context.MODE_PRIVATE)
+    private fun libraryFile(ctx: Context) = File(File(ctx.filesDir, "store").apply { mkdirs() }, "gog_library.tsv")
+    private fun clean(s: String) = s.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ')
+
+    @Synchronized
+    fun load(ctx: Context) {
+        if (loaded) return
+        loaded = true
+        StoreJob.register("gog", preparer)
+        readArch(ctx)
+        val p = prefs(ctx)
+        val refresh = p.getString("refresh", null)
+        if (refresh != null) {
+            tokens = GogSession.Tokens(p.getString("access", "") ?: "", refresh, p.getLong("expires", 0L), p.getString("user", "") ?: "")
+            account = p.getString("name", null)
+            auth = Auth.SIGNED_IN
+        }
+        runCatching {
+            val f = libraryFile(ctx)
+            if (!f.isFile) return
+            val lines = f.readLines()
+            val head = lines.firstOrNull()?.split('\t') ?: return
+            if (head.size < 4 || head[0] != "machlator-gog-library 1" || head[1] != (tokens?.userId ?: "")) return
+            games = lines.drop(1).mapNotNull { val q = it.split('\t'); if (q.size < 3) null else GogSession.Game(q[0], q[1], true, q[2]) }
+            updatedAt = head[2].toLongOrNull() ?: 0L
+            gamesOnAccount = head[3].toIntOrNull() ?: 0
+        }.onFailure { log("library cache: $it") }
+    }
+
+    private fun save(ctx: Context, t: GogSession.Tokens) {
+        tokens = t
+        prefs(ctx).edit().putString("access", t.access).putString("refresh", t.refresh).putLong("expires", t.expiresAt).putString("user", t.userId).apply()
+    }
+
+    /** Tokens that are good for a while yet; GOG's access token lives about an hour and is renewed here. */
+    @Synchronized
+    private fun valid(ctx: Context): GogSession.Tokens {
+        val t = tokens ?: throw IllegalStateException(tr("Not signed in to GOG", "Нет входа в GOG"))
+        if (t.access.isNotEmpty() && t.expiresAt - System.currentTimeMillis() > 5 * 60_000) return t
+        return try {
+            session.refresh(t).also { save(ctx, it) }
+        } catch (e: GogSession.HttpError) {
+            if (e.code == 400 || e.code == 401) {
+                // The kept token no longer works: a new sign-in is needed.
+                prefs(ctx).edit().clear().apply()
+                tokens = null
+                auth = Auth.SIGNED_OUT
+            }
+            throw IllegalStateException(tr("GOG did not renew the sign-in: ", "GOG не продлил вход: ") + e.message)
+        }
+    }
+
+    private fun worker(name: String, work: () -> Unit) {
+        Thread({ try { work() } catch (e: Throwable) { log("$name: $e") } }, "mlr-gog-$name").start()
+    }
+
+    /** The tab shows GOG's sign-in page. */
+    fun beginWeb() { auth = Auth.WEB; error = null; changed() }
+
+    fun cancelSignIn() { if (auth == Auth.WEB || auth == Auth.BUSY) { auth = Auth.SIGNED_OUT; changed() } }
+
+    /** The sign-in page ended with a one-time [code]: it is exchanged for tokens, then the list is read. */
+    fun finishSignIn(ctx: Context, code: String) {
+        val app = ctx.applicationContext
+        if (auth == Auth.BUSY) return
+        auth = Auth.BUSY; error = null
+        changed()
+        worker("signin") {
+            try {
+                val t = session.exchange(code)
+                if (tokens?.userId != t.userId) { games = emptyList(); updatedAt = 0; gamesOnAccount = 0 }
+                save(app, t)
+                account = null
+                auth = Auth.SIGNED_IN
+                changed()
+                refresh(app)
+            } catch (e: Throwable) {
+                log("sign-in: $e")
+                auth = Auth.SIGNED_OUT
+                error = e.message ?: e.toString()
+                changed()
+            }
+        }
+    }
+
+    fun signOut(ctx: Context) {
+        prefs(ctx).edit().clear().apply()
+        libraryFile(ctx).delete()
+        tokens = null; account = null; games = emptyList(); updatedAt = 0; gamesOnAccount = 0; owned = emptySet()
+        auth = Auth.SIGNED_OUT; error = null
+        changed()
+    }
+
+    /** Reads the account's list of games again from GOG and replaces the cached one. */
+    fun refresh(ctx: Context) {
+        val app = ctx.applicationContext
+        if (refreshing || auth != Auth.SIGNED_IN) return
+        refreshing = true; error = null
+        changed()
+        worker("library") {
+            try {
+                val t = valid(app)
+                if (account == null) runCatching {
+                    Regex("\"username\"\\s*:\\s*\"([^\"]*)\"").find(String(session.http("https://embed.gog.com/userData.json", t.access)))?.groupValues?.get(1)
+                }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { account = it; prefs(app).edit().putString("name", it).apply() }
+                val all = session.library(t)
+                owned = runCatching { session.owned(t) }.onFailure { log("owned: $it") }.getOrDefault(emptySet())
+                games = all.filter { it.mac }.sortedBy { it.title.lowercase() }
+                gamesOnAccount = all.size
+                updatedAt = System.currentTimeMillis()
+                val sb = StringBuilder("machlator-gog-library 1\t${t.userId}\t$updatedAt\t$gamesOnAccount\n")
+                for (g in games) sb.append(clean(g.id)).append('\t').append(clean(g.title)).append('\t').append(clean(g.image)).append('\n')
+                val tmp = File(libraryFile(app).path + ".tmp")
+                tmp.writeText(sb.toString())
+                tmp.renameTo(libraryFile(app))
+                // Games installed from here are named in the library as GOG names them now.
+                if (GameLibrary.applyStoreTitles(app)) StoreJob.onLibraryChanged?.invoke()
+            } catch (e: Throwable) {
+                log("library: $e")
+                error = e.message ?: e.toString()
+            } finally {
+                refreshing = false
+                changed()
+            }
+            checkProcessors(app)
+        }
+    }
+
+    // ---------------------------------------------------------------- the processor, read from the games' files
+
+    /**
+     * A kept look at a game's Mac build: the build it was read from ("none" when GOG has no build its client installs),
+     * the processor ([SteamSession.MAC_ARM], [SteamSession.MAC_INTEL], [SteamStore.NO_EXECUTABLE]), and the wrapper
+     * its file list shows ("" for none). GOG declares no processor: this is the only source.
+     */
+    class Checked(val key: String, val result: Int, val wrapper: String, val evidence: String)
+
+    private val verified = java.util.concurrent.ConcurrentHashMap<String, Checked>()
+    @Volatile var archTotal = 0; private set
+    @Volatile var archDone = 0; private set
+    @Volatile var archRunning = false; private set
+    @Volatile private var archStop = false
+    @Volatile var onArch: (() -> Unit)? = null
+
+    private fun archFile(ctx: Context) = File(File(ctx.filesDir, "store").apply { mkdirs() }, "gog_processor.tsv")
+
+    private fun readArch(ctx: Context) {
+        runCatching {
+            val f = archFile(ctx)
+            if (f.isFile) for (line in f.readLines()) {
+                val p = line.split('\t')
+                if (p.size >= 3) verified[p[0]] = Checked(p[1], p[2].toInt(), p.getOrNull(3) ?: "", p.getOrNull(4) ?: "")
+            }
+        }.onFailure { log("processor cache: $it") }
+    }
+
+    private fun remember(ctx: Context, g: GogSession.Game, key: String, result: Int, wrapper: WrapperCheck.Found?) {
+        verified[g.id] = Checked(key, result, wrapper?.kind ?: "", clean(wrapper?.evidence?.joinToString("; ") ?: ""))
+        synchronized(verified) {
+            runCatching {
+                val tmp = File(archFile(ctx).path + ".tmp")
+                tmp.writeText(verified.entries.joinToString("") { "${it.key}\t${it.value.key}\t${it.value.result}\t${it.value.wrapper}\t${it.value.evidence}\n" })
+                tmp.renameTo(archFile(ctx))
+            }
+        }
+    }
+
+    fun verifiedProcessor(g: GogSession.Game): Int? = verified[g.id]?.result
+    fun wrapperOf(g: GogSession.Game): String? = verified[g.id]?.wrapper?.takeIf { it.isNotEmpty() }
+
+    fun listingOf(g: GogSession.Game): SteamStore.Listing {
+        val c = verified[g.id] ?: return SteamStore.Listing.PENDING
+        return when {
+            c.wrapper.isNotEmpty() -> SteamStore.Listing.ARM
+            c.result == SteamSession.MAC_ARM -> SteamStore.Listing.ARM
+            c.result == SteamSession.MAC_INTEL -> SteamStore.Listing.HIDDEN
+            else -> SteamStore.Listing.UNKNOWN
+        }
+    }
+
+    private fun resultOf(exe: StoreDownload.Executable?): Int = when {
+        exe == null || !exe.info.isMachO -> SteamStore.NO_EXECUTABLE
+        exe.info.hasArm64 -> SteamSession.MAC_ARM
+        else -> SteamSession.MAC_INTEL
+    }
+
+    /** The build a look is keyed by: the newest public build of generation 2, "none" when there is none. */
+    private fun buildKey(g: GogSession.Game): String =
+        session.builds(g.id).firstOrNull { it.branch == null && it.generation == 2 }?.id ?: "none"
+
+    /**
+     * For every game of the list: the id of its current Mac build is read (one small request), and where it differs
+     * from the kept one, the build's file lists and the first chunk of the executable Info.plist names. A few games at
+     * a time; nothing is written to the games' folders; a failure of the network is not kept.
+     */
+    fun checkProcessors(ctx: Context) {
+        val app = ctx.applicationContext
+        val todo = games.toList()
+        if (archRunning || todo.isEmpty() || auth != Auth.SIGNED_IN) return
+        archRunning = true; archStop = false; archTotal = todo.size; archDone = 0
+        onArch?.invoke()
+        worker("processor") {
+            val started = System.nanoTime()
+            val next = java.util.concurrent.atomic.AtomicInteger(0)
+            val failed = java.util.concurrent.atomic.AtomicInteger(0)
+            val looked = java.util.concurrent.atomic.AtomicInteger(0)
+            try {
+                if (owned.isEmpty()) owned = runCatching { session.owned(valid(app)) }.getOrDefault(emptySet())
+                val threads = (1..PARALLEL).map { n ->
+                    Thread({
+                        while (!archStop) {
+                            val g = todo.getOrNull(next.getAndIncrement()) ?: break
+                            try {
+                                val key = buildKey(g)
+                                if (verified[g.id]?.key != key) {
+                                    looked.incrementAndGet()
+                                    if (key == "none") {
+                                        remember(app, g, key, SteamStore.NO_EXECUTABLE, null)
+                                        log("processor: ${g.id} ${g.title}: no Mac build GOG's client installs")
+                                    } else {
+                                        val gog = session.plan(g.id, g.title, File(app.cacheDir, "gog_probe"), File(app.cacheDir, "gog_probe.journal"), owned) { valid(app) }
+                                        val exe = StoreDownload(gog, ::log).mainExecutable(gog.plan)
+                                        val wrapper = gog.plan.wrapper
+                                        remember(app, g, key, resultOf(exe), wrapper)
+                                        log("processor: ${g.id} ${g.title}: ${exe?.info?.describe() ?: "no executable found"}" +
+                                            (if (wrapper != null) "; a Windows game in a wrapper: ${wrapper.describe()}" else ""))
+                                    }
+                                }
+                            } catch (e: Throwable) {
+                                failed.incrementAndGet()
+                                log("processor: ${g.id} ${g.title}: could not be read: ${e.message ?: e}")
+                            }
+                            synchronized(verified) { archDone++ }
+                            onArch?.invoke()
+                        }
+                    }, "mlr-gog-processor-$n").apply { start() }
+                }
+                threads.forEach { it.join() }
+            } finally {
+                archRunning = false
+                log("processor: ${todo.size} GOG games, ${looked.get()} read anew in ${(System.nanoTime() - started) / 1_000_000} ms, " +
+                    "${failed.get()} not readable now; arm64: ${todo.count { verifiedProcessor(it) == SteamSession.MAC_ARM }}, " +
+                    "hidden (Intel only or no installable build): ${todo.count { listingOf(it) == SteamStore.Listing.HIDDEN }}, " +
+                    "not checked: ${todo.count { listingOf(it) == SteamStore.Listing.PENDING }}, Windows games in a wrapper: ${todo.count { wrapperOf(it) != null }}")
+                onArch?.invoke()
+            }
+        }
+    }
+
+    fun stopProcessorCheck() { archStop = true }
+
+    // ---------------------------------------------------------------- installing
+
+    private val prepareLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
+
+    private fun prepareNow(app: Context, game: GogSession.Game, parent: File, prep: StorePrep?, adopt: Boolean): Prepared =
+        synchronized(prepareLocks.getOrPut(game.id) { Any() }) {
+            prep?.check()
+            valid(app)
+            if (owned.isEmpty()) owned = runCatching { session.owned(valid(app)) }.getOrDefault(emptySet())
+            prep?.stage(StorePrep.Stage.FILE_LISTS)
+            val gog = session.plan(game.id, game.title, StoreJob.folderFor(parent, game.title, "GOG ${game.id}"),
+                StoreJob.journalDir(app, "gog", game.id), owned, prep) { valid(app) }
+            prep?.stage(StorePrep.Stage.PROCESSOR)
+            val down = StoreDownload(gog, ::log)
+            val exe = runCatching { down.mainExecutable(gog.plan) }.onFailure { log("executable: $it") }.getOrNull()
+            val wrapper = gog.plan.wrapper
+            if (wrapper != null) log("prepare: ${game.title} is a Windows game in a wrapper: ${wrapper.describe()}")
+            if (exe != null) remember(app, game, gog.build.id, resultOf(exe), wrapper)
+            if (adopt) {
+                prep?.stage(StorePrep.Stage.EXISTING)
+                val (finished, _) = down.adoptExisting(gog.plan, { d, t -> prep?.progress(d, t) }, { prep?.cancelled == true })
+                if (!finished) prep?.check()
+            }
+            prep?.stage(StorePrep.Stage.ROOM)
+            val journal = down.readJournal(gog.plan)
+            val p = Prepared(game, gog, exe, wrapper, down.roomNeeded(gog.plan, journal), DmgInstallUi.freeBytes(gog.plan.dest), down.remaining(gog.plan, journal))
+            prep?.finish("${game.title} prepared")
+            p
+        }
+
+    /** Reads the game's Mac build, looks at its executable and at what the folder holds. [done] runs on a worker thread; not after a cancel. */
+    fun prepare(ctx: Context, game: GogSession.Game, parent: File, prep: StorePrep, done: (Prepared?, String?) -> Unit) {
+        val app = ctx.applicationContext
+        worker("prepare") {
+            val p = try { prepareNow(app, game, parent, prep, adopt = true) } catch (e: StorePrep.Cancelled) {
+                log("prepare: ${game.title}: cancelled by the player")
+                return@worker
+            } catch (e: Throwable) {
+                log("prepare: $e")
+                if (!prep.cancelled) done(null, e.message ?: e.toString())
+                return@worker
+            }
+            if (!prep.cancelled) done(p, null) else log("prepare: ${game.title}: cancelled by the player")
+        }
+    }
+
+    fun start(ctx: Context, p: Prepared) = StoreJob.enqueue(ctx, "gog", p.game.id, p.plan, p.gog, p.remaining)
+
+    /** For a download kept from before: the build is read again, then it goes on from what is on disk. */
+    private val preparer = StoreJob.Preparer { ctx, job, done ->
+        val game = games.firstOrNull { it.id == job.id }
+        if (game == null) done(null, null, tr("The game is no longer in the list: refresh the library", "Игры уже нет в списке: обновите список"))
+        else worker("resume") {
+            try {
+                val dest = File(job.dest)
+                val p = prepareNow(ctx.applicationContext, game, dest.parentFile ?: dest, null, adopt = false)
+                if (p.remaining > 0 && p.free < p.room) done(null, null, tr("Not enough room to continue", "Не хватает места, чтобы продолжить"))
+                else done(p.plan, p.gog, null)
+            } catch (e: Throwable) {
+                log("resume: $e")
+                done(null, null, e.message ?: e.toString())
+            }
+        }
+    }
+
+    private const val PARALLEL = 3
+}

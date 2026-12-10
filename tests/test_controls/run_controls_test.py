@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""PC test of the on-screen controls: layout files, built-in layouts, the editor's undo and snapping, touch handling.
+
+Compiles the two Android-free sources of the controls (ControlModel.kt: the layout as data, its JSON and the reading of
+older versions; ControlsEngine.kt: what fingers do) with tests/test_controls/ControlsTest.kt and runs them on this
+machine's JVM. Run it after any change of those two files.
+
+Usage: python tests/test_controls/run_controls_test.py [--compile-app]
+  --compile-app   also compile every Kotlin source of the app against the Android platform jar, the way
+                  tools/build_apk.py does (step 2), and stop there: no dex, no APK, no new version. A check that the
+                  launcher and the game screen still build after a change of the controls.
+Outputs go to work/test_controls/ (ignored by git).
+"""
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+import host_load  # noqa: E402
+import toolchain  # noqa: E402
+
+WORK = ROOT / "work" / "test_controls"
+KT = ROOT / "android-app" / "src" / "main" / "kotlin" / "com" / "K1rAQu" / "Machlator"
+SOURCES = [KT / "ControlModel.kt", KT / "ControlsEngine.kt", Path(__file__).resolve().parent / "ControlsTest.kt"]
+
+
+def compile_app(tc: toolchain.Toolchain) -> None:
+    import steam_libs  # the Steam client's jars are on the app's class path (tools/build_apk.py)
+    sources = sorted((ROOT / "android-app" / "src" / "main" / "kotlin").rglob("*.kt"))
+    jars = steam_libs.for_apk(download=False)
+    # The class path goes through an argument file: the compiler's .bat wrapper splits a command line at ";".
+    args = WORK / "kotlinc.args"
+    args.write_text('-classpath "' + os.pathsep.join([str(tc.platform_jar), *map(str, jars)]).replace("\\", "\\\\") + '"\n',
+                    encoding="utf-8")
+    cmd = [str(tc.kotlinc), "-jvm-target", "17", f"@{args}", "-d", str(WORK / "app_classes.jar"), *map(str, sources)]
+    print(f">> kotlinc: {len(sources)} sources of the app (compile only)", flush=True)
+    subprocess.run(cmd, check=True, env=tc.env())
+    print("App Kotlin sources compile.")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--compile-app", action="store_true", help="also compile all Kotlin sources of the app (no APK)")
+    opts = ap.parse_args()
+    host_load.be_gentle()
+    tc = toolchain.find(java=True, kotlin=True)
+    if WORK.exists():
+        shutil.rmtree(WORK)
+    WORK.mkdir(parents=True)
+
+    jar = WORK / "controls_test.jar"
+    cmd = [str(tc.kotlinc), "-jvm-target", "17", "-nowarn", "-d", str(jar), *[str(s) for s in SOURCES]]
+    print(">>", " ".join(cmd), flush=True)
+    subprocess.run(cmd, check=True, env=tc.env())
+    java = Path(tc.env()["JAVA_HOME"]) / "bin" / ("java.exe" if sys.platform == "win32" else "java")
+    run = [str(java), "-cp", f"{jar}{os.pathsep}{tc.kotlin_stdlib}", "com.K1rAQu.Machlator.ControlsTestKt"]
+    print(">>", " ".join(run), flush=True)
+    code = subprocess.run(run).returncode
+    if code != 0:
+        return code
+    if opts.compile_app:
+        compile_app(tc)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

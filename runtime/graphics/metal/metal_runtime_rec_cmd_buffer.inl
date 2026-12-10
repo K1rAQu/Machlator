@@ -166,7 +166,10 @@ VkPipeline resolve_pso_variant(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipe
     // Built on the render thread at its first use: from the cache, or linked from libraries (0.1.270,
     // metal_runtime_pso_gpl.inl; the full compile then only fills the cache for the next run), else compiled in full.
     VkPipeline built = VK_NULL_HANDLE;
-    if (!debug_vs) {
+    if (pso->tess) {
+        built = compile_tess_pipeline(pso->vertex_fn, pso->fragment_fn, sig, blend, pso->pipeline_layout,
+                                      compat_render_pass(sig), pso->vertex_input, clamp, pso->tess_cfg);
+    } else if (!debug_vs) {
         bool linked = false;
         built = gpl_fast_pipeline(pso->vertex_fn, pso->fragment_fn, pso->rasterization_enabled, sig, blend,
                                   pso->pipeline_layout, compat_render_pass(sig), pso->vertex_input, clamp, &linked);
@@ -175,7 +178,7 @@ VkPipeline resolve_pso_variant(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipe
                                  pso->pipeline_layout, compat_render_pass(sig), pso->vertex_input, clamp);
         }
     }
-    if (built == VK_NULL_HANDLE) {
+    if (built == VK_NULL_HANDLE && !pso->tess) {
         built = compile_graphics_pipeline_for_rp(pso->vertex_fn, pso->fragment_fn, pso->rasterization_enabled, sig,
                                                  blend, pso->pipeline_layout, compat_render_pass(sig),
                                                  pso->vertex_input, debug_vs, clamp);
@@ -195,6 +198,18 @@ VkPipeline resolve_pso_variant(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipe
 
 VkPipeline resolve_pso_pipeline(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipelineState* pso) {
     if (!pso) return VK_NULL_HANDLE;
+    if (pso->fetch && (!enc->active_sig.fetch || enc->fetch_set == VK_NULL_HANDLE)) {
+        // A framebuffer-fetch pipeline in a pass without input attachments (begun before the first such pipeline
+        // existed, or a colour texture without input attachment usage) or without its input attachment set: no valid
+        // pipeline for it, its draws in this pass are dropped.
+        static std::atomic<uint32_t> s_warn{0};
+        if (s_warn.fetch_add(1, std::memory_order_relaxed) < 8) {
+            MLR_LOGW(kTag, "Framebuffer fetch PSO fs=%s in a pass without input attachments (%s): its draws in this "
+                     "pass are dropped", fn_name_or(pso->fragment_fn, "none"),
+                     enc->active_sig.fetch ? "no input attachment set" : "not a fetch pass");
+        }
+        return VK_NULL_HANDLE;
+    }
     // Static depth clamp: the encoder's setDepthClipMode: picks the pipeline (enc_bind_pso_pipeline runs again when it
     // changes). Drivers with the dynamic state never get here with clamp set.
     const bool clamp = g_static_depth_clamp && enc->raster.depth_clip_mode == 1 && pso->rasterization_enabled &&
@@ -213,8 +228,42 @@ VkPipeline resolve_pso_pipeline(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPip
         }
     }
     if (clamp) return resolve_pso_variant(enc, pso, false, true);
-    if (enc->active_render_pass == VK_NULL_HANDLE || enc->active_sig == pso->sig) return render_pso_main_pipeline(pso);
+    if (enc->active_render_pass == VK_NULL_HANDLE || enc->active_sig == pso->sig) {
+        // "Do not wait for pipeline compiles": only where a missing draw heals by itself - a scene pass (depth
+        // attachment, rasterizing pipeline) that recurs frame after frame (pass_recurring: the same attachments were
+        // rendered to in earlier frames). A pass seen for the first time may be rendered once and kept (a LUT, a
+        // cached shadow map, a capture): its draws wait for their pipeline, as full-screen passes do.
+        if (gfx_no_wait() && enc->in_render_pass && enc->pass_recurring && !enc->is_swapchain_pass &&
+            enc->active_sig.ds != VK_FORMAT_UNDEFINED && pso->rasterization_enabled && !t_psolib_warmup) {
+            return render_pso_pipeline_nowait(pso);
+        }
+        return render_pso_main_pipeline(pso);
+    }
     return resolve_pso_variant(enc, pso, false, false);
+}
+
+void enc_bind_pso_pipeline(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipelineState* pso);
+
+// The pipeline a draw uses when the encoder has none bound: the PSO's main pipeline, except for a framebuffer fetch
+// PSO (resolve_pso_pipeline refused it for this pass: no input attachments or no set), whose draws are dropped.
+// An encoder whose pipeline was still being compiled when it was set (pso_pending, "do not wait for pipeline
+// compiles") asks again: ready now = it is bound by this draw; not ready = this draw is skipped.
+VkPipeline draw_fallback_pipeline(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipelineState* pso) {
+    if (!pso || pso->fetch) return VK_NULL_HANDLE;
+    if (enc->pso_pending) {
+        enc_bind_pso_pipeline(enc, pso);
+        if (enc->bound_pipeline == VK_NULL_HANDLE && enc->pso_pending) {
+            const uint64_t n = g_gfx_skipped_draws.fetch_add(1, std::memory_order_relaxed) + 1;
+            if ((n & (n - 1)) == 0) {
+                MLR_LOGI(kTag, "Render pipeline still compiling in the background: draw skipped (%llu so far; vs=%s "
+                         "fs=%s)", static_cast<unsigned long long>(n), fn_name_or(pso->vertex_fn, "none"),
+                         fn_name_or(pso->fragment_fn, "none"));
+            }
+            return VK_NULL_HANDLE;
+        }
+        if (enc->bound_pipeline != VK_NULL_HANDLE) return enc->bound_pipeline;
+    }
+    return render_pso_main_pipeline(pso);
 }
 
 // MTLLoadAction (0 DontCare, 1 Load, 2 Clear) / MTLStoreAction (0 DontCare, else stored) for depth/stencil.
@@ -224,16 +273,18 @@ VkAttachmentLoadOp ds_load_op(uint64_t la) {
 VkAttachmentStoreOp ds_store_op(uint64_t sa) {
     return sa == 0 ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
 }
-// set{Color,Depth,Stencil}StoreAction: on a parallel render encoder. The pass was begun with the store actions of
-// its descriptor (MTLStoreActionUnknown is stored), and a VkRenderPass fixes storeOp at vkCmdBeginRenderPass, so the
-// later value cannot be applied. The attachment is stored, which is never wrong; the calls are named here instead of
-// vanishing (they were empty methods until 0.1.120), so the log shows whether the game relies on them.
+// set{Color,Depth,Stencil}StoreAction: on a render encoder or a parallel render encoder. The pass was begun with the
+// store actions of its descriptor (MTLStoreActionUnknown is stored), and a VkRenderPass fixes storeOp at
+// vkCmdBeginRenderPass, so the later value cannot change it. The attachment is stored, which is never wrong; the
+// calls are named here instead of vanishing (they were empty methods until 0.1.120), so the log shows whether the
+// game relies on them. A resolve action (2 / 3) of a colour attachment is carried out when the pass ends
+// (msaa_resolve::, "MSAA resolve" lines).
 void note_late_store_action(const char* aspect, uint64_t action, uint64_t index) {
     static std::atomic<uint64_t> s_calls{0};
     const uint64_t n = s_calls.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n <= 8 || (n & (n - 1)) == 0) {
-        MLR_LOGW(kTag, "MTLParallelRenderCommandEncoder: %s store action %llu (attachment index %llu) set after the "
-                 "pass began is not applied, the attachment keeps its descriptor's action (call %llu, frame %llu)",
+        MLR_LOGW(kTag, "Render encoder: %s store action %llu (attachment index %llu) set after the pass began: the "
+                 "attachment is stored either way, a resolve is done at the end of the pass (call %llu, frame %llu)",
                  aspect, static_cast<unsigned long long>(action), static_cast<unsigned long long>(index),
                  static_cast<unsigned long long>(n),
                  static_cast<unsigned long long>(g_present_count.load(std::memory_order_relaxed)));

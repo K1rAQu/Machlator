@@ -57,6 +57,19 @@ struct ObjcClass {
     // false: autorelease is a counted no-op, as before 0.1.96 -- the object keeps that reference for ever. Only
     // classes whose host code holds its references correctly (retains what it stores) are switched to true.
     std::atomic<bool> pool_managed{false};
+    // Classes of the game's images (register_macho_objc_metadata): their own .cxx_construct / .cxx_destruct and
+    // -dealloc (the compiler's C++ / ARC ivar constructors and destructors, the class's own clean-up), and whether
+    // this class or one above it has any of them. Set once at registration, before any instance exists.
+    IMP own_cxx_construct = nullptr;
+    IMP own_cxx_destruct = nullptr;
+    IMP own_dealloc = nullptr;
+    bool lifecycle_in_chain = false;
+    // A class of the game's images from this one up overrides +alloc / +allocWithZone: (Unreal's FApplePlatformObject
+    // classes take their memory from the engine's allocator and free it in their own -dealloc). With the object life
+    // cycle on, objc_alloc / +alloc / +new send them as objc4 does.
+    bool custom_alloc = false;
+    bool custom_alloc_with_zone = false;
+    bool from_game = false;  // registered from a game image (register_macho_objc_metadata)
 };
 
 // Method cache statistics of objc_msgSend (slow-path lookups = cache misses, entries = cached (isa, SEL) pairs).
@@ -88,7 +101,12 @@ SEL register_selector(const char* name);
 // Allocates a host ObjC object backed by an arbitrary C++ subclass of ObjcObject.
 ObjcObject* alloc_object(ObjcClass* cls, size_t size_bytes);
 void retain_object(ObjcObject* obj);
+// Retains a host object only while it still has a reference (the count is above 0); false once its last release has
+// begun. For a side table that holds an object unretained: look it up under the table's lock (the dtor removes it
+// under the same lock before the memory goes), then try_retain_object there.
+bool try_retain_object(ObjcObject* obj);
 void release_object(ObjcObject* obj);
+int64_t retain_count(const ObjcObject* obj);
 // Host objects only: `dtor` runs when the last reference is released, just before the memory is freed.
 void set_object_dtor(ObjcObject* obj, void (*dtor)(ObjcObject*));
 
@@ -123,6 +141,22 @@ public:
 private:
     void* token_;
 };
+// --- Object life cycle of the game's classes (0.1.74) -------------------------------------------------------------
+// Instances of classes from the game's images get what objc4 gives them: their classes' .cxx_construct (root first)
+// at +alloc, and at the last release -dealloc (the game's own; NSObject's is empty here) followed by .cxx_destruct
+// (leaf first), which releases ARC ivars and destroys C++ ivars. Before 0.1.74 none of it ran: every ivar such an
+// object held (UE's CommandBufferFenceImpl -> NSCondition, ~15 per frame in Stray) lived for ever.
+void set_object_lifecycle(bool on);
+bool object_lifecycle();
+
+// --- Frame autorelease pool (0.1.74; switched on by an engine module) ----------------------------------------------
+// A thread that presents frames gets a pool of the runtime's own, nested in the game's pools and renewed after each
+// frame it presents, at the first moment no pool of the game is open above it. It releases what the game's outer
+// pool of that thread would only release at thread exit (Metal objects returned at +0 that the runtime autoreleases:
+// encoders, descriptors, dates; Stray kept ~140 more of them a second). Never a pool of the game is popped.
+void set_frame_pools(bool on);
+void autorelease_frame_presented();  // the calling thread presented a frame
+
 // --- Autorelease checkpoint (workaround for a game bug, docs/workarounds.md) -------------------------------------
 // The game's frame-generation present thread (vm 0x103a96518) sends -nextDrawable, -commandBuffer and
 // -blitCommandEncoder in a loop without ever opening an autorelease pool, so on a pool-less thread every one of those
@@ -178,6 +212,7 @@ void register_objc_runtime(loader::SymbolResolver& resolver);
 // Native ARM64 dispatchers
 extern "C" void* mlr_objc_msgSend(void* self, SEL op, ...);
 extern "C" void* mlr_objc_msgSendSuper2(ObjcSuper* sup, SEL op, ...);
+extern "C" void* mlr_objc_msgSendSuper(ObjcSuper* sup, SEL op, ...);  // search starts at sup->super_class itself
 
 // Gives the three block isa words (_NSConcreteStackBlock, ...) Objective-C classes with -retain / -release / -copy,
 // so a block answers messages and class_getMethodImplementation like an object. Called by an engine module whose

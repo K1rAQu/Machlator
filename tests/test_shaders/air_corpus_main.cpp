@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "graphics/metal/air_module.hpp"
 #include "graphics/metal/metal_shaders.hpp"
 
 #include "core/logger.hpp"
@@ -68,6 +69,16 @@ int main(int argc, char** argv) {
     if (std::getenv("MLR_CORPUS_SG_ACTIVE_SOURCE")) machlator::gfx::metal::set_subgroup_inactive_source_unsafe(true);
     // MLR_CORPUS_CLIP_EMUL=1: clip distances emulated (driver without shaderClipDistance, Mali).
     if (std::getenv("MLR_CORPUS_CLIP_EMUL")) machlator::gfx::metal::set_clip_distance_emulated(true);
+    // MLR_CORPUS_UBO=1: `constant` [[buffer(0..7)]] read as push-descriptor uniform blocks (kUboSet), as the runtime
+    // does where VkContext::ubo_cbuffers() is on.
+    if (std::getenv("MLR_CORPUS_UBO")) machlator::gfx::metal::set_ubo_cbuffers(true);
+    // MLR_CORPUS_ALIGNED_LOADS=1: buffer-root words state the AIR alignment (set_aligned_word_loads, Mali).
+    if (std::getenv("MLR_CORPUS_ALIGNED_LOADS")) machlator::gfx::metal::set_aligned_word_loads(true);
+    // MLR_CORPUS_AB=<mask>: translator A/B bits (kTranslatorAb*, marker machlator_translator_ab), e.g. 16 =
+    // legacy_root_load.
+    if (const char* ab = std::getenv("MLR_CORPUS_AB")) {
+        machlator::gfx::metal::set_translator_ab(static_cast<uint32_t>(std::strtoul(ab, nullptr, 0)));
+    }
     fs::path in_dir = argv[1];
     fs::path out_dir = argv[2];
     std::string filter = argc > 3 ? argv[3] : "";
@@ -186,6 +197,39 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    // MLR_CORPUS_FC="<index>:<MTLDataType>:<value>,...": every function of a directory is specialised with these
+    // function constant values (make_specialized_function), e.g. "65535:33:16" (uint 16 at index 65535).
+    std::vector<machlator::gfx::metal::FunctionConstantValue> fc_values;
+    const bool fc_on = std::getenv("MLR_CORPUS_FC") != nullptr;
+    if (fc_on) {
+        std::string spec = std::getenv("MLR_CORPUS_FC");
+        size_t p = 0;
+        while (p < spec.size()) {
+            size_t e = spec.find(',', p);
+            if (e == std::string::npos) e = spec.size();
+            unsigned idx = 0, type = 0;
+            double val = 0;
+            if (std::sscanf(spec.substr(p, e - p).c_str(), "%u:%u:%lf", &idx, &type, &val) == 3) {
+                machlator::gfx::metal::FunctionConstantValue v;
+                v.index = idx;
+                v.type = type;
+                const uint32_t bytes = machlator::gfx::metal::function_constant_bytes(type);
+                v.bytes.resize(bytes);
+                if (type >= 3 && type <= 6) {
+                    const float f = static_cast<float>(val);
+                    for (uint32_t o = 0; o + 4 <= bytes; o += 4) std::memcpy(v.bytes.data() + o, &f, 4);
+                } else {
+                    const int64_t i = static_cast<int64_t>(val);
+                    const uint32_t comp = std::max<uint32_t>(1, bytes / std::max<uint32_t>(
+                        1, machlator::gfx::metal::function_constant_components(type)));
+                    for (uint32_t o = 0; o + comp <= bytes; o += comp) std::memcpy(v.bytes.data() + o, &i, comp);
+                }
+                fc_values.push_back(std::move(v));
+            }
+            p = e + 1;
+        }
+    }
+
     std::vector<fs::path> files;
     for (const auto& e : fs::recursive_directory_iterator(in_dir)) {
         if (!e.is_regular_file()) continue;
@@ -204,6 +248,28 @@ int main(int argc, char** argv) {
         fn.name = n;
         fn.stage = stage_from_name(n);
         fn.bitcode.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        if (fc_on) {
+            MetallibFunction spec;
+            machlator::gfx::metal::make_specialized_function(fn, fc_values, spec);
+            fn = std::move(spec);
+        }
+
+        // MLR_CORPUS_ARGBUF=<n>: also print the argument buffer layout at [[buffer(n)]] (MTLArgumentEncoder) to stderr.
+        if (const char* ab = std::getenv("MLR_CORPUS_ARGBUF")) {
+            machlator::gfx::metal::air::AirParamMeta pm;
+            std::string aerr;
+            const uint32_t idx = static_cast<uint32_t>(std::strtoul(ab, nullptr, 10));
+            if (machlator::gfx::metal::air::air_argument_buffer_layout(fn, idx, pm, aerr)) {
+                std::fprintf(stderr, "ARGBUF %s buffer %u: size %u align %u", n.c_str(), idx, pm.arg_size, pm.arg_align);
+                for (const auto& m : pm.arg_members) {
+                    std::fprintf(stderr, " %s@%u/%u", m.name.c_str(), m.offset, m.size);
+                    if (m.id != UINT32_MAX) std::fprintf(stderr, "[id %u x%u %s]", m.id, m.count, m.kind.c_str());
+                }
+                std::fprintf(stderr, "\n");
+            } else {
+                std::fprintf(stderr, "ARGBUF %s buffer %u: none (%s)\n", n.c_str(), idx, aerr.c_str());
+            }
+        }
 
         std::vector<uint32_t> words;
         std::string err;

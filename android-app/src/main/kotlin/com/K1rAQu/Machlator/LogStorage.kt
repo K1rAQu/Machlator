@@ -20,11 +20,14 @@ object LogStorage {
     const val KEY_GPU_TURBO = "gpu_turbo"
     const val KEY_PERF_DIAG = "perf_diagnostics"      // GPU profiling / driver stats / ir3 dumps in the log
     const val KEY_GPU_BREADCRUMBS = "gpu_breadcrumbs" // forensic GPU breadcrumbs every run (DEVICE_LOST hunting)
+    const val KEY_SPLIT_DRAWS = "split_indexed_draws" // MachlatorJni.SPLIT_DRAWS_*: split large indexed draws (Debug)
+    const val KEY_PIPELINES_NO_WAIT = "pipelines_no_wait" // do not wait for pipeline compiles: draws skipped meanwhile
     const val KEY_AB_FLAGS = "ab_flags"               // MachlatorJni.AB_* bits: old code paths of the runtime audit (A/B)
     const val KEY_HUD_LOG = "hud_log_rows"            // last log lines in the in-game HUD
     const val KEY_DEBUG_MODE = "debug_mode"           // the debug tab's switch: off = none of its values is applied
     const val KEY_WIDESCREEN = "widescreen"           // 0.1.102-0.1.103 only; now in LiveSettings (read once from here)
     const val KEY_GAME_RAM_MB = "game_ram_mb"         // memory the game is told the machine has, MiB; 0 = real
+    const val KEY_DISCORD_STUB = "discord_stub"       // a bundled Discord SDK replaced by the runtime's stub (default on)
     const val KEY_PSO_WARMUP = "pso_warmup"           // build missing PSOs before a normal launch
     const val KEY_TU_DEBUG = "tu_debug_flags"         // checked TU_DEBUG flags, comma separated
     const val KEY_TU_DEBUG_EXTRA = "tu_debug_extra"   // free-form extra TU_DEBUG flags
@@ -49,6 +52,7 @@ object LogStorage {
      */
     fun getLogsDir(ctx: Context): File {
         val game = GameLibrary.current
+        if (game != null && game.isNet) return netLogsDir(ctx, game).apply { mkdirs() }
         val root = File(gameRoot(ctx))
         if (game != null && Environment.isExternalStorageManager() && File(game.appDir).isDirectory) {
             val chosen = File(root, LOG_SUBDIR)
@@ -57,4 +61,11 @@ object LogStorage {
         }
         return File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "logs").apply { mkdirs() }
     }
+
+    /**
+     * Logs of a game run from a PC: its folder is the PC's and stays untouched, so they go to the app's own log folder,
+     * Android/data/<package>/files/logs/net_<id>/ (a file manager and the launcher's log buttons reach it).
+     */
+    fun netLogsDir(ctx: Context, game: GameEntry): File =
+        File(File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, LOG_SUBDIR), "net_" + GameLibrary.safeId(game.id))
 }

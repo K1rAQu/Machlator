@@ -1,6 +1,8 @@
 #include "cp2077_cvars.hpp"
 
 #include <cerrno>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -174,7 +176,9 @@ void write_value(const Entry& e, float v) {
             *reinterpret_cast<volatile uint8_t*>(e.var + kOffBool) = v != 0.0f ? 1 : 0;
             break;
         case Type::Int: {
-            int32_t i = static_cast<int32_t>(v < 0 ? v - 0.5f : v + 0.5f);
+            // Rounded and clamped in double: a value past the int32 range (or NaN) was undefined behaviour in the cast.
+            const double d = std::isnan(v) ? 0.0 : std::round(static_cast<double>(v));
+            int32_t i = d <= -2147483648.0 ? INT32_MIN : d >= 2147483647.0 ? INT32_MAX : static_cast<int32_t>(d);
             if (ranged) {
                 const int32_t lo = *reinterpret_cast<const int32_t*>(e.var + kOffMin);
                 const int32_t hi = *reinterpret_cast<const int32_t*>(e.var + kOffMax);
@@ -243,7 +247,7 @@ void enforcer_main() {
         for (auto& [key, e] : g_vars) {
             if (!e.overridden) continue;
             const float cur = read_value(e);
-            if (cur == e.applied) continue;
+            if (cur == e.applied || (std::isnan(cur) && std::isnan(e.applied))) continue;  // NaN != NaN: no rewrite loop
             e.game = cur;
             write_value(e, target_of(e));
             e.applied = read_value(e);

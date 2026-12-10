@@ -2,7 +2,7 @@
 //
 // Only what the game calls (tools/metal_sel_scan.py, docs/raytracing.md section 2): primitive structures of
 // triangle geometry, instance structures whose instances are MTLIndirectAccelerationStructureInstanceDescriptor
-// (type 3) with row-major matrices, build / refit / compacted size / copy-and-compact. Everything else is refused
+// (type 3) with row- or column-major matrices, build / refit / compacted size / copy-and-compact. Everything else is refused
 // with a log line naming it. Active only on a device created with ray queries (VkContext::supports_ray_query()).
 namespace {  // the same unnamed namespace as the declarations of these hooks in metal_runtime.cpp
 namespace rt {
@@ -27,9 +27,19 @@ struct TriangleGeometryDesc : objc::ObjcObject {
     uint64_t transform_layout = 0;  // MTLMatrixLayoutColumnMajor; the game sets RowMajor (1)
     uint64_t table_offset = 0;      // intersectionFunctionTableOffset (the game never sets it)
 };
+// MTLAccelerationStructureBoundingBoxGeometryDescriptor: procedural primitives, one MTLAxisAlignedBoundingBox
+// (float min[3], max[3]: 24 bytes, VkAabbPositionsKHR's layout) per primitive. Control imports the class.
+struct BoundingBoxGeometryDesc : objc::ObjcObject {
+    MlrMTLBuffer* box_buffer = nullptr;
+    uint64_t box_offset = 0;
+    uint64_t box_stride = 24;  // sizeof(MTLAxisAlignedBoundingBox)
+    uint64_t box_count = 0;
+    bool opaque = true;
+    uint64_t table_offset = 0;
+};
 struct PrimitiveDesc : objc::ObjcObject {
     uint64_t usage = 0;
-    objc::ObjcObject* geometries = nullptr;  // retained NSArray of TriangleGeometryDesc
+    objc::ObjcObject* geometries = nullptr;  // retained NSArray of TriangleGeometryDesc / BoundingBoxGeometryDesc
 };
 struct InstanceDesc : objc::ObjcObject {
     uint64_t usage = 0;
@@ -38,7 +48,7 @@ struct InstanceDesc : objc::ObjcObject {
     uint64_t instance_offset = 0;
     uint64_t instance_stride = 0;    // 0 = the descriptor type's size
     uint64_t descriptor_type = 0;    // MTLAccelerationStructureInstanceDescriptorType; the game sets Indirect (3)
-    uint64_t matrix_layout = 0;      // the game sets RowMajor (1)
+    uint64_t matrix_layout = 0;      // MTLMatrixLayoutColumnMajor; Cyberpunk sets RowMajor (1), Control keeps 0
 };
 struct AccelStruct : objc::ObjcObject {
     VkAccelerationStructureKHR handle = VK_NULL_HANDLE;
@@ -58,6 +68,7 @@ struct MTLAccelerationStructureSizes {
 };
 
 objc::ObjcClass* g_cls_tri_geo = nullptr;
+objc::ObjcClass* g_cls_bbox_geo = nullptr;
 objc::ObjcClass* g_cls_prim_desc = nullptr;
 objc::ObjcClass* g_cls_inst_desc = nullptr;
 objc::ObjcClass* g_cls_accel = nullptr;
@@ -118,6 +129,31 @@ bool translate(objc::ObjcObject* desc, Build& b, bool with_data) {
         const uint64_t n = array_count(pd->geometries);
         for (uint64_t i = 0; i < n; ++i) {
             objc::ObjcObject* g = array_at(pd->geometries, i);
+            if (g && g->isa == g_cls_bbox_geo) {
+                const auto* bg = static_cast<const BoundingBoxGeometryDesc*>(g);
+                const uint64_t stride = bg->box_stride ? bg->box_stride : 24;
+                if (stride % 8 != 0) {  // VkAccelerationStructureGeometryAabbsDataKHR::stride must be a multiple of 8
+                    refuse("bounding box geometry boundingBoxStride (not a multiple of 8)", stride);
+                    return false;
+                }
+                VkAccelerationStructureGeometryKHR vg{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+                vg.geometryType = VK_GEOMETRY_TYPE_AABBS_KHR;
+                vg.flags = bg->opaque ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0;
+                auto& a = vg.geometry.aabbs;
+                a.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR;
+                a.stride = stride;
+                if (with_data) {
+                    if (!bg->box_buffer || bg->box_buffer->vk_buf.device_address == 0) {
+                        refuse("bounding box geometry without a buffer, index", i);
+                        return false;
+                    }
+                    a.data.deviceAddress = bg->box_buffer->vk_buf.device_address + bg->box_offset;
+                }
+                b.geos.push_back(vg);
+                b.ranges.push_back({static_cast<uint32_t>(bg->box_count), 0, 0, 0});
+                b.counts.push_back(static_cast<uint32_t>(bg->box_count));
+                continue;
+            }
             if (!g || g->isa != g_cls_tri_geo) {
                 refuse("a geometry descriptor that is not triangle geometry, index", i);
                 return false;
@@ -154,6 +190,13 @@ bool translate(objc::ObjcObject* desc, Build& b, bool with_data) {
                     return false;
                 }
                 t.vertexData.deviceAddress = tg->vertex_buffer->vk_buf.device_address + tg->vertex_offset;
+                // An index or transform buffer without a GPU address (no Vulkan buffer behind it) would be read at
+                // address 0 + offset by the build.
+                if ((tg->index_buffer && tg->index_buffer->vk_buf.device_address == 0) ||
+                    (tg->transform_buffer && tg->transform_buffer->vk_buf.device_address == 0)) {
+                    refuse("triangle geometry index / transformation buffer without a GPU address, index", i);
+                    return false;
+                }
                 if (tg->index_buffer) t.indexData.deviceAddress = tg->index_buffer->vk_buf.device_address + tg->index_offset;
             }
             // Vulkan sizes a build by whether there is a transform, not by its address.
@@ -174,10 +217,13 @@ bool translate(objc::ObjcObject* desc, Build& b, bool with_data) {
             refuse("instanceDescriptorType (only Indirect)", id->descriptor_type);
             return false;
         }
-        if (id->matrix_layout != 1) {
-            refuse("instanceTransformationMatrixLayout (only RowMajor)", id->matrix_layout);
+        // MTLMatrixLayout: 0 ColumnMajor (Metal's default; Control leaves it, 0.1.100 log), 1 RowMajor (Cyberpunk).
+        // The instance array is converted on the CPU anyway, so a column-major transform is transposed there.
+        if (id->matrix_layout > 1) {
+            refuse("instanceTransformationMatrixLayout", id->matrix_layout);
             return false;
         }
+        const bool column_major = id->matrix_layout == 0;
         VkAccelerationStructureGeometryKHR vg{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
         vg.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
         vg.geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
@@ -214,7 +260,17 @@ bool translate(objc::ObjcObject* desc, Build& b, bool with_data) {
                 std::memcpy(f, src + 48, 16);
                 std::memcpy(&as_id, src + 64, 8);
                 VkAccelerationStructureInstanceKHR vi{};
-                std::memcpy(&vi.transform, src, 48);
+                if (column_major) {
+                    // MTLPackedFloat4x3: four columns of three floats (the last is the translation);
+                    // VkTransformMatrixKHR: three rows of four.
+                    float m[12];
+                    std::memcpy(m, src, 48);
+                    for (int r = 0; r < 3; ++r) {
+                        for (int c = 0; c < 4; ++c) vi.transform.matrix[r][c] = m[c * 3 + r];
+                    }
+                } else {
+                    std::memcpy(&vi.transform, src, 48);
+                }
                 vi.flags = f[0] & 0xF;
                 vi.mask = f[1] & 0xFF;
                 vi.instanceShaderBindingTableRecordOffset = f[2] & 0xFFFFFF;
@@ -571,6 +627,15 @@ void enc_copy(AccelEncoder* e, AccelStruct* src, AccelStruct* dst, bool compact)
     {
         RecGuard rg(e->cmd_buf);
         vkCmdCopyAccelerationStructureKHR(e->cmd_buf->cmd, &ci);
+        // As after a build (encode_build): a later build reads the copy (a top level its instances), a dispatch traces
+        // it. Up to 2026-12-09 nothing ordered the copy's writes before those reads.
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+        mb.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+                           VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(e->cmd_buf->cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                             VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &mb, 0, nullptr, 0, nullptr);
         accel_unit_locked(e->cmd_buf, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
                           compact ? "as:compact" : "as:clone", txt);
     }
@@ -973,6 +1038,26 @@ void register_classes(objc::ObjcClass* nsobj, objc::ObjcClass* heap_cls) {
     MLR_RT_PROP(g_cls_tri_geo, TriangleGeometryDesc, "setIntersectionFunctionTableOffset:", "intersectionFunctionTableOffset", uint64_t, table_offset)
     objc::register_method(g_cls_tri_geo, "setLabel:", reinterpret_cast<objc::IMP>(+[](TriangleGeometryDesc*, objc::SEL, void*) {}));
 
+    g_cls_bbox_geo = objc::register_class("MTLAccelerationStructureBoundingBoxGeometryDescriptor", nsobj, sizeof(BoundingBoxGeometryDesc));
+    objc::register_method(g_cls_bbox_geo, "init", default_init_imp<BoundingBoxGeometryDesc>());
+    objc::register_class_method(g_cls_bbox_geo, "descriptor", make_descriptor_imp<BoundingBoxGeometryDesc>());
+    MLR_RT_PROP(g_cls_bbox_geo, BoundingBoxGeometryDesc, "setBoundingBoxBuffer:", "boundingBoxBuffer", MlrMTLBuffer*, box_buffer)
+    MLR_RT_PROP(g_cls_bbox_geo, BoundingBoxGeometryDesc, "setBoundingBoxBufferOffset:", "boundingBoxBufferOffset", uint64_t, box_offset)
+    MLR_RT_PROP(g_cls_bbox_geo, BoundingBoxGeometryDesc, "setBoundingBoxStride:", "boundingBoxStride", uint64_t, box_stride)
+    MLR_RT_PROP(g_cls_bbox_geo, BoundingBoxGeometryDesc, "setBoundingBoxCount:", "boundingBoxCount", uint64_t, box_count)
+    MLR_RT_PROP(g_cls_bbox_geo, BoundingBoxGeometryDesc, "setOpaque:", "opaque", bool, opaque)
+    MLR_RT_PROP(g_cls_bbox_geo, BoundingBoxGeometryDesc, "setIntersectionFunctionTableOffset:", "intersectionFunctionTableOffset", uint64_t, table_offset)
+    objc::register_method(g_cls_bbox_geo, "setLabel:", reinterpret_cast<objc::IMP>(+[](BoundingBoxGeometryDesc*, objc::SEL, void*) {}));
+    // MTLAccelerationStructureGeometryDescriptor.allowDuplicateIntersectionFunctionInvocation (Control, 0.1.86 log:
+    // unimplemented selector). Only intersection functions could see a duplicate; ray queries, which this runtime
+    // lowers every intersection to, do not: the value is accepted and Metal's default (YES) reported.
+    for (objc::ObjcClass* c : {g_cls_tri_geo, g_cls_bbox_geo}) {
+        objc::register_method(c, "setAllowDuplicateIntersectionFunctionInvocation:",
+                              reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, bool) {}));
+        objc::register_method(c, "allowDuplicateIntersectionFunctionInvocation",
+                              reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return true; }));
+    }
+
     g_cls_prim_desc = objc::register_class("MTLPrimitiveAccelerationStructureDescriptor", nsobj, sizeof(PrimitiveDesc));
     objc::register_method(g_cls_prim_desc, "init", reinterpret_cast<objc::IMP>(+[](PrimitiveDesc* d, objc::SEL) -> void* {
         construct_defaults(d);
@@ -1017,7 +1102,12 @@ void register_classes(objc::ObjcClass* nsobj, objc::ObjcClass* heap_cls) {
     g_cls_accel_enc = objc::register_class("MlrMTLAccelerationStructureCommandEncoder", nsobj, sizeof(AccelEncoder));
     objc::register_method(g_cls_accel_enc, "buildAccelerationStructure:descriptor:scratchBuffer:scratchBufferOffset:", reinterpret_cast<objc::IMP>(&enc_build));
     objc::register_method(g_cls_accel_enc, "refitAccelerationStructure:descriptor:destination:scratchBuffer:scratchBufferOffset:", reinterpret_cast<objc::IMP>(&enc_refit));
-    objc::register_method(g_cls_accel_enc, "writeCompactedAccelerationStructureSize:toBuffer:offset:sizeDataType:", reinterpret_cast<objc::IMP>(&enc_write_compacted));
+    // MTLAccelerationStructureRefitOptions (vertex data / per-primitive data) only say which inputs changed; the refit
+    // rebuilds from all of them either way (Control's d3d.dylib calls this form, 0x38c60).
+    objc::register_method(g_cls_accel_enc, "refitAccelerationStructure:descriptor:destination:scratchBuffer:scratchBufferOffset:options:",
+        reinterpret_cast<objc::IMP>(+[](AccelEncoder* e, objc::SEL s, AccelStruct* src, objc::ObjcObject* desc, AccelStruct* dst,
+                                        MlrMTLBuffer* scratch, uint64_t off, uint64_t) { enc_refit(e, s, src, desc, dst, scratch, off); }));
+    objc::register_method(g_cls_accel_enc, "writeCompactedAccelerationStructureSize:toBuffer:offset:sizeDataType:",reinterpret_cast<objc::IMP>(&enc_write_compacted));
     objc::register_method(g_cls_accel_enc, "copyAndCompactAccelerationStructure:toAccelerationStructure:", reinterpret_cast<objc::IMP>(+[](AccelEncoder* e, objc::SEL, AccelStruct* s, AccelStruct* d) { enc_copy(e, s, d, true); }));
     objc::register_method(g_cls_accel_enc, "copyAccelerationStructure:toAccelerationStructure:", reinterpret_cast<objc::IMP>(+[](AccelEncoder* e, objc::SEL, AccelStruct* s, AccelStruct* d) { enc_copy(e, s, d, false); }));
     objc::register_method(g_cls_accel_enc, "endEncoding", reinterpret_cast<objc::IMP>(+[](AccelEncoder*, objc::SEL) {}));
@@ -1045,9 +1135,9 @@ void register_classes(objc::ObjcClass* nsobj, objc::ObjcClass* heap_cls) {
     }
     objc::register_method(g_cls_cmd_buf, "accelerationStructureCommandEncoder", reinterpret_cast<objc::IMP>(&cb_accel_encoder));
 
-    // Functions by descriptor or with constant values. No shader in either of the game's caches declares a function
-    // constant (the caches hold no "function_constant" at all), so the name alone selects the function and the
-    // values the game passes have nothing to apply to.
+    // Functions by descriptor or with constant values: the values specialise the function
+    // (lib_new_function_with_constants, 0.1.105; before, only the name was used -- Cyberpunk's caches declare no
+    // function constant, Unity 6's MSL and UE5's AIR do).
     g_cls_fn_desc = objc::register_class("MTLFunctionDescriptor", nsobj, sizeof(FunctionDesc));
     static const auto fn_desc_dtor = +[](objc::ObjcObject* o) {
         auto* d = static_cast<FunctionDesc*>(o);
@@ -1076,12 +1166,36 @@ void register_classes(objc::ObjcClass* nsobj, objc::ObjcClass* heap_cls) {
         reinterpret_cast<objc::IMP>(+[](MlrMTLLibrary* lib, objc::SEL s, FunctionDesc* d, void** err) -> void* {
             if (err) *err = nullptr;
             if (!d || !d->name) return nullptr;
-            return lib_new_function_with_name(lib, s, d->name);
+            return lib_new_function_with_constants(lib, s, d->name, d->constant_values);
         }));
     objc::register_method(g_cls_library, "newFunctionWithName:constantValues:error:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLLibrary* lib, objc::SEL s, void* name, void*, void** err) -> void* {
+        reinterpret_cast<objc::IMP>(+[](MlrMTLLibrary* lib, objc::SEL s, void* name, void* values, void** err) -> void* {
             if (err) *err = nullptr;
-            return lib_new_function_with_name(lib, s, name);
+            return lib_new_function_with_constants(lib, s, name, values);
+        }));
+    // The asynchronous form (Frostpunk 2, 0.1.104: unimplemented selector): the function is made here and the handler
+    // ^(function, error) runs before the call returns; the function is the handler's to retain, as with Metal.
+    objc::register_method(g_cls_library, "newFunctionWithName:constantValues:completionHandler:",
+        reinterpret_cast<objc::IMP>(+[](MlrMTLLibrary* lib, objc::SEL s, void* name, void* values, void* block) {
+            struct Block {
+                void* isa;
+                int32_t flags, reserved;
+                void (*invoke)(void*, void*, void*);
+            };
+            void* fn = lib_new_function_with_constants(lib, s, name, values);
+            if (auto* b = static_cast<Block*>(block); b && b->invoke) b->invoke(b, fn, nullptr);
+            if (fn) objc::release_object(static_cast<objc::ObjcObject*>(fn));
+        }));
+    objc::register_method(g_cls_library, "newFunctionWithDescriptor:completionHandler:",
+        reinterpret_cast<objc::IMP>(+[](MlrMTLLibrary* lib, objc::SEL s, FunctionDesc* d, void* block) {
+            struct Block {
+                void* isa;
+                int32_t flags, reserved;
+                void (*invoke)(void*, void*, void*);
+            };
+            void* fn = d && d->name ? lib_new_function_with_constants(lib, s, d->name, d->constant_values) : nullptr;
+            if (auto* b = static_cast<Block*>(block); b && b->invoke) b->invoke(b, fn, nullptr);
+            if (fn) objc::release_object(static_cast<objc::ObjcObject*>(fn));
         }));
     // The asynchronous form the game's ray tracing pipeline code also uses: the pipeline is built right here and the
     // handler ^(pipelineState, reflection, error) runs before the call returns. The state is the handler's to
@@ -1112,6 +1226,14 @@ void register_classes(objc::ObjcClass* nsobj, objc::ObjcClass* heap_cls) {
     }));
     objc::register_method(g_cls_linked, "setFunctions:", reinterpret_cast<objc::IMP>(+[](LinkedFunctions* l, objc::SEL, objc::ObjcObject* v) { if (l) set_retained(l->functions, v); }));
     objc::register_method(g_cls_linked, "functions", reinterpret_cast<objc::IMP>(+[](LinkedFunctions* l, objc::SEL) -> void* { return l ? l->functions : nullptr; }));
+    // groups (call site label -> functions it may call) only narrows Metal's indirect calls; air_rt_link.cpp turns every
+    // indirect call into a switch over all linked functions, so the hint is accepted and dropped (Control's d3d.dylib).
+    objc::register_method(g_cls_linked, "setGroups:", reinterpret_cast<objc::IMP>(+[](LinkedFunctions*, objc::SEL, objc::ObjcObject* v) {
+        if (v && log_first_time("MTLLinkedFunctions.setGroups")) {
+            MLR_LOGI(kTag, "MTLLinkedFunctions setGroups: accepted and ignored (indirect calls switch over all linked functions)");
+        }
+    }));
+    objc::register_method(g_cls_linked, "groups", reinterpret_cast<objc::IMP>(+[](LinkedFunctions*, objc::SEL) -> void* { return nullptr; }));
 
     g_cls_fn_handle = objc::register_class("MlrMTLFunctionHandle", nsobj, sizeof(FunctionHandle));
     for (auto [cls, name, ctor] : {std::tuple{&g_cls_vft_desc, "MTLVisibleFunctionTableDescriptor", "visibleFunctionTableDescriptor"},

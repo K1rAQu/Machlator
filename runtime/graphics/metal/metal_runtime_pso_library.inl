@@ -33,7 +33,7 @@ thread_local bool t_psolib_warmup = false;          // set while warm_up_pipelin
 void psolib_index_compute_line(const std::string& s) {
     unsigned long long k = 0;
     unsigned x = 0, y = 0, z = 0;
-    if (s.size() < 3 || s[0] != 'C' || std::sscanf(s.c_str(), "C %llx %u %u %u", &k, &x, &y, &z) != 4) return;
+    if (s.size() < 3 || s[0] != 'U' || std::sscanf(s.c_str(), "U %llx %u %u %u", &k, &x, &y, &z) != 4) return;
     auto& v = g_psolib_cs_sizes[k];
     const std::array<uint32_t, 3> tg{x, y, z};
     if (std::find(v.begin(), v.end(), tg) == v.end()) v.push_back(tg);
@@ -260,12 +260,30 @@ void fn_stage_by_identifier(const MlrMTLFunction* fn, VkPipelineShaderStageCreat
     s.pNext = &idci;
 }
 
+// states.txt stays open for appending (guarded by g_psolib_mtx): one write per new state. Until 2026-12-08 every new
+// state opened and closed the file under that lock, on the thread creating the pipeline (thousands of times on a cold
+// start). Each line is flushed at once, so a killed process loses at most the line being written; a file whose last
+// line was cut that way gets a line break first, or the next state would be glued to the cut one.
+FILE* g_psolib_states_file = nullptr;
 void psolib_add_state_locked(const std::string& line) {
     if (!g_psolib_states.insert(line).second) return;
     psolib_index_compute_line(line);
-    if (FILE* f = std::fopen((g_debug_opts.pso_library_dir + "/states.txt").c_str(), "a")) {
-        std::fprintf(f, "%s\n", line.c_str());
-        std::fclose(f);
+    if (!g_psolib_states_file) {
+        const std::string path = g_debug_opts.pso_library_dir + "/states.txt";
+        bool cut = false;
+        if (FILE* r = std::fopen(path.c_str(), "rb")) {
+            if (std::fseek(r, -1, SEEK_END) == 0) {
+                const int last = std::fgetc(r);
+                cut = last != EOF && last != '\n';
+            }
+            std::fclose(r);
+        }
+        g_psolib_states_file = std::fopen(path.c_str(), "a");
+        if (g_psolib_states_file && cut) std::fputc('\n', g_psolib_states_file);
+    }
+    if (g_psolib_states_file) {
+        std::fprintf(g_psolib_states_file, "%s\n", line.c_str());
+        std::fflush(g_psolib_states_file);
     }
 }
 
@@ -276,13 +294,14 @@ void psolib_record_compute(MlrMTLFunction* fn, uint32_t x, uint32_t y, uint32_t 
     const uint64_t k = psolib_store_fn_locked(fn);
     if (!k) return;
     char line[96];
-    std::snprintf(line, sizeof(line), "C %016llx %u %u %u", static_cast<unsigned long long>(k), x, y, z);
+    std::snprintf(line, sizeof(line), "U %016llx %u %u %u", static_cast<unsigned long long>(k), x, y, z);
     psolib_add_state_locked(line);
 }
 
 // PSO library graphics state, line format "R" (0.1.23+; MRT + depth/stencil):
 //   R <vs> <fs> <raster> <ds_fmt> <n> {<fmt> <blendEnable> <srcC> <dstC> <opC> <srcA> <dstA> <opA> <mask>} x n [DC] [V2:...]
 // DC (0.1.234+): the static depth-clamp variant (g_static_depth_clamp); older builds reject such a line.
+// AC (Machlator 0.1.93+): alphaToCoverage on (BlendStates::alpha_to_coverage); likewise rejected by older builds.
 // Older "G" lines (single color attachment, no depth) are still read by the warm-up.
 void psolib_record_graphics(MlrMTLFunction* vs, MlrMTLFunction* fs, bool raster, const RtSignature& sig,
                             const BlendStates& blend, const VertexInputState* vin, bool depth_clamp) {
@@ -306,6 +325,7 @@ void psolib_record_graphics(MlrMTLFunction* vs, MlrMTLFunction* fs, bool raster,
         state += buf;
     }
     if (depth_clamp) state += " DC";
+    if (blend.alpha_to_coverage) state += " AC";
     if (vin) state += " " + vin->key;
     psolib_add_state_locked(state);
 }
@@ -321,8 +341,10 @@ VkRenderPass compat_render_pass(const RtSignature& sig) {
     std::vector<VkAttachmentDescription> atts;
     VkAttachmentReference crefs[kMaxColorAttachments];
     const uint32_t n = sig.color_count();
+    // Framebuffer fetch subpass: the color attachments are also its input attachments (same index), all GENERAL.
+    const VkImageLayout color_layout = sig.fetch ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     for (uint32_t i = 0; i < n; ++i) {
-        crefs[i] = {VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        crefs[i] = {VK_ATTACHMENT_UNUSED, color_layout};
         if (sig.color[i] == VK_FORMAT_UNDEFINED) continue;
         VkAttachmentDescription a{};
         a.format = sig.color[i];
@@ -355,11 +377,24 @@ VkRenderPass compat_render_pass(const RtSignature& sig) {
     sub.colorAttachmentCount = n;
     sub.pColorAttachments = n ? crefs : nullptr;
     sub.pDepthStencilAttachment = sig.ds != VK_FORMAT_UNDEFINED ? &dref : nullptr;
+    if (sig.fetch && n) {
+        sub.inputAttachmentCount = n;
+        sub.pInputAttachments = crefs;
+        if (g_fetch_raster_order) sub.flags |= VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT;
+    }
     VkRenderPassCreateInfo rpci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
     rpci.attachmentCount = static_cast<uint32_t>(atts.size());
     rpci.pAttachments = atts.data();
     rpci.subpassCount = 1;
     rpci.pSubpasses = &sub;
+    // The same self-dependencies as the game's render passes: indexed draw chunks separated by barriers
+    // (g_split_wait), framebuffer fetch.
+    VkSubpassDependency self_deps[2];
+    uint32_t n_deps = 0;
+    if (g_split_wait) self_deps[n_deps++] = kSplitSelfDep;
+    if (sig.fetch && n) self_deps[n_deps++] = kFetchSelfDep;
+    rpci.dependencyCount = n_deps;
+    rpci.pDependencies = n_deps ? self_deps : nullptr;
     VkRenderPass rp = VK_NULL_HANDLE;
     if (vkCreateRenderPass(g_vk->device(), &rpci, nullptr, &rp) != VK_SUCCESS) rp = VK_NULL_HANDLE;
     g_compat_rps.emplace(key, rp);
@@ -429,6 +464,7 @@ struct GfxFixedState {
         rs.lineWidth = 1.0f;
 
         ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        ms.alphaToCoverageEnable = (blend.alpha_to_coverage && rasterization_enabled) ? VK_TRUE : VK_FALSE;
 
         // One blend state per subpass color slot. Blending is dropped where the format cannot blend (integer
         // targets: Metal ignores blending there, Vulkan forbids it).
@@ -442,6 +478,11 @@ struct GfxFixedState {
         }
         cb.attachmentCount = n_color;
         cb.pAttachments = n_color ? cbas.data() : nullptr;
+        // Framebuffer fetch pass with rasterization order access (the subpass has the matching flag): input
+        // attachment reads see the writes of earlier fragments at the same sample, as on Apple GPUs.
+        if (sig.fetch && n_color && g_fetch_raster_order) {
+            cb.flags |= VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT;
+        }
 
         // Depth/stencil values are dynamic (see dyn_states); these are the Metal defaults for the no-dynamic case.
         dss.depthTestEnable = VK_FALSE;
@@ -467,6 +508,93 @@ struct GfxFixedState {
     }
 };
 
+// Tessellation pipeline (metal_tess.hpp): generated VS + TCS, the post-tessellation vertex function as the TES,
+// the fragment function, a patch list. No pipeline library, no PSO-library record, no stub retry: a failure leaves
+// the PSO without a pipeline and its drawPatches are dropped (logged).
+VkPipeline compile_tess_pipeline(MlrMTLFunction* tes_fn, MlrMTLFunction* fs_fn, const RtSignature& sig,
+                                 const BlendStates& blend, VkPipelineLayout layout, VkRenderPass rp,
+                                 const VertexInputState* vin, bool depth_clamp, const TessPipelineConfig& cfg) {
+    VkDevice dev = g_vk->device();
+    if (!g_vk->tessellation_enabled()) {
+        MLR_LOGW(kTag, "Tessellation PSO (tes=%s): no tessellationShader feature on this device, draws dropped",
+                 fn_name_or(tes_fn, "none"));
+        return VK_NULL_HANDLE;
+    }
+    if (!tes_fn || tes_fn->is_fallback || tes_fn->tess_domain == 0) {
+        MLR_LOGW(kTag, "Tessellation PSO: post-tessellation vertex function %s was not translated, draws dropped",
+                 fn_name_or(tes_fn, "none"));
+        return VK_NULL_HANDLE;
+    }
+    std::vector<VkShaderModule> temp_modules;
+    auto make = [&](const std::vector<uint32_t>& words) {
+        VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        smci.codeSize = words.size() * sizeof(uint32_t);
+        smci.pCode = words.data();
+        VkShaderModule m = VK_NULL_HANDLE;
+        if (vkCreateShaderModule(dev, &smci, nullptr, &m) != VK_SUCCESS) return VkShaderModule(VK_NULL_HANDLE);
+        temp_modules.push_back(m);
+        return m;
+    };
+    const VkShaderModule vs = make(build_tess_vertex_spirv(cfg));
+    const VkShaderModule tcs = make(build_tess_control_spirv(cfg));
+    const VkShaderModule tes = fn_module_for_compile(tes_fn, temp_modules);
+    const VkShaderModule fs = (fs_fn && !fs_fn->is_fallback) ? fn_module_for_compile(fs_fn, temp_modules) : VK_NULL_HANDLE;
+    VkPipeline out = VK_NULL_HANDLE;
+    if (vs != VK_NULL_HANDLE && tcs != VK_NULL_HANDLE && tes != VK_NULL_HANDLE) {
+        std::vector<VkPipelineShaderStageCreateInfo> stages;
+        auto add = [&](VkShaderStageFlagBits st, VkShaderModule m) {
+            VkPipelineShaderStageCreateInfo s{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+            s.stage = st;
+            s.module = m;
+            s.pName = "main";
+            stages.push_back(s);
+        };
+        add(VK_SHADER_STAGE_VERTEX_BIT, vs);
+        add(VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, tcs);
+        add(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, tes);
+        if (fs != VK_NULL_HANDLE) add(VK_SHADER_STAGE_FRAGMENT_BIT, fs);
+        GfxFixedState fx(true, sig, blend, vin, depth_clamp && g_vk->depth_clamp_enabled());
+        fx.ia.topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
+        // Metal's tessellator: (0,0) of the domain at the lower left, as in OpenGL (unverified on a device; MoltenVK
+        // makes the same choice in the other direction).
+        VkPipelineTessellationDomainOriginStateCreateInfo origin{
+            VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_DOMAIN_ORIGIN_STATE_CREATE_INFO};
+        origin.domainOrigin = VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT;
+        VkPipelineTessellationStateCreateInfo ts{VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO};
+        ts.pNext = &origin;
+        ts.patchControlPoints = cfg.cps;
+        VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        gpci.stageCount = static_cast<uint32_t>(stages.size());
+        gpci.pStages = stages.data();
+        fx.apply_all(gpci);
+        gpci.pTessellationState = &ts;
+        gpci.layout = layout;
+        gpci.renderPass = rp;
+        const int64_t t0 = steady_now_ns();
+        const VkResult res = vkCreateGraphicsPipelines(dev, g_vk->pipeline_cache(), 1, &gpci, nullptr, &out);
+        g_pipeline_compile_ns.fetch_add(static_cast<uint64_t>(steady_now_ns() - t0), std::memory_order_relaxed);
+        if (res != VK_SUCCESS) {
+            out = VK_NULL_HANDLE;
+            MLR_LOGW(kTag, "Tessellation PSO: vkCreateGraphicsPipelines failed (%d) tes=%s fs=%s, draws dropped",
+                     static_cast<int>(res), fn_name_or(tes_fn, "none"), fn_name_or(fs_fn, "none"));
+        } else {
+            g_pipelines_created.fetch_add(1, std::memory_order_relaxed);
+            static std::atomic<uint32_t> s_log{0};
+            if (s_log.fetch_add(1, std::memory_order_relaxed) < 20) {
+                MLR_LOGI(kTag, "Tessellation PSO: tes=%s fs=%s domain=%s cps=%u partition=%u winding=%u step=%u "
+                         "maxFactor=%u fields=0x%x", fn_name_or(tes_fn, "none"), fn_name_or(fs_fn, "none"),
+                         cfg.domain == 2 ? "quad" : "triangle", cfg.cps, cfg.partition, cfg.winding, cfg.factor_step,
+                         cfg.max_factor, cfg.input_mask);
+            }
+        }
+    } else {
+        MLR_LOGW(kTag, "Tessellation PSO: shader modules could not be made (tes=%s), draws dropped",
+                 fn_name_or(tes_fn, "none"));
+    }
+    for (VkShaderModule m : temp_modules) vkDestroyShaderModule(dev, m, nullptr);
+    return out;
+}
+
 VkPipeline compile_graphics_pipeline_for_rp(
     MlrMTLFunction* vs_fn,
     MlrMTLFunction* fs_fn,
@@ -487,6 +615,27 @@ VkPipeline compile_graphics_pipeline_for_rp(
     depth_clamp = depth_clamp && rasterization_enabled && g_vk->depth_clamp_enabled();
     if (vs_fn && vs_fn->isa != g_cls_function) vs_fn = nullptr;
     if (fs_fn && fs_fn->isa != g_cls_function) fs_fn = nullptr;
+    // Depth-only pipelines (no color attachment; MetalDebugOptions::depth_only_no_fs, marker machlator_keep_depth_fs):
+    // a fragment shader that can only write colors (frag_no_effects) has nothing to write here, so the stage is left
+    // out, and no stub fragment stage is added when the game gave none (Vulkan allows a pipeline without one; depth and
+    // stencil tests, depth writes and occlusion counts do not need it). Stray 0.1.94 (log logs095): shadow atlas
+    // 6144x2048 19 ms and depth prepass 17 ms of a 108 ms frame, 15 M depth-only vertices a frame. Kept: any shader
+    // that discards, writes depth / stencil / sample mask or memory, alpha to coverage, the debug stages.
+    const bool depth_only_pipeline = g_debug_opts.depth_only_no_fs && rasterization_enabled && sig.color_count() == 0 &&
+                                     !blend.alpha_to_coverage && !debug_fullscreen_vs;
+    if (depth_only_pipeline && fs_fn && !cache_only) {
+        static std::atomic<uint64_t> s_dropped{0}, s_kept{0};
+        const bool drop = fs_fn->frag_no_effects;
+        const uint64_t n = (drop ? s_dropped : s_kept).fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 8 || (n & (n - 1)) == 0) {
+            MLR_LOGI(kTag, "Depth-only pipeline #%llu %s: vs=%s fs=%s (%s)", static_cast<unsigned long long>(n),
+                     drop ? "without its fragment stage" : "keeps its fragment stage", trace_fn_tag(vs_fn).c_str(),
+                     trace_fn_tag(fs_fn).c_str(),
+                     drop ? "the shader writes only colors, the pass has none"
+                          : "the shader discards or writes depth / stencil / sample mask / memory");
+        }
+    }
+    if (depth_only_pipeline && fs_fn && fs_fn->frag_no_effects) fs_fn = nullptr;
     VkDevice dev = g_vk->device();
     // G-buffer null-FS experiment (build_null_fs_spirv). Not during the PSO warm-up: the cache keeps the real
     // pipelines, and a run without the marker finds them there. The G-buffer: depth + 3 or 4 color attachments, the
@@ -618,7 +767,8 @@ VkPipeline compile_graphics_pipeline_for_rp(
                 stages.push_back(s);
             }
         }
-        if (stages.size() == 1 && stages[0].stage == VK_SHADER_STAGE_VERTEX_BIT && rasterization_enabled) {
+        if (stages.size() == 1 && stages[0].stage == VK_SHADER_STAGE_VERTEX_BIT && rasterization_enabled &&
+            !depth_only_pipeline) {
             auto fs_bytes = make_stub_spirv_bytes(ShaderStage::Fragment);
             VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
             smci.codeSize = fs_bytes.size();
@@ -683,10 +833,13 @@ VkPipeline compile_graphics_pipeline_for_rp(
         }
         const int64_t t0 = steady_now_ns();
         g_pipeline_compile_depth.fetch_add(1, std::memory_order_relaxed);
+        g_hud_building_gfx.fetch_add(1, std::memory_order_relaxed);
         VkResult res = vkCreateGraphicsPipelines(dev, g_vk->pipeline_cache(), 1, &gpci, nullptr, &out_pipe);
+        g_hud_building_gfx.fetch_sub(1, std::memory_order_relaxed);
         g_pipeline_compile_depth.fetch_sub(1, std::memory_order_relaxed);
         inflight_end(inflight);
         const int64_t dt = steady_now_ns() - t0;
+        if (res == VK_SUCCESS) hud_note_pipeline(false, fn_name_or(fs_fn, fn_name_or(vs_fn, "stub")), dt, used_id);
         g_pipeline_compile_ns.fetch_add(static_cast<uint64_t>(dt), std::memory_order_relaxed);
         if (used_id) {
             (res == VK_SUCCESS ? g_stat_fn_id_hits : g_stat_fn_id_misses).fetch_add(1, std::memory_order_relaxed);
@@ -700,8 +853,10 @@ VkPipeline compile_graphics_pipeline_for_rp(
             g_pipelines_created.fetch_add(1, std::memory_order_relaxed);
             return out_pipe;
         }
+        // 0.2.16: a depth-only pipeline (no fragment function) is "vs:<hash>+-", as in the "GPU top" rows: Palworld's
+        // heaviest depth pass (vs:153c917dddc3+-, 8.6 M indices a frame) had no driver statistics.
         const std::string pair_key =
-            (vs_fn && fs_fn) ? trace_fn_tag(vs_fn) + "+" + trace_fn_tag(fs_fn) : std::string();
+            vs_fn ? trace_fn_tag(vs_fn) + "+" + (fs_fn ? trace_fn_tag(fs_fn) : std::string("-")) : std::string();
         if (res == VK_SUCCESS && !force_stub && !debug_fullscreen_vs && !null_fs && !used_id &&
             (!t_psolib_warmup || (g_perf_diag && !pair_key.empty() && hot_pipeline_wanted(pair_key)))) {
             // Driver statistics of the first pipeline of this shader pair; a heavy spiller (or a hot pipeline of the
@@ -731,8 +886,9 @@ VkPipeline compile_graphics_pipeline_for_rp(
     // A hot pipeline of the previous session (hot_pipelines.txt) is compiled from its modules, even during the PSO
     // warm-up and when the pipeline cache has it: the driver-assembly dump (maybe_dump_driver_ir) needs the modules
     // and a real compile. Until 0.1.52 the hot render pipelines of LoP were never dumped (all were cache hits).
-    const bool hot_dump = g_perf_diag && vs_fn && fs_fn && !null_fs && !debug_fullscreen_vs &&
-                          hot_pipeline_wanted(trace_fn_tag(vs_fn) + "+" + trace_fn_tag(fs_fn));
+    const bool hot_dump = g_perf_diag && vs_fn && !null_fs && !debug_fullscreen_vs &&
+                          hot_pipeline_wanted(trace_fn_tag(vs_fn) + "+" +
+                                              (fs_fn ? trace_fn_tag(fs_fn) : std::string("-")));
     if (cache_only) {
         if (null_fs || raster_discard || debug_fullscreen_vs) return VK_NULL_HANDLE;  // experiments compile in full
         if (hot_dump) return VK_NULL_HANDLE;                        // compiled in full below for the dump
@@ -770,6 +926,22 @@ VkPipeline compile_graphics_pipeline_for_rp(
 #include "metal_runtime_pso_compile_pool.inl"
 // Pipeline libraries, cache-only lookups and the background compile thread: metal_runtime_pso_gpl.inl
 #include "metal_runtime_pso_gpl.inl"
+
+// A pool thread's build of a PSO's main pipeline (g_pso_job_compile): the steps dev_new_render_pso takes itself
+// without the pool. The job pins the PSO until its pipeline is published, so the full compile may be queued here.
+VkPipeline pso_job_compile_fast(MlrMTLRenderPipelineState* pso) {
+    bool linked = false;
+    const VkPipeline p = gpl_fast_pipeline(pso->vertex_fn, pso->fragment_fn, pso->rasterization_enabled, pso->sig,
+                                           pso->blend, pso->pipeline_layout, pso->render_pass, pso->vertex_input, false,
+                                           &linked);
+    if (p != VK_NULL_HANDLE) {
+        if (linked) gpl_queue_full_compile(pso);
+        return p;
+    }
+    return compile_graphics_pipeline_for_rp(pso->vertex_fn, pso->fragment_fn, pso->rasterization_enabled, pso->sig,
+                                            pso->blend, pso->pipeline_layout, pso->render_pass, pso->vertex_input);
+}
+const bool g_pso_job_compile_set = (g_pso_job_compile = &pso_job_compile_fast, true);
 
 void* dev_new_render_pso(MlrMTLDevice*, objc::SEL, MlrMTLRenderPipelineDescriptor* desc, void** /*error*/) {
     if (!desc || !g_vk || g_vk->device() == VK_NULL_HANDLE) return nullptr;
@@ -830,6 +1002,44 @@ void* dev_new_render_pso(MlrMTLDevice*, objc::SEL, MlrMTLRenderPipelineDescripto
     if (!desc->rasterization_enabled && s_odd_pso_logs.fetch_add(1, std::memory_order_relaxed) < 20) {
         MLR_LOGI(kTag, "Render PSO with rasterization disabled: vs=%s", fn_name_or(desc->vertex_fn, "none"));
     }
+    // alphaToCoverageEnabled (0.1.93; marker machlator_no_alpha_to_coverage = ignored as before). Coverage comes from
+    // the fragment shader's alpha of color 0, so a PSO without a fragment function or color 0 keeps it off.
+    if (desc->alpha_to_coverage) {
+        static std::atomic<uint64_t> s_a2c{0};
+        const bool on = g_debug_opts.alpha_to_coverage && desc->rasterization_enabled && desc->fragment_fn &&
+                        sig.color[0] != VK_FORMAT_UNDEFINED;
+        blend.alpha_to_coverage = on;
+        const uint64_t n = s_a2c.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 8 || (n & (n - 1)) == 0) {
+            MLR_LOGI(kTag, "Render PSO #%llu with alphaToCoverage: %s (sampleCount=%llu, color0 fmt=%d, vs=%s fs=%s)",
+                     static_cast<unsigned long long>(n),
+                     on ? "on" : (g_debug_opts.alpha_to_coverage ? "off (no fragment function / color 0)"
+                                                                 : "IGNORED (machlator_no_alpha_to_coverage)"),
+                     static_cast<unsigned long long>(desc->sample_count), static_cast<int>(sig.color[0]),
+                     fn_name_or(desc->vertex_fn, "none"), fn_name_or(desc->fragment_fn, "none"));
+        }
+    }
+    // Framebuffer fetch: a fragment function reading its colour attachments ([[color(n)]], input attachments in set
+    // kFetchSet) gets the fetch pipeline layout, and from now on every pass with colour attachments is a fetch pass.
+    bool fetch = false;
+    if (desc->fragment_fn && desc->fragment_fn->isa == g_cls_function && desc->fragment_fn->fb_fetch_mask &&
+        desc->rasterization_enabled) {
+        if (g_fetch_pipeline_layout == VK_NULL_HANDLE) {
+            MLR_LOGW(kTag, "Render PSO fs=%s reads colour attachments (mask 0x%x) but the fetch pipeline layout is "
+                     "missing: pipeline not created", fn_name_or(desc->fragment_fn, "none"),
+                     desc->fragment_fn->fb_fetch_mask);
+            return pso;
+        }
+        fetch = true;
+        if (!g_fb_fetch_on.exchange(true, std::memory_order_acq_rel)) {
+            MLR_LOGI(kTag, "Framebuffer fetch on (first PSO fs=%s, attachments mask 0x%x): colour attachments are input "
+                     "attachments from the next render pass on, %s", fn_name_or(desc->fragment_fn, "none"),
+                     desc->fragment_fn->fb_fetch_mask,
+                     g_fetch_raster_order ? "rasterization order access" : "by-region barrier between fetch draws");
+        }
+    }
+    sig.fetch = g_fb_fetch_on.load(std::memory_order_acquire) && sig.color_count() > 0;
+    pso->fetch = fetch;
     pso->sig = sig;
     pso->blend = blend;
     hold_function(pso->vertex_fn, desc->vertex_fn);  // pass-format variants are built from them later
@@ -837,8 +1047,36 @@ void* dev_new_render_pso(MlrMTLDevice*, objc::SEL, MlrMTLRenderPipelineDescripto
     objc::set_object_dtor(pso, &render_pso_dtor);
     pso->rasterization_enabled = desc->rasterization_enabled;
     pso->render_pass = compat_render_pass(sig);  // shared, owned by the compat cache
-    pso->pipeline_layout = g_shared_pipeline_layout;
+    pso->pipeline_layout = fetch ? g_fetch_pipeline_layout : g_shared_pipeline_layout;
     pso->vertex_input = build_vertex_input(desc->vertex_desc, pso->vertex_fn);
+    if (pso->vertex_fn && pso->vertex_fn->isa == g_cls_function && pso->vertex_fn->tess_domain != 0) {
+        TessPipelineConfig& c = pso->tess_cfg;
+        pso->tess = true;
+        c.domain = pso->vertex_fn->tess_domain;
+        c.cps = pso->vertex_fn->tess_cps;
+        c.partition = static_cast<uint32_t>(desc->tess_partition);
+        c.winding = static_cast<uint32_t>(desc->tess_winding);
+        c.factor_step = static_cast<uint32_t>(desc->tess_factor_step & 3u);
+        c.max_factor = static_cast<uint32_t>(std::min<uint64_t>(desc->tess_max_factor, 64));
+        c.input_mask = pso->vertex_fn->vertex_input_mask;
+        c.int_mask = pso->vertex_fn->vertex_input_int_mask;
+        c.sint_mask = pso->vertex_fn->vertex_input_sint_mask;
+        pso->tess_cp_index_type = static_cast<uint32_t>(desc->tess_cp_index_type);
+        if (desc->tess_factor_format != 0 || desc->tess_factor_scale || desc->tess_partition > 3) {
+            MLR_LOGW(kTag, "Tessellation PSO %s: factorFormat=%llu scaleEnabled=%d partition=%llu not handled "
+                     "(half factors, no scale assumed)", fn_name_or(pso->vertex_fn, "none"),
+                     static_cast<unsigned long long>(desc->tess_factor_format), desc->tess_factor_scale ? 1 : 0,
+                     static_cast<unsigned long long>(desc->tess_partition));
+        }
+        if (!desc->rasterization_enabled) {
+            MLR_LOGW(kTag, "Tessellation PSO %s with rasterization disabled: not handled, draws dropped",
+                     fn_name_or(pso->vertex_fn, "none"));
+            return pso;
+        }
+        pso->pipeline = compile_tess_pipeline(pso->vertex_fn, pso->fragment_fn, pso->sig, pso->blend,
+                                              pso->pipeline_layout, pso->render_pass, pso->vertex_input, false, c);
+        return pso;
+    }
     // Everything the compile needs is in the PSO now (its functions are held); the pool builds the pipeline unless it
     // is off (marker machlator_sync_pso_compile) or stopped. Readers wait through render_pso_main_pipeline().
     if (pso_pool_submit(pso)) return pso;
@@ -891,10 +1129,19 @@ const ComputeLimits& compute_limits() {
     return lim;
 }
 
-VkPipeline create_compute_pipeline(MlrMTLFunction* fn, uint32_t x, uint32_t y, uint32_t z) {
-    const uint32_t spec_data[3] = {x, y, z};
-    const VkSpecializationMapEntry entries[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
-    VkSpecializationInfo spec{3, entries, sizeof(spec_data), spec_data};
+VkPipeline create_compute_pipeline(MlrMTLFunction* fn, uint32_t x, uint32_t y, uint32_t z,
+                                   const uint32_t* stage_in = nullptr) {
+    // Threadgroup size (SpecIds 0..2), then the stage-in descriptor words when there is one (kStageInSpecBase..).
+    uint32_t spec_data[3 + kStageInSpecWords] = {x, y, z};
+    VkSpecializationMapEntry entries[3 + kStageInSpecWords] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
+    uint32_t n_spec = 3;
+    if (stage_in) {
+        for (uint32_t i = 0; i < kStageInSpecWords; ++i, ++n_spec) {
+            spec_data[n_spec] = stage_in[i];
+            entries[n_spec] = {kStageInSpecBase + i, n_spec * 4, 4};
+        }
+    }
+    VkSpecializationInfo spec{n_spec, entries, n_spec * 4, spec_data};
 
     VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -932,12 +1179,15 @@ VkPipeline create_compute_pipeline(MlrMTLFunction* fn, uint32_t x, uint32_t y, u
     }
     const int64_t t0 = steady_now_ns();
     g_pipeline_compile_depth.fetch_add(1, std::memory_order_relaxed);
+    g_hud_building_cs.fetch_add(1, std::memory_order_relaxed);
     VkResult r = VK_PIPELINE_COMPILE_REQUIRED;
+    bool hud_cached = false;
     if (by_id) {
         const VkPipelineCreateFlags flags = cpci.flags;
         cpci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
         r = vkCreateComputePipelines(g_vk->device(), g_vk->pipeline_cache(), 1, &cpci, nullptr, &pipe);
         (r == VK_SUCCESS ? g_stat_fn_id_hits : g_stat_fn_id_misses).fetch_add(1, std::memory_order_relaxed);
+        hud_cached = r == VK_SUCCESS;
         cpci.flags = flags;
         if (r != VK_SUCCESS) {  // not cached: from the module
             pipe = VK_NULL_HANDLE;
@@ -949,10 +1199,12 @@ VkPipeline create_compute_pipeline(MlrMTLFunction* fn, uint32_t x, uint32_t y, u
     if (r == VK_PIPELINE_COMPILE_REQUIRED) {
         r = vkCreateComputePipelines(g_vk->device(), g_vk->pipeline_cache(), 1, &cpci, nullptr, &pipe);
     }
+    g_hud_building_cs.fetch_sub(1, std::memory_order_relaxed);
     g_pipeline_compile_depth.fetch_sub(1, std::memory_order_relaxed);
     inflight_end(inflight);
     const int64_t dt = steady_now_ns() - t0;
     g_pipeline_compile_ns.fetch_add(static_cast<uint64_t>(dt), std::memory_order_relaxed);
+    if (r == VK_SUCCESS) hud_note_pipeline(true, fn_name_or(fn, "cs"), dt, hud_cached);
     if (dt >= kSlowPipelineNs && note_slow_pipeline()) {
         // Compute pipelines are built lazily at the first dispatch, i.e. on the game's render thread.
         MLR_LOGI(kTag, "Slow pipeline compile: %.0f ms compute fn=%s(%zu)%s tg=%ux%ux%u", static_cast<double>(dt) * 1e-6,
@@ -965,9 +1217,7 @@ VkPipeline create_compute_pipeline(MlrMTLFunction* fn, uint32_t x, uint32_t y, u
     }
     g_pipelines_created.fetch_add(1, std::memory_order_relaxed);
     maybe_save_pipeline_cache();
-    // The PSO library replays a compute pipeline from its function alone; a ray tracing one is its kernel plus the
-    // linked functions, which the library does not record.
-    if (!fn->rt_linked) psolib_record_compute(fn, x, y, z);
+    // Recorded in the PSO library only once a dispatch uses it (compute_variant -> psolib_record_compute).
     if (!t_psolib_warmup) note_driver_stats(trace_fn_tag(fn), pipe);
     if (cpci.stage.module != VK_NULL_HANDLE) maybe_dump_compute_ir(trace_fn_tag(fn), cpci);  // needs the module
     return pipe;
@@ -999,6 +1249,17 @@ std::condition_variable g_cs_compiled_cv;
 // guarded by g_cs_variant_mtx.
 std::unordered_set<CsVariantKey, CsVariantKeyHash> g_cs_inflight;
 std::unordered_set<CsVariantKey, CsVariantKeyHash> g_cs_pre_unused;
+// Variants a dispatch has had, so recorded in the PSO library (0.1.57).
+std::unordered_set<CsVariantKey, CsVariantKeyHash> g_cs_recorded;
+// Variants handed to the background threads by a dispatch that did not wait (g_async_compute): until the variant is in
+// g_cs_variants, dispatches that need it are skipped. The value is when a dispatch first asked for it: past
+// kCsAsyncMaxSkipNs the dispatch stops skipping and waits (or compiles it itself), once.
+// 0.1.55, Lies of P on the Qualcomm driver: thousands of compiles queued ahead of their first dispatch ("compute queued
+// 2796 done 1") put the ones the game was dispatching at the back of the queue, and 65536 dispatches were skipped
+// with nothing drawn. Since then such jobs go to the urgent queue (bg_submit_urgent), and no dispatch skips forever.
+std::unordered_map<CsVariantKey, int64_t, CsVariantKeyHash> g_cs_async_queued;
+constexpr int64_t kCsAsyncMaxSkipNs = 1'000'000'000;
+std::atomic<uint64_t> g_cs_async_overdue{0};  // dispatches that stopped skipping and waited
 std::unordered_map<uint64_t, uint32_t> g_cs_tg_hist;  // x | y << 21 | z << 42 -> new variants at a dispatch
 uint32_t g_cs_tg_hist_total = 0;
 std::atomic<uint64_t> g_cs_dispatch_compiles{0}, g_cs_dispatch_compile_ns{0};
@@ -1016,6 +1277,8 @@ void compute_pso_dtor(objc::ObjcObject* o) {
         std::unique_lock lock(g_cs_variant_mtx);
         g_cs_compiled_cv.wait(lock, [pso] { return g_cs_compiling.count(pso) == 0; });
         std::erase_if(g_cs_pre_unused, [pso](const CsVariantKey& k) { return k.pso == pso; });
+        std::erase_if(g_cs_recorded, [pso](const CsVariantKey& k) { return k.pso == pso; });
+        std::erase_if(g_cs_async_queued, [pso](const auto& kv) { return kv.first.pso == pso; });
         std::erase_if(g_cs_variants, [pso, &pipes](const auto& kv) {
             if (kv.first.pso != pso) return false;
             pipes.push_back(kv.second);
@@ -1071,13 +1334,63 @@ VkPipeline compute_variant(MlrMTLComputePipelineState* pso, MTLSize tg) {
                 s.key.store(slot_key, std::memory_order_release);
                 return;
             }
+            // A slot being filled right now (two stores away) may be this very variant from another thread: wait for
+            // its key, else both would cache it and spend two slots (until 2026-12-09).
+            while (expected == MlrMTLComputePipelineState::kVariantClaiming) {
+                std::this_thread::yield();
+                expected = s.key.load(std::memory_order_acquire);
+            }
             if (expected == slot_key) return;  // another thread cached it already
         }
+    };
+    // The PSO library gets the variant once a dispatch has it (0.1.57; until then every compiled variant was recorded,
+    // also those compiled ahead and never dispatched, and the next warm-up built them all). A ray tracing pipeline is its
+    // kernel plus linked functions, which the library does not record. The map path runs about once per variant and
+    // thread (the PSO's slots answer after it); psolib_add_state_locked drops repeats.
+    auto record_used = [pso, x, y, z](VkPipeline p) {
+        if (p != VK_NULL_HANDLE && !t_bg_worker && !t_psolib_warmup && !pso->fn->rt_linked) {
+            psolib_record_compute(pso->fn, x, y, z);
+        }
+    };
+    // Not waiting for compiles: the game's dispatch leaves without a pipeline while a background thread builds it.
+    // Never on the background threads themselves or in the start-up warm-up. Since 0.1.87 only as an A/B (marker
+    // machlator_compute_skip together with g_async_compute): every dispatch waits for its pipeline by default. A
+    // compute pass is often the only writer of data later passes read, and many write it once: Palworld 0.1.86 (UE5)
+    // skipped 2048+ dispatches of 64x1x1 kernels within 10 ms of the world load (the burst of uploads into persistent
+    // GPU buffers) and its world stayed black with only the HUD drawn. The skips gained nothing there: they all fell
+    // on the loading screen (179 variants, 3.8 s of background compiles), and after the load 3 new variants came in
+    // 10 s, then none. Cost of waiting: the first dispatch of a variant not in the PSO library waits for its compile
+    // (54 ms on average on Adreno, 249 ms at most in that log); the library records it, and the next start builds it
+    // in the warm-up.
+    const bool no_wait = g_async_compute.load(std::memory_order_relaxed) && g_debug_opts.compute_skip && !t_bg_worker &&
+                         !t_psolib_warmup;
+    t_cs_async_skip = false;
+    auto skip_dispatch = [&]() -> VkPipeline {
+        t_cs_async_skip = true;
+        const uint64_t n = g_cs_async_skips.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((n & (n - 1)) == 0) {
+            MLR_LOGI(kTag, "Compute pipeline still compiling in the background: dispatch skipped (%llu so far; fn=%s "
+                     "tg=%ux%ux%u)", static_cast<unsigned long long>(n), trace_fn_tag(pso->fn).c_str(), x, y, z);
+        }
+        return VK_NULL_HANDLE;
+    };
+    // True once a dispatch has been skipping this variant for longer than kCsAsyncMaxSkipNs: it waits from then on.
+    auto overdue = [&key]() MLR_REQUIRES(g_cs_variant_mtx) {
+        auto q = g_cs_async_queued.find(key);
+        if (q == g_cs_async_queued.end() || steady_now_ns() - q->second < kCsAsyncMaxSkipNs) return false;
+        const uint64_t n = g_cs_async_overdue.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((n & (n - 1)) == 0) {
+            MLR_LOGW(kTag, "Compute pipeline not ready after %.1f s in the background: the dispatch waits for it (%llu "
+                     "so far)", static_cast<double>(steady_now_ns() - q->second) * 1e-9,
+                     static_cast<unsigned long long>(n));
+        }
+        return true;
     };
     {
         std::unique_lock lock(g_cs_variant_mtx);
         // A background thread compiling this very variant: wait for it rather than compile it twice (0.1.270).
         if (g_cs_inflight.count(key)) {
+            if (no_wait && !overdue()) return skip_dispatch();
             g_cs_compiled_cv.wait(lock, [&key] { return g_cs_inflight.count(key) == 0; });
         }
         auto it = g_cs_variants.find(key);
@@ -1086,28 +1399,54 @@ VkPipeline compute_variant(MlrMTLComputePipelineState* pso, MTLSize tg) {
             if (!t_bg_worker && g_cs_pre_unused.erase(key)) {
                 g_cs_precompiled_used.fetch_add(1, std::memory_order_relaxed);
             }
+            const bool first_use = !t_bg_worker && g_cs_recorded.insert(key).second;
+            lock.unlock();
+            if (first_use) record_used(found);
             remember(found);
             return found;
         }
-        g_cs_compiling.insert(pso);
-        g_cs_inflight.insert(key);
         if (!t_bg_worker) {
             ++g_cs_tg_hist[slot_key];
             ++g_cs_tg_hist_total;
         }
+        if (no_wait) {
+            // Marked here, so that the dispatches until the worker takes the job are skipped too; the worker's own
+            // call compiles. Overdue (still queued after kCsAsyncMaxSkipNs): compiled on this thread now; the queued
+            // job then finds it in g_cs_variants.
+            const bool fresh = g_cs_async_queued.emplace(key, steady_now_ns()).second;
+            if (!fresh && !overdue()) return skip_dispatch();
+            if (fresh) {
+                lock.unlock();
+                // Urgent: ahead of the compiles queued ahead of a first dispatch, which may be thousands.
+                if (bg_submit_urgent(pso, [pso, x, y, z] { compute_variant(pso, MTLSize{x, y, z}); })) {
+                    return skip_dispatch();
+                }
+                lock.lock();  // the queue is stopped (shutdown): compile here as before
+                g_cs_async_queued.erase(key);
+            }
+
+        }
+        g_cs_compiling.insert(pso);
+        g_cs_inflight.insert(key);
     }
     // Compiled outside the lock (until 0.1.187 a compile, tens of ms on a pipeline cache miss, held every other
     // thread's variant lookup; docs/optimization-audit-5.md, Ch4). Two dispatch threads building the same new variant
     // at once both compile; the second result is dropped (it was never recorded into a command buffer).
     const int64_t t0 = steady_now_ns();
-    VkPipeline pipe = create_compute_pipeline(pso->fn, x, y, z);
+    VkPipeline pipe = create_compute_pipeline(pso->fn, x, y, z, pso->has_stage_in ? pso->stage_in : nullptr);
     if (!t_bg_worker) {
         g_cs_dispatch_compiles.fetch_add(1, std::memory_order_relaxed);
         g_cs_dispatch_compile_ns.fetch_add(static_cast<uint64_t>(steady_now_ns() - t0), std::memory_order_relaxed);
     }
-    std::lock_guard lock(g_cs_variant_mtx);
+    std::unique_lock lock(g_cs_variant_mtx);
+    if (!t_bg_worker && pipe != VK_NULL_HANDLE && g_cs_recorded.insert(key).second) {
+        lock.unlock();
+        record_used(pipe);  // outside the variant lock (file append)
+        lock.lock();
+    }
     g_cs_compiling.erase(g_cs_compiling.find(pso));
     g_cs_inflight.erase(key);
+    g_cs_async_queued.erase(key);
     g_cs_compiled_cv.notify_all();
     auto [it, inserted] = g_cs_variants.emplace(key, pipe);  // failures are cached as VK_NULL_HANDLE (logged once)
     if (inserted && t_bg_worker && pipe != VK_NULL_HANDLE) {
@@ -1123,7 +1462,13 @@ VkPipeline compute_variant(MlrMTLComputePipelineState* pso, MTLSize tg) {
     return pipe;
 }
 
+void* dev_new_compute_pso_ex(MlrMTLDevice* dev, MlrMTLFunction* fn, void** error, const uint32_t* stage_in);
 void* dev_new_compute_pso(MlrMTLDevice* dev, objc::SEL, MlrMTLFunction* fn, void** error) {
+    return dev_new_compute_pso_ex(dev, fn, error, nullptr);
+}
+
+// `stage_in`: kStageInSpecWords words from the descriptor's stage input (nullptr = none).
+void* dev_new_compute_pso_ex(MlrMTLDevice* dev, MlrMTLFunction* fn, void** error, const uint32_t* stage_in) {
     // A kernel that traces rays, asked for without a descriptor: no linked functions.
     if (fn && fn->rt_kernel) return rt::new_pipeline_state(dev, fn, nullptr, error);
     if (!fn_has_module(fn) || !g_vk || g_vk->device() == VK_NULL_HANDLE || !ensure_bindless_infra()) {
@@ -1139,6 +1484,10 @@ void* dev_new_compute_pso(MlrMTLDevice* dev, objc::SEL, MlrMTLFunction* fn, void
     pso->pipeline_layout = g_shared_pipeline_layout;
     hold_function(pso->fn, fn);  // variants are built from it at dispatch time, long after the game released it
     objc::set_object_dtor(pso, &compute_pso_dtor);
+    if (stage_in) {
+        pso->has_stage_in = true;
+        std::memcpy(pso->stage_in, stage_in, sizeof(pso->stage_in));
+    }
 
     static std::atomic<uint64_t> cs_pso_log{0};
     if (cs_pso_log.fetch_add(1, std::memory_order_relaxed) < 20 || fn->is_fallback) {
@@ -1148,29 +1497,17 @@ void* dev_new_compute_pso(MlrMTLDevice* dev, objc::SEL, MlrMTLFunction* fn, void
     // Pipelines are compiled lazily at the first dispatch, specialised for the threadgroup size actually
     // used (compiling every PSO eagerly at 8x8x1 took ~2 minutes at startup and was mostly wasted).
     pso->pipeline = VK_NULL_HANDLE;
-    // 0.1.270: ...but the sizes the PSO library recorded for this function (earlier runs, earlier PSOs of this run), or
-    // failing that the size dispatches asked for most in this run, are compiled ahead by a background thread, so the
-    // first dispatch finds its pipeline (it waits for one still compiling) instead of compiling on the render thread.
-    if (g_debug_opts.compute_precompile && !fn->rt_linked) {
+    // 0.1.270: ...but the sizes a dispatch used in an earlier run ("U" lines of the PSO library) are compiled ahead by a
+    // background thread, behind the compiles a dispatch is waiting for (bg_submit_urgent); the warm-up before the game
+    // put them in the pipeline cache, so each is a cache hit of a few ms. 0.1.57: no more guessing a size from this
+    // run's dispatches for functions the library does not know. Lies of P, 0.1.55: UE4 creates compute PSOs by the
+    // thousand, the guesses queued 5600 compiles in a few minutes, 25 of the first 483 were ever dispatched and none of
+    // the later ones, and the compiles the game was dispatching waited behind them.
+    if (g_debug_opts.compute_precompile && !fn->rt_linked && fn->lib_key) {
         std::vector<std::array<uint32_t, 3>> sizes;
-        if (fn->lib_key) {
+        {
             std::lock_guard lock(g_psolib_mtx);
             if (auto it = g_psolib_cs_sizes.find(fn->lib_key); it != g_psolib_cs_sizes.end()) sizes = it->second;
-        }
-        bool guessed = false;
-        if (sizes.empty()) {
-            std::lock_guard lock(g_cs_variant_mtx);
-            // A guess only once the run has seen enough dispatches, and only when one size clearly leads.
-            uint64_t best = 0;
-            uint32_t best_n = 0;
-            for (const auto& [k, n] : g_cs_tg_hist) {
-                if (n > best_n) best = k, best_n = n;
-            }
-            if (g_cs_tg_hist_total >= 32 && best_n * 3 >= g_cs_tg_hist_total) {
-                sizes.push_back({static_cast<uint32_t>(best & 0x1FFFFF), static_cast<uint32_t>((best >> 21) & 0x1FFFFF),
-                                 static_cast<uint32_t>(best >> 42)});
-                guessed = true;
-            }
         }
         if (sizes.size() > 4) sizes.resize(4);
         for (const auto& tg : sizes) {
@@ -1178,9 +1515,8 @@ void* dev_new_compute_pso(MlrMTLDevice* dev, objc::SEL, MlrMTLFunction* fn, void
         }
         static std::atomic<uint32_t> s_log{0};
         if (!sizes.empty() && s_log.fetch_add(1, std::memory_order_relaxed) < 5) {
-            MLR_LOGI(kTag, "Compute PSO %s: %zu threadgroup size(s) queued for a background compile (%s, first %ux%ux%u)",
-                     fn_tag(fn), sizes.size(), guessed ? "guessed from this run's dispatches" : "from the PSO library",
-                     sizes[0][0], sizes[0][1], sizes[0][2]);
+            MLR_LOGI(kTag, "Compute PSO %s: %zu threadgroup size(s) used in an earlier run queued for a background "
+                     "compile (first %ux%ux%u)", fn_tag(fn), sizes.size(), sizes[0][0], sizes[0][1], sizes[0][2]);
         }
     }
     return pso;
@@ -1231,9 +1567,9 @@ bool parse_warm_vin(const char* rest, WarmState& s) {
 
 bool parse_warm_state(const std::string& line, WarmState& s) {
     unsigned long long a = 0, b = 0;
-    if (line[0] == 'C') {
+    if (line[0] == 'U') {
         unsigned x = 0, y = 0, z = 0;
-        if (std::sscanf(line.c_str(), "C %llx %u %u %u", &a, &x, &y, &z) != 4 || !a || !x || !y || !z) return false;
+        if (std::sscanf(line.c_str(), "U %llx %u %u %u", &a, &x, &y, &z) != 4 || !a || !x || !y || !z) return false;
         s.compute = true;
         s.fn0 = a;
         s.x = x;
@@ -1262,6 +1598,11 @@ bool parse_warm_state(const std::string& line, WarmState& s) {
         while (*p == ' ') ++p;
         if (p[0] == 'D' && p[1] == 'C' && (p[2] == ' ' || p[2] == '\0')) {
             s.clamp = true;
+            p += 2;
+            while (*p == ' ') ++p;
+        }
+        if (p[0] == 'A' && p[1] == 'C' && (p[2] == ' ' || p[2] == '\0')) {  // alphaToCoverage (0.1.93+)
+            s.blend.alpha_to_coverage = g_debug_opts.alpha_to_coverage;
             p += 2;
         }
         if (!parse_warm_vin(p, s)) return false;
@@ -1295,19 +1636,30 @@ bool parse_warm_state(const std::string& line, WarmState& s) {
     return false;
 }
 
-// Runs fn(i) for i in [0, n) on a few worker threads; fn must be thread-safe.
+// Runs fn(i) for i in [0, n) on worker threads; fn must be thread-safe. One queue (the next index), one thread per
+// bulk compile core (every usable core but a small fastest class: 8s Gen 4 cores 0-6), and each job takes a slot of
+// the compile governor (compile_governor.hpp): all threads work while the CPU is cool, fewer with rests in between as
+// it warms up, one at a time with long rests when hot. Until 2026-12-08: up to 6 unbound threads at full speed from
+// start to end (the CPU reached 105 C on a cold cache). The calling thread only waits: the workers' binding and nice
+// must not stay on it.
 template <typename Fn>
 void parallel_for(size_t n, Fn&& fn) {
-    // The cores the process may use (its cpuset and the launcher's CPU mask), one left for the rest of the app.
-    const unsigned hc = static_cast<unsigned>(device::usable_cpu_count());
-    const size_t workers = std::min<size_t>(n, std::clamp<unsigned>(hc > 1 ? hc - 1 : 1, 2u, 6u));
+    if (n == 0) return;
+    const size_t workers = std::min<size_t>(n, compile_gov::pool_threads());
     std::atomic<size_t> next{0};
-    auto body = [&] {
-        for (size_t i = next.fetch_add(1); i < n; i = next.fetch_add(1)) fn(i);
+    auto body = [&](size_t w) {
+        char name[16];
+        std::snprintf(name, sizeof(name), "mlr-warm-%zu", w);
+        pthread_setname_np(pthread_self(), name);
+        darwin::apply_bulk_compile_thread_policy(name, 5);
+        for (size_t i = next.fetch_add(1); i < n; i = next.fetch_add(1)) {
+            compile_gov::Slot slot;
+            fn(i);
+        }
     };
     std::vector<std::thread> pool;
-    for (size_t w = 1; w < workers; ++w) pool.emplace_back(body);
-    body();
+    pool.reserve(workers);
+    for (size_t w = 0; w < workers; ++w) pool.emplace_back(body, w);
     for (auto& t : pool) t.join();
 }
 
@@ -1350,9 +1702,16 @@ PipelineWarmupResult warm_up_pipelines_impl() {
     }
     std::vector<WarmState> todo;
     std::unordered_set<uint64_t> fn_keys;
-    uint32_t legacy_lines = 0;
+    uint32_t legacy_lines = 0, created_only_cs = 0;
     for (const auto& l : lines) {
         if (warmed.count(l)) continue;
+        // "C": a compute state recorded when its pipeline was compiled, also by the compiles ahead of a first dispatch
+        // that most often never came (Lies of P, 0.1.55: 25 of 483 used, then 0 of 170). Only "U" (used by a
+        // dispatch, 0.1.57+) is built before the game starts; a "C" state the game uses comes back as "U".
+        if (l[0] == 'C') {
+            ++created_only_cs;
+            continue;
+        }
         WarmState s;
         if (!parse_warm_state(l, s)) {
             MLR_LOGW(kTag, "PSO library: unreadable state line '%s' ignored", l.c_str());
@@ -1368,6 +1727,10 @@ PipelineWarmupResult warm_up_pipelines_impl() {
         todo.push_back(s);
     }
     res.pending = static_cast<uint32_t>(todo.size());
+    if (created_only_cs) {
+        MLR_LOGI(kTag, "PSO warm-up: %u compute states recorded at creation (before 0.1.57, not known to be used) "
+                 "skipped; those a dispatch uses are recorded again", created_only_cs);
+    }
     if (legacy_lines) {
         MLR_LOGI(kTag, "PSO warm-up: %u pre-0.1.23 graphics states (no depth/MRT signature) skipped; the game "
                  "records them again", legacy_lines);
@@ -1400,6 +1763,7 @@ PipelineWarmupResult warm_up_pipelines_impl() {
         std::string err;
         ShaderTranslateInfo info;
         if (psolib_load_fn(dir, keys[i], fn->meta) && translate_air_to_spirv(fn->meta, fn->spirv, err, &info)) {
+            realize_constexpr_samplers();
             fn->is_fallback = info.fallback;
             fn->is_passthrough = info.passthrough;
             set_fn_trace_tag(fn.get());
@@ -1459,6 +1823,10 @@ PipelineWarmupResult warm_up_pipelines_impl() {
         } else if (s.legacy_vin && f0 && f0->vertex_input_mask) {
             // Recorded before 0.1.15 without its MTLVertexDescriptor: the game will record it again.
             skipped.fetch_add(1);
+        } else if ((f1 && f1->fb_fetch_mask) || g_fb_fetch_on.load(std::memory_order_relaxed)) {
+            // Framebuffer fetch: its pipelines need the fetch layout and fetch passes (whose subpass the recorded
+            // signature does not describe), built when the game asks for them.
+            skipped.fetch_add(1);
         } else {
             const VkRenderPass rp = compat_render_pass(s.sig);
             if (rp != VK_NULL_HANDLE) {
@@ -1503,5 +1871,6 @@ PipelineWarmupResult warm_up_pipelines_impl() {
     res.seconds = elapsed_s();
     MLR_LOGI(kTag, "PSO warm-up done: %u built, %u failed, %u skipped (shader missing) of %u in %.1f s", res.built,
              res.failed, res.skipped, res.pending, res.seconds);
+    compile_gov::log_summary("the PSO warm-up");
     return res;
 }

@@ -17,7 +17,7 @@ from run_air_corpus import HEADERS, METAL, ROOT, TRANSLATOR, WORK  # noqa: E402 
 SOURCES = [ROOT / "tests" / "test_shaders" / "gep_layout_diff.cpp"] + TRANSLATOR + [
     METAL / "metal_shaders.cpp",
     METAL / "spirv_relaxed.cpp",
-]
+] + [METAL / f"{n}.cpp" for n in ("msl_preprocess", "msl_lexer", "msl_parser", "msl_to_air")]  # metal_shaders.cpp
 
 
 def main():

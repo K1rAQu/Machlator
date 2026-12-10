@@ -323,8 +323,11 @@ bool relax_precision_spirv(std::vector<uint32_t>& words, RelaxStats* stats) {
         auto root_of = [&](uint32_t ptr) { return ptr < bound ? root[ptr] : 0u; };
         uint32_t cur_fn = 0;
         for (const Inst& in : insts) {
-            if (!in.in_fn) continue;
             const uint32_t* iw = &words[in.at];
+            // A variable initialised with a wide constant holds a wide value before any store: a global Private one
+            // too (outside the functions; until 2026-12-09 skipped, and its loads were narrowed to fp16).
+            if (in.op == kOpVariable && in.wc >= 5 && is_wide(iw[4])) set_var(iw[2] < bound ? iw[2] : 0u);
+            if (!in.in_fn) continue;
             switch (in.op) {
             case kOpFunction:
                 cur_fn = in.wc >= 3 ? iw[2] : 0;

@@ -14,6 +14,7 @@
 #include <limits>
 
 #include "../../core/logger.hpp"
+#include "constexpr_sampler.hpp"
 
 namespace machlator::gfx::metal::air {
 
@@ -106,6 +107,40 @@ uint32_t AirLowering::const_from_data_words(uint32_t type_id, const std::vector<
         }
     }
     return spv.const_composite(map_type(type_id), cs);
+}
+
+// A scalar or vector constant from the bit patterns of its components (AirModule::global_init_words). 0 for other
+// types.
+uint32_t AirLowering::const_from_scalar_words(uint32_t type_id, const std::vector<uint64_t>& words) {
+    if (type_id >= mod.types.size() || words.empty()) return 0;
+    const AirType& t = mod.types[type_id];
+    auto scalar = [&](const AirType& st, uint64_t w) -> uint32_t {
+        if (st.kind == AirType::Bool || (st.kind == AirType::Int && st.bits == 1)) return spv.const_bool(w != 0);
+        if (st.kind == AirType::Int) {
+            if (st.bits <= 8) return spv.const_u8(static_cast<uint8_t>(w));
+            if (st.bits <= 16) return spv.const_u16(static_cast<uint16_t>(w));
+            if (st.bits <= 32) return spv.const_u32(static_cast<uint32_t>(w));
+            return spv.const_u64(w);
+        }
+        if (st.kind == AirType::Half) return spv.const_f16_bits(static_cast<uint16_t>(w));
+        if (st.kind == AirType::Float) {
+            float f = 0.0f;
+            const uint32_t b = static_cast<uint32_t>(w);
+            std::memcpy(&f, &b, 4);
+            return spv.const_f32(f);
+        }
+        return 0;
+    };
+    if (t.kind == AirType::Vector && !t.elems.empty() && t.elems[0] < mod.types.size() && words.size() == t.count) {
+        std::vector<uint32_t> cs;
+        for (uint64_t w : words) {
+            const uint32_t c = scalar(mod.types[t.elems[0]], w);
+            if (c == 0) return 0;
+            cs.push_back(c);
+        }
+        return spv.const_composite(map_type(type_id), cs);
+    }
+    return words.size() == 1 ? scalar(t, words[0]) : 0;
 }
 
 bool AirLowering::is_const_zero(uint32_t v_idx) {
@@ -252,7 +287,9 @@ bool AirLowering::begin() {
         out_error = "Unsupported shader stage";
         return false;
     }
-    if (!decode_air_module(fn, mod, out_error)) {
+    if (prebuilt != nullptr) {
+        mod = *prebuilt;  // compiled from MSL source (msl_to_air.hpp): no bitcode to decode
+    } else if (!decode_air_module(fn, mod, out_error)) {
         return false;
     }
     if (fn.stage == ShaderStage::Compute) {
@@ -326,22 +363,42 @@ void AirLowering::declare_globals() {
         if (gv.addrspace == 2 && gv.name.rfind("__air_sampler_state", 0) == 0) {
             // A constexpr sampler (MSL `constexpr sampler s(...)`): a constant i64 that packs the sampler's settings,
             // handed to air.sample_* as the sampler argument (listed in !air.sampler_states). First seen: Stray 1.5,
-            // its pshader_draw_pixel_* (the interface library's shaders). The packing is not decoded yet: the use
-            // reads as the nil sampler handle, which the slot mask turns into a table entry holding the default
-            // sampler (as the Stray port did, there by leaving the value unresolved). Declared as a Private i64
-            // variable it reached the slot arithmetic as a pointer: invalid SPIR-V, and Adreno's compiler crashed
-            // on it (Stray, 0.1.17).
-            MLR_LOGW("AIR2SPV", "%s: constexpr sampler %s (state bits 0x%llx) is not decoded: the default sampler is used",
-                     fn.name.c_str(), gv.name.c_str(),
-                     static_cast<unsigned long long>(mod.values[gv.init_id - 1].u_val));
+            // its pshader_draw_pixel_* (the interface library's shaders). The use reads as the constant handle of a
+            // bindless slot reserved for that state (constexpr_sampler.hpp); the runtime puts a VkSampler of the
+            // state there. Declared as a Private i64 variable it reached the slot arithmetic as a pointer: invalid
+            // SPIR-V, and Adreno's compiler crashed on it (Stray, 0.1.17).
+            const uint64_t bits = mod.values[gv.init_id - 1].u_val;
+            ConstexprSampler cs;
+            std::string why;
+            uint32_t slot = 0;
+            if (decode_constexpr_sampler(bits, cs, why)) {
+                slot = constexpr_sampler_slot(bits);
+            } else {
+                MLR_LOGW("AIR2SPV", "%s: constexpr sampler %s (state bits 0x%llx): %s: the default sampler is used",
+                         fn.name.c_str(), gv.name.c_str(), static_cast<unsigned long long>(bits), why.c_str());
+            }
+            if (bits & kConstexprSamplerUnknownBits) {
+                MLR_LOGW("AIR2SPV", "%s: constexpr sampler %s (state bits 0x%llx) has bits of unknown meaning set "
+                         "(0x%llx): created from the known fields", fn.name.c_str(), gv.name.c_str(),
+                         static_cast<unsigned long long>(bits),
+                         static_cast<unsigned long long>(bits & kConstexprSamplerUnknownBits));
+            }
             mod.values[gidx].spv_type = t_u64;
-            mod.values[gidx].spv_id = spv.const_u64(0);
+            mod.values[gidx].spv_id = spv.const_u64(slot ? kSmpGpuIdBase + slot : 0);
             continue;
         }
         const auto& init_v = mod.values[gv.init_id - 1];
         uint32_t spv_elem_ty = map_type(gv.type_id);
         uint32_t spv_init = 0;
-        if (!init_v.data_words.empty()) {
+        if (auto ow = mod.global_init_words.find(gidx); ow != mod.global_init_words.end()) {
+            // A function constant (its specialised value, or 0) or a global the static initializer sets
+            // (air_decode.cpp: apply_function_constants / run_static_init).
+            spv_init = const_from_scalar_words(gv.type_id, ow->second);
+            if (spv_init == 0) {
+                MLR_LOGW("AIR2SPV", "%s: global %s: replaced initializer of type kind %d not materialized",
+                         fn.name.c_str(), gv.name.c_str(), static_cast<int>(mod.types[gv.type_id].kind));
+            }
+        } else if (!init_v.data_words.empty()) {
             spv_init = const_from_data_words(gv.type_id, init_v.data_words);
             if (spv_init == 0) {
                 MLR_LOGW("AIR2SPV", "%s: global %u initializer (data, type kind %d) not materialized: left uninitialized",
@@ -349,6 +406,23 @@ void AirLowering::declare_globals() {
             }
         } else if (init_v.is_null) {
             spv_init = spv.const_null(spv_elem_ty);
+        } else if (!init_v.elems.empty() && !init_v.is_undef) {
+            // CST_CODE_AGGREGATE initializer: SPIRV-Cross wraps MSL constant arrays in a struct (spvUnsafeArray<T, N>),
+            // so a `constant spvUnsafeArray<float, 5> _w = {...}` table is a global { [5 x float] } whose initializer
+            // is an aggregate around a data array. Until 0.1.95 only data and null initializers were taken: such a
+            // table was declared without an initializer and read as zero or garbage, silently. Palworld 0.1.95
+            // (frame probes f866 / f935): fs 8e29bf860e32 (a 5-tap blur with a vignette and a fade) read its weights
+            // and offsets from two such tables and wrote 0 over the whole 1280x720 target (pass#105), from a
+            // tonemapped input with mean 0.14 (pass#104): the black world.
+            const uint32_t init_vid = gv.init_id - 1;
+            if (init_v.type_id == gv.type_id && init_v.ce_rec_code == 0 && plain_const_tree(init_vid, 0)) {
+                spv_init = get_val(init_vid);
+            }
+            if (spv_init == 0) {
+                MLR_LOGW("AIR2SPV", "%s: global %u initializer (aggregate of %zu, type kind %d) not materialized: left "
+                         "uninitialized", fn.name.c_str(), gidx, init_v.elems.size(),
+                         gv.type_id < mod.types.size() ? static_cast<int>(mod.types[gv.type_id].kind) : -1);
+            }
         }
         if (gv.addrspace == 3 /* threadgroup */ && fn.stage == ShaderStage::Compute) {
             // Threadgroup memory is shared by the workgroup: Workgroup storage, no initializer.
@@ -395,8 +469,12 @@ void AirLowering::begin_entry_function() {
         }
     }
     main_id = spv.alloc_id();
-    exec_model = (fn.stage == ShaderStage::Vertex) ? 0u : (fn.stage == ShaderStage::Fragment ? 4u : 5u);
+    exec_model = (fn.stage == ShaderStage::Vertex) ? (tess_eval ? 2u /* TessellationEvaluation */ : 0u)
+                                                   : (fn.stage == ShaderStage::Fragment ? 4u : 5u);
     spv.add_entry_point(exec_model, main_id, "main", iface_vars);
+    // The domain is the function's; spacing and winding are pipeline state (MTLRenderPipelineDescriptor) and go
+    // into the generated control stage (metal_tess.cpp).
+    if (tess_eval) spv.add_execution_mode(main_id, mod.patch_type == 2 ? 24u /* Quads */ : 22u /* Triangles */);
     if (fn.stage == ShaderStage::Fragment) spv.add_execution_mode(main_id, 7 /* OriginUpperLeft */);
     if (fn.stage == ShaderStage::Fragment && frag_writes_depth) {
         spv.add_execution_mode(main_id, 12 /* DepthReplacing */);
@@ -677,6 +755,11 @@ bool lower_air_bitcode_to_spirv(const MetallibFunction& fn, std::vector<uint32_t
                                 std::string& out_error, const std::vector<const MetallibFunction*>* linked,
                                 std::vector<uint32_t>* linked_uses) {
     return air::AirLowering(fn, out_spirv, out_error, linked, linked_uses).run();
+}
+
+bool lower_air_module_to_spirv(const MetallibFunction& fn, const air::AirModule& mod, std::vector<uint32_t>& out_spirv,
+                               std::string& out_error) {
+    return air::AirLowering(fn, mod, out_spirv, out_error).run();
 }
 
 }  // namespace machlator::gfx::metal

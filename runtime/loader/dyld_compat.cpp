@@ -91,6 +91,11 @@ void DyldRuntime::set_before_initializers_hook(std::function<void()> hook) {
     before_initializers_ = std::move(hook);
 }
 
+void DyldRuntime::set_image_mapped_hook(std::function<void(LoadedImage&)> hook) {
+    std::lock_guard lock(mtx_);
+    image_mapped_ = std::move(hook);
+}
+
 std::string DyldRuntime::last_error() const {
     std::lock_guard lock(mtx_);
     return last_error_;
@@ -156,6 +161,13 @@ LoadedImage* DyldRuntime::load_image(const std::string& path, std::string& out_e
     const SymbolResolver::ExportNameStats names_before = resolver_.export_name_stats();
     LoadedImage* img = load_image_locked(path, out_error, run_inits);
     if (images_.size() > images_before) log_image_memory(path, images_before, names_before);
+    // The executable and its bundled dylibs: the dylibs were bound first; their weak binds now see the executable's
+    // definitions (rebind_weak_imports). Before any initializer when the runner loads with run_inits = false.
+    if (img && img->parsed.header.filetype == macho::kMhExecute) {
+        for (size_t i = images_before; i < images_.size(); ++i) {
+            if (images_[i].get() != img) rebind_weak_imports(*images_[i], resolver_);
+        }
+    }
     return img;
 }
 
@@ -191,7 +203,16 @@ LoadedImage* DyldRuntime::load_image_locked(const std::string& path, std::string
         }
     }
 
-    // Recursively load bundled non-system dylib dependencies first
+    // Recursively load bundled non-system dylib dependencies first. A dependency that is itself still loading its
+    // dependencies (A -> B -> A, e.g. through LC_LOAD_UPWARD_DYLIB) is skipped: it is mapped once its own loop ends.
+    // B's binds into A then go through the resolver's usual missing-symbol path (logged), as dyld's upward links are
+    // not ordered either. Until 2026-12-09 such a cycle recursed until the stack overflowed.
+    loading_.insert(base);
+    struct LoadingGuard {
+        std::unordered_set<std::string>& set;
+        const std::string& key;
+        ~LoadingGuard() { set.erase(key); }
+    } loading_guard{loading_, base};
     for (const auto& dep : parsed.dylibs) {
         if (is_apple_system_path(dep.name)) {
             continue;
@@ -207,6 +228,11 @@ LoadedImage* DyldRuntime::load_image_locked(const std::string& path, std::string
                 continue;
             }
             MLR_LOGW(kTag, "Bundled dylib not found on disk: %s -> %s", dep.name.c_str(), dep_path.c_str());
+            continue;
+        }
+        if (loading_.count(dylib_basename(dep_path))) {
+            MLR_LOGI(kTag, "Dependency cycle: %s needs %s, which is still loading its own dependencies (mapped after)",
+                     base.c_str(), dep.name.c_str());
             continue;
         }
         std::string dep_err;
@@ -231,6 +257,7 @@ LoadedImage* DyldRuntime::load_image_locked(const std::string& path, std::string
         MLR_LOGW(kTag, "%s: more than %u images, crash reports and stall samples do not name its addresses",
                  base.c_str(), kMaxImageRanges);
     }
+    if (image_mapped_ && raw->parsed.header.filetype != macho::kMhExecute) image_mapped_(*raw);
     if (run_inits) {
         if (before_initializers_) before_initializers_();
         raw->run_initializers();

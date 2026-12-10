@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string_view>
+#include <unordered_set>
 
 #include "../core/logger.hpp"
 
@@ -42,6 +43,54 @@ std::string read_cstr_safe(const uint8_t* base, size_t max_len, uint32_t off) {
     }
     return std::string(s, len);
 }
+
+// The names an image calls through its __stubs (S_SYMBOL_STUBS) or lazy pointers (S_LAZY_SYMBOL_POINTERS), from the
+// indirect symbol table: those are functions. A bound name outside this set is only ever loaded as an address (__got,
+// __const, __cfstring, __objc_data ...): data, or a function used as a pointer (see ImportUse).
+class ImportUses {
+public:
+    explicit ImportUses(const ParsedImage& p) {
+        if (!p.has_symtab || !p.has_dysymtab || p.dysymtab.nindirectsyms == 0) return;
+        const uint64_t ind_end = uint64_t{p.dysymtab.indirectsymoff} + uint64_t{4} * p.dysymtab.nindirectsyms;
+        if (ind_end > p.slice_size || uint64_t{p.symtab.symoff} + uint64_t{16} * p.symtab.nsyms > p.slice_size ||
+            uint64_t{p.symtab.stroff} + p.symtab.strsize > p.slice_size) {
+            return;
+        }
+        const uint8_t* slice = p.slice_data();
+        const auto* ind = reinterpret_cast<const uint32_t*>(slice + p.dysymtab.indirectsymoff);
+        const auto* syms = reinterpret_cast<const macho::Nlist64*>(slice + p.symtab.symoff);
+        const char* strs = reinterpret_cast<const char*>(slice + p.symtab.stroff);
+        for (const auto& seg : p.segments) {
+            for (const auto& s : seg.sections) {
+                const uint32_t type = s.flags & 0xFFu;
+                uint64_t entry = 0;
+                if (type == 0x8 /* S_SYMBOL_STUBS */) entry = s.reserved2;
+                else if (type == 0x7 /* S_LAZY_SYMBOL_POINTERS */) entry = 8;
+                if (entry == 0) continue;
+                const uint64_t n = s.size / entry;
+                for (uint64_t i = 0; i < n; ++i) {
+                    const uint64_t k = uint64_t{s.reserved1} + i;
+                    if (k >= p.dysymtab.nindirectsyms) break;
+                    const uint32_t si = ind[k];
+                    if ((si & 0xC0000000u) != 0 || si >= p.symtab.nsyms) continue;  // LOCAL / ABS entries
+                    const uint32_t strx = syms[si].n_strx;
+                    if (strx >= p.symtab.strsize) continue;
+                    called_.emplace(strs + strx, strnlen(strs + strx, p.symtab.strsize - strx));
+                }
+            }
+        }
+        known_ = true;
+    }
+    // kUnknown when the image has no indirect symbol table to tell.
+    ImportUse use_of(const std::string& name) const {
+        if (!known_) return ImportUse::kUnknown;
+        return called_.count(name) ? ImportUse::kCall : ImportUse::kAddress;
+    }
+
+private:
+    bool known_ = false;
+    std::unordered_set<std::string> called_;
+};
 
 struct ChainedImportEntry {
     std::string name;
@@ -122,6 +171,7 @@ bool apply_chained_fixups(
     // 1. Parse and resolve imports table
     std::vector<ChainedImportEntry> imports;
     imports.reserve(hdr.imports_count);
+    const ImportUses uses(img.parsed);
     const uint8_t* sym_pool = base + hdr.symbols_offset;
     size_t sym_pool_len = (cf.datasize > hdr.symbols_offset) ? (cf.datasize - hdr.symbols_offset) : 0;
     const uint8_t* imp_ptr = base + hdr.imports_offset;
@@ -171,7 +221,7 @@ bool apply_chained_fixups(
         }
         entry.name = read_cstr_safe(sym_pool, sym_pool_len, name_off);
         entry.lib_name = lib_name_from_ordinal(img.parsed, ord);
-        entry.resolved = resolver.resolve(entry.lib_name, entry.name, entry.weak);
+        entry.resolved = resolver.resolve(entry.lib_name, entry.name, entry.weak, uses.use_of(entry.name));
         imports.push_back(std::move(entry));
     }
 
@@ -447,6 +497,9 @@ bool apply_dyld_info_bind_region(
     uint64_t seg_offset = 0;
     size_t bound = 0;
     bool ok = true;
+    // Weak binds (coalescing) name exports that exist; only ordinary and lazy binds need to say how a name is used.
+    std::unique_ptr<ImportUses> uses;
+    if (!force_weak && !is_lazy) uses = std::make_unique<ImportUses>(img.parsed);
 
     auto do_bind = [&]() {
         if (!ok) return;
@@ -456,7 +509,15 @@ bool apply_dyld_info_bind_region(
             return;
         }
         std::string lib_name = lib_name_from_ordinal(img.parsed, lib_ord);
-        void* resolved = resolver.resolve(lib_name, sym_name, weak_sym);
+        const ImportUse use = is_lazy ? ImportUse::kCall : (uses ? uses->use_of(sym_name) : ImportUse::kUnknown);
+        void* resolved = resolver.resolve(lib_name, sym_name, weak_sym, use);
+        // A lazy-bind slot is only ever called through (__stubs), so a missing weak import there is a function. From a
+        // system library it gets a logging stub (see resolve_missing_weak_call); a library the game ships keeps the
+        // real weak meaning, null, since that library decides what exists.
+        if (resolved == nullptr && weak_sym && is_lazy && !force_weak &&
+            (lib_name.rfind("/System/", 0) == 0 || lib_name.rfind("/usr/lib/", 0) == 0)) {
+            resolved = resolver.resolve_missing_weak_call(lib_name, sym_name);
+        }
         uint64_t vm = img.parsed.segments[seg_idx].vmaddr + seg_offset;
         if (void* ptr = img.vm_to_host(vm)) {
             uint64_t val = (resolved == nullptr)
@@ -676,10 +737,23 @@ void LoadedImage::run_initializers() {
     initialized = true;
 
     using InitFn = void (*)(int argc, const char** argv, const char** envp, const char** apple);
+    // A section that is not wholly inside the mapped image is skipped with an error (a damaged load command made
+    // vm_to_host return null or the loop read past the image; until 2026-12-09 unchecked).
+    auto section_inside = [this](const ParsedSection* sec) {
+        const bool ok = sec->size == 0 ||
+                        (vm_to_host(sec->addr) != nullptr && sec->addr + sec->size >= sec->addr &&
+                         vm_to_host(sec->addr + sec->size - 1) != nullptr);
+        if (!ok) {
+            MLR_LOGE(kTag, "%s: initializer section %s outside the image (addr 0x%llx size 0x%llx): skipped",
+                     parsed.path.c_str(), sec->sectname.c_str(), static_cast<unsigned long long>(sec->addr),
+                     static_cast<unsigned long long>(sec->size));
+        }
+        return ok;
+    };
 
     // 1. __mod_init_func (64-bit pointers)
     for (const char* seg_name : {"__DATA_CONST", "__DATA"}) {
-        if (const auto* sec = parsed.find_section(seg_name, "__mod_init_func")) {
+        if (const auto* sec = parsed.find_section(seg_name, "__mod_init_func"); sec && section_inside(sec)) {
             auto* fns = reinterpret_cast<uintptr_t*>(vm_to_host(sec->addr));
             size_t count = sec->size / sizeof(uintptr_t);
             for (size_t i = 0; i < count; ++i) {
@@ -693,7 +767,7 @@ void LoadedImage::run_initializers() {
     }
 
     // 2. __init_offsets (32-bit offsets from image base, used on modern ARM64 macOS)
-    if (const auto* sec = parsed.find_section("__TEXT", "__init_offsets")) {
+    if (const auto* sec = parsed.find_section("__TEXT", "__init_offsets"); sec && section_inside(sec)) {
         auto* offs = reinterpret_cast<const uint32_t*>(vm_to_host(sec->addr));
         size_t count = sec->size / sizeof(uint32_t);
         for (size_t i = 0; i < count; ++i) {
@@ -851,6 +925,43 @@ std::unique_ptr<LoadedImage> map_macho_image(
              m.linkedit_file_backed / 1024);
     register_image_unwind(*img);
     return img;
+}
+
+// dyld coalesces weak definitions over all images, the main executable's first: a game that defines operator new /
+// delete (Unreal's FMemory) has them used by every dylib that weak-binds them. Here the dylibs are mapped and bound
+// before the executable, so their weak binds found libc++'s (the host's) while the libc++ bridge allocates with the
+// executable's. Palworld 0.1.60 (logs 154811/154832/154859): libdiscord_partner_sdk freed a string the bridge had grown
+// with FMemory through the host's operator delete -> abort in WebSocketClient, every start. Run once the executable's
+// exports are registered and before any initializer.
+int rebind_weak_imports(LoadedImage& img, SymbolResolver& resolver) {
+    if (!img.parsed.has_dyld_info || img.parsed.dyld_info.weak_bind_size == 0) return 0;
+    // Only the data segments (never code: other threads may run it) are made writable for the rewrite.
+    std::vector<const MappedSegment*> opened;
+    for (const auto& ms : img.mapped_segments) {
+        if ((ms.initprot & 0x4u /* VM_PROT_EXECUTE */) || ms.initprot == 0 || ms.size == 0 || ms.segname == "__LINKEDIT") {
+            continue;
+        }
+        if (mprotect(reinterpret_cast<void*>(ms.start), ms.size, PROT_READ | PROT_WRITE) != 0) {
+            // A bind into this segment would fault: none is written at all (until 2026-12-09 the rewrite went on).
+            const int e = errno;
+            for (const MappedSegment* o : opened) mprotect(reinterpret_cast<void*>(o->start), o->size, to_posix_prot(o->initprot));
+            MLR_LOGW(kTag, "%s: weak binds not coalesced: segment %s cannot be made writable (errno %d)",
+                     img.parsed.path.c_str(), ms.segname.c_str(), e);
+            return -1;
+        }
+        opened.push_back(&ms);
+    }
+    std::string err;
+    const auto& di = img.parsed.dyld_info;
+    const bool ok = apply_dyld_info_bind_region(img, resolver, di.weak_bind_off, di.weak_bind_size, false, true, err);
+    for (const MappedSegment* ms : opened) mprotect(reinterpret_cast<void*>(ms->start), ms->size, to_posix_prot(ms->initprot));
+    if (!ok) {
+        MLR_LOGW(kTag, "%s: weak binds not coalesced with the executable: %s", img.parsed.path.c_str(), err.c_str());
+        return -1;
+    }
+    MLR_LOGI(kTag, "%s: weak binds resolved again with the executable's exports (dyld weak coalescing)",
+             dylib_basename(img.parsed.path).c_str());
+    return 1;
 }
 
 }  // namespace machlator::loader

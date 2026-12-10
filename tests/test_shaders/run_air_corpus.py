@@ -24,12 +24,12 @@ METAL = ROOT / "runtime" / "graphics" / "metal"
 TRANSLATOR = [METAL / f"{n}.cpp" for n in (
     "air_decode", "air_layout", "air_const_hoist", "air_rt_link", "air_lower", "air_lower_interface",
     "air_lower_memory", "air_lower_cfg", "air_lower_ops", "air_lower_textures", "air_lower_builtins",
-    "air_cfg_struct")]
-HEADERS = [METAL / n for n in ("air_module.hpp", "air_lower.hpp", "air_cfg_struct.hpp", "metal_shaders.hpp")]
+    "air_cfg_struct", "constexpr_sampler")]
+HEADERS = list(METAL.glob("*.hpp"))
 SOURCES = [ROOT / "tests" / "test_shaders" / "air_corpus_main.cpp"] + TRANSLATOR + [
     METAL / "metal_shaders.cpp",
     METAL / "spirv_relaxed.cpp",  # metal_shaders.cpp calls it (P3 experiment)
-]
+] + [METAL / f"{n}.cpp" for n in ("msl_preprocess", "msl_lexer", "msl_parser", "msl_to_air")]  # MSL libraries
 
 
 def find_spirv_val():

@@ -1,24 +1,31 @@
-#include "ue4_shims.hpp"
+#include "darwin_compat_shims.hpp"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <malloc.h>
+#include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
+#include <strings.h>
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -37,15 +44,23 @@
 #include <unordered_set>
 #include <vector>
 
-#include "../../core/logger.hpp"
-#include "../../darwin/darwin_abi.hpp"
-#include "../../objc/objc_runtime.hpp"
-#include "../../frameworks/frameworks_core.hpp"
+#include "../core/logger.hpp"
+#include "../darwin/darwin_abi.hpp"
+#include "../darwin/darwin_commoncrypto.hpp"
+#include "../darwin/darwin_libsystem_ext.hpp"
+#include "carbon_keylayout.hpp"
+#include "../objc/objc_runtime.hpp"
+#include "frameworks_core.hpp"
+#include "steam_bridge.hpp"
+#include "av_media.hpp"
+#include "../vfs/net_vfs.hpp"
 
 extern "C" void* darwin_Block_copy(void* blk);
 extern "C" void darwin_Block_release(void* blk);
 extern "C" void darwin_os_unfair_lock_lock_with_flags(uint32_t* lock, uint32_t options);
 extern "C" uint64_t darwin_mach_absolute_time();
+extern "C" void* darwin_dlopen(const char* path, int mode);
+extern "C" void* darwin_dlsym(void* handle, const char* symbol);
 
 // ioctl is variadic: Darwin arm64 passes the third argument on the stack, not in x2.
 extern "C" int ue4_ioctl_impl(int fd, unsigned long request, void* arg);
@@ -66,6 +81,8 @@ namespace {
 constexpr const char* kTag = "MLR_UE4";
 
 loader::DyldRuntime* g_dyld = nullptr;
+// The resolver of the run, for the few shims that pass a call on to another host function by its Mac name.
+loader::SymbolResolver* g_resolver = nullptr;
 pthread_t g_main_pthread{};
 
 bool on_main_thread() { return pthread_equal(pthread_self(), g_main_pthread) != 0; }
@@ -258,9 +275,10 @@ int ue4_mkstemp(char* tmpl) {
         return -1;
     }
     std::string host = darwin::remap_darwin_path(tmpl);
+    vfs::prepare_create(host);  // a network game's folder: the file lands in the overlay (runtime/vfs)
     std::vector<char> buf(host.begin(), host.end());
     buf.push_back('\0');
-    const int fd = ::mkstemp(buf.data());
+    const int fd = darwin::guest_fd_adopt(::mkstemp(buf.data()));  // the game's: its close() may close it
     if (fd < 0) return fail_with_host_errno();
     // Write the generated suffix (the X's) back into the caller's template.
     const size_t n = std::strlen(tmpl), m = buf.size() - 1;
@@ -393,8 +411,15 @@ bool darwin_sockopt_to_host(int level, int name, int& hlevel, int& hname) {
         }
     }
     if (level == IPPROTO_TCP) {
-        if (name == 0x10) hname = 4;  // TCP_KEEPALIVE -> TCP_KEEPIDLE
-        return true;
+        switch (name) {
+            case 0x01: hname = TCP_NODELAY; return true;
+            case 0x02: hname = TCP_MAXSEG; return true;
+            case 0x10: hname = TCP_KEEPIDLE; return true;   // TCP_KEEPALIVE
+            case 0x101: hname = TCP_KEEPINTVL; return true;
+            case 0x102: hname = TCP_KEEPCNT; return true;
+            case 0x201: hname = TCP_NOTSENT_LOWAT; return true;
+            default: return false;  // TCP_NOOPT 0x04, TCP_NOPUSH 0x08, TCP_CONNECTIONTIMEOUT 0x20, ...: Darwin only
+        }
     }
     if (level == IPPROTO_IP) {
         switch (name) {
@@ -423,12 +448,54 @@ bool darwin_sockopt_to_host(int level, int name, int& hlevel, int& hname) {
     return true;
 }
 int ue4_setsockopt(int fd, int level, int name, const void* val, socklen_t len) {
-    int hl = 0, hn = 0;
-    if (!darwin_sockopt_to_host(level, name, hl, hn)) {
-        UE4_ONCE("setsockopt", "Darwin-only socket option ignored (returns 0)");
+    // SO_NOSIGPIPE (0x1022): a write to a socket the peer closed must not kill the process. Linux has no such socket
+    // option (send / sendto / sendmsg here pass MSG_NOSIGNAL), so for write() and SSL libraries that write() the
+    // signal is ignored for the whole process, once a socket asks for it (0.2.20: the EOS SDK's web socket).
+    if (level == kDarwinSolSocket && name == 0x1022 && val && len >= 4 && *static_cast<const int*>(val) != 0) {
+        static std::once_flag s_once;
+        std::call_once(s_once, [] {
+            struct sigaction cur{};
+            if (::sigaction(SIGPIPE, nullptr, &cur) == 0 && cur.sa_handler == SIG_DFL) {
+                ::signal(SIGPIPE, SIG_IGN);
+                MLR_LOGI(kTag, "SO_NOSIGPIPE asked for: SIGPIPE is ignored for the process (Linux has no such option)");
+            }
+        });
         return 0;
     }
-    return ::setsockopt(fd, hl, hn, val, len) == 0 ? 0 : fail_with_host_errno();
+    int hl = 0, hn = 0;
+    const bool known = darwin_sockopt_to_host(level, name, hl, hn);
+    // SO_SNDTIMEO / SO_RCVTIMEO: Darwin's struct timeval is {long tv_sec; int tv_usec} plus 4 bytes of padding, Linux
+    // reads a long tv_usec, so the padding (whatever the game's stack held) became its high half and the call failed
+    // with EDOM or set a wrong timeout. Converted here (until 2026-12-09 passed through).
+    if (known && hl == SOL_SOCKET && (hn == SO_SNDTIMEO || hn == SO_RCVTIMEO) && val && len >= 12) {
+        struct timeval tv{};
+        std::memcpy(&tv.tv_sec, val, sizeof(int64_t));
+        int32_t usec = 0;
+        std::memcpy(&usec, static_cast<const uint8_t*>(val) + 8, sizeof(usec));
+        tv.tv_usec = usec;
+        if (::setsockopt(fd, hl, hn, &tv, sizeof(tv)) == 0) return 0;
+        return fail_with_host_errno();
+    }
+    const int r = known ? ::setsockopt(fd, hl, hn, val, len) : 0;
+    const int e = errno;
+    {
+        // Socket journal (MLR_NET): each Darwin option once, with what it became here.
+        static std::mutex s_mtx;
+        static std::unordered_set<uint64_t> s_seen;
+        std::lock_guard lock(s_mtx);
+        if (s_seen.size() < 64 && s_seen.insert((static_cast<uint64_t>(level) << 32) | static_cast<uint32_t>(name)).second) {
+            const int v = (val && len >= 4) ? *static_cast<const int*>(val) : 0;
+            if (!known) {
+                MLR_LOGI("MLR_NET", "setsockopt(fd %d, level 0x%x, option 0x%x, value %d): Darwin-only option, ignored "
+                         "(returns 0)", fd, level, name, v);
+            } else {
+                MLR_LOGI("MLR_NET", "setsockopt(fd %d, level 0x%x, option 0x%x -> Linux %d/%d, value %d) -> %s", fd, level,
+                         name, hl, hn, v, r == 0 ? "0" : std::strerror(e));
+            }
+        }
+    }
+    errno = e;
+    return r == 0 ? 0 : fail_with_host_errno();
 }
 int ue4_getsockopt(int fd, int level, int name, void* val, socklen_t* len) {
     int hl = 0, hn = 0;
@@ -445,6 +512,32 @@ int ue4_getsockopt(int fd, int level, int name, void* val, socklen_t* len) {
         return -1;
     }
     return ::getsockopt(fd, hl, hn, val, len) == 0 ? 0 : fail_with_host_errno();
+}
+
+// Darwin struct protoent (same field order as Bionic's, spelled out because it is handed to the game).
+struct DarwinProtoent {
+    const char* p_name;
+    const char* const* p_aliases;
+    int p_proto;
+};
+void* darwin_protoent(const char* name, int number) {
+    static const char* const kIp[] = {"IP", nullptr};
+    static const char* const kIcmp[] = {"ICMP", nullptr};
+    static const char* const kTcp[] = {"TCP", nullptr};
+    static const char* const kUdp[] = {"UDP", nullptr};
+    static const char* const kIpv6[] = {"IPV6", nullptr};
+    static const char* const kIcmpv6[] = {"IPV6-ICMP", "ICMPV6", nullptr};
+    static const DarwinProtoent kTable[] = {
+        {"ip", kIp, 0}, {"icmp", kIcmp, 1}, {"tcp", kTcp, 6}, {"udp", kUdp, 17}, {"ipv6", kIpv6, 41},
+        {"ipv6-icmp", kIcmpv6, 58},
+    };
+    for (const DarwinProtoent& p : kTable) {
+        bool hit = name == nullptr ? p.p_proto == number : strcasecmp(name, p.p_name) == 0;
+        for (const char* const* a = p.p_aliases; !hit && name && *a; ++a) hit = strcasecmp(name, *a) == 0;
+        if (hit) return const_cast<DarwinProtoent*>(&p);
+    }
+    MLR_LOGW(kTag, "getprotobyname/number: unknown protocol '%s' / %d -> NULL", name ? name : "", number);
+    return nullptr;
 }
 
 int darwin_af_to_host(int af) { return af == 30 ? AF_INET6 : af; }
@@ -697,6 +790,48 @@ void ue4_osspinlock_unlock(int32_t* lock) {
     reinterpret_cast<std::atomic<int32_t>*>(lock)->store(0, std::memory_order_release);
 }
 
+// --- OSAtomic arithmetic and compare-and-swap (libkern/OSAtomic.h) -----------------------------------------------------
+// Palworld (UE 5) calls OSMemoryBarrier and OSAtomicCompareAndSwap32Barrier from its static initializers (log
+// 20261206_111717: both unresolved, the unresolved stub's return value kept a retry loop spinning until the player
+// closed the game). The whole family is given here, each as the atomic operation it names; the "Barrier" variants are
+// the same operation (every one of these is sequentially consistent). The value is the last argument, as on macOS.
+void ue4_os_memory_barrier() { std::atomic_thread_fence(std::memory_order_seq_cst); }
+bool ue4_osatomic_cas32(int32_t old_value, int32_t new_value, int32_t* value) {
+    return reinterpret_cast<std::atomic<int32_t>*>(value)->compare_exchange_strong(old_value, new_value);
+}
+bool ue4_osatomic_cas64(int64_t old_value, int64_t new_value, int64_t* value) {
+    return reinterpret_cast<std::atomic<int64_t>*>(value)->compare_exchange_strong(old_value, new_value);
+}
+// The results are the NEW values (OSAtomicAdd32 and friends), except the "Orig" bit operations.
+int32_t ue4_osatomic_add32(int32_t amount, int32_t* value) {
+    return reinterpret_cast<std::atomic<int32_t>*>(value)->fetch_add(amount) + amount;
+}
+int64_t ue4_osatomic_add64(int64_t amount, int64_t* value) {
+    return reinterpret_cast<std::atomic<int64_t>*>(value)->fetch_add(amount) + amount;
+}
+int32_t ue4_osatomic_inc32(int32_t* value) { return ue4_osatomic_add32(1, value); }
+int32_t ue4_osatomic_dec32(int32_t* value) { return ue4_osatomic_add32(-1, value); }
+int64_t ue4_osatomic_inc64(int64_t* value) { return ue4_osatomic_add64(1, value); }
+int64_t ue4_osatomic_dec64(int64_t* value) { return ue4_osatomic_add64(-1, value); }
+int32_t ue4_osatomic_or32(uint32_t mask, uint32_t* value) {
+    return static_cast<int32_t>(reinterpret_cast<std::atomic<uint32_t>*>(value)->fetch_or(mask) | mask);
+}
+int32_t ue4_osatomic_and32(uint32_t mask, uint32_t* value) {
+    return static_cast<int32_t>(reinterpret_cast<std::atomic<uint32_t>*>(value)->fetch_and(mask) & mask);
+}
+int32_t ue4_osatomic_xor32(uint32_t mask, uint32_t* value) {
+    return static_cast<int32_t>(reinterpret_cast<std::atomic<uint32_t>*>(value)->fetch_xor(mask) ^ mask);
+}
+int32_t ue4_osatomic_or32_orig(uint32_t mask, uint32_t* value) {
+    return static_cast<int32_t>(reinterpret_cast<std::atomic<uint32_t>*>(value)->fetch_or(mask));
+}
+int32_t ue4_osatomic_and32_orig(uint32_t mask, uint32_t* value) {
+    return static_cast<int32_t>(reinterpret_cast<std::atomic<uint32_t>*>(value)->fetch_and(mask));
+}
+int32_t ue4_osatomic_xor32_orig(uint32_t mask, uint32_t* value) {
+    return static_cast<int32_t>(reinterpret_cast<std::atomic<uint32_t>*>(value)->fetch_xor(mask));
+}
+
 // --- dispatch -----------------------------------------------------------------------------------------------------------
 void ue4_dispatch_retain(void* obj) { objc::retain_object(static_cast<objc::ObjcObject*>(obj)); }
 // dispatch_time_t: bit 63 clear = uptime ns (mach_absolute_time, timebase 1/1 here); bits 63..62 = 11 = wall clock as
@@ -808,8 +943,11 @@ void ue4_mig_port_noop(uint32_t) {}
 // mach_msg(msg, option, send_size, rcv_size, rcv_name, timeout, notify)
 constexpr int kMachSendMsg = 0x1, kMachRcvMsg = 0x2, kMachRcvTimeout = 0x100;
 constexpr int kMachRcvTimedOut = 0x10004003, kMachSendInvalidDest = 0x10000003;
-int ue4_mach_msg(void* msg, int option, uint32_t, uint32_t, uint32_t rcv_name, uint32_t timeout, uint32_t) {
-    (void)msg;
+int ue4_mach_msg(void* msg, int option, uint32_t send_size, uint32_t rcv_size, uint32_t rcv_name, uint32_t timeout,
+                 uint32_t) {
+    // Steam mode: libsteam_api.dylib's questions to the Steam client (steam_bridge.cpp).
+    int steam_rc = 0;
+    if (steam_bridge_mach_msg(msg, option, send_size, rcv_size, rcv_name, &steam_rc)) return steam_rc;
     if (option & kMachRcvMsg) {
         if (option & kMachSendMsg) {
             UE4_ONCE("mach_msg (send + receive)", "no Mach IPC here: MACH_SEND_INVALID_DEST");
@@ -974,6 +1112,11 @@ int vm_alloc(uint64_t* addr, uint64_t size, int flags, uint64_t mask) {
     if (!addr || size == 0) return kKernInvalidArgument;
     const size_t len = round_page(size);
     if (!(flags & kVmFlagsAnywhere)) {
+        // Below 4 GiB is __PAGEZERO on macOS and ART's Java heap here: never mapped over (see darwin_mmap).
+        if (*addr < (uint64_t{1} << 32)) {
+            UE4_ONCE("mach_vm_allocate fixed below 4 GiB", "refused (KERN_NO_SPACE): ART's heap lives there");
+            return kKernNoSpace;
+        }
         int mf = MAP_PRIVATE | MAP_ANONYMOUS | ((flags & kVmFlagsOverwrite) ? MAP_FIXED : 0x100000 /* NOREPLACE */);
         void* want = reinterpret_cast<void*>(*addr);
         void* p = ::mmap(want, len, PROT_READ | PROT_WRITE, mf, -1, 0);
@@ -1003,6 +1146,10 @@ int vm_alloc(uint64_t* addr, uint64_t size, int flags, uint64_t mask) {
 int ue4_mach_vm_allocate(uint32_t, uint64_t* addr, uint64_t size, int flags) { return vm_alloc(addr, size, flags, 0); }
 int ue4_mach_vm_deallocate(uint32_t, uint64_t addr, uint64_t size) {
     if (size == 0) return kKernSuccess;
+    if (addr < (uint64_t{1} << 32)) {
+        UE4_ONCE("mach_vm_deallocate below 4 GiB", "refused (KERN_INVALID_ADDRESS): ART's heap lives there");
+        return kKernInvalidArgument;
+    }
     return ::munmap(reinterpret_cast<void*>(addr), round_page(size)) == 0 ? kKernSuccess : kKernInvalidArgument;
 }
 // mach_vm_map(task, *addr, size, mask, flags, object, offset, copy, cur_prot, max_prot, inheritance)
@@ -1092,6 +1239,12 @@ DarwinMallocZone* new_zone(const char* name) {
     return z;
 }
 DarwinMallocZone* ue4_malloc_create_zone(size_t, unsigned) { return new_zone("MachlatorZone"); }
+// malloc_default_zone(): one record for the process heap, as on macOS (zone name "DefaultMallocZone"). Control
+// imports it (0.1.73: unresolved).
+DarwinMallocZone* ue4_malloc_default_zone() {
+    static DarwinMallocZone* const zone = new_zone("DefaultMallocZone");
+    return zone;
+}
 void ue4_malloc_destroy_zone(DarwinMallocZone*) {}  // the record stays: memory from it may still be freed
 size_t ue4_malloc_size(const void* p) { return p ? malloc_usable_size(const_cast<void*>(p)) : 0; }
 int ue4_malloc_zone_check(DarwinMallocZone*) { return 1; }
@@ -1104,6 +1257,135 @@ int ue4_notify_register_dispatch(const char* name, int* token, void*, void*) {
 }
 int ue4_notify_cancel(int) { return 0; }
 void ue4_os_log_internal(void*, void*, uint8_t, const char*, ...) {}
+
+// --- os_log ----------------------------------------------------------------------------------------------------------
+// _os_log_impl(dso, log, type, format, buf, size): the compiler packs the arguments into `buf` (libtrace layout:
+// summary byte, argument count, then per argument a descriptor byte -- type in the high nibble: 0 scalar, 1 count,
+// 2 string, 3 pointer, 4 object; privacy flags in the low one -- a size byte and the bytes). The message is formatted
+// here from the format string and those arguments and written to the run's log under MLR_OSLOG. os_log objects are
+// a subsystem and a category kept for the line's prefix.
+struct OsLogObj {
+    std::string subsystem;
+    std::string category;
+};
+OsLogObj g_os_log_default{"", ""};
+
+std::string os_log_format(const char* fmt, const uint8_t* buf, uint32_t size) {
+    struct Arg {
+        uint8_t type = 0;
+        uint8_t size = 0;
+        const uint8_t* data = nullptr;
+    };
+    std::vector<Arg> args;
+    if (buf && size >= 2) {
+        const uint32_t count = buf[1];
+        uint32_t p = 2;
+        for (uint32_t i = 0; i < count && p + 2 <= size; ++i) {
+            Arg a;
+            a.type = buf[p] >> 4;
+            a.size = buf[p + 1];
+            p += 2;
+            if (p + a.size > size) break;
+            a.data = buf + p;
+            p += a.size;
+            args.push_back(a);
+        }
+    }
+    size_t next = 0;
+    auto take = [&]() -> const Arg* { return next < args.size() ? &args[next++] : nullptr; };
+    auto as_u64 = [](const Arg* a) -> uint64_t {
+        uint64_t v = 0;
+        if (a && a->data) std::memcpy(&v, a->data, std::min<size_t>(a->size, sizeof(v)));
+        return v;
+    };
+    std::string out;
+    if (!fmt) return out;
+    for (const char* c = fmt; *c; ++c) {
+        if (*c != '%') { out += *c; continue; }
+        if (c[1] == '%') { out += '%'; ++c; continue; }
+        ++c;
+        if (*c == '{') {  // %{public}s, %{private}@, %{time_t}d ...: the annotation is dropped
+            while (*c && *c != '}') ++c;
+            if (*c) ++c;
+        }
+        std::string spec = "%";
+        int precision = -1;
+        while (*c && std::strchr("-+ #0", *c)) spec += *c++;
+        if (*c == '*') { take(); ++c; }  // width from an argument: not applied
+        while (*c && std::isdigit(static_cast<unsigned char>(*c))) spec += *c++;
+        if (*c == '.') {
+            ++c;
+            if (*c == '*') { precision = static_cast<int>(as_u64(take())); ++c; }  // %.*s / %.*P: a count argument
+            else {
+                std::string digits;
+                while (*c && std::isdigit(static_cast<unsigned char>(*c))) digits += *c++;
+                precision = digits.empty() ? 0 : std::atoi(digits.c_str());
+            }
+        }
+        bool wide = false;
+        while (*c && std::strchr("hlLqjzt", *c)) { if (*c == 'l' || *c == 'q' || *c == 'j' || *c == 'z' || *c == 't') wide = true; ++c; }
+        if (!*c) break;
+        const char conv = *c;
+        const Arg* a = take();
+        char tmp[128];
+        switch (conv) {
+            case 'd': case 'i': {
+                const uint64_t raw = as_u64(a);
+                const int64_t v = (a && a->size == 4) || !wide ? static_cast<int64_t>(static_cast<int32_t>(raw)) : static_cast<int64_t>(raw);
+                std::snprintf(tmp, sizeof(tmp), (spec + "lld").c_str(), static_cast<long long>(v));
+                out += tmp;
+                break;
+            }
+            case 'u': case 'x': case 'X': case 'o': {
+                uint64_t v = as_u64(a);
+                if (a && a->size == 4) v = static_cast<uint32_t>(v);
+                std::snprintf(tmp, sizeof(tmp), (spec + "ll" + conv).c_str(), static_cast<unsigned long long>(v));
+                out += tmp;
+                break;
+            }
+            case 'c': out += static_cast<char>(as_u64(a)); break;
+            case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': case 'a': case 'A': {
+                double v = 0;
+                if (a && a->data && a->size == 8) std::memcpy(&v, a->data, 8);
+                else if (a && a->data && a->size == 4) { float f; std::memcpy(&f, a->data, 4); v = f; }
+                if (precision >= 0) spec += "." + std::to_string(precision);
+                std::snprintf(tmp, sizeof(tmp), (spec + conv).c_str(), v);
+                out += tmp;
+                break;
+            }
+            case 'p': std::snprintf(tmp, sizeof(tmp), "0x%llx", static_cast<unsigned long long>(as_u64(a))); out += tmp; break;
+            case 's': {
+                const char* s = reinterpret_cast<const char*>(as_u64(a));
+                if (!a || a->type != 2) out += "<?>";
+                else if (!s) out += "(null)";
+                else out += precision >= 0 ? std::string(s, strnlen(s, precision)) : std::string(s);
+                break;
+            }
+            case '@': {
+                void* o = reinterpret_cast<void*>(as_u64(a));
+                if (!o) { out += "(null)"; break; }
+                void* d = objc::mlr_objc_msgSend(o, objc::register_selector("description"));
+                const char* s = d ? static_cast<const char*>(objc::mlr_objc_msgSend(d, objc::register_selector("UTF8String"))) : nullptr;
+                out += s ? s : "<object>";
+                break;
+            }
+            case 'P': out += "<data " + std::to_string(precision < 0 ? 0 : precision) + " bytes>"; break;
+            default: out += spec + conv; break;
+        }
+    }
+    return out;
+}
+
+void os_log_emit(void* log, uint8_t type, const char* fmt, const uint8_t* buf, uint32_t size) {
+    // A debug message the game sent without asking os_log_type_enabled: dropped before it is formatted, as on a Mac.
+    if (type == 0x02 && ::machlator::min_log_level() != ::machlator::LogLevel::Debug) return;
+    const auto* l = static_cast<const OsLogObj*>(log);
+    const std::string msg = os_log_format(fmt, buf, size);
+    const char* kind = type == 0x10 ? "error" : type == 0x11 ? "fault" : type == 0x01 ? "info" : type == 0x02 ? "debug" : "default";
+    const std::string prefix = (l && !l->subsystem.empty()) ? "[" + l->subsystem + (l->category.empty() ? "" : ":" + l->category) + "] " : "";
+    if (type >= 0x10) MLR_LOGW("MLR_OSLOG", "%s(%s) %s", prefix.c_str(), kind, msg.c_str());
+    else MLR_LOGI("MLR_OSLOG", "%s(%s) %s", prefix.c_str(), kind, msg.c_str());
+}
 int ue4_check_fd_set_overflow(int, const void*, int) { return 1; }
 
 // =====================================================================================================================
@@ -1121,6 +1403,7 @@ struct RunLoopObj : objc::ObjcObject {
     std::vector<std::string> mode_stack;
     bool woken = false;
     bool is_main = false;
+    std::atomic<bool> stop{false};  // CFRunLoopStop: the innermost run of this loop returns kCFRunLoopRunStopped
 };
 struct RlSource : objc::ObjcObject {
     uintptr_t ctx[10] = {};  // CFRunLoopSourceContext version 0
@@ -1141,7 +1424,7 @@ std::atomic<uint64_t> g_main_handled{0};
 
 constexpr const char* kDefaultMode = "kCFRunLoopDefaultMode";
 constexpr const char* kCommonModes = "kCFRunLoopCommonModes";
-constexpr int32_t kRunFinished = 1, kRunTimedOut = 3, kRunHandledSource = 4;
+constexpr int32_t kRunFinished = 1, kRunStopped = 2, kRunTimedOut = 3, kRunHandledSource = 4;
 
 RunLoopObj* new_run_loop(bool is_main) {
     auto* rl = objc::make_object<RunLoopObj>(g_cls_runloop);
@@ -1339,6 +1622,10 @@ int32_t run_in_mode(const std::string& mode, double seconds, bool return_after_s
             result = kRunHandledSource;
             break;
         }
+        if (rl->stop.exchange(false, std::memory_order_acq_rel)) {
+            result = kRunStopped;
+            break;
+        }
         const auto now = clock::now();
         if (now >= deadline) break;
         const auto left_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
@@ -1347,7 +1634,7 @@ int32_t run_in_mode(const std::string& mode, double seconds, bool return_after_s
         } else {
             std::unique_lock lock(rl->mtx);
             rl->cv.wait_until(lock, std::min(deadline, now + std::chrono::milliseconds(100)),
-                              [&] { return rl->woken || any_signaled_locked(rl, mode); });
+                              [&] { return rl->woken || rl->stop.load() || any_signaled_locked(rl, mode); });
             rl->woken = false;
         }
     }
@@ -1359,6 +1646,20 @@ int32_t run_in_mode(const std::string& mode, double seconds, bool return_after_s
 }
 int32_t ue4_cf_runloop_run_in_mode(void* mode_obj, double seconds, bool return_after_source) {
     return run_in_mode(mode_obj ? cf_string_utf8(mode_obj) : kDefaultMode, seconds, return_after_source);
+}
+// CFRunLoopRun: the default mode until CFRunLoopStop, or until the loop has no source in it (kCFRunLoopRunFinished),
+// as CoreFoundation does. Unity's player calls it (UnityPlayer.dylib +0xd4535c) and stops it (+0xd43380).
+void cf_runloop_run() {
+    for (;;) {
+        const int32_t r = run_in_mode(kDefaultMode, 1.0e10, false);
+        if (r == kRunStopped || r == kRunFinished) return;
+    }
+}
+void cf_runloop_stop(void* rl_raw) {
+    if (RunLoopObj* rl = as_run_loop(rl_raw)) {
+        rl->stop.store(true, std::memory_order_release);
+        wake_loop(rl);
+    }
 }
 
 // NSRunLoop: the CFRunLoop objects are of class NSRunLoop (-getCFRunLoop answers self).
@@ -1398,6 +1699,7 @@ struct ThreadInfo {
     std::string name;
     std::atomic<bool> cancelled{false}, started{false}, finished{false};
     bool is_main = false;
+    std::atomic<void*> dictionary{nullptr};  // -threadDictionary, made on first use
 };
 objc::ObjcClass* g_cls_nsthread = nullptr;
 std::mutex g_thread_mtx;
@@ -1470,6 +1772,24 @@ void nsthread_set_name(objc::ObjcObject* self, objc::SEL, void* name) {
     }
 }
 void* nsthread_name(objc::ObjcObject* self, objc::SEL) { return cf_make_string(thread_info(self)->name); }
+// -[NSThread threadDictionary]: one NSMutableDictionary per thread object, made on first use. Mono's
+// mono-threads-mach keeps its MonoDeadLetter there for every thread it registers (SoC 0.1.100: unanswered, the
+// message went to nil). The dictionary lives as long as the thread object, which here is never freed for threads
+// this runtime did not start, so the dead letter's -dealloc (Mono's detach on thread exit) does not run; Mono
+// detaches those threads through its own pthread key destructor as well.
+void* nsthread_thread_dictionary(objc::ObjcObject* self, objc::SEL) {
+    if (!self) return nullptr;
+    ThreadInfo* i = thread_info(self);
+    if (void* d = i->dictionary.load(std::memory_order_acquire)) return d;
+    objc::ObjcClass* cls = objc::lookup_class("NSMutableDictionary");
+    void* made = cls ? msg(cls, "dictionary") : nullptr;  // +1: kept by the thread object
+    void* expected = nullptr;
+    if (made && !i->dictionary.compare_exchange_strong(expected, made, std::memory_order_acq_rel)) {
+        objc::release_object(static_cast<objc::ObjcObject*>(made));
+        return expected;
+    }
+    return made;
+}
 void nsthread_cancel(objc::ObjcObject* self, objc::SEL) { thread_info(self)->cancelled = true; }
 bool nsthread_is_cancelled(objc::ObjcObject* self, objc::SEL) { return thread_info(self)->cancelled; }
 bool nsthread_is_finished(objc::ObjcObject* self, objc::SEL) { return thread_info(self)->finished; }
@@ -1551,6 +1871,7 @@ const std::unordered_map<std::string, std::string>& info_plist() {
     static const std::unordered_map<std::string, std::string> s_map = [] {
         std::unordered_map<std::string, std::string> m;
         const std::string path = bundle_dir() + "/Contents/Info.plist";
+        vfs::ensure_file(path);  // a network game (runtime/vfs)
         std::ifstream f(path);
         if (!f) {
             MLR_LOGW(kTag, "Info.plist not readable at %s: CFBundle / NSBundle info keys answer nil", path.c_str());
@@ -1611,20 +1932,149 @@ void* path_to_url(void* path) {
     return (path && url_cls) ? msg(url_cls, "fileURLWithPath:", path) : nullptr;
 }
 
+// -[NSBundle URLForResource:withExtension:] of the main bundle: a file URL in Contents/Resources, nil when the file is
+// not there. Every name asked is logged once (Unity asks one early in PlayerMain, SoC 0.1.100, which was unanswered).
+void* nsbundle_url_for_resource(objc::ObjcObject*, objc::SEL, void* name, void* ext) {
+    void* path = resource_path_for(name, ext, nullptr);
+    static std::mutex s_mtx;
+    static std::unordered_set<std::string> s_logged;
+    const std::string asked = (name ? cf_string_utf8(name) : std::string()) + "." + (ext ? cf_string_utf8(ext) : "");
+    bool first = false;
+    {
+        std::lock_guard lock(s_mtx);
+        first = s_logged.insert(asked).second;
+    }
+    if (first) {
+        MLR_LOGI(kTag, "-[NSBundle(main) URLForResource:'%s'] -> %s, from %s", asked.c_str(),
+                 path ? "found in Contents/Resources" : "not in Contents/Resources (nil)",
+                 caller_text(__builtin_return_address(0)).c_str());
+    }
+    return path_to_url(path);
+}
+
 void* ue4_cf_bundle_get_main() { return main_bundle(); }
 void* ue4_cf_bundle_get_info_value(void*, void* key) { return info_value(key); }
 void* ue4_cf_bundle_copy_resource_url(void*, void* name, void* type, void* subdir) {
     return path_to_url(resource_path_for(name, type, subdir));
 }
-void* ue4_cf_bundle_create(void*, void* url) {
-    MLR_LOGW(kTag, "CFBundleCreate(%s) from %s: other bundles are not supported (NULL)",
-             url ? cf_string_utf8(msg(url, "path")).c_str() : "(null)", caller_text(__builtin_return_address(0)).c_str());
-    return nullptr;
+// Loadable bundles of the game (Contents/PlugIns/<name>.bundle, native plugins of Unity and Mono's P/Invoke):
+// CFBundleCreate gives a bundle object for a folder that holds Contents/MacOS/<CFBundleExecutable>; the executable
+// is loaded as a Mach-O by the runtime's dlopen when it is first needed (CFBundleLoadExecutable or the first
+// CFBundleGetFunctionPointerForName), and functions are looked up in it with dlsym. One object per path, kept for the
+// life of the process as CFBundle does (CFBundleCreate on the same path answers the same bundle, +1). A folder that
+// is not there or has no executable answers NULL, logged once per path.
+struct PluginBundle {
+    std::string path;        // the .bundle folder
+    std::string executable;  // Contents/MacOS/<CFBundleExecutable>
+    void* handle = nullptr;  // the runtime's dlopen handle once loaded
+    bool load_failed = false;
+};
+std::recursive_mutex g_plugin_mtx;  // recursive: a plugin's initializers may ask CFBundle again while it loads
+std::unordered_map<std::string, objc::ObjcObject*> g_plugin_by_path;
+std::unordered_map<const void*, PluginBundle> g_plugins;  // bundle object -> state
+
+objc::ObjcClass* plugin_bundle_class() {
+    static objc::ObjcClass* const s_cls = [] {
+        objc::ObjcClass* nsobj = objc::lookup_class("NSObject");
+        return objc::register_class("MLRPluginBundle", nsobj);
+    }();
+    return s_cls;
 }
-void* ue4_cf_bundle_get_function(void*, void* name) {
-    MLR_LOGW(kTag, "CFBundleGetFunctionPointerForName('%s') from %s: NULL", name ? cf_string_utf8(name).c_str() : "",
+std::string plugin_executable_name(const std::string& bundle) {
+    std::ifstream f(bundle + "/Contents/Info.plist");
+    if (f) {
+        std::stringstream ss;
+        ss << f.rdbuf();
+        const std::string text = ss.str();
+        static const std::regex re(R"(<key>CFBundleExecutable</key>\s*<string>([^<]*)</string>)");
+        std::smatch m;
+        if (std::regex_search(text, m, re)) return m[1].str();
+    }
+    // No (XML) Info.plist: the executable is named after the bundle, as Xcode makes it.
+    std::string name = bundle.substr(bundle.find_last_of('/') + 1);
+    const size_t dot = name.rfind('.');
+    if (dot != std::string::npos && dot > 0) name.resize(dot);
+    return name;
+}
+// The bundle's state, nullptr for anything that is not a plugin bundle (the main bundle among others).
+PluginBundle* plugin_of(const void* bundle) {
+    if (!bundle) return nullptr;
+    auto it = g_plugins.find(bundle);
+    return it == g_plugins.end() ? nullptr : &it->second;
+}
+bool plugin_load_locked(PluginBundle& p) {
+    if (p.handle) return true;
+    if (p.load_failed) return false;
+    p.handle = darwin_dlopen(p.executable.c_str(), 0);
+    p.load_failed = p.handle == nullptr;
+    MLR_LOGI(kTag, "Plugin bundle %s: executable %s %s", p.path.c_str(), p.executable.c_str(),
+             p.handle ? "loaded" : "did not load (see the dlopen line above)");
+    return p.handle != nullptr;
+}
+
+void* ue4_cf_bundle_create(void*, void* url) {
+    const std::string path = url ? cf_string_utf8(msg(url, "path")) : std::string();
+    std::string dir = path;
+    while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+    std::lock_guard lock(g_plugin_mtx);
+    if (auto it = g_plugin_by_path.find(dir); it != g_plugin_by_path.end()) {
+        if (it->second) objc::retain_object(it->second);
+        return it->second;
+    }
+    objc::ObjcObject* obj = nullptr;
+    struct stat st{};
+    if (!dir.empty() && ::stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+        const std::string exe = dir + "/Contents/MacOS/" + plugin_executable_name(dir);
+        if (::access(exe.c_str(), F_OK) == 0) {
+            obj = objc::alloc_object(plugin_bundle_class(), sizeof(objc::ObjcObject));
+            PluginBundle& p = g_plugins[obj];
+            p.path = dir;
+            p.executable = exe;
+            MLR_LOGI(kTag, "CFBundleCreate(%s) from %s: plugin bundle, executable %s", dir.c_str(),
+                     caller_text(__builtin_return_address(0)).c_str(), exe.c_str());
+        } else {
+            MLR_LOGW(kTag, "CFBundleCreate(%s) from %s: folder without its executable %s (NULL)", dir.c_str(),
+                     caller_text(__builtin_return_address(0)).c_str(), exe.c_str());
+        }
+    } else {
+        MLR_LOGW(kTag, "CFBundleCreate(%s) from %s: no such bundle folder (NULL)", path.empty() ? "(null)" : path.c_str(),
+                 caller_text(__builtin_return_address(0)).c_str());
+    }
+    g_plugin_by_path[dir] = obj;  // the cache keeps one reference; the caller gets its own
+    if (obj) objc::retain_object(obj);
+    return obj;
+}
+uint8_t cf_bundle_load_executable(void* bundle) {
+    std::lock_guard lock(g_plugin_mtx);
+    PluginBundle* p = plugin_of(bundle);
+    if (!p) return bundle == main_bundle() ? 1 : 0;  // the main executable is loaded
+    return plugin_load_locked(*p) ? 1 : 0;
+}
+uint8_t cf_bundle_is_executable_loaded(void* bundle) {
+    std::lock_guard lock(g_plugin_mtx);
+    PluginBundle* p = plugin_of(bundle);
+    if (!p) return bundle == main_bundle() ? 1 : 0;
+    return p->handle ? 1 : 0;
+}
+void* cf_bundle_lookup(void* bundle, void* name, const char* what) {
+    const std::string n = name ? cf_string_utf8(name) : std::string();
+    void* handle = nullptr;
+    {
+        std::lock_guard lock(g_plugin_mtx);
+        if (PluginBundle* p = plugin_of(bundle)) {
+            if (plugin_load_locked(*p)) handle = p->handle;
+        }
+    }
+    if (handle && !n.empty()) return darwin_dlsym(handle, n.c_str());  // dlsym logs the result
+    MLR_LOGW(kTag, "%s('%s') on bundle %p from %s: not a loaded plugin bundle (NULL)", what, n.c_str(), bundle,
              caller_text(__builtin_return_address(0)).c_str());
     return nullptr;
+}
+void* ue4_cf_bundle_get_function(void* bundle, void* name) {
+    return cf_bundle_lookup(bundle, name, "CFBundleGetFunctionPointerForName");
+}
+void* cf_bundle_get_data(void* bundle, void* name) {
+    return cf_bundle_lookup(bundle, name, "CFBundleGetDataPointerForName");
 }
 void* ue4_cf_url_copy_file_system_path(void* url, long) {
     if (!url) return nullptr;
@@ -1646,14 +2096,25 @@ void* ue4_cf_locale_get_value(void*, void* key) {
     std::lock_guard lock(s_mtx);
     void*& v = s_cache[k];
     if (v) return v;
-    if (k.find("LanguageCode") != std::string::npos) v = cf_make_string("en");
-    else if (k.find("CountryCode") != std::string::npos) v = cf_make_string("US");
-    else if (k.find("Identifier") != std::string::npos) v = cf_make_string("en_US");
-    else if (k.find("DecimalSeparator") != std::string::npos) v = cf_make_string(".");
-    else if (k.find("GroupingSeparator") != std::string::npos) v = cf_make_string(",");
-    else if (k.find("CurrencyCode") != std::string::npos) v = cf_make_string("USD");
-    else if (k.find("UsesMetric") != std::string::npos) v = nullptr;
-    else {
+    // The phone's locale (darwin::system_locale, from the launcher's MACHLATOR_LOCALE).
+    const darwin::SystemLocale& l = darwin::system_locale();
+    if (k.find("LanguageCode") != std::string::npos) v = cf_make_string(l.language);
+    else if (k.find("CountryCode") != std::string::npos) v = cf_make_string(l.country);
+    else if (k.find("Identifier") != std::string::npos) v = cf_make_string(l.identifier);
+    else if (k.find("DecimalSeparator") != std::string::npos) v = cf_make_string(l.decimal_separator);
+    else if (k.find("GroupingSeparator") != std::string::npos) v = cf_make_string(l.grouping_separator);
+    else if (k.find("CurrencyCode") != std::string::npos || k == "currency") v = cf_make_string(l.currency);
+    else if (k.find("CurrencySymbol") != std::string::npos) v = cf_make_string(l.currency_symbol);
+    // The phone's locale is language[-REGION] (no script part): NULL, as for "en_US" on a Mac.
+    else if (k.find("ScriptCode") != std::string::npos) return nullptr;
+    else if (k.find("UsesMetric") != std::string::npos || k == "kCFLocaleMeasurementSystemKey") {
+        if (k == "kCFLocaleMeasurementSystemKey") {
+            v = cf_make_string(l.metric ? "Metric" : "U.S.");
+        } else {
+            auto** b = static_cast<void**>(g_resolver->resolve("CoreFoundation", l.metric ? "_kCFBooleanTrue" : "_kCFBooleanFalse", true));
+            v = b ? *b : nullptr;
+        }
+    } else {
         MLR_LOGW(kTag, "CFLocaleGetValue('%s'): not known here (NULL)", k.c_str());
         return nullptr;
     }
@@ -1747,9 +2208,42 @@ int ue4_cg_acquire_fade(float, uint32_t* token) {
 }
 int ue4_cg_ok1(uint32_t) { return 0; }
 int ue4_cg_display_fade(uint32_t, float, float, float, float, float, float, int) { return 0; }
-void* ue4_cg_color_create(void*, const double*) { return make_opaque(); }
+// CGColor: an object with its colour space name and components (red, green, blue, alpha for the RGB spaces), read
+// back by CGColorGetComponents / GetNumberOfComponents / GetAlpha. Retain and release are CFRetain / CFRelease's.
+struct CGColorObj {
+    objc::ObjcObject base;
+    const char* space;
+    long count;
+    double comps[5];
+};
+objc::ObjcClass* g_cls_cgcolor = nullptr;
+struct CAFrameRateRangeF {
+    float minimum, maximum, preferred;
+};
+void* make_cg_color(const char* space, const double* comps, long count) {
+    auto* c = reinterpret_cast<CGColorObj*>(objc::alloc_object(g_cls_cgcolor, sizeof(CGColorObj)));
+    c->space = space;
+    c->count = std::clamp<long>(count, 0, 5);
+    for (long i = 0; i < c->count; ++i) c->comps[i] = comps ? comps[i] : 0.0;
+    return c;
+}
+bool is_cg_color(const void* c) {
+    return c && g_cls_cgcolor && objc::object_class(c) == g_cls_cgcolor;
+}
+void* ue4_cg_color_create(void*, const double* comps) { return make_cg_color("kCGColorSpaceDeviceRGB", comps, 4); }
 void* ue4_cg_color_space_rgb() { return make_opaque(); }
-bool ue4_cg_cursor_is_visible() { return cursor_mode() != kCursorLocked; }
+// Hiding the cursor nests on macOS: each CGDisplayHideCursor needs a CGDisplayShowCursor.
+std::atomic<int> g_cursor_hide_count{0};
+bool ue4_cg_cursor_is_visible() { return cursor_mode() != kCursorLocked && g_cursor_hide_count.load() <= 0; }
+int ue4_cg_hide_cursor(uint32_t) {
+    g_cursor_hide_count.fetch_add(1);
+    return 0;
+}
+int ue4_cg_show_cursor(uint32_t) {
+    int n = g_cursor_hide_count.load();
+    while (n > 0 && !g_cursor_hide_count.compare_exchange_weak(n, n - 1)) {}
+    return 0;
+}
 void* ue4_cg_display_mode_retain(void* mode) {
     objc::retain_object(static_cast<objc::ObjcObject*>(mode));
     return mode;
@@ -1852,6 +2346,23 @@ int32_t ue4_cv_display_link_stop(void* link) {
     return 0;
 }
 double ue4_cv_display_link_period(void*) { return 1.0 / refresh_hz(); }
+// CVDisplayLinkCreateWithCGDisplay: the one display (Unity's player, UnityPlayer.dylib +0x7ac800, then asks the
+// nominal period for the screen's refresh rate).
+int32_t cv_display_link_create_with_display(uint32_t display, void** out) {
+    const int32_t r = ue4_cv_display_link_create(out);
+    if (r == 0 && out && *out) static_cast<DisplayLinkObj*>(*out)->display = display;
+    return r;
+}
+// CVTime {int64 timeValue; int32 timeScale; int32 flags}: one frame of the screen's rate, in 1/1000 s steps of the
+// rate (60 Hz -> 1000 / 60000).
+struct CVTime {
+    int64_t time_value;
+    int32_t time_scale;
+    int32_t flags;
+};
+CVTime cv_display_link_nominal_period(void*) {
+    return CVTime{1000, static_cast<int32_t>(std::lround(refresh_hz() * 1000.0)), 0};
+}
 uint32_t ue4_cv_display_link_get_display(void* link) { return link ? static_cast<DisplayLinkObj*>(link)->display : 0; }
 int32_t ue4_cv_display_link_set_display(void* link, uint32_t d) {
     if (link) static_cast<DisplayLinkObj*>(link)->display = d;
@@ -2027,18 +2538,57 @@ int32_t ue4_io_service_open(uint32_t, uint32_t, uint32_t, uint32_t* connect) {
 // =====================================================================================================================
 // Carbon / CoreServices: keyboard layout
 // =====================================================================================================================
-void* ue4_tis_copy_current_layout() { return make_opaque(); }
-void* ue4_tis_get_property(void*, void* key) {
-    UE4_ONCE("TISGetInputSourceProperty", "no keyboard layout data here (NULL)");
-    (void)key;
-    return nullptr;
+// One input source: the U.S. keyboard layout ('uchr' data from carbon_keylayout.cpp). The Copy functions return it
+// retained (the caller releases it); its properties follow the Get rule and live as long as the source.
+void* g_tis_source = nullptr;
+void* g_tis_layout_data = nullptr;
+void* tis_source() {
+    static std::once_flag s_once;
+    std::call_once(s_once, [] {
+        g_tis_source = make_opaque();
+        const auto& uchr = us_keyboard_uchr();
+        g_tis_layout_data = g_cf_data_create ? g_cf_data_create(nullptr, uchr.data(), static_cast<long>(uchr.size())) : nullptr;
+        MLR_LOGI(kTag, "Keyboard input source: U.S. layout, 'uchr' data %zu bytes", uchr.size());
+    });
+    return g_tis_source;
 }
-uint8_t ue4_lm_get_kbd_type() { return 40; }  // ANSI
-int32_t ue4_uc_key_translate(const void*, uint16_t, uint16_t, uint32_t, uint32_t, uint32_t, uint32_t* dead_key_state,
-                             unsigned long, unsigned long* actual_length, uint16_t*) {
-    if (dead_key_state) *dead_key_state = 0;
-    if (actual_length) *actual_length = 0;
-    return -50;  // paramErr: no layout
+void* ue4_tis_copy_current_layout() {
+    void* s = tis_source();
+    objc::retain_object(static_cast<objc::ObjcObject*>(s));
+    return s;
+}
+void* ue4_tis_get_property(void* source, void* key) {
+    if (!source) return nullptr;
+    tis_source();
+    const std::string k = key ? cf_string_utf8(key) : "";
+    static std::mutex s_mtx;
+    static std::unordered_map<std::string, void*> s_values;
+    if (k == "TISPropertyUnicodeKeyLayoutData") return g_tis_layout_data;
+    std::lock_guard lock(s_mtx);
+    void*& v = s_values[k];
+    if (v) return v;
+    if (k == "TISPropertyInputSourceID") v = cf_make_string("com.apple.keylayout.US");
+    else if (k == "TISPropertyLocalizedName") v = cf_make_string("U.S.");
+    else if (k == "TISPropertyInputSourceType") v = cf_make_string("TISTypeKeyboardLayout");
+    else if (k == "TISPropertyInputSourceCategory") v = cf_make_string("TISCategoryKeyboardInputSource");
+    else if (k == "TISPropertyInputSourceLanguages") v = make_array({cf_make_string("en")});
+    else MLR_LOGW(kTag, "TISGetInputSourceProperty('%s'): not a property of this input source (NULL)", k.c_str());
+    return v;
+}
+uint8_t ue4_lm_get_kbd_type() { return 40; }  // gestaltUSBAndyANSIKbd: an ANSI keyboard
+int32_t ue4_uc_key_translate(const void* layout, uint16_t code, uint16_t action, uint32_t mods, uint32_t kbd_type,
+                             uint32_t options, uint32_t* dead_key_state, unsigned long max_len,
+                             unsigned long* actual_length, uint16_t* chars) {
+    const int32_t r =
+        uc_key_translate(layout, code, action, mods, kbd_type, options, dead_key_state, max_len, actual_length, chars);
+    static std::atomic<bool> s_logged{false};
+    if (!s_logged.exchange(true, std::memory_order_relaxed)) {
+        // Which keyboard path a game uses: UE builds its key-to-character map with this at start.
+        MLR_LOGI("MLR_INPUT", "Input path: UCKeyTranslate (first call: key %u action %u mods 0x%x -> status %d, %lu "
+                 "UTF-16 unit(s), first 0x%x)", code, action, mods, r, actual_length ? *actual_length : 0ul,
+                 (chars && actual_length && *actual_length) ? chars[0] : 0u);
+    }
+    return r;
 }
 
 // =====================================================================================================================
@@ -2140,6 +2690,42 @@ bool ue4_steam_init() {
     MLR_LOGI(kTag, "SteamAPI_Init -> false: Steam is not available, the game runs without it");
     return false;
 }
+// The flat init of Steamworks 1.58+ (Steamworks.NET 2024+ calls only this one; Songs of Conquest 1.12.21 log 203752):
+// ESteamAPIInitResult SteamInternal_SteamAPI_Init(const char* interface_versions, SteamErrMsg* out_err /* char[1024] */).
+// The same answer as SteamAPI_Init above: k_ESteamAPIInitResult_NoSteamClient (2) with its message -- a failure, nothing
+// is faked; without the export the game got EntryPointNotFoundException and its start stopped there.
+int32_t ue4_steam_internal_init(const char*, char* out_err) {
+    MLR_LOGI(kTag, "SteamInternal_SteamAPI_Init -> NoSteamClient: Steam is not available, the game runs without it");
+    if (out_err) std::snprintf(out_err, 1024, "%s", "Steam client is not running");
+    return 2;
+}
+// The questions Steamworks.NET asks before (or instead of) init, answered as a Mac without a running Steam client
+// answers them. Saleblazers (Unity IL2CPP, 0.2.22): BaseGameInstance.SetupOnlineSubsystems calls
+// SteamAPI_IsSteamRunning first; without the export it got EntryPointNotFoundException (earlier SteamAPI_GetHSteamPipe)
+// and NullReferenceExceptions after it.
+bool ue4_steam_is_running() {
+    static std::atomic<bool> s_logged{false};
+    if (!s_logged.exchange(true)) MLR_LOGI(kTag, "SteamAPI_IsSteamRunning -> false (offline: no Steam client here)");
+    return false;
+}
+// ESteamAPIInitResult SteamAPI_InitFlat(SteamErrMsg* out_err): the same failure as SteamInternal_SteamAPI_Init.
+int32_t ue4_steam_init_flat(char* out_err) {
+    MLR_LOGI(kTag, "SteamAPI_InitFlat -> NoSteamClient: Steam is not available, the game runs without it");
+    if (out_err) std::snprintf(out_err, 1024, "%s", "Steam client is not running");
+    return 2;
+}
+bool ue4_steam_false() { return false; }
+void ue4_steam_void_pipe(int32_t) {}
+// SteamAPI_ManualDispatch_GetNextCallback(HSteamPipe, CallbackMsg_t*): no pipe, so never a callback.
+bool ue4_steam_no_callback(int32_t, void*) { return false; }
+// SteamAPI_ManualDispatch_GetAPICallResult(pipe, call, out, size, expected, failed*): no call ever completes.
+bool ue4_steam_no_call_result(int32_t, uint64_t, void*, int32_t, int32_t, bool* failed) {
+    if (failed) *failed = true;
+    return false;
+}
+void ue4_steam_void_ptr_u64(void*, uint64_t) {}
+void* ue4_steam_null0() { return nullptr; }
+uint64_t ue4_steam_zero64() { return 0; }
 void ue4_steam_void() {}
 void ue4_steam_void2(void*, int) {}
 void ue4_steam_void1(void*) {}
@@ -2226,86 +2812,17 @@ void ue4_nslog_observer(const std::string& text) {
 }
 
 // --- AppKit pieces UE4's Mac application layer asks for (selectors from the device logs) ----------------------------
-// NSBitmapImageRep with its own pixel buffer: FMacCursor::CreateCursorFromRGBABuffer makes one with
-// initWithBitmapDataPlanes:NULL ..., copies the cursor PNG's pixels to -bitmapData and hands it to NSImage / NSCursor
-// (cursors are not drawn on the phone: the touch scheme has no pointer). A nil -bitmapData was a crash in that copy.
-struct Ue4BitmapRep : objc::ObjcObject {
-    uint8_t* data;
-    bool owns_data;
-    uint64_t width;
-    uint64_t height;
-    uint64_t bytes_per_row;
-    uint64_t bits_per_pixel;
-    uint64_t samples_per_pixel;
-};
-struct Ue4Size {
-    double w;
-    double h;
-};
-void* ue4_bitmap_init_planes(Ue4BitmapRep* self, objc::SEL, uint8_t** planes, int64_t w, int64_t h, int64_t bps,
-                             int64_t spp, bool /*has_alpha*/, bool is_planar, void* /*color_space*/,
-                             uint64_t /*format*/, int64_t bytes_per_row, int64_t bits_per_pixel) {
-    if (!self || w <= 0 || h <= 0 || w > 16384 || h > 16384 || bps <= 0 || spp <= 0) {
-        MLR_LOGW(kTag, "-[NSBitmapImageRep initWithBitmapDataPlanes:...]: unsupported %lldx%lld bps=%lld spp=%lld "
-                 "(answered nil)", static_cast<long long>(w), static_cast<long long>(h), static_cast<long long>(bps),
-                 static_cast<long long>(spp));
-        return nullptr;
-    }
-    if (is_planar) UE4_ONCE("NSBitmapImageRep planar", "planar bitmap reps are kept as one meshed buffer");
-    self->width = static_cast<uint64_t>(w);
-    self->height = static_cast<uint64_t>(h);
-    self->samples_per_pixel = static_cast<uint64_t>(spp);
-    self->bits_per_pixel = bits_per_pixel > 0 ? static_cast<uint64_t>(bits_per_pixel) : static_cast<uint64_t>(bps * spp);
-    self->bytes_per_row = bytes_per_row > 0 ? static_cast<uint64_t>(bytes_per_row)
-                                            : (self->width * self->bits_per_pixel + 7) / 8;
-    if (planes && planes[0]) {
-        self->data = planes[0];
-        self->owns_data = false;
-    } else {
-        self->data = static_cast<uint8_t*>(calloc(self->height, self->bytes_per_row));
-        self->owns_data = true;
-    }
-    objc::set_object_dtor(self, +[](objc::ObjcObject* o) {
-        auto* rep = static_cast<Ue4BitmapRep*>(o);
-        if (rep->owns_data) free(rep->data);
-        rep->data = nullptr;
-    });
-    return self;
-}
-
+// NSBitmapImageRep and NSImage live in the core extras (frameworks_appkit_extra.inl): FMacCursor::CreateCursorFromRGBABuffer
+// makes a rep with initWithBitmapDataPlanes:NULL ..., copies the cursor PNG's pixels to -bitmapData and hands it to
+// NSImage / NSCursor (cursors are not drawn on the phone: the touch scheme has no pointer).
 void register_ue4_appkit_extras(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) {
-    objc::ObjcClass* rep = objc::lookup_class("NSBitmapImageRep");
-    if (!rep) rep = objc::register_class("NSBitmapImageRep", nsobj, sizeof(Ue4BitmapRep));
-    resolver.register_host_library_symbol("AppKit", "_OBJC_CLASS_$_NSBitmapImageRep", rep);
-    resolver.register_host_library_symbol("AppKit", "_OBJC_METACLASS_$_NSBitmapImageRep", rep->isa);
-    objc::register_method(rep, "initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:"
-                          "isPlanar:colorSpaceName:bitmapFormat:bytesPerRow:bitsPerPixel:",
-                          reinterpret_cast<objc::IMP>(&ue4_bitmap_init_planes));
-    objc::register_method(rep, "initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:"
-                          "isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:",
-                          reinterpret_cast<objc::IMP>(+[](Ue4BitmapRep* self, objc::SEL s, uint8_t** planes, int64_t w,
-                                                          int64_t h, int64_t bps, int64_t spp, bool alpha, bool planar,
-                                                          void* cs, int64_t bpr, int64_t bpp) -> void* {
-                              return ue4_bitmap_init_planes(self, s, planes, w, h, bps, spp, alpha, planar, cs, 0, bpr, bpp);
-                          }));
-    objc::register_method(rep, "bitmapData", reinterpret_cast<objc::IMP>(+[](Ue4BitmapRep* r, objc::SEL) -> void* { return r ? r->data : nullptr; }));
-    objc::register_method(rep, "pixelsWide", reinterpret_cast<objc::IMP>(+[](Ue4BitmapRep* r, objc::SEL) -> int64_t { return r ? static_cast<int64_t>(r->width) : 0; }));
-    objc::register_method(rep, "pixelsHigh", reinterpret_cast<objc::IMP>(+[](Ue4BitmapRep* r, objc::SEL) -> int64_t { return r ? static_cast<int64_t>(r->height) : 0; }));
-    objc::register_method(rep, "bytesPerRow", reinterpret_cast<objc::IMP>(+[](Ue4BitmapRep* r, objc::SEL) -> int64_t { return r ? static_cast<int64_t>(r->bytes_per_row) : 0; }));
-    objc::register_method(rep, "bitsPerPixel", reinterpret_cast<objc::IMP>(+[](Ue4BitmapRep* r, objc::SEL) -> int64_t { return r ? static_cast<int64_t>(r->bits_per_pixel) : 0; }));
-    objc::register_method(rep, "samplesPerPixel", reinterpret_cast<objc::IMP>(+[](Ue4BitmapRep* r, objc::SEL) -> int64_t { return r ? static_cast<int64_t>(r->samples_per_pixel) : 0; }));
-    objc::register_method(rep, "size", reinterpret_cast<objc::IMP>(+[](Ue4BitmapRep* r, objc::SEL) -> Ue4Size {
-        return r ? Ue4Size{static_cast<double>(r->width), static_cast<double>(r->height)} : Ue4Size{0.0, 0.0};
-    }));
-    objc::register_method(rep, "setSize:", reinterpret_cast<objc::IMP>(+[](Ue4BitmapRep*, objc::SEL, Ue4Size) {}));
-
+    (void)resolver;
+    (void)nsobj;
     if (objc::ObjcClass* img = objc::lookup_class("NSImage")) {
         // The image keeps no pixels here: nothing draws it.
         objc::register_method(img, "addRepresentation:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, void*) {}));
         objc::register_method(img, "removeRepresentation:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, void*) {}));
-        objc::register_method(img, "setSize:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, Ue4Size) {}));
     }
-
     if (objc::ObjcClass* cur = objc::lookup_class("NSCursor")) {
         // The system cursors UE4's FMacCursor loads at start: one shared object per kind (nothing is drawn).
         for (const char* sel : {"IBeamCursor", "resizeLeftRightCursor", "resizeUpDownCursor", "crosshairCursor",
@@ -2348,26 +2865,15 @@ void register_ue4_appkit_extras(loader::SymbolResolver& resolver, objc::ObjcClas
                                         return reinterpret_cast<void*>(2);
                                     }));
     }
-    objc::ObjcClass* opq = objc::lookup_class("NSOperationQueue");
-    if (opq) {
-        // UE4 asks for the queues only to compare / keep them (logged if it ever adds operations).
-        objc::register_class_method(opq, "mainQueue", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
-            static objc::ObjcObject* const s_main = objc::alloc_object(c, sizeof(objc::ObjcObject));
-            return s_main;
-        }));
-        objc::register_class_method(opq, "currentQueue", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
-            static objc::ObjcObject* const s_main = reinterpret_cast<objc::ObjcObject*>(
-                objc::mlr_objc_msgSend(c, objc::register_selector("mainQueue")));
-            return pthread_equal(pthread_self(), g_main_pthread) ? s_main : nullptr;
-        }));
-    }
+    // +[NSOperationQueue mainQueue] / currentQueue: in the core since 0.1.68 (frameworks_core.cpp).
 }
 
 }  // namespace
 
 // =====================================================================================================================
-void register_ue4_shims(loader::SymbolResolver& resolver, loader::DyldRuntime& dyld) {
+void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::DyldRuntime& dyld) {
     g_dyld = &dyld;
+    g_resolver = &resolver;
     g_main_pthread = pthread_self();
     set_nslog_observer(&ue4_nslog_observer);
     g_cf_array_create = reinterpret_cast<decltype(g_cf_array_create)>(
@@ -2414,13 +2920,18 @@ void register_ue4_shims(loader::SymbolResolver& resolver, loader::DyldRuntime& d
         resolver.register_host_library_symbol(lib, sym, slot);
     };
     auto reg_str_named = [&](const char* lib, const char* sym) { reg_str(lib, sym, sym + 1); };
+    reg_str("CoreFoundation", "_kCFBundleNameKey", "CFBundleName");
     reg_str("CoreFoundation", "_kCFBundleVersionKey", "CFBundleVersion");
     reg_str("CoreFoundation", "_kCFLocaleCountryCode", "kCFLocaleCountryCodeKey");
     reg_str("CoreFoundation", "_kCFLocaleLanguageCode", "kCFLocaleLanguageCodeKey");
     reg_str("CoreFoundation", "_kCFRunLoopDefaultMode", "kCFRunLoopDefaultMode");
     reg_str("CoreFoundation", "_NSLocaleCurrencyCode", "currency");
     reg_str("CoreFoundation", "_NSLocaleCurrencySymbol", "currencySymbol");
-    for (const char* s : {"_NSURLContentModificationDateKey", "_NSURLVolumeSupportsCaseSensitiveNamesKey"}) {
+    for (const char* s : {"_NSURLContentModificationDateKey", "_NSURLVolumeSupportsCaseSensitiveNamesKey", "_NSURLFileSizeKey",
+                          "_NSURLIsUbiquitousItemKey", "_NSURLUbiquitousItemDownloadingStatusKey",
+                          "_NSURLUbiquitousItemDownloadingStatusNotDownloaded", "_NSURLUbiquitousItemDownloadingStatusCurrent",
+                          "_NSURLUbiquitousItemDownloadingStatusDownloaded", "_NSURLUbiquitousItemDownloadRequestedKey",
+                          "_NSURLUbiquitousItemDownloadingErrorKey"}) {
         reg_str_named("CoreFoundation", s);
     }
     {
@@ -2428,19 +2939,17 @@ void register_ue4_shims(loader::SymbolResolver& resolver, loader::DyldRuntime& d
         reg("CoreFoundation", "_kCFAllocatorSystemDefault", &s_system_allocator);
     }
     reg_str("Foundation", "_NSFilePosixPermissions", "NSFilePosixPermissions");
+    reg_str("Foundation", "_NSFileModificationDate", "NSFileModificationDate");
+    reg_str("Foundation", "_NSFileCreationDate", "NSFileCreationDate");
+    reg_str("Foundation", "_NSFileSystemFreeSize", "NSFileSystemFreeSize");
     reg_str("Foundation", "_NSKeyValueChangeNewKey", "new");
     reg_str("Foundation", "_NSURLAuthenticationMethodServerTrust", "NSURLAuthenticationMethodServerTrust");
     reg_str("AppKit", "_NSModalPanelRunLoopMode", "NSModalPanelRunLoopMode");
     reg_str("AppKit", "_NSPasteboardTypeString", "public.utf8-plain-text");
     reg_str("AppKit", "_NSPasteboardTypeFileURL", "public.file-url");
-    for (const char* s : {"_NSApplicationDidBecomeActiveNotification", "_NSApplicationWillResignActiveNotification",
-                          "_NSViewBoundsDidChangeNotification", "_NSViewFrameDidChangeNotification",
-                          "_NSWindowDidEndLiveResizeNotification", "_NSWindowDidEnterFullScreenNotification",
-                          "_NSWindowDidExitFullScreenNotification", "_NSWindowDidMoveNotification",
-                          "_NSWindowWillMoveNotification", "_NSWindowWillStartLiveResizeNotification",
-                          "_NSWorkspaceActiveSpaceDidChangeNotification",
-                          "_NSWorkspaceSessionDidBecomeActiveNotification",
-                          "_NSWorkspaceSessionDidResignActiveNotification", "_NSBackgroundColorAttributeName",
+    // The AppKit notification names (NSWindowDid...Notification) are the core's (frameworks_ext.cpp): the game compares
+    // them by pointer with the names of the notifications the core posts.
+    for (const char* s : {"_NSBackgroundColorAttributeName",
                           "_NSCalibratedRGBColorSpace", "_NSDocumentTypeDocumentAttribute", "_NSGlyphInfoAttributeName",
                           "_NSMarkedClauseSegmentAttributeName", "_NSParagraphStyleAttributeName",
                           "_NSPlainTextDocumentType", "_NSStrokeColorAttributeName", "_NSStrokeWidthAttributeName",
@@ -2466,8 +2975,16 @@ void register_ue4_shims(loader::SymbolResolver& resolver, loader::DyldRuntime& d
     reg_str("CoreVideo", "_kCVPixelBufferMetalCompatibilityKey", "MetalCompatibility");
     reg_str("CoreVideo", "_kCVPixelBufferBytesPerRowAlignmentKey", "BytesPerRowAlignment");
     reg_str("CoreMedia", "_kCMFormatDescriptionExtension_FullRangeVideo", "FullRangeVideo");
+    reg_str("CoreGraphics", "_kCGColorSpaceITUR_709", "kCGColorSpaceITUR_709");
+    reg_str("GameController", "_GCKeyboardDidConnectNotification", "GCKeyboardDidConnectNotification");
+    reg_str("GameController", "_GCKeyboardDidDisconnectNotification", "GCKeyboardDidDisconnectNotification");
     reg_str("QuartzCore", "_kCAFilterNearest", "nearest");
     reg_str("Carbon", "_kTISPropertyUnicodeKeyLayoutData", "TISPropertyUnicodeKeyLayoutData");
+    reg_str("Carbon", "_kTISPropertyLocalizedName", "TISPropertyLocalizedName");
+    reg_str("Carbon", "_kTISPropertyInputSourceID", "TISPropertyInputSourceID");
+    reg_str("Carbon", "_kTISPropertyInputSourceType", "TISPropertyInputSourceType");
+    reg_str("Carbon", "_kTISPropertyInputSourceCategory", "TISPropertyInputSourceCategory");
+    reg_str("Carbon", "_kTISPropertyInputSourceLanguages", "TISPropertyInputSourceLanguages");
     reg_str("Security", "_kSecAttrKeyType", "type");
     reg_str("Security", "_kSecAttrKeySizeInBits", "bsiz");
     reg_str("Security", "_kSecAttrKeyTypeRSA", "42");
@@ -2482,6 +2999,567 @@ void register_ue4_shims(loader::SymbolResolver& resolver, loader::DyldRuntime& d
     });
     reg("CoreFoundation", "_CFCopyDescription", +[](const void* obj) -> void* {
         return cf_make_string(obj ? cf_dictionary_key(obj) : std::string("(null)"));
+    });
+
+    // --- What a UE 5 game imports beyond the above (Palworld 1.0.3, log 20261206_122839) --------------------------------
+    // Each either does what its name says or refuses in the way the caller is told to expect, and says so in the log
+    // the first time it is called (UE4_ONCE), so that a run shows which of them the game really uses.
+    reg_str("CoreFoundation", "_kCFBundleIdentifierKey", "CFBundleIdentifier");
+    {
+        static int s_null_allocator_object = 0;  // kCFAllocatorNull: "do not free the bytes", told apart by address
+        static void* s_null_allocator = &s_null_allocator_object;
+        reg("CoreFoundation", "_kCFAllocatorNull", &s_null_allocator);
+    }
+    reg("CoreFoundation", "_CFBundleGetIdentifier", +[](void*) -> void* {
+        const auto& m = info_plist();
+        auto it = m.find("CFBundleIdentifier");
+        return it == m.end() ? nullptr : cf_make_string(it->second);
+    });
+    reg("CoreFoundation", "_CFBundleGetInfoDictionary", +[](void*) -> void* { return nsbundle_info_dictionary(nullptr, nullptr); });
+    reg("CoreFoundation", "_CFBundleCopyExecutableURL", +[](void* bundle) -> void* {
+        // A plugin bundle's own executable (2026-12-07): until 0.2.11 every bundle answered the MAIN executable, so
+        // Unity (CFBundleCreate -> CFBundleCopyExecutableURL -> dlopen) got the already-loaded main image for each
+        // plugin, and every dlsym on it failed: Disco Elysium's InControlNative / AmplifyTextureNative and Songs of
+        // Conquest's steam_api.bundle (EntryPointNotFoundException).
+        {
+            std::string exe;
+            {
+                std::lock_guard lock(g_plugin_mtx);
+                if (PluginBundle* p = plugin_of(bundle)) exe = p->executable;
+            }
+            if (!exe.empty()) {
+                MLR_LOGI(kTag, "CFBundleCopyExecutableURL(plugin bundle %p) from %s -> %s", bundle,
+                         caller_text(__builtin_return_address(0)).c_str(), exe.c_str());
+                void* url = path_to_url(cf_make_string(exe));
+                if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));
+                return url;
+            }
+        }
+        const auto& m = info_plist();
+        auto it = m.find("CFBundleExecutable");
+        if (it == m.end()) return nullptr;
+        void* url = path_to_url(cf_make_string(bundle_dir() + "/Contents/MacOS/" + it->second));
+        if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));  // a "Copy" function: the caller releases
+        return url;
+    });
+    reg("CoreFoundation", "_CFPreferencesGetAppBooleanValue", +[](void*, void*, uint8_t* exists) -> uint8_t {
+        UE4_ONCE("CFPreferencesGetAppBooleanValue", "no stored preferences: every key is absent");
+        if (exists) *exists = 0;
+        return 0;
+    });
+    // --- What Unity's player imports beyond the above (UnityPlayer.dylib 2020.3.12f1, Disco Elysium, 0.1.80 log
+    // 224030; call sites from the binary) ----------------------------------------------------------------------------
+    // The app's preferences are NSUserDefaults' store (one per run, as there): what the game sets with
+    // CFPreferencesSetAppValue it reads back (Civilization VI 1.4.6 sets and lists keys: unresolved until 0.2.89).
+    reg("CoreFoundation", "_CFPreferencesCopyAppValue", +[](void* key, void*) -> void* {
+        void* ud = msg(objc::lookup_class("NSUserDefaults"), "standardUserDefaults");
+        void* v = (ud && key) ? msg(ud, "objectForKey:", key) : nullptr;
+        static std::atomic<uint32_t> s_logs{0};
+        if (s_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
+            MLR_LOGI(kTag, "CFPreferencesCopyAppValue('%s') -> %s (first 16 logged)",
+                     key ? cf_string_utf8(key).c_str() : "", v ? "a value" : "NULL");
+        }
+        if (v) objc::retain_object(static_cast<objc::ObjcObject*>(v));  // "Copy": the caller releases
+        return v;
+    });
+    reg("CoreFoundation", "_CFPreferencesSetAppValue", +[](void* key, void* value, void*) {
+        void* ud = msg(objc::lookup_class("NSUserDefaults"), "standardUserDefaults");
+        if (!ud || !key) return;
+        if (value) objc::retain_object(static_cast<objc::ObjcObject*>(value));  // the store keeps it
+        msg<void>(ud, "setObject:forKey:", value, key);
+    });
+    reg("CoreFoundation", "_CFPreferencesAppSynchronize", +[](void*) -> uint8_t { return 1; });
+    reg("CoreFoundation", "_CFPreferencesCopyKeyList", +[](void*, void*, void*) -> void* {
+        void* ud = msg(objc::lookup_class("NSUserDefaults"), "standardUserDefaults");
+        void* dict = ud ? msg(ud, "dictionaryRepresentation") : nullptr;
+        return dict ? msg(dict, "allKeys") : nullptr;  // a new array: the caller's "Copy" reference
+    });
+    reg("CoreFoundation", "_CFPreferencesGetAppIntegerValue", +[](void*, void*, uint8_t* exists) -> long {
+        UE4_ONCE("CFPreferencesGetAppIntegerValue", "no stored preferences: every key is absent");
+        if (exists) *exists = 0;
+        return 0;
+    });
+    reg("CoreFoundation", "_CFStringHasPrefix", +[](void* s, void* prefix) -> uint8_t {
+        if (!s || !prefix) return 0;
+        const std::string a = cf_string_utf8(s), p = cf_string_utf8(prefix);
+        return a.size() >= p.size() && a.compare(0, p.size(), p) == 0 ? 1 : 0;
+    });
+    reg("CoreFoundation", "_CFStringHasSuffix", +[](void* s, void* suffix) -> uint8_t {
+        if (!s || !suffix) return 0;
+        const std::string a = cf_string_utf8(s), p = cf_string_utf8(suffix);
+        return a.size() >= p.size() && a.compare(a.size() - p.size(), p.size(), p) == 0 ? 1 : 0;
+    });
+    // UTF-16 unit at an index, as CFString counts.
+    reg("CoreFoundation", "_CFStringGetCharacterAtIndex", +[](void* s, long index) -> uint16_t {
+        const std::u16string u = cf_string_utf16(s);
+        return index >= 0 && static_cast<size_t>(index) < u.size() ? static_cast<uint16_t>(u[index]) : 0;
+    });
+    reg("CoreFoundation", "_CFURLCreateWithFileSystemPath", +[](void*, void* path, long /*style*/, uint8_t) -> void* {
+        void* url = path_to_url(path);
+        if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));  // "Create": the caller releases
+        return url;
+    });
+    // CFURLCreateWithBytes(allocator, bytes, length, encoding, baseURL): a URL from its text ("https://host/..."), as
+    // +[NSURL URLWithString:] makes it. Unity's web request job builds the server URL with it before the proxy lookup
+    // (SoC 0.1.100: called on 'Background Job.'). The bytes are taken as UTF-8 / ASCII, which every URL encoding the
+    // callers pass agrees with for URL text; a base URL is not applied (logged once).
+    reg("CoreFoundation", "_CFURLCreateWithBytes", +[](void*, const uint8_t* bytes, long length, uint32_t encoding,
+                                                       void* base) -> void* {
+        if (!bytes || length < 0) return nullptr;
+        if (base) {
+            static std::atomic<bool> s_logged{false};
+            if (!s_logged.exchange(true))
+                MLR_LOGW(kTag, "CFURLCreateWithBytes: base URL ignored (encoding 0x%x), from %s", encoding,
+                         caller_text(__builtin_return_address(0)).c_str());
+        }
+        objc::ObjcClass* url_cls = objc::lookup_class("NSURL");
+        void* text = cf_make_string(std::string(reinterpret_cast<const char*>(bytes), static_cast<size_t>(length)));
+        void* url = (url_cls && text) ? msg(url_cls, "URLWithString:", text) : nullptr;
+        if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));  // "Create": the caller releases
+        return url;
+    });
+    // CFNotificationCenter: there are no other processes and no system notifications here, so the centers are one
+    // token each and observers are accepted and never called. Unity's player observes the distributed center at
+    // start (SoC 0.1.100: unresolved before). Each observer name is logged once.
+    static char s_center_local = 0, s_center_distributed = 0, s_center_darwin = 0;
+    reg("CoreFoundation", "_CFNotificationCenterGetLocalCenter", +[]() -> void* { return &s_center_local; });
+    reg("CoreFoundation", "_CFNotificationCenterGetDistributedCenter", +[]() -> void* { return &s_center_distributed; });
+    reg("CoreFoundation", "_CFNotificationCenterGetDarwinNotifyCenter", +[]() -> void* { return &s_center_darwin; });
+    reg("CoreFoundation", "_CFNotificationCenterAddObserver",
+        +[](void* center, const void*, void* callback, void* name, const void*, long) {
+            static std::mutex s_mtx;
+            static std::unordered_set<std::string> s_names;
+            const std::string n = name ? cf_string_utf8(name) : std::string("(all)");
+            std::lock_guard lock(s_mtx);
+            if (s_names.insert(n).second) {
+                MLR_LOGI(kTag, "CFNotificationCenterAddObserver(%s center, '%s', callback %p): accepted, never posted",
+                         center == &s_center_distributed ? "distributed"
+                         : center == &s_center_darwin    ? "Darwin"
+                                                         : "local",
+                         n.c_str(), callback);
+            }
+        });
+    reg("CoreFoundation", "_CFNotificationCenterRemoveObserver", +[](void*, const void*, void*, const void*) {});
+    reg("CoreFoundation", "_CFNotificationCenterRemoveEveryObserver", +[](void*, const void*) {});
+    reg("CoreFoundation", "_CFNotificationCenterPostNotification", +[](void*, void*, const void*, void*, uint8_t) {});
+    // CFURLCreateCopyDeletingLastPathComponent / CFURLCreateCopyAppendingPathComponent: NSURL's own methods, retained
+    // for "Create" (Civilization VI 1.4.6 builds its folders with them; unresolved until 0.2.89: every path was nil).
+    reg("CoreFoundation", "_CFURLCreateCopyDeletingLastPathComponent", +[](void*, void* url) -> void* {
+        void* out = url ? msg(url, "URLByDeletingLastPathComponent") : nullptr;
+        if (out) objc::retain_object(static_cast<objc::ObjcObject*>(out));
+        return out;
+    });
+    reg("CoreFoundation", "_CFURLCreateCopyAppendingPathComponent",
+        +[](void*, void* url, void* component, uint8_t is_dir) -> void* {
+            void* out = (url && component)
+                            ? msg(url, "URLByAppendingPathComponent:isDirectory:", component, static_cast<bool>(is_dir))
+                            : nullptr;
+            if (out) objc::retain_object(static_cast<objc::ObjcObject*>(out));
+            return out;
+        });
+    // CFURLGetFileSystemRepresentation(url, resolveAgainstBase, buffer, maxBufLen): the path as a C string.
+    reg("CoreFoundation", "_CFURLGetFileSystemRepresentation", +[](void* url, uint8_t, uint8_t* buf, long max) -> uint8_t {
+        if (!url || !buf || max <= 0) return 0;
+        void* p = msg(url, "path");
+        const std::string s = p ? cf_string_utf8(p) : std::string();
+        if (s.empty() || static_cast<long>(s.size()) + 1 > max) return 0;
+        std::memcpy(buf, s.c_str(), s.size() + 1);
+        return 1;
+    });
+    reg("CoreFoundation", "_CFBundleCopyPrivateFrameworksURL", +[](void*) -> void* {
+        void* url = path_to_url(cf_make_string(bundle_dir() + "/Contents/Frameworks"));
+        if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));
+        return url;
+    });
+    // NSClassFromString: a class this runtime knows (host or the game's), nil otherwise. Unity's Metal setup asks for
+    // ~30 classes by name (UnityPlayer.dylib +0xd18d4c ...); each class that is not there is logged once.
+    reg("Foundation", "_NSClassFromString", +[](void* name) -> void* {
+        if (!name) return nullptr;
+        const std::string n = cf_string_utf8(name);
+        objc::ObjcClass* cls = objc::lookup_class(n.c_str());
+        if (!cls) {
+            static std::mutex s_mtx;
+            static std::unordered_set<std::string> s_logged;
+            std::lock_guard lock(s_mtx);
+            if (s_logged.insert(n).second) {
+                MLR_LOGW(kTag, "NSClassFromString('%s') -> nil: no such class here (caller %s)", n.c_str(),
+                         caller_text(__builtin_return_address(0)).c_str());
+            }
+        }
+        return cls;
+    });
+    // Gestalt (CoreServices): the version selectors answer the macOS version NSProcessInfo reports (15.5.0); 'sysv'
+    // stops at 0x1090 as on every macOS since 10.10. Other selectors: gestaltUndefSelectorErr.
+    reg("CoreServices", "_Gestalt", +[](uint32_t selector, int32_t* response) -> int16_t {
+        int32_t v = 0;
+        switch (selector) {
+            case 0x73797331: v = 15; break;      // 'sys1' major
+            case 0x73797332: v = 5; break;       // 'sys2' minor
+            case 0x73797333: v = 0; break;       // 'sys3' bug fix
+            case 0x73797376: v = 0x1090; break;  // 'sysv'
+            default: {
+                const char sel[5] = {static_cast<char>(selector >> 24), static_cast<char>(selector >> 16),
+                                     static_cast<char>(selector >> 8), static_cast<char>(selector), 0};
+                MLR_LOGW(kTag, "Gestalt('%s') not known here: gestaltUndefSelectorErr", sel);
+                return -5551;
+            }
+        }
+        if (response) *response = v;
+        return 0;
+    });
+    reg("CoreGraphics", "_CGRectGetMidX", +[](double x, double, double w, double) -> double { return x + w / 2; });
+    reg("CoreGraphics", "_CGRectGetMidY", +[](double, double y, double, double h) -> double { return y + h / 2; });
+    // IL2CPP's GameAssembly.dylib (imports no runtime source named before 0.1.89; each with its macOS meaning).
+    reg(sys, "_strlcpy", +[](char* dst, const char* src, size_t n) -> size_t { return strlcpy(dst, src, n); });
+    reg(sys, "_scalbn", +[](double x, int e) -> double { return std::scalbn(x, e); });
+    reg(sys, "_logb", +[](double x) -> double { return std::logb(x); });
+    // tcflush: Darwin's TCIFLUSH / TCOFLUSH / TCIOFLUSH are 1 / 2 / 3, Linux's 0 / 1 / 2.
+    reg(sys, "_tcflush", +[](int fd, int queue) -> int {
+        if (queue < 1 || queue > 3) {
+            set_errno_darwin(darwin::kDarwinEINVAL);
+            return -1;
+        }
+        return ::tcflush(fd, queue - 1) == 0 ? 0 : fail_with_host_errno();
+    });
+    // Cancellation is not implemented (pthread_cancel is logged and ignored, darwin_crt.cpp); the state is kept per
+    // thread so that what a caller sets it reads back. PTHREAD_CANCEL_ENABLE 1, DISABLE 0 (Darwin's values).
+    reg(sys, "_pthread_setcancelstate", +[](int state, int* old) -> int {
+        static thread_local int s_state = 1;
+        if (state != 0 && state != 1) return darwin::kDarwinEINVAL;
+        if (old) *old = s_state;
+        s_state = state;
+        return 0;
+    });
+    // The same for the type (SDL's timer thread, Civilization VI): PTHREAD_CANCEL_DEFERRED 2, ASYNCHRONOUS 0.
+    reg(sys, "_pthread_setcanceltype", +[](int type, int* old) -> int {
+        static thread_local int s_type = 2;
+        if (type != 0 && type != 2) return darwin::kDarwinEINVAL;
+        if (old) *old = s_type;
+        s_type = type;
+        return 0;
+    });
+    // proc_name(pid, buffer, size): the process's name (the executable's file name, at most 2 * MAXCOMLEN = 32
+    // characters, as the kernel keeps it); 0 with ESRCH for another process.
+    reg(sys, "_proc_name", +[](int pid, char* buf, uint32_t size) -> int {
+        if (pid != getpid()) {
+            set_errno_darwin(darwin::kDarwinESRCH);
+            return 0;
+        }
+        if (!buf || size == 0) return 0;
+        const std::string& name = app_executable_name();
+        const size_t n = std::min<size_t>({name.size(), 32, size - 1});
+        std::memcpy(buf, name.data(), n);
+        buf[n] = '\0';
+        return static_cast<int>(n);
+    });
+    // Carbon's GetCurrentEventTime: seconds since start-up as a double (in d0; the unresolved stub returned nothing
+    // there). The same clock as NSEvent timestamps.
+    reg("Carbon", "_GetCurrentEventTime", +[]() -> double {
+        timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
+    });
+    // CGGetLastMouseDelta writes its two outputs: no motion outside the event stream (deltas come with NSEvents).
+    reg("CoreGraphics", "_CGGetLastMouseDelta", +[](int32_t* dx, int32_t* dy) {
+        if (dx) *dx = 0;
+        if (dy) *dy = 0;
+    });
+    // UpdateSystemActivity (keeps a Mac from sleeping while the game runs): the Android activity keeps the screen on.
+    reg("CoreServices", "_UpdateSystemActivity", +[](uint8_t) -> int16_t { return 0; });
+    reg_str("CoreFoundation", "_kCFLocaleScriptCode", "kCFLocaleScriptCodeKey");
+    reg("CoreFoundation", "_CFLocaleGetIdentifier", +[](void*) -> void* {
+        static void* s_id = cf_make_string(darwin::system_locale().identifier);
+        return s_id;
+    });
+    // CoreAudio's pre-10.5 HAL calls (FMOD's CoreAudio output inside UnityPlayer.dylib, +0x1099d74 .. +0x109c4cc):
+    // the same properties as AudioObjectGetPropertyData & co. (audio_shim.cpp) with the address built from the old
+    // arguments: hardware = the system object, global scope; a device: input / output scope, element = channel.
+    {
+        struct Addr {
+            uint32_t selector, scope, element;
+        };
+        using GetSize = int32_t (*)(uint32_t, const Addr*, uint32_t, const void*, uint32_t*);
+        using GetData = int32_t (*)(uint32_t, const Addr*, uint32_t, const void*, uint32_t*, void*);
+        using SetData = int32_t (*)(uint32_t, const Addr*, uint32_t, const void*, uint32_t, const void*);
+        static GetSize s_get_size = nullptr;
+        static GetData s_get_data = nullptr;
+        static SetData s_set_data = nullptr;
+        s_get_size = reinterpret_cast<GetSize>(resolver.resolve("CoreAudio", "_AudioObjectGetPropertyDataSize", true));
+        s_get_data = reinterpret_cast<GetData>(resolver.resolve("CoreAudio", "_AudioObjectGetPropertyData", true));
+        s_set_data = reinterpret_cast<SetData>(resolver.resolve("CoreAudio", "_AudioObjectSetPropertyData", true));
+        constexpr uint32_t kGlobal = 0x676c6f62;  // 'glob'
+        constexpr uint32_t kInput = 0x696e7074;   // 'inpt'
+        constexpr uint32_t kOutput = 0x6f757470;  // 'outp'
+        constexpr int32_t kUnknownProperty = 0x77686f3f;  // 'who?'
+        reg("CoreAudio", "_AudioHardwareGetProperty", +[](uint32_t id, uint32_t* io_size, void* out) -> int32_t {
+            const Addr a{id, kGlobal, 0};
+            return s_get_data ? s_get_data(1, &a, 0, nullptr, io_size, out) : kUnknownProperty;
+        });
+        reg("CoreAudio", "_AudioHardwareGetPropertyInfo", +[](uint32_t id, uint32_t* out_size, uint8_t* writable) -> int32_t {
+            const Addr a{id, kGlobal, 0};
+            if (writable) *writable = 0;
+            uint32_t size = 0;
+            const int32_t r = s_get_size ? s_get_size(1, &a, 0, nullptr, &size) : kUnknownProperty;
+            if (r == 0 && out_size) *out_size = size;
+            return r;
+        });
+        reg("CoreAudio", "_AudioDeviceGetProperty",
+            +[](uint32_t dev, uint32_t channel, uint8_t is_input, uint32_t id, uint32_t* io_size, void* out) -> int32_t {
+                const Addr a{id, is_input ? kInput : kOutput, channel};
+                return s_get_data ? s_get_data(dev, &a, 0, nullptr, io_size, out) : kUnknownProperty;
+            });
+        reg("CoreAudio", "_AudioDeviceGetPropertyInfo",
+            +[](uint32_t dev, uint32_t channel, uint8_t is_input, uint32_t id, uint32_t* out_size, uint8_t* writable) -> int32_t {
+                const Addr a{id, is_input ? kInput : kOutput, channel};
+                if (writable) *writable = 0;
+                uint32_t size = 0;
+                const int32_t r = s_get_size ? s_get_size(dev, &a, 0, nullptr, &size) : kUnknownProperty;
+                if (r == 0 && out_size) *out_size = size;
+                return r;
+            });
+        reg("CoreAudio", "_AudioDeviceSetProperty",
+            +[](uint32_t dev, const void* /*when*/, uint32_t channel, uint8_t is_input, uint32_t id, uint32_t size,
+                const void* data) -> int32_t {
+                const Addr a{id, is_input ? kInput : kOutput, channel};
+                return s_set_data ? s_set_data(dev, &a, 0, nullptr, size, data) : kUnknownProperty;
+            });
+        // The one output device never changes: a listener is accepted and never called.
+        reg("CoreAudio", "_AudioHardwareAddPropertyListener", +[](uint32_t id, void*, void*) -> int32_t {
+            static std::atomic<uint32_t> s_logs{0};
+            if (s_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+                MLR_LOGI(kTag, "AudioHardwareAddPropertyListener('%c%c%c%c'): accepted; the output device never changes",
+                         static_cast<char>(id >> 24), static_cast<char>(id >> 16), static_cast<char>(id >> 8),
+                         static_cast<char>(id));
+            }
+            return 0;
+        });
+    }
+    reg("CoreFoundation", "_CFDataCreateWithBytesNoCopy", +[](void* alloc, const uint8_t* bytes, long len, void* /*deallocator*/) -> void* {
+        // The bytes are copied (a CFData of this runtime owns its bytes); the caller's buffer is never freed here.
+        UE4_ONCE("CFDataCreateWithBytesNoCopy", "the bytes are copied; the original buffer is left to the caller");
+        using Create = void* (*)(void*, const uint8_t*, long);
+        static const Create create = reinterpret_cast<Create>(g_resolver->resolve("CoreFoundation", "_CFDataCreate", true));
+        return create ? create(alloc, bytes, len) : nullptr;
+    });
+    // The keychain: nothing is stored on this device for the game. Adding is refused, a deletion finds nothing.
+    reg_str("Security", "_kSecAttrAccount", "acct");
+    reg_str("Security", "_kSecAttrDescription", "desc");
+    reg_str("Security", "_kSecAttrService", "svce");
+    reg_str("Security", "_kSecAttrType", "type");
+    reg_str("Security", "_kSecClassGenericPassword", "genp");
+    reg_str("Security", "_kSecMatchLimitOne", "m_LimitOne");
+    reg_str("Security", "_kSecReturnData", "r_Data");
+    reg_str("Security", "_kSecUseAuthenticationUI", "u_AuthUI");
+    reg_str("Security", "_kSecUseAuthenticationUISkip", "u_AuthUIS");
+    reg_str("Security", "_kSecValueData", "v_Data");
+    reg("Security", "_SecItemAdd", +[](const void*, void** result) -> int32_t {
+        UE4_ONCE("SecItemAdd", "no keychain here: errSecNotAvailable");
+        if (result) *result = nullptr;
+        return -25291;  // errSecNotAvailable
+    });
+    reg("Security", "_SecItemDelete", +[](const void*) -> int32_t {
+        UE4_ONCE("SecItemDelete", "no keychain here: errSecItemNotFound");
+        return -25300;  // errSecItemNotFound
+    });
+    reg("Security", "_SecTrustGetTrustResult", +[](const void*, uint32_t* result) -> int32_t {
+        if (result) *result = 5u;  // kSecTrustResultRecoverableTrustFailure, as this runtime's SecTrustEvaluate answers
+        return 0;
+    });
+    // Pictures drawn with CoreGraphics (bitmap contexts, images made from bytes): not here. A context or an image
+    // cannot be made (NULL, which the callers check), and the calls on one do nothing.
+    reg_str_named("CoreGraphics", "_kCGColorSpaceGenericGrayGamma2_2");
+    reg_str_named("CoreGraphics", "_kCGColorSpaceSRGB");
+    reg_str_named("ImageIO", "_kCGImageDestinationLossyCompressionQuality");
+    reg("CoreGraphics", "_CGEventSourceKeyState", +[](int32_t, uint16_t) -> uint8_t { return 0; });  // no key is held
+    reg("CoreGraphics", "_CGBitmapContextCreate", +[](void*, size_t w, size_t h, size_t, size_t, void*, uint32_t) -> void* {
+        UE4_ONCE("CGBitmapContextCreate", "bitmap contexts are not available: NULL");
+        (void)w; (void)h;
+        return nullptr;
+    });
+    reg("CoreGraphics", "_CGBitmapContextGetData", +[](void*) -> void* { return nullptr; });
+    reg("CoreGraphics", "_CGContextDrawImage", +[](void*, double, double, double, double, void*) {});
+    reg("CoreGraphics", "_CGContextRelease", +[](void*) {});
+    reg("CoreGraphics", "_CGDataProviderCreateWithCFData", +[](void*) -> void* {
+        UE4_ONCE("CGDataProviderCreateWithCFData", "data providers are not available: NULL");
+        return nullptr;
+    });
+    reg("CoreGraphics", "_CGDataProviderRelease", +[](void*) {});
+    reg("CoreGraphics", "_CGImageCreate", +[](size_t, size_t, size_t, size_t, size_t, void*, uint32_t, void*) -> void* {
+        UE4_ONCE("CGImageCreate", "images cannot be made from bytes here: NULL");
+        return nullptr;
+    });
+    for (const char* s : {"_kCIContextUseSoftwareRenderer", "_kCIInputAspectRatioKey", "_kCIInputImageKey", "_kCIInputScaleKey"}) {
+        reg_str_named("CoreImage", s);
+    }
+    // CoreMedia time values (CMTime: value, timescale, flags, epoch; 24 bytes; flags 1 = valid, 4 = +infinity).
+    {
+        struct CMTime {
+            int64_t value;
+            int32_t timescale;
+            uint32_t flags;
+            int64_t epoch;
+        };
+        struct CMTimeRange {
+            CMTime start, duration;
+        };
+        static CMTime s_zero{0, 1, 1, 0};
+        static CMTime s_positive_infinity{0, 0, 5, 0};
+        reg("CoreMedia", "_kCMTimeZero", &s_zero);
+        reg("CoreMedia", "_kCMTimePositiveInfinity", &s_positive_infinity);
+        reg("CoreMedia", "_CMTimeMake", +[](int64_t value, int32_t timescale) -> CMTime { return CMTime{value, timescale, 1, 0}; });
+        // Arithmetic and comparison (0.2.47: Resident Evil Village's movie player compares a frame duration with
+        // CMTimeMake(1, 1); unresolved, the comparison read "equal" and the movie was never ready). Exact for valid
+        // times: cross products in 128 bits; +/- infinity and invalid times are ordered as CoreMedia orders them
+        // (invalid < -inf < finite < +inf).
+        static auto rank = +[](const CMTime& t) -> int {
+            if (!(t.flags & 1)) return 0;
+            if (t.flags & 0x8) return 1;
+            if (t.flags & 0x4) return 3;
+            return 2;
+        };
+        reg("CoreMedia", "_CMTimeCompare", +[](CMTime a, CMTime b) -> int32_t {
+            const int ra = rank(a), rb = rank(b);
+            if (ra != rb || ra != 2) return ra < rb ? -1 : (ra > rb ? 1 : 0);
+            if (a.timescale <= 0 || b.timescale <= 0) return 0;
+            const __int128 l = static_cast<__int128>(a.value) * b.timescale;
+            const __int128 r = static_cast<__int128>(b.value) * a.timescale;
+            return l < r ? -1 : (l > r ? 1 : 0);
+        });
+        reg("CoreMedia", "_CMTimeAdd", +[](CMTime a, CMTime b) -> CMTime {
+            if (rank(a) != 2 || rank(b) != 2) return rank(a) != 2 ? a : b;
+            if (a.timescale == b.timescale) return CMTime{a.value + b.value, a.timescale, 1, 0};
+            const int32_t ts = std::max(a.timescale, b.timescale);
+            const double s = static_cast<double>(a.value) / a.timescale + static_cast<double>(b.value) / b.timescale;
+            return CMTime{static_cast<int64_t>(std::llround(s * ts)), ts, 1, 0};
+        });
+        reg("CoreMedia", "_CMTimeMultiplyByFloat64", +[](CMTime t, double m) -> CMTime {
+            if (rank(t) != 2) return t;
+            return CMTime{static_cast<int64_t>(std::llround(static_cast<double>(t.value) * m)), t.timescale, 1, 0};
+        });
+        reg("CoreMedia", "_CMTimeRangeMake", +[](CMTime start, CMTime duration) -> CMTimeRange { return CMTimeRange{start, duration}; });
+        reg("CoreMedia", "_CMSampleBufferGetImageBuffer", +[](void*) -> void* {
+            UE4_ONCE("CMSampleBufferGetImageBuffer", "no video decoding here: NULL");
+            return nullptr;
+        });
+        reg("CoreMedia", "_CMSampleBufferGetPresentationTimeStamp", +[](void*) -> CMTime { return CMTime{0, 0, 0, 0}; });  // invalid
+    }
+    reg_str("CoreVideo", "_kCVPixelBufferIOSurfacePropertiesKey", "IOSurfaceProperties");
+    reg("CoreVideo", "_CVImageBufferGetEncodedSize", +[](void*) -> CGSizeD { return CGSizeD{}; });
+    for (const char* s : {"_NSURLErrorFailingURLPeerTrustErrorKey", "_NSURLErrorFailingURLStringErrorKey", "_NSURLErrorDomain",
+                          "_NSUbiquityIdentityDidChangeNotification",
+                          "_NSUbiquitousKeyValueStoreDidChangeExternallyNotification",
+                          "_NSUbiquitousKeyValueStoreChangedKeysKey", "_NSUbiquitousKeyValueStoreChangeReasonKey",
+                          "_NSURLAuthenticationMethodClientCertificate",
+                          "_NSMetadataQueryDidUpdateNotification", "_NSMetadataQueryDidFinishGatheringNotification",
+                          "_NSMetadataQueryUbiquitousDocumentsScope", "_NSMetadataItemPathKey", "_NSMetadataItemURLKey",
+                          "_NSMetadataUbiquitousItemDownloadingErrorKey", "_NSMetadataUbiquitousItemDownloadingStatusDownloaded",
+                          "_NSMetadataUbiquitousItemDownloadingStatusCurrent", "_NSMetadataUbiquitousItemDownloadingStatusKey",
+                          "_NSMetadataUbiquitousItemIsDownloadingKey", "_NSMetadataUbiquitousItemPercentDownloadedKey",
+                          "_NSMetadataUbiquitousItemUploadingErrorKey", "_NSMetadataUbiquitousItemIsUploadedKey",
+                          "_NSMetadataUbiquitousItemIsUploadingKey", "_NSMetadataUbiquitousItemPercentUploadedKey"}) {
+        reg_str_named("Foundation", s);
+    }
+    for (const char* s : {"_CHHapticDynamicParameterIDHapticIntensityControl", "_CHHapticEventParameterIDHapticIntensity",
+                          "_CHHapticEventTypeHapticContinuous"}) {
+        reg_str_named("CoreHaptics", s);
+    }
+    // CoreAudio's clock is the host clock, in nanoseconds here (mach_absolute_time with a 1/1 timebase).
+    reg("CoreAudio", "_AudioGetCurrentHostTime", +[]() -> uint64_t { return darwin_mach_absolute_time(); });
+    reg("CoreAudio", "_AudioConvertHostTimeToNanos", +[](uint64_t host) -> uint64_t { return host; });
+    reg("CoreAudio", "_AudioHardwareUnload", +[]() -> int32_t { return 0; });
+    reg("CoreAudio", "_AudioObjectIsPropertySettable", +[](uint32_t, const void*, uint8_t* settable) -> int32_t {
+        if (settable) *settable = 0;
+        return 0;
+    });
+    reg("CoreServices", "_LSRegisterURL", +[](void*, uint8_t) -> int32_t { return 0; });
+    reg("CoreServices", "_LSSetDefaultHandlerForURLScheme", +[](void*, void*) -> int32_t {
+        UE4_ONCE("LSSetDefaultHandlerForURLScheme", "URL schemes are not registered with a system here: accepted, nothing done");
+        return 0;
+    });
+    // libSystem: processes, users, network interfaces, contexts. Nothing of this exists for a game on a phone.
+    reg(sys, "_fork", +[]() -> int {
+        UE4_ONCE("fork", "no child processes: -1 (ENOSYS)");
+        set_errno_darwin(78);
+        return -1;
+    });
+    reg(sys, "_execlp", +[](const char*, const char*) -> int {
+        UE4_ONCE("execlp", "no other programs to run: -1 (ENOENT)");
+        set_errno_darwin(2);
+        return -1;
+    });
+    reg(sys, "_waitpid", +[](int, int*, int) -> int {
+        set_errno_darwin(10);  // ECHILD: there are no children
+        return -1;
+    });
+    reg(sys, "_if_nametoindex", +[](const char* name) -> unsigned { return ::if_nametoindex(name); });
+    reg(sys, "_inet_aton", +[](const char* text, in_addr* out) -> int { return ::inet_aton(text, out); });
+    // Android has no /etc/protocols: Bionic's getprotobyname returns NULL for every name, and libwebsockets (EOS SDK)
+    // reads ->p_proto of getprotobyname("tcp") unchecked (0.2.20 Palworld: SIGSEGV at 0x10 on 'LibwebsocketsTh').
+    // The IANA numbers of the protocols a game can ask for, in Darwin's struct protoent {p_name, p_aliases, p_proto}.
+    reg(sys, "_getprotobyname", +[](const char* name) -> void* { return darwin_protoent(name, -1); });
+    reg(sys, "_getprotobynumber", +[](int proto) -> void* { return darwin_protoent(nullptr, proto); });
+    reg(sys, "_getpwuid", +[](unsigned) -> void* {
+        UE4_ONCE("getpwuid", "no user database: NULL");
+        return nullptr;
+    });
+    reg(sys, "_initgroups", +[](const char*, int) -> int { return 0; });
+    reg(sys, "_setgid", +[](unsigned) -> int { return 0; });
+    reg(sys, "_setuid", +[](unsigned) -> int { return 0; });
+    reg(sys, "_proc_pidinfo", +[](int, int flavor, uint64_t, void*, int) -> int {
+        UE4_ONCE("proc_pidinfo", "no process information: 0 bytes");
+        (void)flavor;
+        return 0;
+    });
+    reg(sys, "_pthread_mutexattr_setpolicy_np", +[](void*, int) -> int { return 0; });  // a fairness hint
+    reg(sys, "_sendmsg", +[](int, const void*, int) -> long {
+        UE4_ONCE("sendmsg", "not available (the message header differs between the systems): -1 (ENOTSUP)");
+        set_errno_darwin(45);
+        return -1;
+    });
+    reg(sys, "_writev", +[](int fd, const iovec* iov, int count) -> long {
+        const long n = ::writev(fd, iov, count);  // the same structure on both systems
+        if (n < 0) set_errno_darwin(darwin::linux_errno_to_darwin(errno));
+        return n;
+    });
+    reg(sys, "_getcontext", +[](void*) -> int {
+        UE4_ONCE("getcontext", "user contexts are not available: -1 (ENOTSUP)");
+        set_errno_darwin(45);
+        return -1;
+    });
+    reg(sys, "_setcontext", +[](const void*) -> int {
+        set_errno_darwin(45);
+        return -1;
+    });
+    reg(sys, "_makecontext", +[](void*, void (*)(), int) { UE4_ONCE("makecontext", "user contexts are not available: nothing done"); });
+    reg(sys, "_removefile", +[](const char* path, void*, uint32_t flags) -> int {
+        UE4_ONCE("removefile", "one file or empty folder is removed; a recursive removal is not done");
+        using Remove = int (*)(const char*);
+        static const Remove remove_fn = reinterpret_cast<Remove>(g_resolver->resolve("libSystem.B.dylib", "_remove", true));
+        (void)flags;
+        return (remove_fn && path) ? remove_fn(path) : -1;
+    });
+    reg(sys, "_malloc_zone_from_ptr", +[](const void* p) -> void* { return p ? ue4_malloc_default_zone() : nullptr; });
+    // host_info(HOST_BASIC_INFO = 1): processors and memory; other flavors are refused and named in the log.
+    reg(sys, "_host_info", +[](uint32_t, int flavor, int32_t* info, uint32_t* count) -> int {
+        if (flavor != 1 || !info || !count || *count < 12) {
+            UE4_ONCE("host_info", "only HOST_BASIC_INFO is answered: KERN_INVALID_ARGUMENT for another flavor");
+            return 4;
+        }
+        const int cpus = static_cast<int>(sysconf(_SC_NPROCESSORS_ONLN));
+        const uint64_t mem = static_cast<uint64_t>(sysconf(_SC_PHYS_PAGES)) * static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+        std::memset(info, 0, 12 * sizeof(int32_t));
+        info[0] = cpus;                                           // max_cpus
+        info[1] = cpus;                                           // avail_cpus
+        info[2] = static_cast<int32_t>(std::min<uint64_t>(mem, 0x7FFFFFFFu));  // memory_size (32 bits; max_mem below)
+        info[3] = 0x0100000C;                                     // cpu_type: CPU_TYPE_ARM64
+        info[4] = 2;                                              // cpu_subtype: ARM64E-less "ARM64_V8"
+        info[6] = cpus;                                           // physical_cpu
+        info[7] = cpus;                                           // physical_cpu_max
+        info[8] = cpus;                                           // logical_cpu
+        info[9] = cpus;                                           // logical_cpu_max
+        std::memcpy(&info[10], &mem, sizeof(mem));                // max_mem (64 bits)
+        *count = 12;
+        return 0;
     });
 
     // --- libSystem: C library ----------------------------------------------------------------------------------------
@@ -2548,16 +3626,80 @@ void register_ue4_shims(loader::SymbolResolver& resolver, loader::DyldRuntime& d
     reg(sys, "_backtrace", &ue4_backtrace);
     reg(sys, "_uuid_generate", &ue4_uuid_generate);
     reg(sys, "_CC_SHA256", &ue4_cc_sha256);
+    {
+        namespace cc = darwin::cc;
+        reg(sys, "_CC_MD4", &cc::md4);
+        reg(sys, "_CC_MD4_Init", &cc::md4_init);
+        reg(sys, "_CC_MD4_Update", &cc::md4_update);
+        reg(sys, "_CC_MD4_Final", &cc::md4_final);
+        reg(sys, "_CC_MD5", &cc::md5);
+        reg(sys, "_CC_MD5_Init", &cc::md5_init);
+        reg(sys, "_CC_MD5_Update", &cc::md5_update);
+        reg(sys, "_CC_MD5_Final", &cc::md5_final);
+        reg(sys, "_CC_SHA1", &cc::sha1);
+        reg(sys, "_CC_SHA1_Init", &cc::sha1_init);
+        reg(sys, "_CC_SHA1_Update", &cc::sha1_update);
+        reg(sys, "_CC_SHA1_Final", &cc::sha1_final);
+        reg(sys, "_CC_SHA224", &cc::sha224);
+        reg(sys, "_CC_SHA224_Init", &cc::sha224_init);
+        reg(sys, "_CC_SHA224_Update", &cc::sha256_update);
+        reg(sys, "_CC_SHA224_Final", &cc::sha224_final);
+        reg(sys, "_CC_SHA256_Init", &cc::sha256_init);
+        reg(sys, "_CC_SHA256_Update", &cc::sha256_update);
+        reg(sys, "_CC_SHA256_Final", &cc::sha256_final);
+        reg(sys, "_CC_SHA384", &cc::sha384);
+        reg(sys, "_CC_SHA384_Init", &cc::sha384_init);
+        reg(sys, "_CC_SHA384_Update", &cc::sha512_update);
+        reg(sys, "_CC_SHA384_Final", &cc::sha384_final);
+        reg(sys, "_CC_SHA512", &cc::sha512);
+        reg(sys, "_CC_SHA512_Init", &cc::sha512_init);
+        reg(sys, "_CC_SHA512_Update", &cc::sha512_update);
+        reg(sys, "_CC_SHA512_Final", &cc::sha512_final);
+    }
     reg(sys, "_OSAtomicEnqueue", &ue4_osatomic_enqueue);
     reg(sys, "_OSAtomicDequeue", &ue4_osatomic_dequeue);
     reg(sys, "_OSSpinLockLock", &ue4_osspinlock_lock);
     reg(sys, "_OSSpinLockUnlock", &ue4_osspinlock_unlock);
+    reg(sys, "_OSMemoryBarrier", &ue4_os_memory_barrier);
+    for (const char* n : {"_OSAtomicCompareAndSwap32", "_OSAtomicCompareAndSwap32Barrier", "_OSAtomicCompareAndSwapInt",
+                          "_OSAtomicCompareAndSwapIntBarrier"}) reg(sys, n, &ue4_osatomic_cas32);
+    for (const char* n : {"_OSAtomicCompareAndSwap64", "_OSAtomicCompareAndSwap64Barrier", "_OSAtomicCompareAndSwapLong",
+                          "_OSAtomicCompareAndSwapLongBarrier", "_OSAtomicCompareAndSwapPtr", "_OSAtomicCompareAndSwapPtrBarrier"}) {
+        reg(sys, n, &ue4_osatomic_cas64);  // long and pointers are 64 bits on arm64
+    }
+    for (const char* n : {"_OSAtomicAdd32", "_OSAtomicAdd32Barrier"}) reg(sys, n, &ue4_osatomic_add32);
+    for (const char* n : {"_OSAtomicAdd64", "_OSAtomicAdd64Barrier"}) reg(sys, n, &ue4_osatomic_add64);
+    for (const char* n : {"_OSAtomicIncrement32", "_OSAtomicIncrement32Barrier"}) reg(sys, n, &ue4_osatomic_inc32);
+    for (const char* n : {"_OSAtomicDecrement32", "_OSAtomicDecrement32Barrier"}) reg(sys, n, &ue4_osatomic_dec32);
+    for (const char* n : {"_OSAtomicIncrement64", "_OSAtomicIncrement64Barrier"}) reg(sys, n, &ue4_osatomic_inc64);
+    for (const char* n : {"_OSAtomicDecrement64", "_OSAtomicDecrement64Barrier"}) reg(sys, n, &ue4_osatomic_dec64);
+    for (const char* n : {"_OSAtomicOr32", "_OSAtomicOr32Barrier"}) reg(sys, n, &ue4_osatomic_or32);
+    for (const char* n : {"_OSAtomicAnd32", "_OSAtomicAnd32Barrier"}) reg(sys, n, &ue4_osatomic_and32);
+    for (const char* n : {"_OSAtomicXor32", "_OSAtomicXor32Barrier"}) reg(sys, n, &ue4_osatomic_xor32);
+    for (const char* n : {"_OSAtomicOr32Orig", "_OSAtomicOr32OrigBarrier"}) reg(sys, n, &ue4_osatomic_or32_orig);
+    for (const char* n : {"_OSAtomicAnd32Orig", "_OSAtomicAnd32OrigBarrier"}) reg(sys, n, &ue4_osatomic_and32_orig);
+    for (const char* n : {"_OSAtomicXor32Orig", "_OSAtomicXor32OrigBarrier"}) reg(sys, n, &ue4_osatomic_xor32_orig);
     reg(sys, "__Block_copy", &darwin_Block_copy);
     reg(sys, "__Block_release", &darwin_Block_release);
     reg(sys, "_dispatch_retain", &ue4_dispatch_retain);
     reg(sys, "_dispatch_time", &ue4_dispatch_time);
     reg(sys, "_os_unfair_lock_lock", &ue4_os_unfair_lock_lock);
     reg(sys, "__os_log_internal", &ue4_os_log_internal);
+    reg(sys, "__os_log_default", &g_os_log_default);
+    reg(sys, "_os_log_create", +[](const char* subsystem, const char* category) -> void* {
+        return new OsLogObj{subsystem ? subsystem : "", category ? category : ""};  // os_log objects live for the run
+    });
+    // Every level but debug is written (the run's log is the only place it can go). OS_LOG_TYPE_DEBUG (2) is off by
+    // default on a Mac, so a game there skips building those messages; here it answered "enabled" until 2026-12-08
+    // and the game formatted every debug line for nothing (they were then written at Info). On with the Debug log.
+    reg(sys, "_os_log_type_enabled", +[](void*, uint8_t type) -> bool {
+        return type != 0x02 || ::machlator::min_log_level() == ::machlator::LogLevel::Debug;
+    });
+    for (const char* n : {"__os_log_impl", "__os_log_error_impl", "__os_log_fault_impl", "__os_log_debug_impl"}) {
+        reg(sys, n, +[](void*, void* log, uint8_t type, const char* fmt, const uint8_t* buf, uint32_t size) {
+            os_log_emit(log, type, fmt, buf, size);
+        });
+    }
     reg(sys, "___darwin_check_fd_set_overflow", &ue4_check_fd_set_overflow);
     reg(sys, "_voucher_mach_msg_set", &ue4_voucher_mach_msg_set);
     reg(sys, "_notify_register_dispatch", &ue4_notify_register_dispatch);
@@ -2569,11 +3711,51 @@ void register_ue4_shims(loader::SymbolResolver& resolver, loader::DyldRuntime& d
     reg(sys, "__dyld_get_image_name", &ue4_dyld_get_image_name);
     reg(sys, "__dyld_register_func_for_add_image", &ue4_dyld_register_add_image);
     reg(sys, "__dyld_register_func_for_remove_image", &ue4_dyld_register_remove_image);
+    // IL2CPP (GameAssembly.dylib +0x18d1f8 .. +0x18d2b4, il2cpp::os::Image): the slide of its own image and its
+    // __TEXT,__text section, read from the mapped header (addr + slide = where the code is).
+    reg(sys, "__dyld_get_image_vmaddr_slide", +[](uint32_t idx) -> intptr_t {
+        if (!g_dyld || idx >= g_dyld->image_count()) return 0;
+        return g_dyld->image_vmaddr_slide(dyld_public_to_internal(idx));
+    });
+    reg(sys, "_getsectbynamefromheader_64", +[](const uint8_t* mh, const char* seg, const char* sect) -> const void* {
+        if (!mh || !seg || !sect) return nullptr;
+        uint32_t magic = 0, ncmds = 0;
+        std::memcpy(&magic, mh, 4);
+        std::memcpy(&ncmds, mh + 16, 4);
+        if (magic != 0xfeedfacfu) return nullptr;
+        const uint8_t* p = mh + 32;
+        for (uint32_t i = 0; i < ncmds; ++i) {
+            uint32_t cmd = 0, size = 0;
+            std::memcpy(&cmd, p, 4);
+            std::memcpy(&size, p + 4, 4);
+            if (cmd == 0x19) {  // LC_SEGMENT_64: section_64 entries of 80 bytes follow the 72-byte command
+                uint32_t nsects = 0;
+                std::memcpy(&nsects, p + 64, 4);
+                for (uint32_t s = 0; s < nsects; ++s) {
+                    const uint8_t* sc = p + 72 + 80 * s;
+                    if (std::strncmp(reinterpret_cast<const char*>(sc), sect, 16) == 0 &&
+                        std::strncmp(reinterpret_cast<const char*>(sc + 16), seg, 16) == 0) {
+                        return sc;
+                    }
+                }
+            }
+            if (size == 0) break;
+            p += size;
+        }
+        return nullptr;
+    });
     // Mach
     reg(sys, "_mach_host_self", &ue4_mach_host_self);
     reg(sys, "_mach_thread_self", &ue4_mach_thread_self);
     reg(sys, "_mach_port_allocate", &ue4_mach_port_allocate);
     reg(sys, "_mach_port_deallocate", &ue4_mach_port_ok2);
+    // mach_port_type(task, name, &type): libsteam_api asks it of its ipctool ports (Civilization VI 1.4.6, unresolved
+    // until 0.2.89: the type was left unset). Every name here is a port this process holds both rights to.
+    reg(sys, "_mach_port_type", +[](uint32_t, uint32_t name, uint32_t* type) -> int {
+        if (name == 0 || name == ~0u) return 15;  // KERN_INVALID_NAME
+        if (type) *type = 0x30000u;              // MACH_PORT_TYPE_SEND | MACH_PORT_TYPE_RECEIVE
+        return 0;
+    });
     reg(sys, "_mach_port_insert_right", &ue4_mach_port_ok4);
     reg(sys, "_mach_port_mod_refs", &ue4_mach_port_ok4);
     reg(sys, "_mach_port_move_member", &ue4_mach_port_ok3);
@@ -2605,6 +3787,7 @@ void register_ue4_shims(loader::SymbolResolver& resolver, loader::DyldRuntime& d
     reg(sys, "_mach_vm_read_overwrite", &ue4_mach_vm_read_overwrite);
     // malloc zones
     reg(sys, "_malloc_create_zone", &ue4_malloc_create_zone);
+    reg(sys, "_malloc_default_zone", &ue4_malloc_default_zone);
     reg(sys, "_malloc_destroy_zone", &ue4_malloc_destroy_zone);
     reg(sys, "_malloc_size", &ue4_malloc_size);
     reg(sys, "_malloc_zone_check", &ue4_malloc_zone_check);
@@ -2612,6 +3795,32 @@ void register_ue4_shims(loader::SymbolResolver& resolver, loader::DyldRuntime& d
     reg(sys, "_malloc_zone_free", &zone_free);
     reg(sys, "_malloc_zone_realloc", &zone_realloc);
     reg(sys, "_malloc_zone_memalign", &zone_memalign);
+    reg(sys, "_malloc_zone_calloc", &zone_calloc);
+    reg(sys, "_malloc_zone_valloc", &zone_valloc);
+    // malloc_set_zone_name: the zone keeps its own copy of the name (malloc_get_zone_name, malloc_zone_print read it).
+    reg(sys, "_malloc_set_zone_name", +[](DarwinMallocZone* z, const char* name) {
+        if (!z) return;
+        z->zone_name = name ? strdup(name) : nullptr;  // the old name may be a literal: it is not freed
+    });
+    reg(sys, "_malloc_get_zone_name", +[](DarwinMallocZone* z) -> const char* { return z ? z->zone_name : nullptr; });
+    // malloc_zone_statistics(zone, stats): malloc_statistics_t {blocks_in_use (u32), size_in_use, max_size_in_use,
+    // size_allocated}. Every zone here is the process heap, so each answers for the heap (zone NULL = all zones).
+    reg(sys, "_malloc_zone_statistics", +[](DarwinMallocZone*, void* stats) {
+        if (!stats) return;
+        struct MallocStatistics {
+            uint32_t blocks_in_use;
+            size_t size_in_use, max_size_in_use, size_allocated;
+        } s{};
+        const struct mallinfo mi = ::mallinfo();
+        s.blocks_in_use = static_cast<uint32_t>(mi.ordblks + mi.hblks);
+        s.size_in_use = static_cast<size_t>(mi.uordblks) + static_cast<size_t>(mi.hblkhd);
+        s.size_allocated = static_cast<size_t>(mi.arena) + static_cast<size_t>(mi.hblkhd);
+        static std::atomic<size_t> s_max{0};
+        size_t prev = s_max.load();
+        while (s.size_in_use > prev && !s_max.compare_exchange_weak(prev, s.size_in_use)) {}
+        s.max_size_in_use = std::max(prev, s.size_in_use);
+        std::memcpy(stats, &s, sizeof(s));
+    });
 
     // --- CoreFoundation ---------------------------------------------------------------------------------------------
     const char* cf = "CoreFoundation";
@@ -2624,11 +3833,20 @@ void register_ue4_shims(loader::SymbolResolver& resolver, loader::DyldRuntime& d
     reg(cf, "_CFRunLoopWakeUp", &ue4_cf_runloop_wakeup);
     reg(cf, "_CFRunLoopCopyCurrentMode", &ue4_cf_runloop_copy_current_mode);
     reg(cf, "_CFRunLoopRunInMode", &ue4_cf_runloop_run_in_mode);
+    reg(cf, "_CFRunLoopRun", &cf_runloop_run);
+    reg(cf, "_CFRunLoopStop", &cf_runloop_stop);
     reg(cf, "_CFBundleGetMainBundle", &ue4_cf_bundle_get_main);
     reg(cf, "_CFBundleGetValueForInfoDictionaryKey", &ue4_cf_bundle_get_info_value);
     reg(cf, "_CFBundleCopyResourceURL", &ue4_cf_bundle_copy_resource_url);
     reg(cf, "_CFBundleCreate", &ue4_cf_bundle_create);
     reg(cf, "_CFBundleGetFunctionPointerForName", &ue4_cf_bundle_get_function);
+    reg(cf, "_CFBundleGetDataPointerForName", &cf_bundle_get_data);
+    reg(cf, "_CFBundleLoadExecutable", &cf_bundle_load_executable);
+    reg(cf, "_CFBundleLoadExecutableAndReturnError", +[](void* bundle, void** error) -> uint8_t {
+        if (error) *error = nullptr;  // the reason is in the "Plugin bundle" / dlopen lines
+        return cf_bundle_load_executable(bundle);
+    });
+    reg(cf, "_CFBundleIsExecutableLoaded", &cf_bundle_is_executable_loaded);
     reg(cf, "_CFURLCopyFileSystemPath", &ue4_cf_url_copy_file_system_path);
     reg(cf, "_CFLocaleCopyCurrent", &ue4_cf_locale_copy_current);
     reg(cf, "_CFLocaleGetValue", &ue4_cf_locale_get_value);
@@ -2660,8 +3878,50 @@ void register_ue4_shims(loader::SymbolResolver& resolver, loader::DyldRuntime& d
     reg(cg, "_CGColorCreate", &ue4_cg_color_create);
     reg(cg, "_CGColorSpaceCreateDeviceRGB", &ue4_cg_color_space_rgb);
     reg(cg, "_CGCursorIsVisible", &ue4_cg_cursor_is_visible);
-    reg(cg, "_CGDisplayHideCursor", &ue4_cg_ok1);
-    reg(cg, "_CGDisplayShowCursor", &ue4_cg_ok1);
+    reg(cg, "_CGDisplayHideCursor", &ue4_cg_hide_cursor);
+    reg(cg, "_CGDisplayShowCursor", &ue4_cg_show_cursor);
+    g_cls_cgcolor = objc::register_class("__CGColor", nsobj, sizeof(CGColorObj));
+    reg(cg, "_CGColorCreateSRGB", +[](double r, double g, double b, double a) -> void* {
+        const double c[4] = {r, g, b, a};
+        return make_cg_color("kCGColorSpaceSRGB", c, 4);
+    });
+    reg(cg, "_CGColorCreateGenericRGB", +[](double r, double g, double b, double a) -> void* {
+        const double c[4] = {r, g, b, a};
+        return make_cg_color("kCGColorSpaceGenericRGB", c, 4);
+    });
+    reg(cg, "_CGColorCreateGenericGray", +[](double gray, double a) -> void* {
+        const double c[2] = {gray, a};
+        return make_cg_color("kCGColorSpaceGenericGray", c, 2);
+    });
+    reg(cg, "_CGColorGetComponents", +[](void* c) -> const double* {
+        return is_cg_color(c) ? static_cast<CGColorObj*>(c)->comps : nullptr;
+    });
+    reg(cg, "_CGColorGetNumberOfComponents", +[](void* c) -> size_t {
+        return is_cg_color(c) ? static_cast<size_t>(static_cast<CGColorObj*>(c)->count) : 0;
+    });
+    reg(cg, "_CGColorGetAlpha", +[](void* c) -> double {
+        if (!is_cg_color(c)) return 1.0;
+        auto* o = static_cast<CGColorObj*>(c);
+        return o->count ? o->comps[o->count - 1] : 1.0;
+    });
+    reg(cg, "_CGColorRelease", +[](void* c) {
+        if (c) objc::release_object(static_cast<objc::ObjcObject*>(c));
+    });
+    reg(cg, "_CGColorRetain", +[](void* c) -> void* {
+        if (c) objc::retain_object(static_cast<objc::ObjcObject*>(c));
+        return c;
+    });
+    reg_str_named(cg, "_kCGColorSpaceExtendedLinearSRGB");
+    reg_str_named(cg, "_kCGColorSpaceExtendedSRGB");
+    reg_str_named(cg, "_kCGColorSpaceDisplayP3");
+    // QuartzCore: CAFrameRateRangeDefault {minimum 0, maximum 0, preferred 0} = "the display's rate".
+    {
+        static float s_frame_rate_range_default[3] = {0.f, 0.f, 0.f};
+        reg("QuartzCore", "_CAFrameRateRangeDefault", s_frame_rate_range_default);
+        reg("QuartzCore", "_CAFrameRateRangeMake", +[](float mn, float mx, float pref) -> CAFrameRateRangeF {
+            return CAFrameRateRangeF{mn, mx, pref};
+        });
+    }
     reg(cg, "_CGDisplayModeRetain", &ue4_cg_display_mode_retain);
     reg(cg, "_CGDisplayRegisterReconfigurationCallback", &ue4_cg_register_reconfig);
     reg(cg, "_CGDisplayRemoveReconfigurationCallback", &ue4_cg_register_reconfig);
@@ -2680,18 +3940,49 @@ void register_ue4_shims(loader::SymbolResolver& resolver, loader::DyldRuntime& d
     reg(cv, "_CVDisplayLinkStop", &ue4_cv_display_link_stop);
     reg(cv, "_CVDisplayLinkRelease", &ue4_cv_release);
     reg(cv, "_CVDisplayLinkGetActualOutputVideoRefreshPeriod", &ue4_cv_display_link_period);
+    reg(cv, "_CVDisplayLinkCreateWithCGDisplay", &cv_display_link_create_with_display);
+    reg(cv, "_CVDisplayLinkGetNominalOutputVideoRefreshPeriod", &cv_display_link_nominal_period);
     reg(cv, "_CVDisplayLinkGetCurrentCGDisplay", &ue4_cv_display_link_get_display);
     reg(cv, "_CVDisplayLinkSetCurrentCGDisplay", &ue4_cv_display_link_set_display);
     reg(cv, "_CVMetalTextureCacheCreate", &ue4_cv_texture_cache_create);
     reg(cv, "_CVMetalTextureCacheCreateTextureFromImage", &ue4_cv_texture_from_image);
     reg(cv, "_CVMetalTextureGetTexture", &ue4_cv_null1);
-    reg(cv, "_CVPixelBufferGetBytesPerRow", &ue4_cv_zero1);
-    reg(cv, "_CVPixelBufferGetHeight", &ue4_cv_zero1);
-    reg(cv, "_CVPixelBufferGetWidth", &ue4_cv_zero1);
-    reg(cv, "_CVPixelBufferGetHeightOfPlane", &ue4_cv_zero2);
-    reg(cv, "_CVPixelBufferGetWidthOfPlane", &ue4_cv_zero2);
-    reg(cv, "_CVPixelBufferIsPlanar", &ue4_cv_false1);
+    // Pixel buffers of AVPlayerItemVideoOutput (frameworks/av_media): NV12, plane 0 luma, plane 1 CbCr. Anything else
+    // (no other source of pixel buffers here) reads as an empty one.
+    reg(cv, "_CVPixelBufferGetBytesPerRow", +[](const void* pb) -> size_t { auto* f = av::pixel_buffer_frame(pb); return f ? f->y_stride : 0; });
+    reg(cv, "_CVPixelBufferGetHeight", +[](const void* pb) -> size_t { auto* f = av::pixel_buffer_frame(pb); return f ? size_t(f->height) : 0; });
+    reg(cv, "_CVPixelBufferGetWidth", +[](const void* pb) -> size_t { auto* f = av::pixel_buffer_frame(pb); return f ? size_t(f->width) : 0; });
+    reg(cv, "_CVPixelBufferGetHeightOfPlane", +[](const void* pb, size_t i) -> size_t {
+        auto* f = av::pixel_buffer_frame(pb);
+        return !f || i > 1 ? 0 : size_t(i == 0 ? f->height : f->height / 2);
+    });
+    reg(cv, "_CVPixelBufferGetWidthOfPlane", +[](const void* pb, size_t i) -> size_t {
+        auto* f = av::pixel_buffer_frame(pb);
+        return !f || i > 1 ? 0 : size_t(i == 0 ? f->width : f->width / 2);
+    });
+    reg(cv, "_CVPixelBufferGetBytesPerRowOfPlane", +[](const void* pb, size_t i) -> size_t {
+        auto* f = av::pixel_buffer_frame(pb);
+        return !f || i > 1 ? 0 : (i == 0 ? f->y_stride : f->uv_stride);
+    });
+    reg(cv, "_CVPixelBufferGetBaseAddressOfPlane", +[](const void* pb, size_t i) -> void* {
+        auto* f = av::pixel_buffer_frame(pb);
+        return !f || i > 1 ? nullptr : f->plane(static_cast<int>(i));
+    });
+    reg(cv, "_CVPixelBufferGetBaseAddress", +[](const void* pb) -> void* { auto* f = av::pixel_buffer_frame(pb); return f ? f->plane(0) : nullptr; });
+    reg(cv, "_CVPixelBufferGetPlaneCount", +[](const void* pb) -> size_t { return av::pixel_buffer_frame(pb) ? 2 : 0; });
+    reg(cv, "_CVPixelBufferIsPlanar", +[](const void* pb) -> bool { return av::pixel_buffer_frame(pb) != nullptr; });
+    reg(cv, "_CVPixelBufferGetPixelFormatType", +[](const void* pb) -> uint32_t {
+        return av::pixel_buffer_frame(pb) ? 0x34323076u /* '420v' */ : 0u;
+    });
+    reg(cv, "_CVPixelBufferGetDataSize", +[](const void* pb) -> size_t { auto* f = av::pixel_buffer_frame(pb); return f ? f->data.size() : 0; });
+    // The pictures are in memory the CPU reads: locking has nothing to do (kCVReturnSuccess; kCVReturnInvalidArgument
+    // for a buffer that is not one).
+    reg(cv, "_CVPixelBufferLockBaseAddress", +[](const void* pb, uint64_t) -> int32_t { return av::pixel_buffer_frame(pb) ? 0 : -6661; });
+    reg(cv, "_CVPixelBufferUnlockBaseAddress", +[](const void* pb, uint64_t) -> int32_t { return av::pixel_buffer_frame(pb) ? 0 : -6661; });
     reg(cv, "_CVPixelBufferRelease", &ue4_cv_release);
+    reg(cv, "_CVBufferRelease", &ue4_cv_release);
+    reg(cv, "_CVPixelBufferRetain", +[](void* pb) -> void* { if (pb) objc::retain_object(static_cast<objc::ObjcObject*>(pb)); return pb; });
+    reg(cv, "_CVBufferRetain", +[](void* pb) -> void* { if (pb) objc::retain_object(static_cast<objc::ObjcObject*>(pb)); return pb; });
 
     // --- IOKit ------------------------------------------------------------------------------------------------------
     const char* io = "IOKit";
@@ -2701,6 +3992,20 @@ void register_ue4_shims(loader::SymbolResolver& resolver, loader::DyldRuntime& d
     reg(io, "_IOHIDManagerRegisterDeviceRemovalCallback", &ue4_io_void3);
     reg(io, "_IOHIDManagerScheduleWithRunLoop", &ue4_io_void3);
     reg(io, "_IOHIDManagerSetDeviceMatchingMultiple", &ue4_io_void2);
+    // Unity's player (+0xce3130, +0xd426d0): no HID device is ever matched here (controllers come through
+    // GameController), and IOHIDManagerCopyDevices answers NULL for "none", as IOKit does.
+    reg(io, "_IOHIDManagerCopyDevices", &ue4_io_null1);
+    reg(io, "_IOHIDManagerClose", &ue4_io_ok2);
+    reg(io, "_IOHIDManagerUnscheduleFromRunLoop", &ue4_io_void3);
+    reg(io, "_IOHIDDeviceUnscheduleFromRunLoop", &ue4_io_void3);
+    // IORegisterForSystemPower: no sleep / wake notifications on Android; MACH_PORT_NULL is IOKit's "failed" answer.
+    reg(io, "_IORegisterForSystemPower", +[](void*, void** port_ref, void*, uint32_t* notifier) -> uint32_t {
+        UE4_ONCE("IORegisterForSystemPower", "no sleep / wake notifications here: MACH_PORT_NULL (failure)");
+        if (port_ref) *port_ref = nullptr;
+        if (notifier) *notifier = 0;
+        return 0;
+    });
+    reg(io, "_IONotificationPortGetRunLoopSource", &ue4_io_null1);
     reg(io, "_IOHIDDeviceOpen", &ue4_io_ok2);
     reg(io, "_IOHIDDeviceClose", &ue4_io_ok2);
     reg(io, "_IOHIDDeviceCopyMatchingElements", &ue4_io_null3);
@@ -2735,6 +4040,8 @@ void register_ue4_shims(loader::SymbolResolver& resolver, loader::DyldRuntime& d
 
     // --- Carbon / CoreServices --------------------------------------------------------------------------------------
     reg("Carbon", "_TISCopyCurrentKeyboardLayoutInputSource", &ue4_tis_copy_current_layout);
+    reg("Carbon", "_TISCopyCurrentKeyboardInputSource", &ue4_tis_copy_current_layout);
+    reg("Carbon", "_TISCopyCurrentASCIICapableKeyboardLayoutInputSource", &ue4_tis_copy_current_layout);
     reg("Carbon", "_TISGetInputSourceProperty", &ue4_tis_get_property);
     reg("Carbon", "_LMGetKbdType", &ue4_lm_get_kbd_type);
     reg("CoreServices", "_UCKeyTranslate", &ue4_uc_key_translate);
@@ -2743,7 +4050,11 @@ void register_ue4_shims(loader::SymbolResolver& resolver, loader::DyldRuntime& d
     reg("CoreMedia", "_CMTimeMakeWithSeconds", &ue4_cm_time_make_with_seconds);
     reg("CoreMedia", "_CMTimeGetSeconds", &ue4_cm_time_get_seconds);
     reg("CoreMedia", "_CMFormatDescriptionGetExtensions", &ue4_cm_null1);
-    reg("CoreMedia", "_CMFormatDescriptionGetMediaSubType", &ue4_cm_zero1);
+    // The video track's format description from the AVFoundation shim (frameworks/av_media): its codec.
+    reg("CoreMedia", "_CMFormatDescriptionGetMediaSubType", +[](const void* fd) -> uint32_t { return av::format_description_subtype(fd); });
+    reg("CoreMedia", "_CMFormatDescriptionGetMediaType", +[](const void* fd) -> uint32_t {
+        return av::format_description_subtype(fd) ? 0x76696465u /* 'vide' */ : 0u;
+    });
     reg("CoreMedia", "_CMAudioFormatDescriptionGetStreamBasicDescription", &ue4_cm_null1);
     reg("MediaToolbox", "_MTAudioProcessingTapCreate", &ue4_mt_tap_create);
     reg("MediaToolbox", "_MTAudioProcessingTapGetSourceAudio", &ue4_mt_tap_get_source_audio);
@@ -2757,6 +4068,112 @@ void register_ue4_shims(loader::SymbolResolver& resolver, loader::DyldRuntime& d
     reg(sec, "_SecPolicyCreateBasicX509", &ue4_sec_policy_basic);
     reg(sec, "_SecTrustCreateWithCertificates", &ue4_sec_trust_create);
     reg(sec, "_SecTrustEvaluateWithError", &ue4_sec_trust_evaluate);
+    // Keychain identities and the CDSA (CSSM) key API. Control's libCoherentGTCore.dylib (the UI's WebKit) imports them
+    // for two paths only (who calls what: tools in docs/control_unresolved_imports.txt): WebCore's
+    // signedPublicKeyAndChallengeString (the HTML <keygen> element: SecKeyCreatePair, SecAsn1*, CSSM_*,
+    // SecTrustedApplicationCreateFromPath, SecAccessCopySelectedACLList) and curl's SecureTransport client
+    // certificate (_darwinssl_connect_common -> SecPKCS12Import). The game's interface has no <keygen> and no client
+    // certificate, and Android has no keychain to make or import a key into: each call fails as macOS does when the
+    // keychain or the operation is not available, with a log line naming the caller.
+    constexpr int32_t kErrSecUnimplemented = -4, kErrSecNotAvailable = -25291;
+    reg(sec, "_SecPKCS12Import", +[](const void*, const void*, void** items) -> int32_t {
+        UE4_ONCE("SecPKCS12Import", "no keychain to import an identity into: errSecNotAvailable");
+        if (items) *items = nullptr;
+        return kErrSecNotAvailable;
+    });
+    reg(sec, "_SecKeyCreatePair", +[](void*, uint32_t, uint32_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, void*,
+                                      void** pub, void** priv) -> int32_t {
+        UE4_ONCE("SecKeyCreatePair", "no keychain to keep a key pair in: errSecNotAvailable");
+        if (pub) *pub = nullptr;
+        if (priv) *priv = nullptr;
+        return kErrSecNotAvailable;
+    });
+    reg(sec, "_SecTrustedApplicationCreateFromPath", +[](const char*, void** app) -> int32_t {
+        UE4_ONCE("SecTrustedApplicationCreateFromPath", "no keychain access control: errSecNotAvailable");
+        if (app) *app = nullptr;
+        return kErrSecNotAvailable;
+    });
+    reg(sec, "_SecAccessCopySelectedACLList", +[](const void*, uint32_t, void** list) -> int32_t {
+        UE4_ONCE("SecAccessCopySelectedACLList", "no keychain access control: errSecNotAvailable");
+        if (list) *list = nullptr;
+        return kErrSecNotAvailable;
+    });
+    // Keys only SecKeyCreatePair makes (it makes none): nothing to answer about.
+    reg(sec, "_SecKeyGetCSPHandle", +[](const void*, uint64_t* csp) -> int32_t {
+        UE4_ONCE("SecKeyGetCSPHandle", "no CSSM key here: errSecUnimplemented");
+        if (csp) *csp = 0;
+        return kErrSecUnimplemented;
+    });
+    reg(sec, "_SecKeyGetCSSMKey", +[](const void*, const void** key) -> int32_t {
+        UE4_ONCE("SecKeyGetCSSMKey", "no CSSM key here: errSecUnimplemented");
+        if (key) *key = nullptr;
+        return kErrSecUnimplemented;
+    });
+    reg(sec, "_SecKeyGetCredentials", +[](const void*, uint32_t, uint32_t, const void** cred) -> int32_t {
+        UE4_ONCE("SecKeyGetCredentials", "no CSSM key here: errSecUnimplemented");
+        if (cred) *cred = nullptr;
+        return kErrSecUnimplemented;
+    });
+    // SecAsn1Coder: what <keygen> encodes its signed public key with. The coder is not made, so nothing reaches the
+    // encode / decode calls; they fail too if called with one.
+    reg(sec, "_SecAsn1CoderCreate", +[](void** coder) -> int32_t {
+        UE4_ONCE("SecAsn1CoderCreate", "ASN.1 coder for <keygen> not available: errSecUnimplemented");
+        if (coder) *coder = nullptr;
+        return kErrSecUnimplemented;
+    });
+    reg(sec, "_SecAsn1CoderRelease", +[](void*) -> int32_t { return 0; });
+    reg(sec, "_SecAsn1DecodeData", +[](void*, const void*, const void*, void*) -> int32_t { return kErrSecUnimplemented; });
+    reg(sec, "_SecAsn1EncodeItem", +[](void*, const void*, const void*, void*) -> int32_t { return kErrSecUnimplemented; });
+    // The ASN.1 templates of Security's SecAsn1Templates.h (SecAsn1Template: kind, offset, sub-template, size).
+    {
+        struct Asn1Template {
+            uint32_t kind;
+            uint32_t offset;
+            const void* sub;
+            uint32_t size;
+        };
+        constexpr uint32_t kSeq = 0x30, kOid = 0x06, kBitString = 0x03, kIa5 = 0x16, kOptional = 0x100, kAny = 0x400,
+                           kInline = 0x800;
+        static const Asn1Template s_ia5[] = {{kIa5, 0, nullptr, 16 /* sizeof(SecAsn1Item) */}, {0, 0, nullptr, 0}};
+        static const Asn1Template s_alg_id[] = {{kSeq, 0, nullptr, 32 /* SecAsn1AlgId */},
+                                                {kOid, 0, nullptr, 0},
+                                                {kOptional | kAny, 16, nullptr, 0},
+                                                {0, 0, nullptr, 0}};
+        static const Asn1Template s_spki[] = {{kSeq, 0, nullptr, 48 /* SecAsn1PubKeyInfo */},
+                                              {kInline, 0, s_alg_id, 0},
+                                              {kBitString, 32, nullptr, 0},
+                                              {0, 0, nullptr, 0}};
+        reg(sec, "_kSecAsn1IA5StringTemplate", const_cast<Asn1Template*>(s_ia5));
+        reg(sec, "_kSecAsn1AlgorithmIDTemplate", const_cast<Asn1Template*>(s_alg_id));
+        reg(sec, "_kSecAsn1SubjectPublicKeyInfoTemplate", const_cast<Asn1Template*>(s_spki));
+        // CSSMOID_MD5WithRSA: CSSM_OID {Length, Data} of 1.2.840.113549.1.1.4.
+        static const uint8_t s_md5rsa_bytes[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x04};
+        struct CssmData {
+            size_t length;
+            const uint8_t* data;
+        };
+        static CssmData s_md5rsa = {sizeof(s_md5rsa_bytes), s_md5rsa_bytes};
+        reg(sec, "_CSSMOID_MD5WithRSA", &s_md5rsa);
+    }
+    reg_str(sec, "_kSecImportExportPassphrase", "passphrase");
+    // CSSM (CDSA): no cryptographic service provider here. The memory functions are real (what CSSM hands its callers
+    // for freeing what it allocated); every context and key operation fails with "not implemented".
+    reg(sec, "_CSSM_GetAPIMemoryFunctions", +[](uint64_t, void** funcs) -> uint32_t {
+        if (!funcs) return static_cast<uint32_t>(-50);  // errSecParam
+        funcs[0] = reinterpret_cast<void*>(+[](size_t n, void*) -> void* { return std::malloc(n); });
+        funcs[1] = reinterpret_cast<void*>(+[](void* p, void*) { std::free(p); });
+        funcs[2] = reinterpret_cast<void*>(+[](void* p, size_t n, void*) -> void* { return std::realloc(p, n); });
+        funcs[3] = reinterpret_cast<void*>(+[](uint32_t num, size_t n, void*) -> void* { return std::calloc(num, n); });
+        funcs[4] = nullptr;  // AllocRef
+        return 0;
+    });
+    for (const char* name : {"_CSSM_CSP_CreateSignatureContext", "_CSSM_CSP_CreateSymmetricContext", "_CSSM_DeleteContext",
+                             "_CSSM_FreeKey", "_CSSM_SignData", "_CSSM_UpdateContextAttributes", "_CSSM_WrapKey"}) {
+        reg(sec, name, +[]() -> uint32_t {
+            UE4_ONCE("CSSM", "no CSSM cryptographic service provider: errSecUnimplemented (every CSSM_* call)");
+            return static_cast<uint32_t>(kErrSecUnimplemented);
+        });
+    }
 
     // --- AudioToolbox / CoreAudio: what the shared audio shim does not cover ---------------------------------------
     const char* at = "AudioToolbox";
@@ -2779,15 +4196,38 @@ void register_ue4_shims(loader::SymbolResolver& resolver, loader::DyldRuntime& d
     reg(ca, "_AudioObjectRemovePropertyListener", &ue4_audio_object_listener);
 
     // --- Steam API --------------------------------------------------------------------------------------------------
+    // Steam mode (the launcher's per-game choice, steam_bridge.cpp): the game's own libsteam_api.dylib is mapped and
+    // talks to Valve's Android client. Otherwise the offline shim below stands in for it.
+    if (!register_steam_bridge(resolver, dyld)) {
     dyld.add_host_provided_dylib("libsteam_api.dylib");
     const char* st = "libsteam_api.dylib";
     reg(st, "_SteamAPI_RestartAppIfNecessary", &ue4_steam_restart_app);
     reg(st, "_SteamAPI_Init", &ue4_steam_init);
+    reg(st, "_SteamInternal_SteamAPI_Init", &ue4_steam_internal_init);
     reg(st, "_SteamAPI_Shutdown", &ue4_steam_void);
     reg(st, "_SteamAPI_RunCallbacks", &ue4_steam_void);
     reg(st, "_SteamAPI_RegisterCallback", &ue4_steam_void2);
     reg(st, "_SteamAPI_UnregisterCallback", &ue4_steam_void1);
     reg(st, "_SteamAPI_GetHSteamUser", &ue4_steam_zero);
+    // Steamworks.NET's flat API before / around init (handles 0 = none, as the real library returns without Steam).
+    reg(st, "_SteamAPI_IsSteamRunning", &ue4_steam_is_running);
+    reg(st, "_SteamAPI_InitSafe", &ue4_steam_init);
+    reg(st, "_SteamAPI_InitFlat", &ue4_steam_init_flat);
+    reg(st, "_SteamAPI_GetHSteamPipe", &ue4_steam_zero);
+    reg(st, "_SteamGameServer_GetHSteamPipe", &ue4_steam_zero);
+    reg(st, "_SteamAPI_ReleaseCurrentThreadMemory", &ue4_steam_void);
+    reg(st, "_SteamAPI_SetTryCatchCallbacks", &ue4_steam_void1);
+    reg(st, "_SteamAPI_RegisterCallResult", &ue4_steam_void_ptr_u64);
+    reg(st, "_SteamAPI_UnregisterCallResult", &ue4_steam_void_ptr_u64);
+    reg(st, "_SteamAPI_ManualDispatch_Init", &ue4_steam_void);
+    reg(st, "_SteamAPI_ManualDispatch_RunFrame", &ue4_steam_void_pipe);
+    reg(st, "_SteamAPI_ManualDispatch_GetNextCallback", &ue4_steam_no_callback);
+    reg(st, "_SteamAPI_ManualDispatch_FreeLastCallback", &ue4_steam_void_pipe);
+    reg(st, "_SteamAPI_ManualDispatch_GetAPICallResult", &ue4_steam_no_call_result);
+    reg(st, "_SteamClient", &ue4_steam_null0);
+    reg(st, "_SteamInternal_CreateInterface", &ue4_steam_null1);
+    reg(st, "_SteamGameServer_BSecure", &ue4_steam_false);
+    reg(st, "_SteamGameServer_GetSteamID", &ue4_steam_zero64);
     reg(st, "_SteamGameServer_GetHSteamUser", &ue4_steam_zero);
     reg(st, "_SteamGameServer_RunCallbacks", &ue4_steam_void);
     reg(st, "_SteamGameServer_Shutdown", &ue4_steam_void);
@@ -2795,6 +4235,7 @@ void register_ue4_shims(loader::SymbolResolver& resolver, loader::DyldRuntime& d
     reg(st, "_SteamInternal_FindOrCreateUserInterface", &ue4_steam_null2);
     reg(st, "_SteamInternal_FindOrCreateGameServerInterface", &ue4_steam_null2);
     reg(st, "_SteamInternal_GameServer_Init", &ue4_steam_false4);
+    }
 
     // --- Run loops and threads --------------------------------------------------------------------------------------
     g_cls_runloop = objc::lookup_class("NSRunLoop");
@@ -2835,19 +4276,34 @@ void register_ue4_shims(loader::SymbolResolver& resolver, loader::DyldRuntime& d
     objc::register_method(g_cls_nsthread, "isFinished", reinterpret_cast<objc::IMP>(&nsthread_is_finished));
     objc::register_method(g_cls_nsthread, "isExecuting", reinterpret_cast<objc::IMP>(&nsthread_is_executing));
     objc::register_method(g_cls_nsthread, "isMainThread", reinterpret_cast<objc::IMP>(&nsthread_is_main));
+    objc::register_method(g_cls_nsthread, "threadDictionary", reinterpret_cast<objc::IMP>(&nsthread_thread_dictionary));
 
     if (objc::ObjcClass* bundle = objc::lookup_class("NSBundle")) {
         objc::register_method(bundle, "objectForInfoDictionaryKey:",
                               reinterpret_cast<objc::IMP>(&nsbundle_object_for_info_key));
         objc::register_method(bundle, "infoDictionary", reinterpret_cast<objc::IMP>(&nsbundle_info_dictionary));
-        objc::register_method(bundle, "pathForResource:ofType:", reinterpret_cast<objc::IMP>(&nsbundle_path_for_resource));
+        // The Info.plist with the bundle's InfoPlist.strings applied; the plist's own values (the development
+        // language's) stand in for it. RE Village reads it at start (0x10815ece8); until 0.2.17 it got nil.
+        objc::register_method(bundle, "localizedInfoDictionary", reinterpret_cast<objc::IMP>(&nsbundle_info_dictionary));
+        objc::register_method(bundle, "pathForResource:ofType:",reinterpret_cast<objc::IMP>(&nsbundle_path_for_resource));
         objc::register_method(bundle, "pathForResource:ofType:inDirectory:",
                               reinterpret_cast<objc::IMP>(&nsbundle_path_for_resource_dir));
+        objc::register_method(bundle, "URLForResource:withExtension:",
+                              reinterpret_cast<objc::IMP>(&nsbundle_url_for_resource));
     }
+
+    // The libSystem calls with macOS behaviour (darwin_libsystem_ext.cpp): they replace the fallbacks above of the same
+    // name (contexts, Mach thread suspension, getifaddrs, getpwuid, sendmsg / recvmsg, termios, posix_spawn).
+    darwin::register_libsystem_ext(resolver);
+    register_core_haptics(resolver);
 
     MLR_LOGI(kTag, "Lies of P shims registered: libSystem / Mach / malloc zones, CFRunLoop + NSThread (main thread tid "
              "%d), CoreVideo display link, IOKit, Carbon, CoreMedia, Security, Steam API (offline)",
              static_cast<int>(gettid()));
+}
+
+std::string format_os_log_message(const char* fmt, const uint8_t* buf, uint32_t size) {
+    return os_log_format(fmt, buf, size);
 }
 
 }  // namespace machlator::frameworks

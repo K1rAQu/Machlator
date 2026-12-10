@@ -4,6 +4,70 @@
 // so everything above in metal_runtime.cpp and its earlier parts is visible here (docs/runtime-audit.md,
 // phase 5: split without changing the compiled code).
 
+// Whether a fragment module can affect anything but its color outputs (MlrMTLFunction::frag_no_effects). Conservative:
+// any discard / demote / terminate, any BuiltIn Output variable (FragDepth, SampleMask, FragStencilRefEXT), an image
+// write, an atomic, interlock, or a store / memory copy whose pointer is not known to be Function, Private or Output
+// memory makes it false. Pointer storage classes are followed through variables, access chains, loads, copies,
+// bitcasts, phis, selects, parameters and calls; a pointer of unknown origin counts as memory.
+bool spirv_fs_no_effects(const std::vector<uint32_t>& spv) {
+    if (spv.size() < 5) return false;
+    std::unordered_map<uint32_t, uint32_t> ptr_sc;   // pointer type id -> storage class
+    std::unordered_map<uint32_t, uint32_t> id_type;  // value id -> its type id (pointer-producing instructions)
+    std::unordered_set<uint32_t> builtin, out_vars;
+    std::vector<uint32_t> store_ptrs;
+    for (size_t i = 5; i < spv.size();) {
+        const uint32_t op = spv[i] & 0xFFFF, wc = spv[i] >> 16;
+        if (wc == 0 || i + wc > spv.size()) return false;
+        const uint32_t* a = &spv[i + 1];
+        switch (op) {
+            case 71:  // OpDecorate BuiltIn
+                if (wc >= 3 && a[1] == 11) builtin.insert(a[0]);
+                break;
+            case 32:  // OpTypePointer
+                if (wc >= 4) ptr_sc[a[0]] = a[1];
+                break;
+            case 39:  // OpTypeForwardPointer
+                if (wc >= 3) ptr_sc[a[0]] = a[1];
+                break;
+            case 59:  // OpVariable
+                if (wc >= 4) {
+                    id_type[a[1]] = a[0];
+                    if (a[2] == 3) out_vars.insert(a[1]);
+                }
+                break;
+            case 55: case 57: case 61: case 65: case 66: case 67: case 70: case 83: case 120: case 124: case 169:
+            case 245:  // FunctionParameter, FunctionCall, Load, access chains, CopyObject, ConvertUToPtr, Bitcast,
+                       // Select, Phi: result type, result id
+                if (wc >= 3) id_type[a[1]] = a[0];
+                break;
+            case 62: case 63: case 64:  // OpStore / OpCopyMemory / OpCopyMemorySized: target pointer first
+                if (wc >= 2) store_ptrs.push_back(a[0]);
+                break;
+            case 99:                                   // OpImageWrite
+            case 252: case 4416: case 5380:            // OpKill, OpTerminateInvocation, OpDemoteToHelperInvocation
+            case 318: case 319:                        // OpAtomicFlagTestAndSet / Clear
+            case 5364: case 5365: case 5366: case 5367:  // fragment shader interlock
+            case 5614: case 5615: case 6035:           // OpAtomicFMin / FMax / FAdd (EXT)
+                return false;
+            default:
+                if (op >= 227 && op <= 242) return false;  // OpAtomicLoad .. OpAtomicXor
+                break;
+        }
+        i += wc;
+    }
+    for (uint32_t v : out_vars) {
+        if (builtin.count(v)) return false;
+    }
+    for (uint32_t p : store_ptrs) {
+        const auto t = id_type.find(p);
+        if (t == id_type.end()) return false;
+        const auto sc = ptr_sc.find(t->second);
+        if (sc == ptr_sc.end()) return false;
+        if (sc->second != 7 /*Function*/ && sc->second != 6 /*Private*/ && sc->second != 3 /*Output*/) return false;
+    }
+    return true;
+}
+
 // --- Vertex input: MTLVertexDescriptor -> VkPipelineVertexInputStateCreateInfo ---------------------------
 // Input Locations a translated vertex shader reads (non-BuiltIn Input variables) and their numeric class; for a
 // fragment shader, its varying inputs and their interpolation (frag_input_*).
@@ -13,8 +77,17 @@ void scan_spirv_vertex_inputs(const std::vector<uint32_t>& spv, MlrMTLFunction* 
     fn->frag_input_noperspective_mask = fn->frag_input_centroid_mask = fn->frag_input_sample_mask = 0;
     // EXP kExpQcomUboCbuffers: which push-descriptor UBO bindings the module reads (bound at every draw / dispatch).
     fn->ubo_mask = ubo_cbuffers() ? spirv_ubo_binding_mask(spv) : 0u;
+    fn->tess_domain = fn->tess_cps = 0;
     const bool fragment = fn->meta.stage == ShaderStage::Fragment;
+    // Framebuffer fetch: colour attachments the fragment shader reads as input attachments (set kFetchSet).
+    fn->fb_fetch_mask = fragment ? spirv_fetch_attachment_mask(spv) : 0u;
+    fn->frag_no_effects = fragment && !fn->is_fallback && !fn->is_passthrough && spirv_fs_no_effects(spv);
     if (spv.size() < 5 || (fn->meta.stage != ShaderStage::Vertex && !fragment)) return;
+    // A post-tessellation vertex function is translated to a TessellationEvaluation module (exec model 2): its
+    // control-point inputs are arrays (of tess_cps vec4) and stand for the vertex inputs of the pass-through
+    // vertex stage (metal_tess.cpp), which the vertex descriptor feeds.
+    std::unordered_map<uint32_t, uint32_t> arr_elem, arr_len, u32_const;
+    bool tes = false;
     std::unordered_map<uint32_t, uint32_t> loc, ptr_pointee, vec_comp, int_sign;
     std::unordered_map<uint32_t, uint32_t> interp;  // bit 0 Flat, 1 NoPerspective, 2 Centroid, 3 Sample
     std::unordered_set<uint32_t> builtin;
@@ -32,6 +105,12 @@ void scan_spirv_vertex_inputs(const std::vector<uint32_t>& spv, MlrMTLFunction* 
                 else if (wc >= 3 && a[1] == 16) interp[a[0]] |= 4u;
                 else if (wc >= 3 && a[1] == 17) interp[a[0]] |= 8u;
                 break;
+            case 15: tes = tes || (wc >= 3 && a[0] == 2); break;                    // OpEntryPoint TessEval
+            case 16:                                                                // OpExecutionMode
+                if (wc >= 3 && (a[1] == 22 || a[1] == 24)) fn->tess_domain = a[1] == 22 ? 1 : 2;
+                break;
+            case 43: if (wc >= 4) u32_const[a[1]] = a[2]; break;                   // OpConstant
+            case 28: if (wc >= 4) { arr_elem[a[0]] = a[1]; arr_len[a[0]] = a[2]; } break;  // OpTypeArray
             case 21: if (wc >= 4) int_sign[a[0]] = a[2]; break;                    // OpTypeInt
             case 23: if (wc >= 4) vec_comp[a[0]] = a[1]; break;                    // OpTypeVector
             case 32: if (wc >= 4 && a[1] == 1) ptr_pointee[a[0]] = a[2]; break;    // OpTypePointer Input
@@ -46,6 +125,13 @@ void scan_spirv_vertex_inputs(const std::vector<uint32_t>& spv, MlrMTLFunction* 
         const uint32_t bit = 1u << li->second;
         auto pi = ptr_pointee.find(ptr);
         uint32_t comp = pi != ptr_pointee.end() ? pi->second : 0u;
+        if (auto ai = arr_elem.find(comp); tes && ai != arr_elem.end()) {
+            if (fn->tess_cps == 0) {
+                auto ci = u32_const.find(arr_len[comp]);
+                fn->tess_cps = ci != u32_const.end() ? static_cast<uint8_t>(std::min<uint32_t>(ci->second, 32)) : 0;
+            }
+            comp = ai->second;
+        }
         if (auto vi = vec_comp.find(comp); vi != vec_comp.end()) comp = vi->second;
         auto ii = int_sign.find(comp);
         if (fragment) {
@@ -65,6 +151,12 @@ void scan_spirv_vertex_inputs(const std::vector<uint32_t>& spv, MlrMTLFunction* 
             fn->vertex_input_int_mask |= bit;
             if (ii->second) fn->vertex_input_sint_mask |= bit;
         }
+    }
+    if (!tes) {
+        fn->tess_domain = fn->tess_cps = 0;
+    } else {
+        if (fn->tess_domain == 0) fn->tess_domain = 1;
+        if (fn->tess_cps == 0) fn->tess_cps = fn->tess_domain == 2 ? 4 : 3;  // no control-point inputs at all
     }
 }
 
@@ -369,6 +461,9 @@ const VertexInputState* build_vertex_input(const MlrMTLVertexDescriptor* vd, con
                               vs_name, static_cast<unsigned long long>(rate));
                 log_vertex_input_once(msg);
             }
+        } else if (step == 4 && vs->tess_domain != 0) {
+            // PerPatchControlPoint: control point (patch * N + i) is vertex (patch * N + i) of the patch-list draw
+            // (metal_tess.hpp), i.e. per vertex.
         } else if (step != 1) {
             std::snprintf(msg, sizeof(msg), "buffer %u of %s: MTLVertexStepFunction %llu unsupported (per-vertex used)",
                           b, vs_name, static_cast<unsigned long long>(step));
@@ -404,6 +499,7 @@ MlrMTLFunction* make_function_object(const MetallibFunction& f) {
         objc::release_object(fn_obj);
         return nullptr;
     }
+    realize_constexpr_samplers();  // slots the translation (or the cache file) named get their VkSamplers
     fn_obj->is_fallback = tinfo.fallback;
     fn_obj->is_passthrough = tinfo.passthrough;
     fn_obj->spv_cache_path = tinfo.cache_path;
@@ -413,6 +509,21 @@ MlrMTLFunction* make_function_object(const MetallibFunction& f) {
     set_fn_trace_tag(fn_obj);
     scan_spirv_vertex_inputs(fn_obj->spirv, fn_obj);
     fn_obj->skinned = f.stage == ShaderStage::Vertex && spirv_vs_skinned(fn_obj->spirv);
+    // OpDecorate <id> BuiltIn Layer: the stage picks the layer / 3D slice of a layered pass (checked there).
+    for (size_t i = 5; i + 3 < fn_obj->spirv.size() && !fn_obj->writes_layer;) {
+        const uint32_t w = fn_obj->spirv[i];
+        const uint32_t len = w >> 16;
+        if ((w & 0xffff) == 71 /* OpDecorate */ && len >= 4 && fn_obj->spirv[i + 2] == 11 /* BuiltIn */ &&
+            fn_obj->spirv[i + 3] == 9 /* Layer */) {
+            fn_obj->writes_layer = true;
+        }
+        if ((w & 0xffff) == 72 /* OpMemberDecorate */ && len >= 5 && i + 4 < fn_obj->spirv.size() &&
+            fn_obj->spirv[i + 3] == 11 && fn_obj->spirv[i + 4] == 9) {
+            fn_obj->writes_layer = true;
+        }
+        if (len == 0) break;
+        i += len;
+    }
     if (g_vk && g_vk->device() != VK_NULL_HANDLE) {
         VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         smci.codeSize = fn_obj->spirv.size() * sizeof(uint32_t);
@@ -433,8 +544,18 @@ void* lib_new_function_with_name(MlrMTLLibrary* lib, objc::SEL, void* nsstr_name
     if (!name_c) return nullptr;
     std::string target(name_c);
 
+    // A one-function library answers any name, as it always has (the games are tested with it); since 2026-12-09 a
+    // name that is not its function's is logged, since Metal would return nil there.
+    const bool only_one = lib->parsed.functions.size() == 1;
+    if (only_one && lib->parsed.functions[0].name != target) {
+        static std::atomic<uint32_t> s_other{0};
+        if (s_other.fetch_add(1, std::memory_order_relaxed) < 16) {
+            MLR_LOGW(kTag, "Function '%s' asked of a one-function MTLLibrary whose function is '%s': that one returned "
+                     "(Metal: nil)", target.c_str(), lib->parsed.functions[0].name.c_str());
+        }
+    }
     for (const auto& f : lib->parsed.functions) {
-        if (f.name == target || lib->parsed.functions.size() == 1) {
+        if (f.name == target || only_one) {
             auto* fn_obj = make_function_object(f);
             if (!fn_obj) return nullptr;
             if (fn_obj->is_fallback && g_debug_opts.dump_all_fallback_air) {
@@ -444,8 +565,98 @@ void* lib_new_function_with_name(MlrMTLLibrary* lib, objc::SEL, void* nsstr_name
             return fn_obj;
         }
     }
+    if (lib->parsed.functions.empty()) {
+        // An empty library (MSL source this runtime does not compile): counted like those sources.
+        static std::atomic<uint64_t> s_empty{0};
+        const uint64_t n = s_empty.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 16 || (n & (n - 1)) == 0) {
+            MLR_LOGW(kTag, "Function '%s' asked of an empty MTLLibrary (#%llu): nil", target.c_str(),
+                     static_cast<unsigned long long>(n));
+        }
+        return nullptr;
+    }
     MLR_LOGW(kTag, "Function '%s' not found in MTLLibrary", target.c_str());
     return nullptr;
+}
+
+// MTLFunctionConstantValues: the values the game sets, in order (a later value for the same index / name replaces the
+// earlier one). Read by newFunctionWithName:constantValues:error: and newFunctionWithDescriptor:error:.
+struct FnConstValues : objc::ObjcObject {
+    std::vector<FunctionConstantValue>* vals;  // created at the first set (alloc_object zero-fills: nullptr)
+};
+objc::ObjcClass* g_cls_fn_consts = nullptr;
+
+const std::vector<FunctionConstantValue>* fn_const_values_of(void* o) {
+    if (!o || !g_cls_fn_consts || static_cast<objc::ObjcObject*>(o)->isa != g_cls_fn_consts) return nullptr;
+    static const std::vector<FunctionConstantValue> kNone;
+    const auto* v = static_cast<FnConstValues*>(o)->vals;
+    return v ? v : &kNone;
+}
+
+std::string fn_const_values_text(const std::vector<FunctionConstantValue>& vals) {
+    std::string s;
+    for (const auto& v : vals) {
+        if (!s.empty()) s += ", ";
+        s += v.index != UINT32_MAX ? "#" + std::to_string(v.index) : v.name;
+        s += "=";
+        bool is_f = false;
+        double f = 0;
+        int64_t i = 0;
+        const uint32_t n = function_constant_components(v.type);
+        if (n == 0) s += "(type " + std::to_string(v.type) + ")";
+        for (uint32_t c = 0; c < n; ++c) {
+            if (c) s += "/";
+            char b[32];
+            if (!function_constant_component(v, c, is_f, f, i)) {
+                s += "?";
+            } else {
+                if (is_f) std::snprintf(b, sizeof(b), "%g", f);
+                else std::snprintf(b, sizeof(b), "%lld", static_cast<long long>(i));
+                s += b;
+            }
+        }
+    }
+    return s.empty() ? std::string("none") : s;
+}
+
+// newFunctionWithName:constantValues:error: (and the descriptor form): the library's function specialised with the
+// values (make_specialized_function): its MSL is compiled / its AIR decoded with them, as its own variant in the
+// shader cache. Until 0.1.105 the values were dropped: Unity 6's shaders with [[function_constant]] did not compile
+// (Songs of Conquest: 128 errors), and an AIR function saw every constant undefined. Marker
+// machlator_no_function_constants: the values are dropped again (A/B).
+void* lib_new_function_with_constants(MlrMTLLibrary* lib, objc::SEL sel, void* nsstr_name, void* const_values) {
+    const std::vector<FunctionConstantValue>* vals = fn_const_values_of(const_values);
+    if (!lib || !nsstr_name || !g_debug_opts.function_constants || (!vals && !const_values)) {
+        return lib_new_function_with_name(lib, sel, nsstr_name);
+    }
+    if (!vals) {
+        MLR_LOGW(kTag, "%s: constantValues %p is not an MTLFunctionConstantValues: the function is created without "
+                 "them", sel ? sel : "?", const_values);
+        return lib_new_function_with_name(lib, sel, nsstr_name);
+    }
+    const char* name_c = reinterpret_cast<const char* (*)(void*, objc::SEL)>(objc::mlr_objc_msgSend)(
+        nsstr_name, objc::register_selector("UTF8String"));
+    if (!name_c) return nullptr;
+    const std::string target(name_c);
+    for (const auto& f : lib->parsed.functions) {
+        if (f.name != target && lib->parsed.functions.size() != 1) continue;
+        MetallibFunction spec;
+        make_specialized_function(f, *vals, spec);
+        static std::atomic<uint64_t> s_logged{0};
+        const uint64_t n = s_logged.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 64 || (n & (n - 1)) == 0) {
+            MLR_LOGI(kTag, "Function '%s' specialised (#%llu, %s:%s from %s): %s", target.c_str(),
+                     static_cast<unsigned long long>(n), shader_stage_tag(spec.stage), shader_hash_hex(spec, 6).c_str(),
+                     shader_hash_hex(f, 6).c_str(), fn_const_values_text(*vals).c_str());
+        }
+        auto* fn_obj = make_function_object(spec);
+        if (fn_obj && fn_obj->is_fallback && g_debug_opts.dump_all_fallback_air) {
+            std::lock_guard lock(g_dump_mtx);
+            dump_function_locked(fn_obj, "fallback");
+        }
+        return fn_obj;
+    }
+    return lib_new_function_with_name(lib, sel, nsstr_name);  // logs the missing function
 }
 
 // --- RenderPipelineDescriptor & RenderPipelineState ---
@@ -514,6 +725,8 @@ void rpatt_copy_values(MlrMTLRenderPassColorAttachment* dst, const MlrMTLRenderP
     dst->level = src->level;
     dst->slice = src->slice;
     dst->depth_plane = src->depth_plane;
+    dst->resolve_level = src->resolve_level;
+    dst->resolve_slice = src->resolve_slice;
     dst->clear_color = src->clear_color;
     dst->clear_depth = src->clear_depth;
     dst->clear_stencil = src->clear_stencil;

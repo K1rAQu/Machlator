@@ -315,6 +315,43 @@ void recycle_fences(VkDevice dev, std::vector<VkFence>& fences) MLR_EXCLUDES(g_c
     for (VkFence f : extra) vkDestroyFence(dev, f, nullptr);
 }
 
+// What a command buffer that never reached vkQueueSubmit still holds: released by its dtor (the game dropped it
+// without commit) and by a commit that has nothing to submit (cmd == VK_NULL_HANDLE). Nothing of it was ever
+// submitted, so nothing waits on any of it: the pools go at once (abandoned: their buffers may still be recording), the
+// fence (never submitted: unsignalled) back to the list, the acquire semaphore (signalled by its acquire, never waited
+// on) is destroyed. Until 2026-12-09 an uncommitted command buffer left all of it behind (its g_cmd_handles entry only
+// went when a later command buffer happened to reuse the address).
+void cb_drop_unsubmitted(MlrMTLCommandBuffer* cb) MLR_EXCLUDES(g_cmd_book_mtx) {
+    if (!cb || !g_vk || g_vk->device() == VK_NULL_HANDLE) return;
+    VkDevice dev = g_vk->device();
+    CmdOwnedHandles h = take_cmd_handles(cb);
+    for (VkFramebuffer fb : h.fbs) {
+        if (fb != VK_NULL_HANDLE) vkDestroyFramebuffer(dev, fb, nullptr);
+    }
+    for (VkRenderPass rp : h.rps) {
+        if (rp != VK_NULL_HANDLE) vkDestroyRenderPass(dev, rp, nullptr);
+    }
+    // h.pool is cb->pool (queue_command_buffer); a pool that did not make it into the map is released here as well.
+    VkCommandPool pool = h.pool != VK_NULL_HANDLE ? h.pool : cb->pool;
+    cmd_pools_release_locked(pool, VK_NULL_HANDLE, h.prior_cmds, h.secondaries, /*abandoned=*/true);
+    cb->cmd = VK_NULL_HANDLE;
+    cb->pool = VK_NULL_HANDLE;
+    if (cb->fence != VK_NULL_HANDLE) {
+        std::vector<VkFence> f{cb->fence};
+        cb->fence = VK_NULL_HANDLE;
+        recycle_fences(dev, f);
+    }
+    if (cb->acquire_sem != VK_NULL_HANDLE) {
+        vkDestroySemaphore(dev, cb->acquire_sem, nullptr);
+        cb->acquire_sem = VK_NULL_HANDLE;
+    }
+    if (cb->render_done_sem != VK_NULL_HANDLE) {  // made at commit only: never signalled
+        std::vector<VkSemaphore> s{cb->render_done_sem};
+        cb->render_done_sem = VK_NULL_HANDLE;
+        recycle_semaphores(dev, s);
+    }
+}
+
 void reap_init_batches_locked(bool wait_all) MLR_REQUIRES(g_init_mtx) {
     VkDevice dev = g_vk->device();
     std::vector<VkFence> done_fences;
@@ -479,7 +516,7 @@ void record_init_images_locked(bool closing) MLR_REQUIRES(g_init_mtx) {
 
 // New texture: UNDEFINED -> `home` in the init batch (queued). Caller holds g_init_mtx.
 void init_image_create_locked(VkImage img, VkImageAspectFlags aspect, uint32_t mips, uint32_t layers, VkImageLayout home,
-                              bool clear) MLR_REQUIRES(g_init_mtx) {
+                              bool clear, VkImageLayout from) MLR_REQUIRES(g_init_mtx) {
     if (img == VK_NULL_HANDLE) return;
     g_stat_init_ops.fetch_add(1, std::memory_order_relaxed);
     auto it = g_init_image_index.find(img);
@@ -492,7 +529,7 @@ void init_image_create_locked(VkImage img, VkImageAspectFlags aspect, uint32_t m
     op.aspect = aspect;
     op.mips = mips;
     op.layers = layers;
-    op.from = VK_IMAGE_LAYOUT_UNDEFINED;
+    op.from = from;  // PREINITIALIZED for a linear image over a buffer's bytes (kept), else UNDEFINED
     op.home = home;
     op.clear = clear;
     if (it != g_init_image_index.end()) {

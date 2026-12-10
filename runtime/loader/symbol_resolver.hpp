@@ -20,7 +20,19 @@ struct ResolvedSymbol {
     bool is_stub = false;
 };
 
-using UnresolvedSymbolHandler = std::function<void*(const std::string& lib_name, const std::string& sym_name)>;
+// How the importing image uses a symbol, as its own tables say (macho_mapper.cpp, ImportUses):
+//  - kCall: the name is a target of the image's __stubs (indirect symbol table) or a lazy-bind slot: only calls go
+//    through it, it is a function;
+//  - kAddress: bound into __got or a data section and never called through a stub: data (an NSString / CFString
+//    constant, a struct such as kCMTimeInvalid, a dispatch source type) or a function whose address is taken;
+//  - kUnknown: nobody said (lookups by name: dlsym, the runtime's own resolve calls).
+// Disco Elysium's UnityPlayer.dylib (0.1.80 log 224030): every one of its unresolved data imports sat in __got and
+// none of them in __stubs; a stub address bound there was read as an object (objc_retain(AVCaptureSessionPresetLow)
+// in a static initializer faulted on the "object" header 0x20 bytes below the stub's code bytes).
+enum class ImportUse : uint8_t { kUnknown, kCall, kAddress };
+
+using UnresolvedSymbolHandler =
+    std::function<void*(const std::string& lib_name, const std::string& sym_name, ImportUse use)>;
 // May replace the address of an export of a loaded image (diagnostic wrappers); returns the address to bind.
 using ExportInterceptor = std::function<void*(const std::string& image_basename, const std::string& name, void* addr)>;
 
@@ -37,6 +49,9 @@ public:
 
     void register_host_symbol(const std::string& name, void* addr);
     void register_host_library_symbol(const std::string& lib_basename, const std::string& name, void* addr);
+    // True when symbols were registered for that library name (host shims of a system framework such as "Metal",
+    // or a loaded image's exports): the runtime provides at least part of it.
+    bool has_library(const std::string& lib_basename) const;
 
     // Registers an export from a loaded Mach-O image (e.g. main executable or bundled dylib). index_by_library =
     // false keeps it out of the per-library table (step 1 of resolve()): used for the main executable, which no
@@ -61,7 +76,13 @@ public:
     // 2. Global host symbol table
     // 3. Loaded Mach-O exports (flat/weak lookup)
     // 4. Optional unresolved fallback (returns nullptr if strict)
-    void* resolve(const std::string& lib_name, const std::string& sym_name, bool weak_import);
+    void* resolve(const std::string& lib_name, const std::string& sym_name, bool weak_import,
+                  ImportUse use = ImportUse::kUnknown);
+    // A weak import of a FUNCTION from a system library (a lazy-bind slot: only calls go through those) that no table
+    // has. Our __availability_version_check reports every OS version as present, so code under `@available` calls such
+    // a function without a null check: a null slot is a jump to address 0 (Palworld 0x103ee9c88, IOMainPort in
+    // FMacCursor's constructor). Answers the unresolved handler's logging stub instead; nullptr without a handler.
+    void* resolve_missing_weak_call(const std::string& lib_name, const std::string& sym_name);
 
     void set_unresolved_handler(UnresolvedSymbolHandler handler) { unresolved_handler_ = std::move(handler); }
     void set_export_interceptor(ExportInterceptor interceptor) { export_interceptor_ = std::move(interceptor); }

@@ -117,6 +117,7 @@ std::mutex g_scan_mtx;
 std::condition_variable g_scan_cv;
 std::vector<int32_t> g_scan_tids;              // g_scan_mtx
 uint32_t g_scan_workers = 0, g_scan_game = 0;  // g_scan_mtx
+uint32_t g_scan_busy = 0;                      // g_scan_mtx: busy threads found by CPU time (scan_threads)
 bool g_scan_now = false;                       // g_scan_mtx: scan without waiting for the next 10 s
 std::atomic<bool> g_scan_ready{false};         // a result is waiting for on_present
 std::atomic<bool> g_scan_live{false};          // a session exists: the scanner scans
@@ -142,28 +143,18 @@ bool tid_alive(int32_t tid) {
     return access(path, F_OK) == 0;
 }
 
-// The game's frame threads: its job workers (redDispatcher*), its GameThread*s and the committing thread.
-std::vector<int32_t> scan_threads(int32_t self, uint32_t* workers, uint32_t* game_threads) {
-    std::vector<int32_t> out;
-    *workers = *game_threads = 0;
-    if (DIR* d = opendir("/proc/self/task")) {
-        while (const dirent* e = readdir(d)) {
-            if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
-            const int tid = std::atoi(e->d_name);
-            const std::string n = thread_comm(tid);
-            if (n.rfind("redDispatcher", 0) == 0) {
-                ++*workers;
-                out.push_back(tid);
-            } else if (n.rfind("GameThread", 0) == 0) {
-                ++*game_threads;
-                out.push_back(tid);
-            }
-        }
-        closedir(d);
+// Name prefixes an engine module added (add_frame_thread_prefix): written at start, before the scanner runs; a slot
+// is published by g_extra_prefix_n only after its text is complete.
+constexpr uint32_t kMaxExtraPrefixes = 8;
+char g_extra_prefix[kMaxExtraPrefixes][16] = {};
+std::atomic<uint32_t> g_extra_prefix_n{0};
+
+bool has_extra_prefix(const std::string& name) {
+    const uint32_t n = std::min(g_extra_prefix_n.load(std::memory_order_acquire), kMaxExtraPrefixes);
+    for (uint32_t i = 0; i < n; ++i) {
+        if (name.rfind(g_extra_prefix[i], 0) == 0) return true;
     }
-    if (self > 0 && std::find(out.begin(), out.end(), self) == out.end()) out.push_back(self);
-    std::sort(out.begin(), out.end());
-    return out;
+    return false;
 }
 
 // The CPU clock of one thread of this process: MAKE_THREAD_CPUCLOCK(tid, CPUCLOCK_SCHED) of the kernel's
@@ -179,6 +170,121 @@ bool read_cpu_ns(clockid_t clock, int64_t* out) {
     if (clock_gettime(clock, &ts) != 0) return false;
     *out = static_cast<int64_t>(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
     return true;
+}
+
+int64_t mono_ns() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
+}
+
+// Busy threads the names do not cover (0.2.60). The names are those of the engines met so far; a game of another
+// engine was hinted on its committing thread alone: Resident Evil Village, log machlator_20261209_161635, "300 frames on
+// 1 threads" (Renderer::Delay, 3 ms a frame) while its JobThread(High) workers, ResourceManager and GameThread did the
+// frame's CPU work and the cores stayed at their lowest clocks. Every rescan the scanner also reads the CPU clock of
+// each other thread and adds the busiest ones: those that used at least kAutoShare of a core since the previous scan
+// (half of it to stay in, so a thread near the line does not come and go every scan), kAutoMax at most. Left out:
+// the runtime's own threads (mlr-*: compilers, audio, the allocator, logging are not frame work, and the committing
+// thread is in the list anyway) and ART's housekeeping threads.
+constexpr double kAutoShare = 0.10;
+constexpr size_t kAutoMax = 8;
+constexpr const char* kAutoSkip[] = {"mlr-", "binder:", "HwBinder", "Jit thread", "HeapTaskDaemon", "Signal Catcher",
+                                     "FinalizerDaemon", "FinalizerWatchd", "ReferenceQueueD", "Profile Saver",
+                                     "perfetto", "ADB-JDWP", "Thread-"};
+
+struct AutoState {  // the scanner thread's only
+    struct Seen {
+        int32_t tid;
+        int64_t cpu_ns;
+    };
+    std::vector<Seen> seen;          // CPU clock of every unnamed thread at the previous scan
+    std::vector<int32_t> picked;     // the busy threads added at the previous scan
+    int64_t at_ns = 0;
+};
+
+bool auto_skipped(const std::string& name) {
+    for (const char* p : kAutoSkip) {
+        if (name.rfind(p, 0) == 0) return true;
+    }
+    return false;
+}
+
+// The game's frame threads: its job workers (redDispatcher*), its GameThread*s, the threads an engine module named
+// (counted with the GameThreads), the committing thread and, when `auto_state` is given (the scanner), the busiest of
+// the other threads (counted in `busy`).
+std::vector<int32_t> scan_threads(int32_t self, uint32_t* workers, uint32_t* game_threads, AutoState* auto_state = nullptr,
+                                  uint32_t* busy = nullptr) {
+    std::vector<int32_t> out;
+    *workers = *game_threads = 0;
+    if (busy) *busy = 0;
+    const int64_t now = mono_ns();
+    std::vector<AutoState::Seen> seen;
+    struct Cand {
+        int32_t tid;
+        double share;
+    };
+    std::vector<Cand> cand;
+    const double span = auto_state && auto_state->at_ns ? static_cast<double>(now - auto_state->at_ns) : 0.0;
+    if (DIR* d = opendir("/proc/self/task")) {
+        while (const dirent* e = readdir(d)) {
+            if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+            const int tid = std::atoi(e->d_name);
+            const std::string n = thread_comm(tid);
+            if (n.rfind("redDispatcher", 0) == 0) {
+                ++*workers;
+                out.push_back(tid);
+            } else if (n.rfind("GameThread", 0) == 0 || has_extra_prefix(n)) {
+                ++*game_threads;
+                out.push_back(tid);
+            } else if (auto_state && tid != self && tid != getpid() && !n.empty() && !auto_skipped(n)) {
+                // (getpid(): the app's main thread, Android's UI looper, not the game's.)
+                int64_t cpu = 0;
+                if (!read_cpu_ns(thread_cpu_clock(tid), &cpu)) continue;
+                seen.push_back({tid, cpu});
+                if (span <= 0.0) continue;
+                for (const auto& s : auto_state->seen) {
+                    if (s.tid != tid) continue;
+                    const double share = static_cast<double>(cpu - s.cpu_ns) / span;
+                    const bool was = std::find(auto_state->picked.begin(), auto_state->picked.end(), tid) !=
+                                     auto_state->picked.end();
+                    if (share >= (was ? kAutoShare / 2 : kAutoShare)) cand.push_back({tid, share});
+                    break;
+                }
+            }
+        }
+        closedir(d);
+    }
+    if (auto_state) {
+        std::sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) { return a.share > b.share; });
+        if (cand.size() > kAutoMax) cand.resize(kAutoMax);
+        auto_state->picked.clear();
+        for (const Cand& c : cand) {
+            out.push_back(c.tid);
+            auto_state->picked.push_back(c.tid);
+        }
+        if (busy) *busy = static_cast<uint32_t>(cand.size());
+        auto_state->seen.swap(seen);
+        auto_state->at_ns = now;
+    }
+    if (self > 0 && std::find(out.begin(), out.end(), self) == out.end()) out.push_back(self);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+// One line naming the busy threads the scanner added, when that set changes.
+void log_busy_threads(const std::vector<int32_t>& picked) {
+    static std::vector<int32_t> s_last;
+    std::vector<int32_t> sorted = picked;
+    std::sort(sorted.begin(), sorted.end());
+    if (sorted == s_last) return;
+    s_last = sorted;
+    std::string txt;
+    for (int32_t t : picked) {
+        if (!txt.empty()) txt += ", ";
+        txt += thread_comm(t) + "(" + std::to_string(t) + ")";
+    }
+    MLR_LOGI(kTag, "ADPF: busy threads outside the named ones (>= %.0f%% of a core since the last scan, %zu at most): %s",
+             kAutoShare * 100.0, kAutoMax, txt.empty() ? "none" : txt.c_str());
 }
 
 // Probes for g_tids, each starting from its clock's value now.
@@ -249,19 +355,33 @@ void scanner_main() {
                  std::strerror(errno));
     }
     machlator::darwin::reset_inherited_affinity();
+    AutoState busy_state;
     std::unique_lock lk(g_scan_mtx);
+    // A first pass at once only reads the clocks (busy threads need two readings), the second comes kFirstRescanNs
+    // later, then every kRescanNs.
+    constexpr int64_t kFirstRescanNs = 2'000'000'000;
+    int scans = 0;
     for (;;) {
-        g_scan_cv.wait_for(lk, std::chrono::nanoseconds(kRescanNs), [] { return g_scan_now; });
+        if (scans > 0) {
+            g_scan_cv.wait_for(lk, std::chrono::nanoseconds(scans == 1 ? kFirstRescanNs : kRescanNs),
+                               [] { return g_scan_now; });
+        }
         g_scan_now = false;
-        if (!g_scan_live.load(std::memory_order_relaxed)) continue;
+        if (!g_scan_live.load(std::memory_order_relaxed)) {
+            if (scans == 0) g_scan_cv.wait_for(lk, std::chrono::nanoseconds(kRescanNs), [] { return g_scan_now; });
+            continue;
+        }
+        ++scans;
         const int32_t self = g_commit_tid.load(std::memory_order_relaxed);
         lk.unlock();
-        uint32_t workers = 0, game_threads = 0;
-        std::vector<int32_t> tids = scan_threads(self, &workers, &game_threads);
+        uint32_t workers = 0, game_threads = 0, busy = 0;
+        std::vector<int32_t> tids = scan_threads(self, &workers, &game_threads, &busy_state, &busy);
+        if (scans > 1) log_busy_threads(busy_state.picked);
         lk.lock();
         g_scan_tids.swap(tids);
         g_scan_workers = workers;
         g_scan_game = game_threads;
+        g_scan_busy = busy;
         g_scan_ready.store(true, std::memory_order_release);
     }
 }
@@ -385,12 +505,13 @@ bool create_session(int64_t now, int64_t target) {
 // The scanner's newest thread list (taken on the present thread, which owns the session): the session follows it.
 void apply_scan(int64_t now) {
     std::vector<int32_t> tids;
-    uint32_t workers = 0, game_threads = 0;
+    uint32_t workers = 0, game_threads = 0, busy = 0;
     {
         std::lock_guard lk(g_scan_mtx);
         tids.swap(g_scan_tids);
         workers = g_scan_workers;
         game_threads = g_scan_game;
+        busy = g_scan_busy;
         g_scan_ready.store(false, std::memory_order_relaxed);
     }
     if (tids.empty() || tids == g_tids) return;
@@ -412,8 +533,8 @@ void apply_scan(int64_t now) {
             return;
         }
     }
-    MLR_LOGI(kTag, "ADPF (P1): session threads %zu -> %zu (%u redDispatcher, %u GameThread)", g_tids.size(),
-             tids.size(), workers, game_threads);
+    MLR_LOGI(kTag, "ADPF (P1): session threads %zu -> %zu (%u redDispatcher, %u GameThread / engine-named, %u busy by "
+             "CPU time)", g_tids.size(), tids.size(), workers, game_threads, busy);
     g_tids.swap(tids);
     rebuild_probes();
 }
@@ -484,6 +605,23 @@ void configure(bool on, bool power_efficient) {
 
 void note_wait(int64_t ns) {
     if (ns > 0 && g_on.load(std::memory_order_relaxed)) g_wait_ns.fetch_add(ns, std::memory_order_relaxed);
+}
+
+void add_frame_thread_prefix(const char* prefix) {
+    if (!prefix || !*prefix) return;
+    static std::mutex s_mtx;
+    std::lock_guard lk(s_mtx);
+    const uint32_t n = g_extra_prefix_n.load(std::memory_order_relaxed);
+    for (uint32_t i = 0; i < n; ++i) {
+        if (std::strncmp(g_extra_prefix[i], prefix, sizeof(g_extra_prefix[i]) - 1) == 0) return;
+    }
+    if (n >= kMaxExtraPrefixes) {
+        MLR_LOGW(kTag, "ADPF: frame thread prefix '%s' ignored (%u prefixes already)", prefix, kMaxExtraPrefixes);
+        return;
+    }
+    std::snprintf(g_extra_prefix[n], sizeof(g_extra_prefix[n]), "%s", prefix);  // comm holds 15 characters
+    g_extra_prefix_n.store(n + 1, std::memory_order_release);
+    MLR_LOGI(kTag, "ADPF: threads named '%s*' count as frame threads of the hint session", g_extra_prefix[n]);
 }
 
 void set_legacy_measure(bool legacy) {

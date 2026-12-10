@@ -4,6 +4,12 @@
 // so everything above in metal_runtime.cpp and its earlier parts is visible here (docs/runtime-audit.md,
 // phase 5: split without changing the compiled code).
 
+// +[MTLFXTemporalScalerDescriptor supportedInputContentMin/MaxScaleForDevice:]. Games that size their render target
+// from these (instead of their own screen percentage) see a range starting at 1.0 (native size, never larger than the
+// output). Stray's MetalFX4UE does not ask: its range is a fixed 50..100 % (see the "MTLFX resolutions" line).
+constexpr float kFxSupportedMinScale = 1.0f;
+constexpr float kFxSupportedMaxScale = 3.0f;
+
 void register_metalfx_classes(objc::ObjcClass* nsobj) {
     using D = MlrMTLFXScalerDescriptor;
     using S = MlrMTLFXScaler;
@@ -50,9 +56,9 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
         objc::register_class_method(cls, "supportsDevice:",
             reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, void*) -> bool { return true; }));
         objc::register_class_method(cls, "supportedInputContentMinScaleForDevice:",
-            reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, void*) -> float { return 1.0f; }));
+            reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, void*) -> float { return kFxSupportedMinScale; }));
         objc::register_class_method(cls, "supportedInputContentMaxScaleForDevice:",
-            reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, void*) -> float { return 3.0f; }));
+            reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, void*) -> float { return kFxSupportedMaxScale; }));
         objc::register_class_method(cls, "methodSignatureForSelector:",
             reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL, objc::SEL s) -> void* {
                 if (s && (std::strcmp(s, "supportedInputContentMinScaleForDevice:") == 0 ||
@@ -82,6 +88,27 @@ void register_metalfx_classes(objc::ObjcClass* nsobj) {
                  static_cast<unsigned long long>(d->depth_fmt), static_cast<unsigned long long>(d->motion_fmt),
                  static_cast<unsigned long long>(d->output_fmt), d->auto_exposure ? 1 : 0, d->content_props ? 1 : 0,
                  d->min_scale, d->max_scale, d->reactive_enabled ? 1 : 0);
+        // The render size the game chose against the output size (2026-12-07: Stray rendered 1408x792 for a 1280x720
+        // output, x0.91: a down-scale, so the upscaler only filters and the frame costs 21 % more pixels than native).
+        // The choice is the game's (its screen percentage); this line says which way it went.
+        if (d->in_w && d->in_h && d->out_w && d->out_h) {
+            const double sx = static_cast<double>(d->out_w) / static_cast<double>(d->in_w);
+            const double sy = static_cast<double>(d->out_h) / static_cast<double>(d->in_h);
+            const bool down = d->in_w > d->out_w || d->in_h > d->out_h;
+            const char* kind = down ? "DOWN-scale: the game renders above the output size (its own screen percentage "
+                                      "> 100 %); the upscaler only filters"
+                                    : (d->in_w == d->out_w && d->in_h == d->out_h ? "native: no upscaling"
+                                                                                    : "upscale");
+            const int pct = static_cast<int>(100.0 / sx + 0.5);
+            ::machlator::log_msg(down ? ::machlator::LogLevel::Warn : ::machlator::LogLevel::Info, kTag,
+                                 "MTLFX resolutions: render %llux%llu -> output %llux%llu, scale x%.2f / x%.2f (screen "
+                                 "percentage ~%d %%) - %s | reported to the game: supportedInputContentMin/MaxScale "
+                                 "%.2f/%.2f",
+                                 static_cast<unsigned long long>(d->in_w), static_cast<unsigned long long>(d->in_h),
+                                 static_cast<unsigned long long>(d->out_w), static_cast<unsigned long long>(d->out_h),
+                                 sx, sy, pct, kind, static_cast<double>(kFxSupportedMinScale),
+                                 static_cast<double>(kFxSupportedMaxScale));
+        }
         return s;
     };
     objc::register_method(g_cls_fx_temporal_desc, "newTemporalScalerWithDevice:",

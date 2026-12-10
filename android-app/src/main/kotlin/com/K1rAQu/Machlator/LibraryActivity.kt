@@ -4,7 +4,6 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
-import android.graphics.BitmapFactory
 import android.graphics.Outline
 import android.net.Uri
 import android.os.Build
@@ -39,27 +38,48 @@ import java.io.File
  */
 class LibraryActivity : Activity() {
     companion object {
-        /** Which destination to show: [TAB_GAMES], [TAB_COMPONENTS] or [TAB_SETTINGS]. */
+        /** Which destination to show: [TAB_GAMES], [TAB_STORE], [TAB_COMPONENTS] or [TAB_SETTINGS]. */
         const val EXTRA_TAB = "tab"
+        /** Set by the download's notification: the window of downloads is opened. */
+        const val EXTRA_DOWNLOADS = "downloads"
         const val TAB_GAMES = 0
-        const val TAB_COMPONENTS = 1
-        const val TAB_SETTINGS = 2
+        const val TAB_STORE = 1
+        const val TAB_COMPONENTS = 2
+        const val TAB_SETTINGS = 3
 
         private const val REQ_MANAGE_STORAGE = 2001
         private const val REQ_PICK_TREE = 2002
         private const val REQ_PICK_DRIVER = 2003
         private const val REQ_PICK_LSFG = 2004
+        private const val REQ_PICK_DMG = 2005
+        private const val REQ_PICK_INSTALL_DIR = 2006
         private const val KEY_LIBRARY_LIST = "library_list"
         private const val KEY_WELCOME_DONE = "welcome_done"
+        /** The project's home: source code, releases, bug reports (the About card links to it). */
+        private const val PROJECT_URL = "https://github.com/K1rAQu/Machlator"
     }
 
     private lateinit var ui: UiKit
+    private lateinit var dmgUi: DmgInstallUi
+    private var dmgCardHost: FrameLayout? = null
+    /** Folders of the games roots holding a game the library does not list; looked for on each return. */
+    private var leftovers: List<GameRemoval.Leftover> = emptyList()
+    /** Who asked for a folder through the system picker (an installation, or the default-folder setting). */
+    private var pendingFolderPick: ((File) -> Unit)? = null
+
+    private fun pickInstallFolder(onPicked: (File) -> Unit) {
+        pendingFolderPick = onPicked
+        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_PICK_INSTALL_DIR)
+    }
     private val pages = ArrayList<View>()
     private lateinit var markTab: (Int) -> Unit
     private var tab = TAB_GAMES
 
     private lateinit var gamesTitle: LinearLayout
     private lateinit var gamesBody: LinearLayout
+    private lateinit var storeBody: LinearLayout
+    private lateinit var storeTab: StoreTab
+    private lateinit var downloads: DownloadsButton
     private lateinit var componentsBody: LinearLayout
     private lateinit var settingsBody: LinearLayout
     private lateinit var welcome: View
@@ -72,10 +92,17 @@ class LibraryActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        StoreLog.init(this)
         L10n.load(this)
+        // Steam signs in with the app (unless switched off in the Steam settings): only on a fresh start of the screen.
+        if (savedInstanceState == null) SteamHost.startWithApp(this)
         ui = UiKit(this)
-        window.statusBarColor = Ui.BG
-        window.navigationBarColor = Ui.BG_DEEP
+        dmgUi = DmgInstallUi(this, ui, pickFolder = { onPicked -> pickInstallFolder(onPicked) }) {
+            games = GameLibrary.load(this)
+            showGames()
+        }
+        ui.fullScreen(window)
+        ui.fadeBetweenScreens(this)
 
         // Portrait: pages over a bar of destinations. Landscape: a rail of destinations at the left, pages beside it.
         val wide = ui.landscape
@@ -85,9 +112,12 @@ class LibraryActivity : Activity() {
         }
         val pageHost = FrameLayout(this)
         gamesBody = pageColumn()
+        storeBody = pageColumn()
         componentsBody = pageColumn()
         settingsBody = pageColumn()
-        for (body in listOf(gamesBody, componentsBody, settingsBody)) {
+        // EXPERIMENTAL (branch experimental/steam): the Store tab.
+        storeTab = StoreTab(this, ui, storeBody, pickFolder = { onPicked -> pickInstallFolder(onPicked) }, openDownloads = { downloads.open() })
+        for (body in listOf(gamesBody, storeBody, componentsBody, settingsBody)) {
             val scroll = ScrollView(this).apply {
                 isFillViewport = true
                 isVerticalScrollBarEnabled = false
@@ -99,6 +129,7 @@ class LibraryActivity : Activity() {
         }
         val (nav, mark) = ui.bottomNav(listOf(
             Icon.GAMES to tr("Games", "Игры"),
+            Icon.STORE to tr("Store", "Магазины"),
             Icon.COMPONENTS to tr("Components", "Компоненты"),
             Icon.SETTINGS to tr("Settings", "Настройки"),
         ), vertical = wide) { selectTab(it) }
@@ -115,13 +146,27 @@ class LibraryActivity : Activity() {
         welcome = buildWelcome()
         val frame = FrameLayout(this)
         frame.addView(root)
+        // EXPERIMENTAL (branch experimental/steam): the downloads button floats over every tab, clear of the bar of destinations.
+        downloads = DownloadsButton(this, ui) { storeTab.render() }
+        downloads.onJobs = { if (!isFinishing && !isDestroyed) refreshPending() }
+        frame.addView(downloads.view, FrameLayout.LayoutParams(downloads.size, downloads.size, Gravity.TOP or Gravity.START))
         frame.addView(welcome)
+        val splash = LaunchSplash.attachIfNeeded(this, frame, savedInstanceState, wide)
         frame.setOnApplyWindowInsetsListener { _, insets ->
-            val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+            // The status bar is hidden and the screen runs under the camera cut-out: only the navigation bar is kept clear.
+            val bars = insets.getInsets(WindowInsets.Type.navigationBars())
             sideInsets = bars.left + bars.right
-            root.setPadding(bars.left, bars.top, bars.right, 0)
+            root.setPadding(bars.left, 0, bars.right, 0)
             if (wide) pageHost.setPadding(0, 0, 0, bars.bottom) else nav.setPadding(dp(8), 0, dp(8), bars.bottom)
             welcome.setPadding(bars.left + dp(28), bars.top + dp(24), bars.right + dp(28), bars.bottom + dp(24))
+            splash?.applyBarInsets(bars.left, bars.top, bars.right, bars.bottom)
+            // The downloads button may sit anywhere along the side edges that is clear of the camera cut-out, the
+            // navigation bar, the rail of destinations (landscape) and the bar of destinations (portrait).
+            val cut = insets.getInsets(WindowInsets.Type.displayCutout())
+            frame.post {
+                downloads.setRoom(maxOf(bars.left, cut.left) + (if (wide) ui.railWidth else 0), maxOf(bars.top, cut.top) + dp(8),
+                    frame.width - maxOf(bars.right, cut.right), frame.height - bars.bottom - (if (wide) dp(8) else dp(92)))
+            }
             insets
         }
         setContentView(frame)
@@ -134,18 +179,308 @@ class LibraryActivity : Activity() {
         if (intent.hasExtra(EXTRA_TAB)) selectTab(intent.getIntExtra(EXTRA_TAB, TAB_GAMES))
     }
 
+    private fun gameRunning(): Boolean = runCatching {
+        (getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager).runningAppProcesses.orEmpty().any { it.processName.endsWith(":game") }
+    }.getOrDefault(false)
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putInt(EXTRA_TAB, tab)
     }
 
+    override fun onDestroy() {
+        // Until 2026-12-09 the store sign-in WebViews outlived the window (Activity and renderer leaked).
+        if (::storeTab.isInitialized) storeTab.destroy()
+        super.onDestroy()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        DmgInstallJob.listener = null
+        GameRemoval.listener = null
+        storeTab.detach()
+        downloads.detach()
+        StoreJob.onLibraryChanged = null
+    }
+
+    /** The installation card alone (it changes several times a second while a game is unpacked). */
+    private fun refreshDmgCard() {
+        val host = dmgCardHost ?: return
+        host.removeAllViews()
+        dmgUi.card()?.let { host.addView(it) }
+    }
+
+    /**
+     * Deletions at work show on their games' cards (refreshPending); when one ended, its notice, and the list and the
+     * leftovers looked at again.
+     */
+    private var removalsShown = 0
+    private fun refreshRemoveCard() {
+        val n = GameRemoval.jobs.size
+        if (n < removalsShown) {
+            removalsShown = n
+            GameRemoval.notice?.let { Toast.makeText(this, it, Toast.LENGTH_LONG).show(); GameRemoval.notice = null }
+            libraryChanged()
+            return
+        }
+        removalsShown = n
+        refreshPending()
+    }
+
+    // ---------------------------------------------------------------- installs and deletions on the cards
+
+    /**
+     * A game being installed from a store or deleted, drawn as a card among the games: [remove] tints it red, an
+     * installation is greyed out; both carry a bar. [job]: the store download behind an installation.
+     */
+    private class Pending(
+        val key: String, val name: String, val remove: Boolean, val icon: android.graphics.Bitmap?,
+        val job: StoreJob.Job?, val removal: GameRemoval.Job?,
+    )
+
+    /** The bar and the status line of each pending card shown, by key: moved in place between rebuilds. */
+    private class PendingViews(val bar: ProgressLine, val status: TextView)
+    private val pendingViews = HashMap<String, PendingViews>()
+    private var pendingShown = ""
+
+    private fun pendingItems(): List<Pending> {
+        val out = ArrayList<Pending>()
+        for (j in GameRemoval.jobs.values) out += Pending("rm:" + j.path, j.name, true, j.icon, null, j)
+        val dirs = games.map { it.appDir }
+        for (j in StoreJob.jobs) {
+            // A record of a download whose folder holds a game of the library: the game's own card stands for it.
+            if (StoreDownload.holdsInstalled(j.dest, dirs)) continue
+            out += Pending("dl:${j.store}_${j.id}", j.name, false, null, j, null)
+        }
+        return out
+    }
+
+    /** What decides the cards' layout: which pending items there are and in which state. */
+    private fun pendingSignature(items: List<Pending>): String =
+        items.joinToString("|") { it.key + ":" + (it.job?.let { j -> "${j.state}:${j.stopping}:${j.discarding}" } ?: "") }
+
+    private fun pendingStatus(p: Pending): String {
+        p.removal?.let { j ->
+            val pct = (j.share * 100).toInt()
+            return tr("Deleting · ", "Удаление · ") +
+                if (j.total > 0) "${sizeText(j.done)} / ${sizeText(j.total)} · $pct%" else "$pct%"
+        }
+        return p.job?.let { downloads.shortStatus(it) } ?: ""
+    }
+
+    private fun pendingShare(p: Pending): Float = p.removal?.share ?: p.job?.share ?: 0f
+
+    /** Cards came or went (or changed state): the list again; otherwise only the bars and the lines move. */
+    private fun refreshPending() {
+        if (!::downloads.isInitialized) return
+        val items = pendingItems()
+        if (pendingSignature(items) != pendingShown) {
+            showGames()
+            return
+        }
+        for (p in items) {
+            val v = pendingViews[p.key] ?: continue
+            v.bar.share = pendingShare(p)
+            v.bar.invalidate()
+            val s = pendingStatus(p)
+            if (v.status.text != s) v.status.text = s
+        }
+    }
+
+    /** A thin rounded bar: [share] of it in [color] over a quiet track. */
+    private inner class ProgressLine(private val color: Int) : View(this@LibraryActivity) {
+        var share = 0f
+        private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+        private val rect = android.graphics.RectF()
+        override fun onDraw(canvas: android.graphics.Canvas) {
+            val r = height / 2f
+            paint.color = Ui.alpha(color, 0x33)
+            rect.set(0f, 0f, width.toFloat(), height.toFloat())
+            canvas.drawRoundRect(rect, r, r, paint)
+            val w = width * share.coerceIn(0f, 1f)
+            if (w > 0f) {
+                paint.color = color
+                rect.set(0f, 0f, maxOf(w, height.toFloat()), height.toFloat())
+                canvas.drawRoundRect(rect, r, r, paint)
+            }
+        }
+    }
+
+    /** The picture of a pending card: the game's icon, the store's picture or the first letter, tinted for its state. */
+    private fun pendingArt(p: Pending, radius: Float, small: Boolean): View = SquareFrame(this).apply {
+        background = RoundDrawable(Ui.SURFACE_HI, 0, 0f, radius)
+        roundClip(this, radius)
+        val lp = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+        val urls = p.job?.let { downloads.artUrls(it) }.orEmpty()
+        val picture: View = when {
+            p.icon != null -> ImageView(this@LibraryActivity).apply {
+                setImageBitmap(p.icon)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                val pad = if (small) dp(4) else dp(10)
+                setPadding(pad, pad, pad, pad)
+            }
+            urls.isNotEmpty() -> StoreArt.view(this@LibraryActivity, p.key.removePrefix("dl:"), urls, dp(40), dp(40), radius)
+            else -> TextView(this@LibraryActivity).apply {
+                text = p.name.trim().take(1).uppercase()
+                setTextColor(if (p.remove) Ui.DANGER else Ui.MUTED)
+                textSize = if (small) 22f else 46f
+                typeface = Ui.BOLD
+                gravity = Gravity.CENTER
+            }
+        }
+        if (!p.remove) {
+            // Installing: the picture greyed out until the game is there.
+            (picture as? ImageView)?.colorFilter = android.graphics.ColorMatrixColorFilter(
+                android.graphics.ColorMatrix().apply { setSaturation(0f) })
+            picture.alpha = 0.45f
+        }
+        addView(picture, lp)
+        if (p.remove) addView(View(this@LibraryActivity).apply { setBackgroundColor(Ui.alpha(Ui.DANGER, 0x38)) }, lp)
+    }
+
+    /** The round button of a pending installation's card: cancel (asks first). Deletions cannot be stopped halfway. */
+    private fun pendingCancel(p: Pending): View? {
+        val job = p.job ?: return null
+        return ui.iconButton(Icon.CLOSE, Ui.TEXT) { downloads.cancel(job) }.apply {
+            background = RoundDrawable(Ui.alpha(Ui.BG, 0xCC), Ui.LINE, dp(1).toFloat(), dp(22).toFloat())
+            contentDescription = tr("Cancel the installation", "Отменить установку")
+        }
+    }
+
+    private fun pendingStatusView(p: Pending, color: Int): TextView = TextView(this).apply {
+        text = pendingStatus(p)
+        setTextColor(color)
+        textSize = 12f
+        typeface = Ui.MEDIUM
+        maxLines = 1
+        ellipsize = android.text.TextUtils.TruncateAt.END
+    }
+
+    private fun pendingTapped(p: Pending) {
+        val job = p.job
+        if (job == null) {
+            Toast.makeText(this, tr("${p.name} is being deleted.", "${p.name} удаляется."), Toast.LENGTH_SHORT).show()
+            return
+        }
+        downloads.toggle(job)
+    }
+
+    private fun pendingCard(p: Pending): View {
+        val accent = if (p.remove) Ui.DANGER else Ui.ACCENT
+        val bar = ProgressLine(accent).apply { share = pendingShare(p) }
+        val status = pendingStatusView(p, if (p.remove) Ui.DANGER else Ui.MUTED)
+        pendingViews[p.key] = PendingViews(bar, status)
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = if (p.remove) RoundDrawable(Ui.DANGER_SOFT, Ui.alpha(Ui.DANGER, 0x80), dp(1).toFloat(), dp(24).toFloat())
+            else RoundDrawable(Ui.SURFACE, Ui.LINE, dp(1).toFloat(), dp(24).toFloat())
+            if (ui.landscape) setPadding(dp(8), dp(8), dp(8), dp(10)) else setPadding(dp(10), dp(10), dp(10), dp(14))
+            addView(pendingArt(p, dp(16).toFloat(), small = false).also { art ->
+                pendingCancel(p)?.let { (art as FrameLayout).addView(it, FrameLayout.LayoutParams(dp(44), dp(44),
+                    Gravity.BOTTOM or Gravity.END).apply { setMargins(0, 0, dp(8), dp(8)) }) }
+            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            addView(TextView(this@LibraryActivity).apply {
+                text = p.name
+                setTextColor(if (p.remove) Ui.TEXT else Ui.MUTED)
+                textSize = 15.5f
+                typeface = Ui.MEDIUM
+                maxLines = if (ui.landscape) 1 else 2
+                minLines = if (ui.landscape) 1 else 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                setLineSpacing(0f, 1.05f)
+                setPadding(dp(4), if (ui.landscape) dp(8) else dp(12), dp(4), 0)
+            })
+            addView(status.apply { setPadding(dp(4), dp(3), dp(4), 0) })
+            addView(bar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(6)).apply {
+                topMargin = if (ui.landscape) dp(6) else dp(10)
+                leftMargin = dp(4); rightMargin = dp(4)
+            })
+            setOnClickListener { pendingTapped(p) }
+            if (p.job != null) setOnLongClickListener { downloads.open(); true }
+        }
+    }
+
+    private fun pendingRow(p: Pending): View {
+        val accent = if (p.remove) Ui.DANGER else Ui.ACCENT
+        val bar = ProgressLine(accent).apply { share = pendingShare(p) }
+        val status = pendingStatusView(p, if (p.remove) Ui.DANGER else Ui.MUTED)
+        pendingViews[p.key] = PendingViews(bar, status)
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = if (p.remove) RoundDrawable(Ui.DANGER_SOFT, Ui.alpha(Ui.DANGER, 0x80), dp(1).toFloat(), dp(20).toFloat())
+            else RoundDrawable(Ui.SURFACE, Ui.LINE, dp(1).toFloat(), dp(20).toFloat())
+            setPadding(dp(10), dp(10), dp(14), dp(10))
+            addView(pendingArt(p, dp(13).toFloat(), small = true), LinearLayout.LayoutParams(dp(54), LinearLayout.LayoutParams.WRAP_CONTENT))
+            addView(LinearLayout(this@LibraryActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(14), 0, 0, 0)
+                addView(TextView(this@LibraryActivity).apply {
+                    text = p.name
+                    setTextColor(if (p.remove) Ui.TEXT else Ui.MUTED)
+                    textSize = 15.5f
+                    typeface = Ui.MEDIUM
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                })
+                addView(status.apply { setPadding(0, dp(2), 0, 0) })
+                addView(bar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(5)).apply { topMargin = dp(8) })
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            pendingCancel(p)?.let { addView(it, LinearLayout.LayoutParams(dp(44), dp(44)).apply { leftMargin = dp(8) }) }
+            setOnClickListener { pendingTapped(p) }
+            if (p.job != null) setOnLongClickListener { downloads.open(); true }
+        }
+    }
+
+    /** The library changed here (removed, added, deleted): the list again now, the leftovers again off the UI thread. */
+    private fun libraryChanged() {
+        games = GameLibrary.load(this)
+        showGames()
+        lookForLeftovers()
+    }
+
+    private fun lookForLeftovers() {
+        if (!hasAccess()) return
+        val gen = ++leftoverGen
+        Thread {
+            val found = runCatching { GameRemoval.leftovers(applicationContext) }.getOrDefault(emptyList())
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed && gen == leftoverGen) {
+                    val changed = found.map { it.dir.path } != leftovers.map { it.dir.path } ||
+                        found.map { it.size.bytes } != leftovers.map { it.size.bytes }
+                    leftovers = found
+                    if (changed) showGames()
+                }
+            }
+        }.start()
+    }
+    private var leftoverGen = 0
+
     override fun onResume() {
         super.onResume()
+        DmgInstallJob.listener = { runOnUiThread { if (!isFinishing && !isDestroyed) refreshDmgCard() } }
+        GameRemoval.listener = { runOnUiThread { if (!isFinishing && !isDestroyed) refreshRemoveCard() } }
         welcome.visibility = if (!hasAccess() && !prefs().getBoolean(KEY_WELCOME_DONE, false)) View.VISIBLE else View.GONE
         games = GameLibrary.load(this)
         showGames()
         showComponents()
         showSettings()
+        downloads.attach()
+        storeTab.attach()
+        // Downloads that made way for a game go on now that the player is back and the game is gone.
+        if (!gameRunning()) StoreJob.resumeAfterGame(this)
+        if (intent.getBooleanExtra(EXTRA_DOWNLOADS, false)) {
+            intent.removeExtra(EXTRA_DOWNLOADS)
+            downloads.open()
+        }
+        StoreJob.onLibraryChanged = {
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    games = GameLibrary.load(this)
+                    showGames()
+                }
+            }
+        }
         // Off the UI thread: the first start after an update carries the single-game installation over, and every
         // return looks at the games' folders again (a changed bundle is read again, which scans its executable).
         val gen = ++refreshGen
@@ -156,6 +491,7 @@ class LibraryActivity : Activity() {
                 if (!isFinishing && !isDestroyed && gen == refreshGen) {
                     games = fresh
                     showGames()
+                    lookForLeftovers()
                 }
             }
         }.start()
@@ -216,20 +552,28 @@ class LibraryActivity : Activity() {
             isClickable = true  // nothing under the page reacts to touches
         }
         col.addView(View(this), LinearLayout.LayoutParams(1, 0, 1f))
-        col.addView(TextView(this).apply {
-            text = "M"
-            setTextColor(Ui.ON_ACCENT)
-            textSize = 34f
-            typeface = Ui.BOLD
-            gravity = Gravity.CENTER
-            background = RoundDrawable(Ui.ACCENT, 0, 0f, dp(22).toFloat())
-        }, LinearLayout.LayoutParams(dp(72), dp(72)))
+        val welcomeArt = LaunchSplash.art(this)
+        if (welcomeArt != null) {
+            col.addView(ImageView(this).apply {
+                setImageBitmap(welcomeArt)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+            }, LinearLayout.LayoutParams(dp(120), dp(120)))
+        } else {
+            col.addView(TextView(this).apply {
+                text = "M"
+                setTextColor(Ui.ON_ACCENT)
+                textSize = 34f
+                typeface = Ui.BOLD
+                gravity = Gravity.CENTER
+                background = RoundDrawable(Ui.ACCENT, 0, 0f, dp(22).toFloat())
+            }, LinearLayout.LayoutParams(dp(72), dp(72)))
+        }
         col.addView(TextView(this).apply {
             text = "Machlator"
             setTextColor(Ui.TEXT)
             textSize = 34f
             typeface = Ui.BOLD
-            setPadding(0, dp(20), 0, 0)
+            setPadding(0, dp(if (welcomeArt != null) 10 else 20), 0, 0)
         })
         col.addView(ui.body(tr("Mac games built for Apple Silicon, running on your phone without CPU emulation.",
             "Mac-игры для Apple Silicon на вашем телефоне, без эмуляции процессора."), Ui.MUTED, 15f))
@@ -291,9 +635,10 @@ class LibraryActivity : Activity() {
     }
 
     private fun verdictLong(e: GameEntry): String = when (e.verdict()) {
-        GameEntry.Verdict.SUPPORTED -> tr("Supported: Machlator has a profile for this game", "Поддерживается: у Machlator есть профиль этой игры")
-        GameEntry.Verdict.TRY -> tr("Experimental: no profile for this game yet, it may not start",
-            "Экспериментально: профиля этой игры ещё нет, она может не запуститься")
+        GameEntry.Verdict.SUPPORTED -> tr("Supported: the game was checked and plays on a phone",
+            "Поддерживается: игра проверена и играется на телефоне")
+        GameEntry.Verdict.TRY -> tr("Experimental: the game is not checked yet, it may not start or show errors",
+            "Экспериментально: игра ещё не проверена, она может не запуститься или работать с ошибками")
         GameEntry.Verdict.BROKEN -> tr("Will not run", "Не запустится")
         GameEntry.Verdict.MISSING -> tr("The game's folder is not there", "Папки игры нет на месте")
     }
@@ -308,8 +653,7 @@ class LibraryActivity : Activity() {
         }
         val subtitle = when {
             count == 0 -> tr("Mac games for Apple Silicon", "Mac-игры для Apple Silicon")
-            L10n.russian -> "$count ${ruPlural(count, "игра", "игры", "игр")}"
-            else -> "$count ${if (count == 1) "game" else "games"}"
+            else -> countText(count, "game", "games", "игра", "игры", "игр")
         }
         val wide = ui.landscape
         val asList = prefs().getBoolean(KEY_LIBRARY_LIST, false)
@@ -329,11 +673,23 @@ class LibraryActivity : Activity() {
                 setPadding(dp(11), dp(11), dp(11), dp(11))
                 background = RoundDrawable(Ui.ACCENT, 0, 0f, dp(24).toFloat())
                 contentDescription = tr("Add game", "Добавить игру")
-                setOnClickListener { pickFolder() }
+                setOnClickListener { addGame() }
             }, if (wide) LinearLayout.LayoutParams(dp(44), dp(44)) else LinearLayout.LayoutParams(dp(48), dp(48)))
         }
         col.addView(head)
         col.addView(spacer(if (wide) 10 else 18))
+        // An installation from a disk image: running, interrupted or failed.
+        dmgCardHost = FrameLayout(this).also {
+            col.addView(it, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                .apply { bottomMargin = dp(12) })
+        }
+        refreshDmgCard()
+        // Installations from a store and deletions at work: cards of their own among the games (pendingCard).
+        val pending = if (::downloads.isInitialized) pendingItems() else emptyList()
+        pendingViews.clear()
+        pendingShown = pendingSignature(pending)
+        removalsShown = GameRemoval.jobs.size
+        val removing = pending.mapNotNull { it.removal?.entryId }.toSet()
 
         if (!hasAccess()) {
             col.addView(LinearLayout(this).apply {
@@ -353,7 +709,7 @@ class LibraryActivity : Activity() {
             }, ui.panelLp())
         }
 
-        if (count == 0) {
+        if (count == 0 && pending.isEmpty()) {
             col.addView(LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
@@ -376,34 +732,80 @@ class LibraryActivity : Activity() {
                     "folder with several games. Game files are only read.",
                     "Выберите папку, где лежит Mac-игра: саму .app, папку над ней или папку с несколькими играми. " +
                         "Файлы игры только читаются."), Ui.MUTED, 13.5f).apply { gravity = Gravity.CENTER })
-                addView(ui.primary(tr("Add game", "Добавить игру")) { pickFolder() }, ui.full(View(this@LibraryActivity), 22))
+                addView(ui.primary(tr("Add game", "Добавить игру")) { addGame() }, ui.full(View(this@LibraryActivity), 22))
             })
+            addLeftovers(col)
             return
         }
 
-        val sorted = games.sortedBy { it.name.lowercase() }
+        // A game being deleted shows as its deletion's card, not as itself.
+        val sorted: List<Any> = (games.filter { it.id !in removing } + pending)
+            .sortedBy { (if (it is GameEntry) it.name else (it as Pending).name).lowercase() }
         val widthDp = (contentWidth() / resources.displayMetrics.density).toInt()
         if (asList) {
-            addGrid(col, sorted, if (wide) 2 else 1, 8) { gameRow(it) }
+            addGrid(col, sorted, if (wide) 2 else 1, 8) { if (it is GameEntry) gameRow(it) else pendingRow(it as Pending) }
         } else {
             // Two cards across on a phone held upright; on its side smaller ones (about 125 dp), as many as fit, so that
             // a whole row with its captions is in view.
-            addGrid(col, sorted, if (wide) (widthDp / 125).coerceIn(3, 9) else (widthDp / 160).coerceIn(2, 4), 12) { gameCard(it) }
+            addGrid(col, sorted, if (wide) (widthDp / 125).coerceIn(3, 9) else (widthDp / 160).coerceIn(2, 4), 12) {
+                if (it is GameEntry) gameCard(it) else pendingCard(it as Pending)
+            }
         }
-        col.addView(ui.body(tr("Hold a game for details or to remove it from the library.",
-            "Удерживайте игру, чтобы посмотреть сведения или убрать её из библиотеки."), Ui.DIM, 12f).apply {
+        col.addView(ui.body(tr("Hold a game for details or to remove it.",
+            "Удерживайте игру, чтобы посмотреть сведения или удалить её."), Ui.DIM, 12f).apply {
             gravity = Gravity.CENTER
             setPadding(0, dp(10), 0, 0)
         })
+        addLeftovers(col)
     }
 
-    private fun ruPlural(n: Int, one: String, few: String, many: String): String {
-        val m10 = n % 10
-        val m100 = n % 100
-        return when {
-            m10 == 1 && m100 != 11 -> one
-            m10 in 2..4 && m100 !in 12..14 -> few
-            else -> many
+    /**
+     * "Not in library": folders of the games roots that hold a game the library does not list (a game removed from the
+     * library whose files stayed). Each can be added back or have its files deleted; nothing is deleted by itself.
+     */
+    private fun addLeftovers(col: LinearLayout) {
+        if (leftovers.isEmpty()) return
+        col.addView(TextView(this).apply {
+            text = tr("Not in library", "Нет в библиотеке")
+            setTextColor(Ui.TEXT)
+            textSize = 17f
+            typeface = Ui.BOLD
+            setPadding(dp(4), dp(22), 0, 0)
+        })
+        col.addView(ui.body(tr("Games found in the games folder that are not in your library. Their files take room on the phone.",
+            "Игры в папке игр, которых нет в библиотеке. Их файлы занимают место на телефоне."), Ui.MUTED, 12.5f).apply {
+            setPadding(dp(4), dp(2), 0, dp(10))
+        })
+        for (l in leftovers) {
+            col.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = RoundDrawable(Ui.SURFACE, Ui.LINE, dp(1).toFloat(), dp(20).toFloat())
+                setPadding(dp(16), dp(14), dp(16), dp(14))
+                addView(TextView(this@LibraryActivity).apply {
+                    text = l.name
+                    setTextColor(Ui.TEXT)
+                    textSize = 15.5f
+                    typeface = Ui.MEDIUM
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                })
+                addView(ui.body(sizeText(l.size.bytes) + " · " + l.dir.path, Ui.MUTED, 12f).apply {
+                    setPadding(0, dp(2), 0, 0)
+                })
+                addView(LinearLayout(this@LibraryActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    addView(ui.ghost(tr("Add to library", "Добавить в библиотеку")) {
+                        for (b in l.bundles) GameLibrary.add(applicationContext, b)
+                        Toast.makeText(this@LibraryActivity, tr("${l.name} is back in the library.", "${l.name} снова в библиотеке."),
+                            Toast.LENGTH_SHORT).show()
+                        libraryChanged()
+                    }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                    addView(ui.ghost(tr("Delete files", "Удалить файлы"), Ui.DANGER) {
+                        RemoveDialog(this@LibraryActivity, ui) { libraryChanged() }.show(l)
+                    }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(8) })
+                }, ui.full(View(this@LibraryActivity), 10))
+            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                .apply { bottomMargin = dp(8) })
         }
     }
 
@@ -427,8 +829,11 @@ class LibraryActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             background = RoundDrawable(Ui.SURFACE, Ui.LINE, dp(1).toFloat(), dp(24).toFloat())
             if (ui.landscape) setPadding(dp(8), dp(8), dp(8), dp(10)) else setPadding(dp(10), dp(10), dp(10), dp(14))
-            addView(artwork(e, dp(16).toFloat()), LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT))
+            addView(artwork(e, dp(16).toFloat()).also { art ->
+                // Play: a round button in the artwork's corner, clear of the name (asks first: PlayConfirm).
+                (art as? FrameLayout)?.addView(playButton(e), FrameLayout.LayoutParams(dp(44), dp(44),
+                    Gravity.BOTTOM or Gravity.END).apply { setMargins(0, 0, dp(8), dp(8)) })
+            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
             addView(TextView(this@LibraryActivity).apply {
                 text = e.name
                 setTextColor(Ui.TEXT)
@@ -514,6 +919,7 @@ class LibraryActivity : Activity() {
                     })
                 })
             }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(playButton(e), LinearLayout.LayoutParams(dp(44), dp(44)).apply { leftMargin = dp(8) })
             setOnClickListener { openGame(e) }
             setOnLongClickListener { cardMenu(e); true }
         }
@@ -521,8 +927,7 @@ class LibraryActivity : Activity() {
 
     /** The icon taken from the game's .icns on a quiet square, or the first letter of its name when there is none. */
     private fun artwork(e: GameEntry, radius: Float, small: Boolean = false): View {
-        val f = GameLibrary.iconFile(this, e.id)
-        val bmp = if (f.isFile) runCatching { BitmapFactory.decodeFile(f.absolutePath) }.getOrNull() else null
+        val bmp = GameIcons.get(this, e.id)
         return SquareFrame(this).apply {
             background = RoundDrawable(Ui.SURFACE_HI, 0, 0f, radius)
             roundClip(this, radius)
@@ -543,7 +948,24 @@ class LibraryActivity : Activity() {
                     gravity = Gravity.CENTER
                 }, lp)
             }
+            // A game that lives on a PC: a network mark in the corner.
+            if (e.isNet) addView(ImageView(this@LibraryActivity).apply {
+                setImageDrawable(IconDrawable(Icon.NETWORK, Ui.TEXT))
+                val pad = if (small) dp(2) else dp(5)
+                setPadding(pad, pad, pad, pad)
+                background = RoundDrawable(Ui.alpha(Ui.BG, 0xCC), 0, 0f, dp(if (small) 8 else 12).toFloat())
+                contentDescription = tr("Runs from a PC", "Запускается с ПК")
+            }, FrameLayout.LayoutParams(dp(if (small) 18 else 28), dp(if (small) 18 else 28), Gravity.TOP or Gravity.START).apply {
+                val m = if (small) dp(2) else dp(6)
+                setMargins(m, m, 0, 0)
+            })
         }
+    }
+
+    /** The round Play button of a card or row; a press asks first (the card is easy to touch by accident). */
+    private fun playButton(e: GameEntry): View = ui.iconButton(Icon.PLAY, Ui.TEXT) { PlayConfirm(this, ui).show(e) }.apply {
+        background = RoundDrawable(Ui.ACCENT, 0, 0f, dp(22).toFloat())
+        contentDescription = tr("Play", "Играть")
     }
 
     private fun openGame(e: GameEntry) {
@@ -551,7 +973,7 @@ class LibraryActivity : Activity() {
     }
 
     private fun cardMenu(e: GameEntry) {
-        val items = arrayOf(tr("Open", "Открыть"), tr("Details", "Сведения"), tr("Remove from the library", "Убрать из библиотеки"))
+        val items = arrayOf(tr("Open", "Открыть"), tr("Details", "Сведения"), tr("Remove…", "Удалить…"))
         AlertDialog.Builder(this)
             .setTitle(e.name)
             .setItems(items) { _, which ->
@@ -566,18 +988,21 @@ class LibraryActivity : Activity() {
 
     private fun showDetails(e: GameEntry) {
         fun text(cache: String): String = listOf(
-            tr("Status", "Статус") to (verdictLong(e) + if (e.problem.isNotEmpty()) "\n${e.problem}" else ""),
+            tr("Status", "Статус") to (verdictLong(e) + if (e.problem.isNotEmpty()) "\n${e.shownProblem()}" else ""),
             tr("Profile", "Профиль") to e.profileId.ifEmpty { tr("none", "нет") },
             "Bundle id" to e.id,
             tr("Version", "Версия") to e.version.ifEmpty { "?" },
             tr("Engine", "Движок") to e.engine.ifEmpty { tr("not recognised", "не определён") },
             tr("Store", "Магазин") to e.store.ifEmpty { tr("not recognised", "не определён") },
             tr("Architecture", "Архитектура") to e.arch,
-            tr("Executable", "Исполняемый файл") to "${File(e.exePath).name} (${e.exeSize / (1024 * 1024)} MiB)",
+            tr("Executable", "Исполняемый файл") to "${File(e.exePath).name} (${sizeText(e.exeSize)})",
             ".app" to e.appDir,
             tr("Game folder", "Папка игры") to e.dataRoot,
-            tr("Machlator's data for this game", "Данные Machlator для этой игры") to cache,
-        ).joinToString("\n\n") { (k, v) -> "$k\n$v" }
+        ).plus(if (e.isNet) listOf(tr("Runs from a PC", "Запускается с ПК") to
+            ((NetHosts.find(this, e.netHost)?.let { "${it.name} (${it.addr})" } ?: e.netHost) +
+                "\n" + e.netRoot + (if (e.netBase.isEmpty()) "" else "/" + e.netBase))) else emptyList())
+            .plus(tr("Machlator's data for this game", "Данные Machlator для этой игры") to cache)
+            .joinToString("\n\n") { (k, v) -> "$k\n$v" }
 
         val body = TextView(this).apply {
             text = text(tr("counting…", "считаю…"))
@@ -596,29 +1021,41 @@ class LibraryActivity : Activity() {
             val dir = GameLibrary.gameDir(applicationContext, e.id)
             val bytes = dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
             runOnUiThread {
-                if (dialog.isShowing) body.text = text("${bytes / (1024 * 1024)} MiB")
+                if (dialog.isShowing) body.text = text(sizeText(bytes))
             }
         }.start()
     }
 
+    /** From the library only, or with the game's files: [RemoveDialog] decides with the player what goes. */
     private fun confirmRemove(e: GameEntry) {
-        val withData = booleanArrayOf(false)
-        AlertDialog.Builder(this)
-            .setTitle(tr("Remove ${e.name} from the library?", "Убрать ${e.name} из библиотеки?"))
-            .setMultiChoiceItems(arrayOf(tr("Also delete Machlator's settings and shader cache for this game",
-                "Удалить и настройки с кэшем шейдеров Machlator для этой игры")), withData) { _, _, on -> withData[0] = on }
-            .setPositiveButton(tr("Remove", "Убрать")) { _, _ ->
-                GameLibrary.remove(this, e.id, withData[0])
-                games = GameLibrary.load(this)
-                showGames()
-                Toast.makeText(this, tr("Removed. The game's own files are untouched.",
-                    "Убрано. Файлы самой игры не тронуты."), Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton(tr("Cancel", "Отмена"), null)
-            .show()
+        RemoveDialog(this, ui) { libraryChanged() }.show(e)
     }
 
     // ---------------------------------------------------------------- adding games
+
+    /** "+": a folder that already holds the game, or a disk image to unpack. */
+    private fun addGame() {
+        if (!hasAccess()) {
+            Toast.makeText(this, tr("Grant file access first", "Сначала выдайте доступ к файлам"), Toast.LENGTH_LONG).show()
+            requestAccess()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle(tr("Add game", "Добавить игру"))
+            .setItems(arrayOf(
+                tr("Folder with a game (.app)", "Папка с игрой (.app)"),
+                tr("Disk image (.dmg): unpack and install", "Образ диска (.dmg): распаковать и установить"),
+                tr("From a PC over the local network", "С ПК по локальной сети"),
+            )) { _, which ->
+                if (which == 0) pickFolder()
+                else if (which == 2) NetAddUi(this, ui) { libraryChanged() }.show()
+                else startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                }, REQ_PICK_DMG)
+            }
+            .show()
+    }
 
     private fun pickFolder() {
         if (!hasAccess()) {
@@ -636,6 +1073,40 @@ class LibraryActivity : Activity() {
         when (requestCode) {
             REQ_PICK_DRIVER -> Components.installDriver(this, uri) { showComponents() }
             REQ_PICK_LSFG -> Components.installLsfgDll(this, uri) { showComponents() }
+            REQ_PICK_INSTALL_DIR -> {
+                val onPicked = pendingFolderPick
+                pendingFolderPick = null
+                val path = treeUriToPath(uri)
+                if (path == null) {
+                    AlertDialog.Builder(this)
+                        .setTitle(tr("This folder cannot be used", "Эту папку использовать нельзя"))
+                        .setMessage(tr("The chosen place has no ordinary file path ($uri). Choose a folder in the phone's " +
+                            "storage or on a memory card.", "У выбранного места нет обычного пути к файлам ($uri). Выберите папку " +
+                            "в памяти телефона или на карте памяти."))
+                        .setPositiveButton("OK", null)
+                        .show()
+                } else {
+                    onPicked?.invoke(File(path))
+                }
+            }
+            REQ_PICK_DMG -> {
+                val path = dmgUi.documentPath(uri)
+                val f = path?.let { File(it) }
+                if (f == null || !f.isFile) {
+                    AlertDialog.Builder(this)
+                        .setTitle(tr("This file cannot be used", "Этот файл использовать нельзя"))
+                        .setMessage(tr("The image must be an ordinary file in the phone's storage or on a memory card (it is " +
+                            "cut while it is unpacked). In the picker open the phone's storage itself, not \"Downloads\" or " +
+                            "\"Recent\", and choose the file there.\n\n$uri",
+                            "Образ должен быть обычным файлом в памяти телефона или на карте памяти (он укорачивается по мере " +
+                                "распаковки). В окне выбора откройте саму память телефона, а не «Загрузки» или «Недавние», и " +
+                                "выберите файл там.\n\n$uri"))
+                        .setPositiveButton("OK", null)
+                        .show()
+                } else {
+                    dmgUi.offer(f)
+                }
+            }
             REQ_PICK_TREE -> {
                 val path = treeUriToPath(uri)
                 if (path == null) {
@@ -693,6 +1164,18 @@ class LibraryActivity : Activity() {
 
     private fun offerFound(folder: File, found: List<MacBundle>) {
         if (found.isEmpty()) {
+            // No unpacked game, but a disk image in the folder: offer to install from it.
+            val images = runCatching {
+                folder.walkTopDown().maxDepth(2).filter { it.isFile && it.name.endsWith(".dmg", ignoreCase = true) }.take(8).toList()
+            }.getOrDefault(emptyList())
+            if (images.isNotEmpty()) {
+                AlertDialog.Builder(this)
+                    .setTitle(tr("A disk image is here", "Здесь лежит образ диска"))
+                    .setItems(images.map { "${it.name} · ${sizeText(it.length())}" }.toTypedArray()) { _, i -> dmgUi.offer(images[i]) }
+                    .setNegativeButton(tr("Cancel", "Отмена"), null)
+                    .show()
+                return
+            }
             AlertDialog.Builder(this)
                 .setTitle(tr("No games found", "Игры не найдены"))
                 .setMessage(tr("${folder.absolutePath} has no .app folder with Contents/Info.plist within " +
@@ -712,7 +1195,7 @@ class LibraryActivity : Activity() {
         val checked = BooleanArray(bundles.size) { true }
         val labels = bundles.map { b ->
             "${b.name}${if (b.version.isNotEmpty()) " " + b.version else ""}\n${b.appDir.absolutePath}" +
-                (b.problem?.let { "\n$it" } ?: "")
+                ((if (L10n.russian) b.problemRu ?: b.problem else b.problem)?.let { "\n$it" } ?: "")
         }.toTypedArray()
         AlertDialog.Builder(this)
             .setTitle(tr("Found ${bundles.size} games", "Найдено игр: ${bundles.size}"))
@@ -733,8 +1216,8 @@ class LibraryActivity : Activity() {
                 val broken = added.filter { it.problem.isNotEmpty() }
                 val text = if (added.size == 1) {
                     val e = added[0]
-                    if (e.problem.isNotEmpty()) tr("${e.name} added, but it will not run: ${e.problem}",
-                        "${e.name} добавлена, но не запустится: ${e.problem}")
+                    if (e.problem.isNotEmpty()) tr("${e.name} added, but it will not run: ${e.shownProblem()}",
+                        "${e.name} добавлена, но не запустится: ${e.shownProblem()}")
                     else tr("${e.name} added", "${e.name} добавлена")
                 } else {
                     tr("Added ${added.size} games", "Добавлено игр: ${added.size}") +
@@ -755,14 +1238,15 @@ class LibraryActivity : Activity() {
 
         val drv = ui.panel()
         drv.addView(ui.header("", tr("Vulkan drivers", "Драйверы Vulkan"), "adrenotools"))
-        drv.addView(componentRow(tr("System driver", "Системный драйвер"),
-            tr("Built into the phone · always available", "Встроен в телефон · доступен всегда"), null, null))
+        // The phone's own driver is not listed (the player's remark: it is there anyway); only what was installed here.
         val drivers = DriverStore.list(this)
-        for (d in drivers) {
-            val meta = listOf(d.vendor, d.driverVersion, "${d.sizeBytes / (1024 * 1024)} MiB").filter { it.isNotBlank() }
+        if (drivers.isEmpty()) drv.addView(ui.body(tr("No drivers installed yet: games use the phone's own driver.",
+            "Драйверы пока не установлены: игры работают на драйвере телефона."), Ui.MUTED, 13.5f))
+        for ((n, d) in drivers.withIndex()) {
+            val meta = listOf(d.vendor, d.driverVersion, sizeText(d.sizeBytes)).filter { it.isNotBlank() }
                 .joinToString(" · ")
             val warn = if (d.minApi > Build.VERSION.SDK_INT) tr("Needs Android API ${d.minApi}+", "Требует Android API ${d.minApi}+") else null
-            drv.addView(ui.divider())
+            if (n > 0) drv.addView(ui.divider())
             drv.addView(componentRow(d.name, meta, warn) {
                 Components.confirmDeleteDriver(this, d) { showComponents() }
             })
@@ -786,10 +1270,10 @@ class LibraryActivity : Activity() {
         fg.addView(ui.header("", tr("Frame generation", "Генерация кадров"), "LSFG"))
         val dll = Components.lsfgDll(this)
         fg.addView(componentRow("Lossless.dll",
-            if (dll.exists()) tr("Installed · ${dll.length() / 1024} KiB", "Установлен · ${dll.length() / 1024} KiB")
+            if (dll.exists()) tr("Installed · ", "Установлен · ") + sizeText(dll.length())
             else tr("Not installed: LSFG frame generation is unavailable", "Не установлен — генерация кадров LSFG недоступна"),
             null,
-            if (dll.exists()) ({ Components.deleteLsfg(this); showComponents() }) else null))
+            if (dll.exists()) ({ Components.confirmDeleteLsfg(this) { showComponents() } }) else null))
         fg.addView(ui.ghost(tr("Choose Lossless.dll", "Выбрать Lossless.dll")) {
             startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
@@ -803,6 +1287,7 @@ class LibraryActivity : Activity() {
                 "Lossless.dll из папки программы Lossless Scaling, установленной в Steam; в приложение он не входит."),
             Ui.DIM, 12f))
         col.addView(fg, ui.panelLp())
+
         if (ui.landscape) ui.twoColumns(col, 2, contentWidth())
     }
 
@@ -857,6 +1342,51 @@ class LibraryActivity : Activity() {
         }.first)
         col.addView(lang, ui.panelLp())
 
+        // Where games unpacked from disk images go. Each installation can still name another folder.
+        val install = ui.panel()
+        install.addView(ui.header("", tr("Installing games", "Установка игр")))
+        val installDir = DmgInstallUi.defaultInstallDir(this)
+        val custom = installDir.absolutePath != DmgInstallUi.builtInInstallDir().absolutePath
+        install.addView(ui.label(tr("Folder for installed games", "Папка для устанавливаемых игр"), top = 0))
+        install.addView(ui.body(installDir.absolutePath, Ui.TEXT, 13.5f).apply { setTextIsSelectable(true) })
+        install.addView(ui.body(tr("Free: ", "Свободно: ") + sizeText(DmgInstallUi.freeBytes(installDir)), Ui.MUTED, 12.5f))
+        val installButtons = arrayListOf<View>(ui.ghost(tr("Choose a folder", "Выбрать папку")) {
+            pickInstallFolder { chosen ->
+                val why = DmgInstallUi.folderProblem(chosen)
+                if (why != null) {
+                    AlertDialog.Builder(this)
+                        .setTitle(tr("This folder cannot be used", "Эту папку использовать нельзя"))
+                        .setMessage("${chosen.absolutePath}: $why")
+                        .setPositiveButton("OK", null)
+                        .show()
+                } else {
+                    DmgInstallUi.setDefaultInstallDir(this, chosen)
+                    showSettings()
+                }
+            }
+        })
+        if (custom) installButtons += ui.ghost(tr("Back to the standard one", "Вернуть стандартную"), Ui.MUTED) {
+            DmgInstallUi.setDefaultInstallDir(this, null)
+            showSettings()
+        }
+        install.addView(ui.row(*installButtons.toTypedArray()))
+        install.addView(ui.body(tr("A game installed from a disk image (.dmg) gets a folder of its own here: <folder>/<Name>/<Name>.app. " +
+            "The standard folder is ${DmgInstallUi.builtInInstallDir().absolutePath}. Another folder can also be chosen for one " +
+            "installation, in its dialog. Games already in the library stay where they are.",
+            "Игра, установленная из образа (.dmg), получает здесь свою папку: <папка>/<Имя>/<Имя>.app. Стандартная папка — " +
+                "${DmgInstallUi.builtInInstallDir().absolutePath}. Другую папку можно выбрать и для одной установки, в её окне. " +
+                "Игры, уже добавленные в библиотеку, остаются на своих местах."), Ui.DIM, 12f))
+        col.addView(install, ui.panelLp())
+
+        // Downloads from the stores: whether a mobile or metered network (a phone's hotspot too) may be used.
+        val net = ui.panel()
+        net.addView(ui.header("", tr("Downloads", "Загрузки")))
+        net.addView(ui.toggle(tr("Download over mobile data", "Загрузка через мобильную сеть"),
+            tr("Also on a mobile or metered network (a hotspot too). Off: downloads wait for Wi‑Fi and continue by themselves when it is back.",
+                "Также через мобильную или лимитную сеть (в том числе точку доступа). Выключено: загрузки ждут Wi‑Fi и продолжаются сами, когда он появится."),
+            StoreNet.allowMobile(this)) { on -> StoreNet.setAllowMobile(this, on) }.first)
+        col.addView(net, ui.panelLp())
+
         val access = ui.panel()
         access.addView(ui.header("", tr("File access", "Доступ к файлам")))
         access.addView(ui.stat(tr("Access to all files", "Доступ ко всем файлам"),
@@ -869,15 +1399,53 @@ class LibraryActivity : Activity() {
         }
         col.addView(access, ui.panelLp())
 
+        // Machlator's logs and shader dumps of every game (LogCleanup: only our own files inside the logs folders).
+        val logs = ui.panel()
+        logs.addView(ui.header("", tr("Logs", "Логи")))
+        val logsSize = ui.body(tr("Counting…", "Считаю…"), Ui.MUTED, 12.5f)
+        logs.addView(logsSize)
+        fun countLogs() {
+            val running = gameRunning()
+            Thread {
+                val s = runCatching { LogCleanup.scan(applicationContext, null, running) }.getOrNull()
+                runOnUiThread {
+                    logsSize.text = if (s == null) tr("Could not count", "Не удалось посчитать")
+                        else tr("Logs of all games: ", "Логи всех игр: ") + filesText(s.files) + ", " + sizeText(s.bytes)
+                }
+            }.start()
+        }
+        countLogs()
+        logs.addView(ui.ghost(tr("Delete all logs", "Удалить все логи")) {
+            LogCleanup.confirmAndDelete(this, null, gameRunning()) { countLogs() }
+        }, ui.full(View(this), 12))
+        logs.addView(ui.body(tr("Machlator's run logs and shader dumps in each game's logs folder, and the app's own logs. " +
+            "Games, saves, settings and shader caches are not touched.",
+            "Логи запусков и дампы шейдеров Machlator в папке logs каждой игры и логи самого приложения. " +
+                "Игры, сохранения, настройки и кэши шейдеров не трогаются."), Ui.DIM, 12f))
+        col.addView(logs, ui.panelLp())
+
         val about = ui.panel()
         about.addView(ui.header("", tr("About", "О приложении")))
         about.addView(ui.stat("Machlator", runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "?", Ui.TEXT))
         about.addView(ui.stat(tr("Phone", "Телефон"), "${Build.MANUFACTURER} ${Build.MODEL}", Ui.TEXT))
         about.addView(ui.stat(tr("Processor", "Процессор"), SocNames.brand(), Ui.TEXT))
         about.addView(ui.stat("Android", Build.VERSION.RELEASE ?: "?", Ui.TEXT))
-        about.addView(ui.ghost(tr("Licences", "Лицензии")) { showLicences() }, ui.full(View(this), 12))
+        about.addView(ui.row(
+            ui.ghost(tr("Project page", "Страница проекта")) { openLink(PROJECT_URL) },
+            ui.ghost(tr("Report a problem", "Сообщить об ошибке")) { openLink("$PROJECT_URL/issues") },
+        ))
+        about.addView(ui.ghost(tr("Licences", "Лицензии"), Ui.MUTED) { showLicences() }, ui.full(View(this), 8))
+        about.addView(ui.body(tr("Free and open source. Machlator contains no game files: you play your own copies of the games.",
+            "Бесплатно, с открытым исходным кодом. В Machlator нет файлов игр: вы играете в свои копии игр."), Ui.DIM, 12f))
         col.addView(about, ui.panelLp())
         if (ui.landscape) ui.twoColumns(col, 2, contentWidth())
+    }
+
+    /** Opens [url] in the phone's browser; a phone without one says so instead of failing silently. */
+    private fun openLink(url: String) {
+        runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }.onFailure {
+            Toast.makeText(this, tr("No app can open $url", "Нет приложения, которое откроет $url"), Toast.LENGTH_LONG).show()
+        }
     }
 
     /** The licence texts that travel inside the APK (assets/licenses/, put there by tools/build_apk.py). */

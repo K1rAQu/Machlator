@@ -7,12 +7,17 @@ extracted/
 # Toolchain downloaded by tools/toolchain.py (JDK, Kotlin, Android SDK / NDK, embeddable Python)
 .deps/
 
+# Machlator Host settings: paired phones and their keys
+tools/machlator_host.json
+tools/machlator_host.json.tmp
+
 # Signing keys (the debug key lives in work/debug.keystore)
 *.keystore
 *.jks
 
 # Local agent / editor settings
 .claude/settings.local.json
+.claude/worktrees/
 .vscode/
 
 # Agent instructions, the working plan and the session brief: kept on the developer's machine only, never published

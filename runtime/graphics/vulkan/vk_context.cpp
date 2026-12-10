@@ -2,6 +2,7 @@
 
 #ifdef __ANDROID__
 #include <android/native_window.h>
+#include <dlfcn.h>
 #include <unistd.h>
 
 #include "vk_driver_loader.hpp"
@@ -23,6 +24,7 @@
 #include "../../core/logger.hpp"
 #include "gpu_allocator.hpp"
 #include "gpu_turbo.hpp"
+#include "mali_counters.hpp"
 
 namespace machlator::gfx::vk {
 namespace {
@@ -62,7 +64,10 @@ VkContext::~VkContext() {
     shutdown();
 }
 
-bool VkContext::create_instance(const std::vector<const char*>& inst_exts, const VkDriverConfig* driver) {
+bool VkContext::create_instance(const std::vector<const char*>& requested_exts, const VkDriverConfig* driver) {
+    // The requested extensions plus, when the loader in use offers it (each try_create checks its own loader),
+    // VK_EXT_swapchain_colorspace: without it a surface lists only SRGB_NONLINEAR, so HDR output cannot even be seen.
+    std::vector<const char*> inst_exts = requested_exts;
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "Machlator";
     app.apiVersion = VK_API_VERSION_1_3;
@@ -146,6 +151,31 @@ bool VkContext::create_instance(const std::vector<const char*>& inst_exts, const
     };
 
     auto try_create = [&](const char* label) -> bool {
+        inst_exts = requested_exts;
+        has_swapchain_colorspace_ = false;
+        if (!requested_exts.empty() && vkGetInstanceProcAddr) {  // only with a window (surface extensions requested)
+            auto enum_inst_exts = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
+                vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties"));
+            uint32_t n = 0;
+            std::vector<VkExtensionProperties> avail;
+            if (enum_inst_exts && enum_inst_exts(nullptr, &n, nullptr) == VK_SUCCESS && n) {
+                avail.resize(n);
+                if (enum_inst_exts(nullptr, &n, avail.data()) != VK_SUCCESS) n = 0;
+                avail.resize(n);
+            }
+            std::string names;
+            for (const auto& e : avail) {
+                names += names.empty() ? "" : " ";
+                names += e.extensionName;
+                if (std::strcmp(e.extensionName, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME) == 0) {
+                    has_swapchain_colorspace_ = true;
+                }
+            }
+            if (has_swapchain_colorspace_) inst_exts.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
+            MLR_LOGI(kTag, "Instance extensions (%s loader, %zu): %s; VK_EXT_swapchain_colorspace %s", label,
+                     avail.size(), names.empty() ? "none" : names.c_str(),
+                     has_swapchain_colorspace_ ? "enabled" : "not offered");
+        }
         setup_validation(label);
         app.apiVersion = VK_API_VERSION_1_3;
         VkResult r = vkCreateInstance(&ici, nullptr, &instance_);
@@ -287,6 +317,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     if (window) {
         VkAndroidSurfaceCreateInfoKHR sci{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
         sci.window = window;
+        window_ = window;  // its dataspace is read back after an HDR10 swapchain (create_swapchain)
         if (vkCreateAndroidSurfaceKHR(instance_, &sci, nullptr, &surface_) != VK_SUCCESS) {
             MLR_LOGE(kTag, "vkCreateAndroidSurfaceKHR failed");
             return false;
@@ -348,6 +379,12 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
             dev_exts.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
             has_display_timing_ = true;
         }
+        // HDR output (set_hdr_output): the mastering metadata of an HDR10 swapchain. Needs the instance's
+        // VK_EXT_swapchain_colorspace; enabling it changes nothing for an SDR swapchain.
+        if (has_swapchain_colorspace_ && avail_set.count(VK_EXT_HDR_METADATA_EXTENSION_NAME)) {
+            dev_exts.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME);
+            has_hdr_metadata_ = true;
+        }
     }
     if (avail_set.count(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME)) {
         dev_exts.push_back(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
@@ -403,6 +440,19 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         *query_tail = &gpl_feat;
         query_tail = &gpl_feat.pNext;
     }
+    // Framebuffer fetch in primitive order (Metal [[color(n)]] fragment inputs; metal runtime kFetchSet): the EXT
+    // extension, or the ARM one it was promoted from (same structure and values).
+    const char* rao_name = avail_set.count(VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME)
+                               ? VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME
+                               : avail_set.count("VK_ARM_rasterization_order_attachment_access")
+                                     ? "VK_ARM_rasterization_order_attachment_access"
+                                     : nullptr;
+    VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT rao_feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT};
+    if (rao_name) {
+        *query_tail = &rao_feat;
+        query_tail = &rao_feat.pNext;
+    }
     // Shader module identifiers (DXVK / vkd3d-proton): a stage names its module by the driver's identifier, so a
     // pipeline the cache already has is created without reading SPIR-V from disk (metal_runtime_pso_library.inl).
     const bool smi_ext = avail_set.count(VK_EXT_SHADER_MODULE_IDENTIFIER_EXTENSION_NAME) != 0;
@@ -442,11 +492,25 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     has_bda_ = (vk12.bufferDeviceAddress == VK_TRUE);
 
     {
-        // Wave width of translated shaders (kTranslatorWave, vk_context.hpp). Adreno 8xx: 64 only (min == max ==
-        // 64), nothing to do. Adreno 6xx / 7xx: 64 or 128; Turnip reports subgroupSize 128 and, without a required
-        // size, compiles fragment / compute shaders for SubgroupSize 128 (Mesa tu_shader_key_subgroup_size: api
-        // wavesize DOUBLE_ONLY), so the two-cluster SIMD-group model reads the wrong lanes (artifacts, garbage per
-        // pixel). VK_EXT_subgroup_size_control (core in 1.3) pins those stages to 64 per pipeline.
+        // Wave width of translated shaders (kTranslatorWave, vk_context.hpp). Adreno 825 / 830 (a8xx gen1): 64 only
+        // (min == max == 64), nothing to do. Adreno 6xx / 7xx and the Adreno 840 (a8xx gen2; Turnip: min 64, max 128,
+        // required-size stages fragment + compute only): 64 or 128; Turnip reports subgroupSize 128 and, without a
+        // required size, compiles fragment / compute shaders for SubgroupSize 128 (Mesa tu_shader_key_subgroup_size:
+        // api wavesize DOUBLE_ONLY), so the two-cluster SIMD-group model reads the wrong lanes (artifacts, garbage per
+        // pixel). VK_EXT_subgroup_size_control (core in 1.3) pins those stages to 64 per pipeline. Vertex shaders
+        // cannot be pinned there and need not be: the translator emits no subgroup operation or subgroup built-in in a
+        // vertex shader (air_lower_builtins.cpp: a vertex invocation is a one-lane SIMD-group; Cyberpunk's 14 735
+        // vertex shaders of the regression corpus have none).
+        // A/B (marker file machlator_wave64_pin -> MACHLATOR_WAVE64_PIN, 2026-12-07, Adreno 840 without interface):
+        // "off" pins no stage, "nofs" leaves fragment shaders unpinned, "nocs" compute shaders. Diagnostic only: an
+        // unpinned stage runs 128-lane waves and its SIMD-group operations read wrong lanes.
+        uint32_t pin_skip = 0;
+        if (const char* e = std::getenv("MACHLATOR_WAVE64_PIN")) {
+            const std::string w(e);
+            if (w.find("off") != std::string::npos) pin_skip = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+            if (w.find("nofs") != std::string::npos) pin_skip |= VK_SHADER_STAGE_FRAGMENT_BIT;
+            if (w.find("nocs") != std::string::npos) pin_skip |= VK_SHADER_STAGE_COMPUTE_BIT;
+        }
         const bool has13 = props.apiVersion >= VK_API_VERSION_1_3;
         VkPhysicalDeviceSubgroupProperties sgp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
         VkPhysicalDeviceVulkan13Properties p13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
@@ -463,6 +527,12 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         const bool can_pin = has13 && vk13.subgroupSizeControl && min_sg <= kTranslatorWave &&
                              kTranslatorWave <= max_sg;
         if (!native64 && can_pin) wave64_pinned_stages_ = p13.requiredSubgroupSizeStages & kNeed;
+        if (pin_skip != 0) {
+            MLR_LOGW(kTag, "Wave size: MACHLATOR_WAVE64_PIN='%s' (marker machlator_wave64_pin): stages 0x%x NOT pinned to "
+                     "64 lanes (A/B diagnostic; pinned before: 0x%x)", std::getenv("MACHLATOR_WAVE64_PIN"), pin_skip,
+                     wave64_pinned_stages_);
+            wave64_pinned_stages_ &= ~pin_skip;
+        }
         if ((wave64_pinned_stages_ & VK_SHADER_STAGE_COMPUTE_BIT) && p13.maxComputeWorkgroupSubgroups) {
             wave64_max_invocations_ = p13.maxComputeWorkgroupSubgroups * kTranslatorWave;
         }
@@ -473,6 +543,24 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
                  has13 ? p13.requiredSubgroupSizeStages : 0u, has13 ? p13.maxComputeWorkgroupSubgroups : 0u,
                  native64 ? "run 64-lane waves natively"
                           : (all64 ? "pinned to 64 lanes (fragment + compute)" : "NOT at 64 lanes"));
+        if (has13) {
+            // INT8 inference on the GPU (a network upscaler): which dot products the hardware does in one instruction.
+            MLR_LOGI(kTag, "Integer dot product (VK 1.3 properties), accelerated: 8-bit u/s/mixed %u/%u/%u, 4x8-bit "
+                     "packed u/s/mixed %u/%u/%u, 16-bit u/s %u/%u, 32-bit u/s %u/%u; 8-bit accumulating sat u/s %u/%u, "
+                     "4x8-bit packed accumulating sat u/s %u/%u",
+                     p13.integerDotProduct8BitUnsignedAccelerated, p13.integerDotProduct8BitSignedAccelerated,
+                     p13.integerDotProduct8BitMixedSignednessAccelerated,
+                     p13.integerDotProduct4x8BitPackedUnsignedAccelerated,
+                     p13.integerDotProduct4x8BitPackedSignedAccelerated,
+                     p13.integerDotProduct4x8BitPackedMixedSignednessAccelerated,
+                     p13.integerDotProduct16BitUnsignedAccelerated, p13.integerDotProduct16BitSignedAccelerated,
+                     p13.integerDotProduct32BitUnsignedAccelerated, p13.integerDotProduct32BitSignedAccelerated,
+                     p13.integerDotProductAccumulatingSaturating8BitUnsignedAccelerated,
+                     p13.integerDotProductAccumulatingSaturating8BitSignedAccelerated,
+                     p13.integerDotProductAccumulatingSaturating4x8BitPackedUnsignedAccelerated,
+                     p13.integerDotProductAccumulatingSaturating4x8BitPackedSignedAccelerated);
+            int_dot_accel_ = p13.integerDotProduct4x8BitPackedSignedAccelerated == VK_TRUE;
+        }
         if (!all64) {
             MLR_LOGE(kTag, "Wave size: fragment / compute shaders run %u-lane waves here (pinned stages 0x%x, "
                      "subgroupSizeControl %u); SIMD-group operations of translated shaders assume 64 and will read "
@@ -488,7 +576,26 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     has_sampler_aniso_ = feat2.features.samplerAnisotropy == VK_TRUE;
     MLR_LOGI(kTag, "Sampler: anisotropy=%u (max %.0f) mirrorClampToEdge=%u", feat2.features.samplerAnisotropy,
              max_sampler_aniso_, vk12.samplerMirrorClampToEdge);
+    // robustBufferAccess (launcher Debug switch, Adreno 830 DEVICE_LOST hunt, from CyPort 0.1.296): out-of-range vertex
+    // attribute fetches and descriptor buffer accesses read zeros instead of faulting. Off by default (bounds checks).
+    enable_feat2.features.robustBufferAccess = robust_buffer_on_ ? feat2.features.robustBufferAccess : VK_FALSE;
+    MLR_LOGI(kTag, "robustBufferAccess=%u -> %s", feat2.features.robustBufferAccess,
+             !robust_buffer_on_ ? "off" : feat2.features.robustBufferAccess ? "ON (launcher Debug switch)" : "unsupported");
     enable_feat2.features.multiDrawIndirect = feat2.features.multiDrawIndirect;
+    // Metal's indirect draws take baseInstance from the argument buffer, and GPU-driven engines put each draw's
+    // instance-data offset there (RE Engine's G-buffer draws are all drawIndexedIndirect). Without this feature a
+    // nonzero firstInstance in VkDraw(Indexed)IndirectCommand is invalid: Turnip honours it anyway, Qualcomm's driver
+    // does not (RE Village 0.2.63: on the system driver walls stacked into slabs, furniture and floor missing). Not
+    // enabled before 0.2.65. fullDrawIndexUint32: index values above 2^24 - 1 (Metal has no such limit).
+    enable_feat2.features.drawIndirectFirstInstance = feat2.features.drawIndirectFirstInstance;
+    enable_feat2.features.fullDrawIndexUint32 = feat2.features.fullDrawIndexUint32;
+    MLR_LOGI(kTag, "Draw features: drawIndirectFirstInstance=%u fullDrawIndexUint32=%u multiDrawIndirect=%u",
+             feat2.features.drawIndirectFirstInstance, feat2.features.fullDrawIndexUint32,
+             feat2.features.multiDrawIndirect);
+    if (feat2.features.drawIndirectFirstInstance != VK_TRUE) {
+        MLR_LOGE(kTag, "drawIndirectFirstInstance is not offered: indirect draws with a base instance will read the "
+                 "wrong instance data on this driver");
+    }
     enable_feat2.features.independentBlend = feat2.features.independentBlend;
     enable_feat2.features.fillModeNonSolid = feat2.features.fillModeNonSolid;
     enable_feat2.features.shaderInt16 = feat2.features.shaderInt16;
@@ -519,6 +626,17 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     has_dual_src_blend_ = feat2.features.dualSrcBlend == VK_TRUE;
     MLR_LOGI(kTag, "Blend: dualSrcBlend=%u", feat2.features.dualSrcBlend);
     MLR_LOGI(kTag, "Depth: depthBiasClamp=%u depthClamp=%u", feat2.features.depthBiasClamp, feat2.features.depthClamp);
+    // Metal tessellation (drawPatches with a post-tessellation vertex function: Lies of P's UE4 flat tessellation)
+    // -> generated vertex + control stages and the translated evaluation stage (metal_tess.hpp).
+    enable_feat2.features.tessellationShader = feat2.features.tessellationShader;
+    has_tessellation_ = feat2.features.tessellationShader == VK_TRUE;
+    {
+        VkPhysicalDeviceProperties tp{};
+        vkGetPhysicalDeviceProperties(physical_device_, &tp);
+        MLR_LOGI(kTag, "Tessellation: tessellationShader=%u maxTessellationGenerationLevel=%u "
+                 "maxTessellationPatchSize=%u", feat2.features.tessellationShader,
+                 tp.limits.maxTessellationGenerationLevel, tp.limits.maxTessellationPatchSize);
+    }
     // [[clip_distance]] vertex outputs (12592 vertex shaders in the main cache) -> BuiltIn ClipDistance.
     enable_feat2.features.shaderClipDistance = feat2.features.shaderClipDistance;
     MLR_LOGI(kTag, "Clip: shaderClipDistance=%u maxClipDistances=%u; varyings: maxVertexOutputComponents=%u "
@@ -598,6 +716,9 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     // FAIL_ON_PIPELINE_COMPILE_REQUIRED: "is this pipeline in the cache?" without compiling it (vkd3d-proton's trick).
     en13.pipelineCreationCacheControl = vk13.pipelineCreationCacheControl;
     has_cache_control_ = vk13.pipelineCreationCacheControl == VK_TRUE;
+    // OpSDot for INT8 inference (runtime/graphics/nn): enabled when offered; it changes nothing for other shaders.
+    en13.shaderIntegerDotProduct = vk13.shaderIntegerDotProduct;
+    has_int_dot_ = vk13.shaderIntegerDotProduct == VK_TRUE;
     MLR_LOGI(kTag, "shaderDemoteToHelperInvocation=%u", vk13.shaderDemoteToHelperInvocation);
     if (!vk13.shaderDemoteToHelperInvocation) {
         MLR_LOGW(kTag, "shaderDemoteToHelperInvocation unsupported: fragment shaders with discard will fail to build");
@@ -633,6 +754,20 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         dev_exts.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
         has_exec_props_ = true;
     }
+    VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT en_rao{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT};
+    if (rao_name && rao_feat.rasterizationOrderColorAttachmentAccess) {
+        en_rao.rasterizationOrderColorAttachmentAccess = VK_TRUE;
+        *enable_tail = &en_rao;
+        enable_tail = &en_rao.pNext;
+        dev_exts.push_back(rao_name);
+        has_raster_order_color_ = true;
+    }
+    MLR_LOGI(kTag, "Framebuffer fetch: input attachments; rasterization order: %s (color=%u depth=%u stencil=%u)%s",
+             rao_name ? rao_name : "no extension", rao_name ? rao_feat.rasterizationOrderColorAttachmentAccess : 0u,
+             rao_name ? rao_feat.rasterizationOrderDepthAttachmentAccess : 0u,
+             rao_name ? rao_feat.rasterizationOrderStencilAttachmentAccess : 0u,
+             has_raster_order_color_ ? "" : " -> by-region barriers between fetch draws");
     VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT en_gpl{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
     if (gpl_ext && gpl_feat.graphicsPipelineLibrary) {
@@ -718,7 +853,15 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     // setting decides whether it traces). Known risk: Turnip v27.0.0-20261123-A8xx hangs for ~10 s in every structure
     // build above 8192 leaves (tools/qgl_probe/turnip_rt_checks.py, docs/workarounds.md item 23). Up to 0.1.230 a
     // driver self-test in its own process could keep such a build out; it was unused since 0.1.199 and is gone.
-    if (rt_usable && ray_query_requested_) {
+    // ARM Mali (PLAN "Mali support" item 6): off unless the marker machlator_mali_rt asks for it. Unverified on Mali:
+    // CyPort 0.1.283 on Mali-G720 / G615 created ~100 ray tracing pipelines whose functionHandleWithFunction handles
+    // were id 0, and both Mali runs lost the device (translation faults) with ray query enabled. Without the
+    // extensions the game sees no ray tracing support and keeps its rasterised paths. Other vendors: unchanged.
+    const bool mali_rt_blocked = props.vendorID == 0x13B5 && !mali_ray_query_;
+    if (rt_usable && ray_query_requested_ && mali_rt_blocked) {
+        MLR_LOGW(kTag, "Ray query: ARM Mali -> NOT enabled (ray tracing on Mali is unverified)");
+    }
+    if (rt_usable && ray_query_requested_ && !mali_rt_blocked) {
         en_as.accelerationStructure = VK_TRUE;
         en_rq.rayQuery = VK_TRUE;
         en_as.pNext = &en_rq;
@@ -768,6 +911,8 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     // One device per process (the game's), so the global pointers may belong to it.
     load_vulkan_device_functions(device_);
     vkGetDeviceQueue(device_, graphics_qf_, 0, &graphics_queue_);
+    // ARM Mali: GPU load and clock from the GPU's hardware counters into the log (sysfs is closed on MediaTek phones).
+    if (props.vendorID == 0x13B5) mali::start();
     if (has_display_timing_) {
         get_refresh_cycle_ = reinterpret_cast<PFN_vkGetRefreshCycleDurationGOOGLE>(
             vkGetDeviceProcAddr(device_, "vkGetRefreshCycleDurationGOOGLE"));
@@ -778,6 +923,13 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
                      get_refresh_cycle_ ? "vkGetRefreshCycleDurationGOOGLE" : "null",
                      get_past_timing_ ? "vkGetPastPresentationTimingGOOGLE" : "null");
             has_display_timing_ = false;
+        }
+    }
+    if (has_hdr_metadata_) {
+        set_hdr_metadata_ = reinterpret_cast<PFN_vkSetHdrMetadataEXT>(vkGetDeviceProcAddr(device_, "vkSetHdrMetadataEXT"));
+        if (!set_hdr_metadata_) {
+            MLR_LOGW(kTag, "VK_EXT_hdr_metadata enabled, but vkSetHdrMetadataEXT = NULL: HDR swapchains get no metadata");
+            has_hdr_metadata_ = false;
         }
     }
     if (ubo_cbuffers_) {
@@ -897,13 +1049,40 @@ bool VkContext::create_swapchain(ANativeWindow* /*window*/, uint32_t width, uint
         drop_old();
         return false;
     }
+    if (!surface_formats_logged_) {
+        // Evidence for HDR output: which format / color space pairs the surface offers (HDR10_ST2084 = 1000104008 with
+        // A2B10G10R10 = 64, EXTENDED_SRGB_LINEAR = 1000104002 with R16G16B16A16_SFLOAT = 97, ...).
+        surface_formats_logged_ = true;
+        std::string list;
+        for (const auto& sf : fmts) {
+            char item[48];
+            std::snprintf(item, sizeof(item), "%s%d/%d", list.empty() ? "" : " ", static_cast<int>(sf.format),
+                          static_cast<int>(sf.colorSpace));
+            list += item;
+        }
+        MLR_LOGI(kTag, "Surface formats (VkFormat/VkColorSpaceKHR, %zu, swapchain colorspace ext %s): %s", fmts.size(),
+                 has_swapchain_colorspace_ ? "on" : "off", list.c_str());
+    }
     VkSurfaceFormatKHR chosen = fmts[0];
     for (const auto& sf : fmts) {
-        if (sf.format == VK_FORMAT_B8G8R8A8_UNORM || sf.format == VK_FORMAT_R8G8B8A8_UNORM) {
+        // SRGB_NONLINEAR only: with VK_EXT_swapchain_colorspace the same 8-bit formats are also listed with other
+        // color spaces (Display P3, ...), which would change the picture.
+        if ((sf.format == VK_FORMAT_B8G8R8A8_UNORM || sf.format == VK_FORMAT_R8G8B8A8_UNORM) &&
+            sf.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
             chosen = sf;
             break;
         }
     }
+    // HDR output: HDR10 (A2B10G10R10 + SMPTE ST 2084 PQ, BT.2020). Android composes it as an HDR layer (dataspace
+    // BT2020_PQ) and switches the panel into HDR on its own; an extended-sRGB RGBA16F layer would also need the
+    // window's HDR headroom (SurfaceControl / Window API 34+), which the runtime cannot set.
+    bool hdr10 = false;
+    for (const auto& sf : fmts) {
+        hdr10 = hdr10 || (sf.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 && sf.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT);
+    }
+    hdr10_surface_.store(hdr10, std::memory_order_release);
+    const bool hdr_out = hdr10 && want_hdr_.load(std::memory_order_acquire);
+    if (hdr_out) chosen = {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT};
     swapchain_format_ = chosen.format;
 
     VkExtent2D extent = caps.currentExtent;
@@ -911,6 +1090,8 @@ bool VkContext::create_swapchain(ANativeWindow* /*window*/, uint32_t width, uint
         extent.width = std::clamp(width, caps.minImageExtent.width, caps.maxImageExtent.width);
         extent.height = std::clamp(height, caps.minImageExtent.height, caps.maxImageExtent.height);
     }
+    // Kept for the SDR retries below (create_swapchain again): they must ask for the same size.
+    const VkExtent2D forced_req = forced_extent_;
     if (forced_extent_.width != 0 && forced_extent_.height != 0) {
         // The size the Android surface was just given (recreate_swapchain(w, h)). currentExtent lags behind
         // SurfaceHolder's size change: in log 222855 a swapchain rebuilt right after "surface resized to 1280x720"
@@ -970,6 +1151,10 @@ bool VkContext::create_swapchain(ANativeWindow* /*window*/, uint32_t width, uint
     // TRANSFER_SRC lets the present-brightness diagnostic (metal_runtime flash_probe) read a few pixels back.
     swapchain_readable_ = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
     if (swapchain_readable_) swci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    // Framebuffer fetch in a pass into the drawable (metal runtime kFetchSet): its color attachment is also an input
+    // attachment.
+    swapchain_input_attachment_ = (caps.supportedUsageFlags & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) != 0;
+    if (swapchain_input_attachment_) swci.imageUsage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
     swci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     // Without pre-rotation: IDENTITY lets the compositor do the rotation; present then returns VK_SUBOPTIMAL_KHR on
     // Android 10+, which acquire/present treat as success.
@@ -1016,15 +1201,70 @@ bool VkContext::create_swapchain(ANativeWindow* /*window*/, uint32_t width, uint
     drop_old();  // retired by the call whatever it returned; the new one (if any) owns the window now
     if (sc_res != VK_SUCCESS) {
         swapchain_ = VK_NULL_HANDLE;
-        MLR_LOGE(kTag, "vkCreateSwapchainKHR failed: %s (%d)%s", result_name(sc_res), static_cast<int>(sc_res),
-                 replacing ? ", the previous swapchain is gone too" : "");
+        MLR_LOGE(kTag, "vkCreateSwapchainKHR failed: %s (%d)%s%s", result_name(sc_res), static_cast<int>(sc_res),
+                 replacing ? ", the previous swapchain is gone too" : "",
+                 hdr_out ? " (HDR10 swapchain: HDR output off, retrying SDR)" : "");
+        hdr_active_.store(false, std::memory_order_release);
+        if (hdr_out && sc_res != VK_ERROR_SURFACE_LOST_KHR) {
+            want_hdr_.store(false, std::memory_order_release);
+            forced_extent_ = forced_req;  // cleared above: the retry would fall back to the surface's lagging size
+            return create_swapchain(nullptr, width, height);
+        }
         return false;
     }
-    MLR_LOGI(kTag, "Swapchain: %ux%u VkFormat %d, %u images requested, compositeAlpha %s (supported 0x%x), "
-             "readable %d%s", extent.width, extent.height, static_cast<int>(chosen.format), img_cnt,
+#ifdef __ANDROID__
+    if (hdr_out) {
+        // HDR10 only when the platform took it: the Android loader gives the window the dataspace of the color space
+        // at vkCreateSwapchainKHR (BT2020_PQ for HDR10_ST2084). A window left with an SDR dataspace would show the PQ
+        // code values as SDR - a pale, washed-out picture. Transfer field (bits 22-26) 7 = SMPTE ST 2084.
+        // ANativeWindow_getBuffersDataSpace lives in libnativewindow (NDK, API 28), which the runtime does not link.
+        using GetDataSpace = int32_t (*)(ANativeWindow*);
+        static const GetDataSpace s_get_ds = [] {
+            void* lib = dlopen("libnativewindow.so", RTLD_NOW | RTLD_NOLOAD);
+            if (!lib) lib = dlopen("libnativewindow.so", RTLD_NOW);
+            return lib ? reinterpret_cast<GetDataSpace>(dlsym(lib, "ANativeWindow_getBuffersDataSpace")) : nullptr;
+        }();
+        const int32_t ds = (window_ && s_get_ds) ? s_get_ds(window_) : -1;
+        const bool pq_ds = ds >= 0 && ((static_cast<uint32_t>(ds) >> 22) & 0x1Fu) == 7u;
+        if (!pq_ds) {
+            MLR_LOGW(kTag, "HDR output: the HDR10 swapchain's window has dataspace 0x%x%s, not ST 2084 PQ: the compositor "
+                     "would show the frame as SDR. HDR output off, swapchain recreated as SDR", static_cast<unsigned>(ds),
+                     !window_ ? " (no window known)" : !s_get_ds ? " (ANativeWindow_getBuffersDataSpace not found)" : "");
+            hdr_active_.store(false, std::memory_order_release);
+            hdr_refused_.store(true, std::memory_order_release);
+            want_hdr_.store(false, std::memory_order_release);
+            forced_extent_ = forced_req;  // the same size as this attempt
+            return create_swapchain(nullptr, width, height);  // this swapchain becomes the old one and is dropped
+        }
+        MLR_LOGI(kTag, "HDR output: window dataspace 0x%x (ST 2084 PQ) confirmed by the platform", static_cast<unsigned>(ds));
+    }
+#endif
+    hdr_active_.store(hdr_out, std::memory_order_release);
+    MLR_LOGI(kTag, "Swapchain: %ux%u VkFormat %d, color space %d (%s), %u images requested, compositeAlpha %s "
+             "(supported 0x%x), readable %d%s", extent.width, extent.height, static_cast<int>(chosen.format),
+             static_cast<int>(chosen.colorSpace), hdr_out ? "HDR10 PQ BT.2020: HDR output" : "SDR", img_cnt,
              swci.compositeAlpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR ? "OPAQUE" : "INHERIT",
              static_cast<unsigned>(caps.supportedCompositeAlpha), swapchain_readable_ ? 1 : 0,
              replacing ? ", replaces the previous swapchain (oldSwapchain)" : "");
+    if (hdr_out && has_hdr_metadata_ && set_hdr_metadata_) {
+        // The panel's own luminances (Display.getHdrCapabilities) as the content's mastering display: the picture is
+        // made for this screen, so the compositor has nothing to tone-map. Primaries: BT.2020, D65 white.
+        VkHdrMetadataEXT md{VK_STRUCTURE_TYPE_HDR_METADATA_EXT};
+        md.displayPrimaryRed = {0.708f, 0.292f};
+        md.displayPrimaryGreen = {0.170f, 0.797f};
+        md.displayPrimaryBlue = {0.131f, 0.046f};
+        md.whitePoint = {0.3127f, 0.3290f};
+        md.maxLuminance = hdr_max_nits_ > 0.0f ? hdr_max_nits_ : 1000.0f;
+        md.minLuminance = hdr_min_nits_;
+        md.maxContentLightLevel = md.maxLuminance;
+        md.maxFrameAverageLightLevel = hdr_max_avg_nits_ > 0.0f ? hdr_max_avg_nits_ : md.maxLuminance;
+        set_hdr_metadata_(device_, 1, &swapchain_, &md);
+        MLR_LOGI(kTag, "HDR metadata (vkSetHdrMetadataEXT): max %.0f nits, min %.3f, MaxCLL %.0f, MaxFALL %.0f, BT.2020 D65",
+                 static_cast<double>(md.maxLuminance), static_cast<double>(md.minLuminance),
+                 static_cast<double>(md.maxContentLightLevel), static_cast<double>(md.maxFrameAverageLightLevel));
+    } else if (hdr_out) {
+        MLR_LOGW(kTag, "HDR10 swapchain without metadata (VK_EXT_hdr_metadata %s)", has_hdr_metadata_ ? "has no entry point" : "not enabled");
+    }
 
     // Any failure from here on leaves no swapchain (destroy_swapchain): a half-made one would hand out images
     // without views.
@@ -1229,6 +1469,7 @@ bool VkContext::replace_surface(ANativeWindow* window) {
     }
     VkAndroidSurfaceCreateInfoKHR sci{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
     sci.window = window;
+    window_ = window;  // its dataspace is read back after an HDR10 swapchain (create_swapchain)
     if (vkCreateAndroidSurfaceKHR(instance_, &sci, nullptr, &surface_) != VK_SUCCESS) {
         MLR_LOGE(kTag, "replace_surface: vkCreateAndroidSurfaceKHR failed");
         surface_ = VK_NULL_HANDLE;
@@ -1640,6 +1881,9 @@ bool VkContext::create_buffer(
             if ((!pr.need_map || pl.mapped) &&
                 vkBindBufferMemory(device_, out_buf.buffer, pl.memory, pl.offset) == VK_SUCCESS) {
                 out_buf.memory = VK_NULL_HANDLE;  // the placer's
+                out_buf.bound_memory = pl.memory;
+                out_buf.bound_offset = pl.offset;
+                out_buf.mem_type = mem_type;
                 out_buf.size = size;
                 out_buf.alloc_bytes = req.size;
                 out_buf.mapped = pl.mapped;
@@ -1664,6 +1908,9 @@ bool VkContext::create_buffer(
             if ((!host_visible || a.mapped) &&
                 vkBindBufferMemory(device_, out_buf.buffer, a.memory, a.offset) == VK_SUCCESS) {
                 out_buf.memory = VK_NULL_HANDLE;  // the allocator's block
+                out_buf.bound_memory = a.memory;
+                out_buf.bound_offset = a.offset;
+                out_buf.mem_type = mem_type;
                 out_buf.suballoc = a.handle;
                 out_buf.size = size;
                 out_buf.alloc_bytes = req.size;
@@ -1713,6 +1960,9 @@ bool VkContext::create_buffer(
     out_buf.size = size;
     out_buf.alloc_bytes = req.size;
     out_buf.mapped = mapped;
+    out_buf.bound_memory = out_buf.memory;
+    out_buf.bound_offset = 0;
+    out_buf.mem_type = mem_type;
     mem_buffers_.fetch_add(req.size, std::memory_order_relaxed);
     if (host_visible) mem_buffers_mapped_.fetch_add(req.size, std::memory_order_relaxed);
     if (has_bda_) {
@@ -2077,6 +2327,8 @@ bool VkContext::create_image(
         case VK_FORMAT_BC3_UNORM_BLOCK: view_formats[1] = VK_FORMAT_BC3_SRGB_BLOCK; break;
         case VK_FORMAT_BC7_SRGB_BLOCK: view_formats[1] = VK_FORMAT_BC7_UNORM_BLOCK; break;
         case VK_FORMAT_BC7_UNORM_BLOCK: view_formats[1] = VK_FORMAT_BC7_SRGB_BLOCK; break;
+        case VK_FORMAT_ASTC_4x4_SRGB_BLOCK: view_formats[1] = VK_FORMAT_ASTC_4x4_UNORM_BLOCK; break;
+        case VK_FORMAT_ASTC_4x4_UNORM_BLOCK: view_formats[1] = VK_FORMAT_ASTC_4x4_SRGB_BLOCK; break;
         // One-way pairs (srgb_to_unorm only): the sRGB image is MUTABLE_FORMAT, its UNORM twin stays plain.
         case VK_FORMAT_R8_SRGB: view_formats[1] = VK_FORMAT_R8_UNORM; break;
         case VK_FORMAT_R8G8_SRGB: view_formats[1] = VK_FORMAT_R8G8_UNORM; break;
@@ -2172,7 +2424,15 @@ bool VkContext::create_image(
             out_img.image = VK_NULL_HANDLE;
             return false;
         }
-        vkBindImageMemory(device_, out_img.image, out_img.memory, 0);
+        if (const VkResult br = vkBindImageMemory(device_, out_img.image, out_img.memory, 0); br != VK_SUCCESS) {
+            MLR_LOGE(kTag, "create_image: vkBindImageMemory failed (VkResult %d, %llu bytes)", static_cast<int>(br),
+                     static_cast<unsigned long long>(req.size));
+            free_memory(out_img.memory, req.size, kAllocImage);
+            out_img.memory = VK_NULL_HANDLE;
+            vkDestroyImage(device_, out_img.image, nullptr);
+            out_img.image = VK_NULL_HANDLE;
+            return false;
+        }
         out_img.alloc_bytes = req.size;
         mem_images_.fetch_add(req.size, std::memory_order_relaxed);
     }
@@ -2200,6 +2460,98 @@ bool VkContext::create_image(
     out_img.mip_levels = ici.mipLevels;
     out_img.array_layers = ici.arrayLayers;
     out_img.current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    return true;
+}
+
+bool VkContext::create_linear_alias_image(const VkAllocatedBuffer& buf, VkDeviceSize offset, VkDeviceSize row_pitch,
+                                          uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage,
+                                          VkImageAspectFlags aspect, VkImageCreateFlags flags,
+                                          VkImageUsageFlags view_usage, bool reinterpret_views,
+                                          VkAllocatedImage& out_img, const char*& why) {
+    out_img = {};
+    why = nullptr;
+    if (device_ == VK_NULL_HANDLE || buf.buffer == VK_NULL_HANDLE) return why = "no device or buffer", false;
+    if (buf.bound_memory == VK_NULL_HANDLE || buf.mem_type == UINT32_MAX) {
+        return why = "the buffer's memory is not known", false;
+    }
+    width = std::max(1u, width);
+    height = std::max(1u, height);
+    if (offset >= buf.size) return why = "the offset is past the buffer's end", false;
+    VkImageFormatProperties ifp{};
+    if (vkGetPhysicalDeviceImageFormatProperties(physical_device_, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR,
+                                                 usage, flags, &ifp) != VK_SUCCESS) {
+        return why = "the format with this usage is not supported in linear tiling", false;
+    }
+    if (ifp.maxExtent.width < width || ifp.maxExtent.height < height) {
+        return why = "the size is over the device's linear-tiling limit", false;
+    }
+    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ici.flags = flags;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = format;
+    ici.extent = {width, height, 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_LINEAR;
+    ici.usage = usage;
+    // PREINITIALIZED: the first transition keeps the memory's bytes (from UNDEFINED they would be undefined).
+    ici.initialLayout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+    VkImageFormatListCreateInfo fmt_list{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
+    const std::vector<VkFormat> class_formats =
+        reinterpret_views ? reinterpret_view_formats(format) : std::vector<VkFormat>{};
+    if ((flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && !class_formats.empty()) {
+        fmt_list.viewFormatCount = static_cast<uint32_t>(class_formats.size());
+        fmt_list.pViewFormats = class_formats.data();
+        ici.pNext = &fmt_list;
+    }
+    if (vkCreateImage(device_, &ici, nullptr, &out_img.image) != VK_SUCCESS) {
+        out_img.image = VK_NULL_HANDLE;
+        return why = "vkCreateImage failed", false;
+    }
+    auto fail = [&](const char* w) {
+        vkDestroyImage(device_, out_img.image, nullptr);
+        out_img = {};
+        why = w;
+        return false;
+    };
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(device_, out_img.image, &req);
+    if (!(req.memoryTypeBits & (1u << buf.mem_type))) return fail("the image cannot live in the buffer's memory type");
+    const VkDeviceSize mem_off = buf.bound_offset + offset;
+    if (req.alignment > 1 && mem_off % req.alignment != 0) return fail("the offset is not aligned for the image");
+    if (req.size > buf.size - offset) return fail("the image needs more bytes than the buffer has after the offset");
+    VkImageSubresource sub{aspect, 0, 0};
+    VkSubresourceLayout lay{};
+    vkGetImageSubresourceLayout(device_, out_img.image, &sub, &lay);
+    if (lay.offset != 0) return fail("the driver puts the texels at an offset of the image's memory");
+    if (height > 1 && lay.rowPitch != row_pitch) return fail("the driver's row pitch differs from bytesPerRow");
+    if (vkBindImageMemory(device_, out_img.image, buf.bound_memory, mem_off) != VK_SUCCESS) {
+        return fail("vkBindImageMemory failed");
+    }
+    VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    ivci.image = out_img.image;
+    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ivci.format = format;
+    ivci.subresourceRange = {aspect, 0, 1, 0, 1};
+    VkImageViewUsageCreateInfo ivuci{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
+    if (view_usage != 0) {
+        ivuci.usage = view_usage & usage;
+        ivci.pNext = &ivuci;
+    }
+    if (vkCreateImageView(device_, &ivci, nullptr, &out_img.view) != VK_SUCCESS) {
+        out_img.view = VK_NULL_HANDLE;
+        return fail("vkCreateImageView failed");
+    }
+    out_img.memory = VK_NULL_HANDLE;  // the buffer's
+    out_img.alloc_bytes = 0;
+    out_img.format = format;
+    out_img.width = width;
+    out_img.height = height;
+    out_img.depth = 1;
+    out_img.mip_levels = 1;
+    out_img.array_layers = 1;
+    out_img.current_layout = VK_IMAGE_LAYOUT_PREINITIALIZED;
     return true;
 }
 
@@ -2238,7 +2590,10 @@ void VkContext::destroy_image(VkAllocatedImage& img) {
     }
 }
 
+// command_pool_ is shared: a command pool and the buffers recorded from it need external synchronisation from the
+// allocation to the free, so one one-time command buffer exists at a time (one_time_mtx_, held from begin to end).
 VkCommandBuffer VkContext::begin_one_time_commands() {
+    one_time_mtx_.lock();  // released by end_one_time_commands
     VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     cbai.commandPool = command_pool_;
     cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
@@ -2262,6 +2617,7 @@ void VkContext::end_one_time_commands(VkCommandBuffer cmd) {
         vkQueueWaitIdle(graphics_queue_);
     }
     vkFreeCommandBuffers(device_, command_pool_, 1, &cmd);
+    one_time_mtx_.unlock();
 }
 
 }  // namespace machlator::gfx::vk

@@ -11,7 +11,11 @@
 //          Karis-tonemapped YCoCg variance ray-clipping, and reactiveMaskTexture modulation -> clean RGBA16F history.
 //   Pass 2 (shaders/mtlfx_rcas.comp): HDR-safe AMD RCAS contrast-adaptive sharpening with denoise -> outputTexture.
 // Since 0.1.237 the temporal scaler has a second implementation the player can pick: Snapdragon Game Super
-// Resolution 2 (namespace mtlfx::sgsr2, set_mtlfx_upscaler).
+// Resolution 2 (namespace mtlfx::sgsr2, set_mtlfx_upscaler); a third is AMD FSR 3.1 (namespace mtlfx::fsr3).
+namespace mtlfx::fsr3 {
+struct State;
+}
+
 struct MlrMTLFXScalerDescriptor : objc::ObjcObject {
     uint64_t color_fmt = 0, depth_fmt = 0, motion_fmt = 0, output_fmt = 0, reactive_fmt = 0;
     uint64_t in_w = 0, in_h = 0, out_w = 0, out_h = 0;
@@ -43,7 +47,8 @@ struct MlrMTLFXScaler : objc::ObjcObject {
     uint32_t hist_cur = 0;
     bool hist_valid = false;
     uint64_t encodes = 0;
-    // Implementation of the last encode (mtlfx::kImplOurs / kImplSgsr2): a change restarts the history.
+    // Implementation of the last encode (mtlfx::kImplOurs / kImplSgsr2 / kImplFsr3 / kImplFsr4): a change restarts the
+    // history (FSR 3.1 <-> FSR 4 keeps FSR 3.1's).
     uint32_t impl = 0;
     // SGSR 2 (mtlfx::sgsr2), made on its first encode: history (RGBA16F, output size, ping-pong), pass 1 images
     // (input size + 1: motion / depth clip / colour max RGBA16F, packed YCoCg R32_UINT) and, when the output is no
@@ -55,6 +60,8 @@ struct MlrMTLFXScaler : objc::ObjcObject {
     uint32_t sg_hist_w = 0, sg_hist_h = 0, sg_in_w = 0, sg_in_h = 0, sg_out_w = 0, sg_out_h = 0;
     uint32_t sg_hist_cur = 0;
     bool sg_hist_valid = false;
+    // FSR 3.1 (mtlfx::fsr3): its images and the values it carries from frame to frame, made on its first encode.
+    mtlfx::fsr3::State* fsr3 = nullptr;
 };
 
 objc::ObjcClass* g_cls_fx_temporal_desc = nullptr;
@@ -92,7 +99,11 @@ constexpr float kRcasSharp = 0.80f;   // exp2(-0.32 stops): crisp detail recover
 // Implementation of the temporal scaler (set_mtlfx_upscaler; the spatial scaler always uses ours).
 constexpr uint32_t kImplOurs = 0;
 constexpr uint32_t kImplSgsr2 = 1;
-constexpr const char* kImplNames[2] = {"ours (TAAU + RCAS)", "SGSR 2"};
+constexpr uint32_t kImplFsr3 = 2;
+// FSR 3.1 followed by the port's INT8 network (runtime/graphics/nn, nn_vk.hpp); FSR 3.1 alone when the network cannot run.
+constexpr uint32_t kImplFsr4 = 3;
+constexpr const char* kImplNames[4] = {"ours (TAAU + RCAS)", "SGSR 2", "FSR 3.1", "FSR 4 (FSR 3.1 + network)"};
+constexpr bool is_fsr3_based(uint32_t impl) { return impl == kImplFsr3 || impl == kImplFsr4; }
 std::atomic<uint32_t> g_impl{kImplOurs};
 // What the last temporal encode did, for the in-game panel (get_mtlfx_upscale_state).
 std::atomic<int64_t> g_last_temporal_ns{0};
@@ -383,16 +394,20 @@ bool ensure_pipeline() {
     return true;
 }
 
+namespace sgsr2 {
+void retire(vk::VkAllocatedImage& img, VkImageView& view);
+void sweep();
+}  // namespace sgsr2
+
 // Creates the scaler's history images for an output of w x h (not under g_vk_cmd_mtx).
 bool ensure_history(MlrMTLFXScaler* s, uint32_t w, uint32_t h) {
     if (s->hist[0].image != VK_NULL_HANDLE && s->hist_w == w && s->hist_h == h) return true;
-    if (s->hist[0].image != VK_NULL_HANDLE) {
-        MLR_LOGW(kTag, "MTLFX: output size changed %ux%u -> %ux%u; previous history images leaked", s->hist_w, s->hist_h,
-                 w, h);
-        for (int i = 0; i < 2; ++i) {
-            s->hist[i] = {};
-            s->hist_view[i] = VK_NULL_HANDLE;
-        }
+    if (s->hist[0].image != VK_NULL_HANDLE || s->hist[1].image != VK_NULL_HANDLE) {
+        // The old ones go to the deferred release a few encodes later (frames in flight may still read them); until
+        // 2026-12-09 they were dropped and leaked at every output size change.
+        MLR_LOGI(kTag, "MTLFX: output size changed %ux%u -> %ux%u; previous history images retired", s->hist_w,
+                 s->hist_h, w, h);
+        for (int i = 0; i < 2; ++i) sgsr2::retire(s->hist[i], s->hist_view[i]);
     }
     const VkImageUsageFlags u = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -450,10 +465,15 @@ void copy_to_output(VkCommandBuffer cmd, VkImage src, MlrMTLTexture* o, uint32_t
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &cb2, 0,
                          nullptr, 0, nullptr);
     const VkImageLayout home = tex_home_layout(o);
+    // An output nothing has used yet is still UNDEFINED (its first layout change has not been recorded): the barrier
+    // must start there, not at its home layout (until 2026-12-09 always home). Only a one-subresource image is
+    // tracked as a whole by this barrier, so only then is its layout updated below.
+    const bool single = o->vk_img.mip_levels <= 1 && o->vk_img.array_layers <= 1;
+    const bool fresh = single && layout_now(o->vk_img) == VK_IMAGE_LAYOUT_UNDEFINED;
     VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     ib.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     ib.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    ib.oldLayout = home;
+    ib.oldLayout = fresh ? VK_IMAGE_LAYOUT_UNDEFINED : home;
     ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     ib.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -474,6 +494,7 @@ void copy_to_output(VkCommandBuffer cmd, VkImage src, MlrMTLTexture* o, uint32_t
     ib.newLayout = home;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
                          nullptr, 1, &ib);
+    if (fresh) set_layout(o->vk_img, home);
 }
 
 // Records what a temporal encode did, for the in-game panel.
@@ -842,6 +863,7 @@ bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, M
     RecGuard rg(cb);
     upload_run_close_locked(cb);
     VkCommandBuffer cmd = cb->cmd;
+    ScopedBarrierBatch bb(cmd);  // the transitions and the barrier before pass 1: one call
     interp_to_home(cmd, s->color);
     interp_to_home(cmd, motion);
     if (use_depth) interp_to_home(cmd, depth);
@@ -851,6 +873,7 @@ bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, M
     if (!direct_out) to_general(cmd, s->sg_out);
     for (int i = 0; i < 2; ++i) to_general(cmd, s->sg_hist[i]);
     if (!s->sg_hist_valid) {
+        bb.flush();  // the clears need the GENERAL layout
         // New history: its weight channel (w) is read before anything is written there, so it starts at zero.
         const VkClearColorValue zero{};
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -864,11 +887,11 @@ bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, M
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    vkCmdPipelineBarrier(cmd,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
-                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
-                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    bb.flush(&mb,
+             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
     // Pass 1, Convert: the frame plus one column and row.
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipe[kConvert]);
@@ -904,6 +927,778 @@ bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, M
 }
 
 }  // namespace sgsr2
+
+// --- FSR 3.1: the third implementation of the temporal scaler ------------------------------------------------------
+// AMD FidelityFX Super Resolution 3.1.4 upscaler (MIT; runtime/third_party/fsr3, THIRD_PARTY_NOTICES.md): AMD's own
+// compute passes, compiled by tools/build_fsr3_shaders.py into shaders/fsr3_*.spv.inc, recorded the way AMD's host code
+// records them (ffx_fsr3upscaler.cpp, fsr3upscalerDispatch): prepare inputs -> luma pyramid (SPD) -> shading change
+// pyramid -> shading change -> prepare reactivity -> luma instability -> accumulate -> RCAS. The set layouts come from
+// the bindings the script read back from each pass (shaders/fsr3_bindings.inc); AMD's resource names are mapped to
+// images by res_of(). The changes to AMD's shader callbacks are listed in runtime/third_party/README.md.
+// Values the MetalFX scaler is not given, assumed as for SGSR 2:
+//   * camera: horizontal field of view 80 degrees (the game's default, as SGSR 2's Kfov); reversed depth as infinite
+//     with the near plane at 0.1, standard depth (flipped in the shader) with near 0.1 and far 1000; one view unit is
+//     one metre. They only move FSR's depth-based thresholds (disocclusion, small-motion cut-off);
+//   * frame time: measured between encodes (clamped to 1 s, as AMD does);
+//   * exposure: FSR's own (luma pyramid) when the scaler was made with autoExposure, otherwise 1 (the game's exposure
+//     texture is not read); pre-exposure: the scaler's preExposure (the ratio to the previous frame's);
+//   * no reactive / transparency mask (AMD's defaults: 0), sharpening as ours (RCAS, 0.8 stops).
+// Per scaler its images (about 20, AMD's list in fsr3upscalerCreate) are made on the first FSR 3 encode for the colour
+// texture's and the output's size; a size change replaces them all (the old ones go to the deferred release four FSR 3
+// encodes later).
+namespace fsr3 {
+
+constexpr uint32_t kPrepareInputsSpv[] = {
+#include "shaders/fsr3_prepare_inputs.spv.inc"
+};
+constexpr uint32_t kLumaPyramidSpv[] = {
+#include "shaders/fsr3_luma_pyramid.spv.inc"
+};
+constexpr uint32_t kShadingChangePyramidSpv[] = {
+#include "shaders/fsr3_shading_change_pyramid.spv.inc"
+};
+constexpr uint32_t kShadingChangeSpv[] = {
+#include "shaders/fsr3_shading_change.spv.inc"
+};
+constexpr uint32_t kPrepareReactivitySpv[] = {
+#include "shaders/fsr3_prepare_reactivity.spv.inc"
+};
+constexpr uint32_t kLumaInstabilitySpv[] = {
+#include "shaders/fsr3_luma_instability.spv.inc"
+};
+constexpr uint32_t kAccumulateSpv[] = {
+#include "shaders/fsr3_accumulate.spv.inc"
+};
+constexpr uint32_t kRcasSpv[] = {
+#include "shaders/fsr3_rcas.spv.inc"
+};
+
+// Dispatch order = the order of PASSES in tools/build_fsr3_shaders.py (the pass numbers of fsr3_bindings.inc).
+enum Pass : uint32_t {
+    kPrepareInputs, kLumaPyramid, kShadingChangePyramid, kShadingChange, kPrepareReactivity, kLumaInstability,
+    kAccumulate, kRcas, kPasses
+};
+constexpr const uint32_t* kSpv[kPasses] = {kPrepareInputsSpv,  kLumaPyramidSpv,      kShadingChangePyramidSpv,
+                                           kShadingChangeSpv,  kPrepareReactivitySpv, kLumaInstabilitySpv,
+                                           kAccumulateSpv,     kRcasSpv};
+constexpr size_t kSpvBytes[kPasses] = {sizeof(kPrepareInputsSpv),  sizeof(kLumaPyramidSpv),
+                                       sizeof(kShadingChangePyramidSpv), sizeof(kShadingChangeSpv),
+                                       sizeof(kPrepareReactivitySpv), sizeof(kLumaInstabilitySpv),
+                                       sizeof(kAccumulateSpv),     sizeof(kRcasSpv)};
+
+enum Kind : uint8_t { kSampled, kStorage, kSampler, kUniform };
+struct Binding {
+    uint8_t pass, binding;
+    Kind kind;
+    const char* name;
+};
+constexpr Binding kBindings[] = {
+#include "shaders/fsr3_bindings.inc"
+};
+
+// What a binding is given. Read / Write pairs are AMD's ping-pong resources (SRV = last frame's, UAV = this frame's).
+enum Res : uint8_t {
+    kColor, kDepth, kMotion, kOutput, kExposure, kNoMask, kDilatedMv, kDilatedDepth, kReconDepth, kIntermediate,
+    kCurLuma, kPrevLuma, kSpdAtomic, kFrameInfo, kSpdMips, kSpdMip0, kFarMip1 = kSpdMip0 + 6, kShading, kAccumRead,
+    kAccumWrite, kReactiveMasks, kNewLocks, kLumaHistRead, kLumaHistWrite, kUpscaledRead, kUpscaledWrite, kCbMain,
+    kCbSpd, kCbRcas, kLinearSampler, kResCount
+};
+struct Named {
+    const char* name;
+    Res res;
+};
+// AMD's names (ffx_fsr3upscaler_callbacks_glsl.h) and the resource identifiers ffx_fsr3upscaler.cpp gives them.
+constexpr Named kNames[] = {
+    {"r_input_color_jittered", kColor}, {"r_input_depth", kDepth}, {"r_input_motion_vectors", kMotion},
+    {"rw_upscaled_output", kOutput}, {"r_input_exposure", kExposure}, {"r_reactive_mask", kNoMask},
+    {"r_transparency_and_composition_mask", kNoMask}, {"r_dilated_motion_vectors", kDilatedMv},
+    {"rw_dilated_motion_vectors", kDilatedMv}, {"r_dilated_depth", kDilatedDepth}, {"rw_dilated_depth", kDilatedDepth},
+    {"r_reconstructed_previous_nearest_depth", kReconDepth}, {"rw_reconstructed_previous_nearest_depth", kReconDepth},
+    {"r_farthest_depth", kIntermediate}, {"rw_farthest_depth", kIntermediate}, {"r_luma_instability", kIntermediate},
+    {"rw_luma_instability", kIntermediate}, {"r_current_luma", kCurLuma}, {"rw_current_luma", kCurLuma},
+    {"r_previous_luma", kPrevLuma}, {"rw_spd_global_atomic", kSpdAtomic}, {"rw_frame_info", kFrameInfo},
+    {"r_frame_info", kFrameInfo}, {"r_spd_mips", kSpdMips}, {"rw_spd_mip0", Res(kSpdMip0)},
+    {"rw_spd_mip1", Res(kSpdMip0 + 1)}, {"rw_spd_mip2", Res(kSpdMip0 + 2)}, {"rw_spd_mip3", Res(kSpdMip0 + 3)},
+    {"rw_spd_mip4", Res(kSpdMip0 + 4)}, {"rw_spd_mip5", Res(kSpdMip0 + 5)}, {"r_farthest_depth_mip1", kFarMip1},
+    {"rw_farthest_depth_mip1", kFarMip1}, {"r_shading_change", kShading}, {"rw_shading_change", kShading},
+    {"r_accumulation", kAccumRead}, {"rw_accumulation", kAccumWrite}, {"r_dilated_reactive_masks", kReactiveMasks},
+    {"rw_dilated_reactive_masks", kReactiveMasks}, {"r_new_locks", kNewLocks}, {"rw_new_locks", kNewLocks},
+    {"r_luma_history", kLumaHistRead}, {"rw_luma_history", kLumaHistWrite}, {"r_internal_upscaled_color", kUpscaledRead},
+    {"rw_internal_upscaled_color", kUpscaledWrite}, {"r_rcas_input", kUpscaledWrite}, {"cbFSR3Upscaler", kCbMain},
+    {"cbSPD", kCbSpd}, {"cbRCAS", kCbRcas}, {"s_LinearClamp", kLinearSampler},
+};
+
+// cbFSR3Upscaler (std140) = AMD's Fsr3UpscalerConstants (ffx_fsr3upscaler_private.h).
+struct Constants {
+    int32_t render[2], prev_render[2], upscale[2], prev_upscale[2], max_render[2], max_upscale[2];
+    float device_to_view[4];
+    float jitter[2], prev_jitter[2];
+    float mv_scale[2], downscale[2];
+    float mv_jitter_cancel[2];
+    float tan_half_fov, jitter_phases;
+    float delta_time, delta_pre_exposure, meters_factor, frame_index;
+    float velocity_factor, reactiveness_scale, shading_change_scale, accumulation_per_frame, min_disocclusion;
+};
+static_assert(sizeof(Constants) == 148, "must match cbFSR3Upscaler in ffx_fsr3upscaler_callbacks_glsl.h");
+struct SpdConstants {
+    uint32_t mips, groups, offset[2], render[2];
+};
+struct RcasConstants {
+    uint32_t con[4];
+};
+// Uniform blocks of one ring slot: main, SPD, RCAS, each at a 256-byte offset (minUniformBufferOffsetAlignment).
+constexpr VkDeviceSize kBlock = 256, kSlotBytes = 3 * kBlock;
+
+constexpr float kTanHalfFovX = 0.8391f;  // tan(40 degrees)
+constexpr float kNear = 0.1f, kFar = 1000.0f;
+constexpr float kSharpness = 0.6f;  // AMD's 0..1; RCAS gets 2 - 2 * 0.6 = 0.8 stops, ours' amount (kRcasSharp)
+
+struct Img {
+    vk::VkAllocatedImage img{};  // img.view: 2D view of all its mips
+};
+struct State {
+    Img accum[2], luma[2], luma_hist[2], upscaled[2];
+    Img intermediate, shading, new_locks, spd, far_mip1, spd_atomic, reactive_masks, dil_depth, dil_mv, recon_depth;
+    Img no_mask, def_exposure, frame_info, out;
+    VkImageView spd_mip[6]{};
+    VkImageView out_array = VK_NULL_HANDLE;  // 2D-array view of `out` (the output binding is an image2DArray)
+    uint32_t rw = 0, rh = 0, uw = 0, uh = 0;  // AMD's max render / upscale size: the size of the images
+    uint32_t frame = 0;      // AMD's resourceFrameIndex: its parity picks the ping-pong halves
+    bool cleared = false;    // the images have been cleared once (their memory starts undefined)
+    bool history = false;    // the last encode of this scaler was FSR 3's
+    Constants c{};
+    float pre_exposure = 0.0f;
+    int64_t last_ns = 0;
+};
+
+std::mutex g_pmtx;
+VkDevice g_dev = VK_NULL_HANDLE;
+bool g_ready = false, g_failed = false;
+VkSampler g_sampler = VK_NULL_HANDLE;  // AMD's s_LinearClamp: linear, clamp, all mips (r_spd_mips is read per mip)
+VkDescriptorSetLayout g_dsl[kPasses]{};
+VkPipelineLayout g_layout[kPasses]{};
+VkPipeline g_pipe[kPasses]{};
+VkPipeline g_pipe_std_depth = VK_NULL_HANDLE;  // prepare inputs for standard (not reversed) depth
+VkDescriptorPool g_pool = VK_NULL_HANDLE;
+VkDescriptorSet g_sets[kPasses][kSetRing]{};
+vk::VkAllocatedBuffer g_ubo{};  // kSetRing slots of kSlotBytes, host-coherent
+std::atomic<uint32_t> g_set_next{0};
+struct Use {
+    uint32_t binding;
+    Kind kind;
+    Res res;
+};
+std::vector<Use> g_uses[kPasses];
+
+struct Retired {
+    State* st;
+    uint64_t epoch;
+};
+std::mutex g_rmtx;
+std::vector<Retired> g_retired;
+std::atomic<uint64_t> g_epoch{0};  // FSR 3 encodes so far
+
+VkDescriptorType vk_type(Kind k) {
+    switch (k) {
+        case kSampled: return VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        case kStorage: return VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        case kSampler: return VK_DESCRIPTOR_TYPE_SAMPLER;
+        default: return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    }
+}
+
+// Formats AMD's images use, the storage format qualifiers of its shaders included (they need
+// shaderStorageImageExtendedFormats), and the output's unformatted store.
+bool device_supports() {
+    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    vkGetPhysicalDeviceFeatures2(g_vk->physical_device(), &f2);  // VkContext enables both when the device has them
+    const VkPhysicalDeviceFeatures& f = f2.features;
+    if (!f.shaderStorageImageExtendedFormats || !f.shaderStorageImageWriteWithoutFormat) {
+        MLR_LOGE(kTag, "MTLFX FSR 3: shaderStorageImageExtendedFormats=%u shaderStorageImageWriteWithoutFormat=%u; "
+                 "the temporal scaler stays ours", f.shaderStorageImageExtendedFormats,
+                 f.shaderStorageImageWriteWithoutFormat);
+        return false;
+    }
+    const VkFormat fmts[] = {VK_FORMAT_R8_UNORM, VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R32_UINT,
+                             VK_FORMAT_R32_SFLOAT, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT,
+                             VK_FORMAT_R32G32B32A32_SFLOAT};
+    const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+    for (VkFormat fmt : fmts) {
+        const VkFormatFeatureFlags have = vk_format_features(fmt);
+        const bool filter = fmt == VK_FORMAT_R32_UINT || fmt == VK_FORMAT_R32_SFLOAT || fmt == VK_FORMAT_R32G32B32A32_SFLOAT ||
+                            (have & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
+        const bool atomic = fmt != VK_FORMAT_R32_UINT || (have & VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT);
+        if ((have & need) != need || !filter || !atomic) {
+            MLR_LOGE(kTag, "MTLFX FSR 3: VkFormat %d lacks storage / sampling / filtering / atomics (features 0x%x); "
+                     "the temporal scaler stays ours", static_cast<int>(fmt), static_cast<unsigned>(have));
+            return false;
+        }
+    }
+    return true;
+}
+
+// Pipelines, set layouts (from fsr3_bindings.inc), the descriptor ring and its uniform buffer.
+bool ensure() {
+    std::lock_guard lock(g_pmtx);
+    VkDevice dev = g_vk->device();
+    if (g_dev != dev) {
+        g_dev = dev;
+        g_ready = g_failed = false;
+        g_sampler = VK_NULL_HANDLE;
+        g_pool = VK_NULL_HANDLE;
+        g_pipe_std_depth = VK_NULL_HANDLE;
+        g_ubo = {};
+        for (uint32_t p = 0; p < kPasses; ++p) {
+            g_dsl[p] = VK_NULL_HANDLE;
+            g_layout[p] = VK_NULL_HANDLE;
+            g_pipe[p] = VK_NULL_HANDLE;
+            g_uses[p].clear();
+        }
+        g_set_next.store(0, std::memory_order_relaxed);
+    }
+    if (g_ready) return true;
+    if (g_failed) return false;
+    g_failed = true;  // until everything below succeeds
+    if (!device_supports()) return false;
+
+    // Every binding of every pass must be one this file knows (a new AMD version may add some).
+    for (const Binding& b : kBindings) {
+        const Named* n = std::find_if(std::begin(kNames), std::end(kNames),
+                                      [&](const Named& x) { return std::strcmp(x.name, b.name) == 0; });
+        if (n == std::end(kNames)) {
+            MLR_LOGE(kTag, "MTLFX FSR 3: pass %u binding %u '%s' is not mapped to a resource; the temporal scaler stays "
+                     "ours", b.pass, b.binding, b.name);
+            return false;
+        }
+        g_uses[b.pass].push_back({b.binding, b.kind, n->res});
+    }
+
+    VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
+    sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.maxLod = VK_LOD_CLAMP_NONE;
+    bool ok = vkCreateSampler(dev, &sci, nullptr, &g_sampler) == VK_SUCCESS;
+
+    uint32_t counts[4]{};
+    for (uint32_t p = 0; p < kPasses && ok; ++p) {
+        VkDescriptorSetLayoutBinding lb[16]{};
+        VkDescriptorBindingFlags bf[16]{};
+        const uint32_t n = static_cast<uint32_t>(g_uses[p].size());
+        if (n > 16) return false;
+        for (uint32_t i = 0; i < n; ++i) {
+            const Use& u = g_uses[p][i];
+            lb[i] = {u.binding, vk_type(u.kind), 1, VK_SHADER_STAGE_COMPUTE_BIT,
+                     u.kind == kSampler ? &g_sampler : nullptr};
+            // Images change every frame in a ring slot that an older command buffer may still use: update-after-bind
+            // (as ours and SGSR 2). The uniform buffer descriptors are written once and the sampler is immutable.
+            bf[i] = (u.kind == kSampled || u.kind == kStorage) ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT : 0;
+            ++counts[u.kind];
+        }
+        VkDescriptorSetLayoutBindingFlagsCreateInfo dbf{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
+        dbf.bindingCount = n;
+        dbf.pBindingFlags = bf;
+        VkDescriptorSetLayoutCreateInfo dlci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        dlci.pNext = &dbf;
+        dlci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+        dlci.bindingCount = n;
+        dlci.pBindings = lb;
+        ok = vkCreateDescriptorSetLayout(dev, &dlci, nullptr, &g_dsl[p]) == VK_SUCCESS;
+        VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &g_dsl[p], 0, nullptr};
+        ok = ok && vkCreatePipelineLayout(dev, &plci, nullptr, &g_layout[p]) == VK_SUCCESS;
+    }
+
+    // Specialization constant 0 of the callbacks: standard depth, flipped on load (one more prepare-inputs pipeline).
+    const VkSpecializationMapEntry spec_entry{0, 0, sizeof(VkBool32)};
+    const VkBool32 spec_values[2] = {VK_FALSE, VK_TRUE};
+    VkSpecializationInfo spec[2] = {{1, &spec_entry, sizeof(VkBool32), &spec_values[0]},
+                                    {1, &spec_entry, sizeof(VkBool32), &spec_values[1]}};
+    VkShaderModule sm[kPasses]{};
+    for (uint32_t p = 0; p < kPasses && ok; ++p) {
+        VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        smci.codeSize = kSpvBytes[p];
+        smci.pCode = kSpv[p];
+        ok = vkCreateShaderModule(dev, &smci, nullptr, &sm[p]) == VK_SUCCESS;
+    }
+    if (ok) {
+        VkComputePipelineCreateInfo cpci[kPasses + 1]{};
+        for (uint32_t i = 0; i <= kPasses; ++i) {
+            const uint32_t p = i < kPasses ? i : static_cast<uint32_t>(kPrepareInputs);
+            cpci[i].sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+            cpci[i].stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT,
+                             sm[p], "main", &spec[i < kPasses ? 0 : 1]};
+            cpci[i].layout = g_layout[p];
+        }
+        VkPipeline pipes[kPasses + 1]{};
+        ok = vkCreateComputePipelines(dev, g_vk->pipeline_cache(), kPasses + 1, cpci, nullptr, pipes) == VK_SUCCESS;
+        for (uint32_t p = 0; p < kPasses; ++p) g_pipe[p] = pipes[p];
+        g_pipe_std_depth = pipes[kPasses];
+    }
+    for (VkShaderModule m : sm) {
+        if (m != VK_NULL_HANDLE) vkDestroyShaderModule(dev, m, nullptr);
+    }
+
+    if (ok) {
+        VkDescriptorPoolSize ps[4];
+        uint32_t nps = 0;
+        for (uint32_t k = 0; k < 4; ++k) {
+            if (counts[k]) ps[nps++] = {vk_type(static_cast<Kind>(k)), counts[k] * kSetRing};
+        }
+        VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        dpci.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
+        dpci.maxSets = kPasses * kSetRing;
+        dpci.poolSizeCount = nps;
+        dpci.pPoolSizes = ps;
+        ok = vkCreateDescriptorPool(dev, &dpci, nullptr, &g_pool) == VK_SUCCESS;
+    }
+    for (uint32_t p = 0; p < kPasses && ok; ++p) {
+        VkDescriptorSetLayout layouts[kSetRing];
+        for (VkDescriptorSetLayout& l : layouts) l = g_dsl[p];
+        VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, g_pool, kSetRing, layouts};
+        ok = vkAllocateDescriptorSets(dev, &dsai, g_sets[p]) == VK_SUCCESS;
+    }
+    ok = ok && g_vk->create_buffer(kSetRing * kSlotBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, g_ubo) &&
+         g_ubo.mapped != nullptr;
+    if (ok) {
+        // Each slot's sets point at that slot's uniform blocks for good; an encode only rewrites the blocks.
+        std::vector<VkDescriptorBufferInfo> infos;
+        std::vector<VkWriteDescriptorSet> writes;
+        infos.reserve(kPasses * kSetRing * 2);
+        for (uint32_t slot = 0; slot < kSetRing; ++slot) {
+            for (uint32_t p = 0; p < kPasses; ++p) {
+                for (const Use& u : g_uses[p]) {
+                    if (u.kind != kUniform) continue;
+                    const VkDeviceSize block = u.res == kCbMain ? 0 : (u.res == kCbSpd ? 1 : 2);
+                    const VkDeviceSize size = u.res == kCbMain ? sizeof(Constants)
+                                                               : (u.res == kCbSpd ? sizeof(SpdConstants) : sizeof(RcasConstants));
+                    infos.push_back({g_ubo.buffer, slot * kSlotBytes + block * kBlock, size});
+                    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                    w.dstSet = g_sets[p][slot];
+                    w.dstBinding = u.binding;
+                    w.descriptorCount = 1;
+                    w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+                    w.pBufferInfo = &infos.back();
+                    writes.push_back(w);
+                }
+            }
+        }
+        vkUpdateDescriptorSets(dev, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    }
+    if (!ok) {
+        MLR_LOGE(kTag, "MTLFX FSR 3: Vulkan pipeline / descriptor setup failed; the temporal scaler stays ours");
+        return false;
+    }
+    g_failed = false;
+    g_ready = true;
+    size_t spv = 0;
+    for (size_t b : kSpvBytes) spv += b;
+    MLR_LOGI(kTag, "MTLFX FSR 3: %u-pass compute pipeline ready (%zu bytes of SPIR-V, %zu bindings)",
+             static_cast<unsigned>(kPasses), spv, std::size(kBindings));
+    return true;
+}
+
+// Hands every image and view of a state to the deferred release and frees it.
+void release_state(State* st) {
+    auto give = [](vk::VkAllocatedImage& img, std::initializer_list<VkImageView> extra) {
+        if (img.image == VK_NULL_HANDLE) return;
+        DeferredRelease d;
+        d.ticket = make_retire_ticket();
+        d.image = img.image;
+        d.owner.memory = img.memory;
+        d.owner.alloc_bytes = img.alloc_bytes;
+        d.owner.suballoc = img.suballoc;
+        if (img.view != VK_NULL_HANDLE) d.owner.views.push_back(img.view);
+        for (VkImageView v : extra) {
+            if (v != VK_NULL_HANDLE) d.owner.views.push_back(v);
+        }
+        std::lock_guard lock(g_release_mtx);
+        g_releases.push_back(std::move(d));
+    };
+    for (int i = 0; i < 2; ++i) {
+        give(st->accum[i].img, {});
+        give(st->luma[i].img, {});
+        give(st->luma_hist[i].img, {});
+        give(st->upscaled[i].img, {});
+    }
+    for (Img* m : {&st->intermediate, &st->shading, &st->new_locks, &st->far_mip1, &st->spd_atomic, &st->reactive_masks,
+                   &st->dil_depth, &st->dil_mv, &st->recon_depth, &st->no_mask, &st->def_exposure, &st->frame_info}) {
+        give(m->img, {});
+    }
+    give(st->spd.img, {st->spd_mip[0], st->spd_mip[1], st->spd_mip[2], st->spd_mip[3], st->spd_mip[4], st->spd_mip[5]});
+    give(st->out.img, {st->out_array});
+    delete st;
+}
+
+// A replaced state may still be named by a command buffer that is being recorded: it waits four FSR 3 encodes.
+void sweep() {
+    const uint64_t e = g_epoch.fetch_add(1, std::memory_order_relaxed) + 1;
+    std::lock_guard lock(g_rmtx);
+    for (size_t i = 0; i < g_retired.size();) {
+        if (g_retired[i].epoch + 4 <= e) {
+            release_state(g_retired[i].st);
+            g_retired[i] = g_retired.back();
+            g_retired.pop_back();
+        } else {
+            ++i;
+        }
+    }
+}
+
+bool make(Img& m, uint32_t w, uint32_t h, VkFormat fmt, const char* what, uint32_t mips = 1) {
+    const VkImageUsageFlags u = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    if (!g_vk->create_image(w, h, mips, 1, fmt, u, VK_IMAGE_ASPECT_COLOR_BIT, m.img)) {
+        MLR_LOGE(kTag, "MTLFX FSR 3: %s image %ux%u (VkFormat %d) creation failed", what, w, h, static_cast<int>(fmt));
+        m.img = {};
+        return false;
+    }
+    m.img.current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    return true;
+}
+
+// The scaler's state for images of rw x rh (render) and uw x uh (upscale); a new one when the sizes changed.
+State* ensure_state(MlrMTLFXScaler* s, uint32_t rw, uint32_t rh, uint32_t uw, uint32_t uh) {
+    if (s->fsr3 && s->fsr3->rw == rw && s->fsr3->rh == rh && s->fsr3->uw == uw && s->fsr3->uh == uh) return s->fsr3;
+    if (s->fsr3) {
+        MLR_LOGI(kTag, "MTLFX FSR 3: image size %ux%u -> %ux%u, output %ux%u -> %ux%u: new images, history restarts",
+                 s->fsr3->rw, s->fsr3->rh, rw, rh, s->fsr3->uw, s->fsr3->uh, uw, uh);
+        std::lock_guard lock(g_rmtx);
+        g_retired.push_back({s->fsr3, g_epoch.load(std::memory_order_relaxed)});
+        s->fsr3 = nullptr;
+    }
+    State* st = new State();
+    st->rw = rw;
+    st->rh = rh;
+    st->uw = uw;
+    st->uh = uh;
+    const uint32_t hw = rw / 2, hh = rh / 2;
+    uint32_t spd_mips = 1;
+    while ((std::max(hw, hh) >> spd_mips) != 0) ++spd_mips;  // the full chain, as AMD's mipCount 0
+    bool ok = true;
+    for (int i = 0; i < 2 && ok; ++i) {
+        ok = make(st->accum[i], rw, rh, VK_FORMAT_R8_UNORM, "accumulation") &&
+             make(st->luma[i], rw, rh, VK_FORMAT_R16_SFLOAT, "luma") &&
+             make(st->luma_hist[i], rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, "luma history") &&
+             make(st->upscaled[i], uw, uh, VK_FORMAT_R16G16B16A16_SFLOAT, "internal upscaled");
+    }
+    ok = ok && make(st->intermediate, rw, rh, VK_FORMAT_R16_SFLOAT, "farthest depth / luma instability") &&
+         make(st->shading, hw, hh, VK_FORMAT_R8_UNORM, "shading change") &&
+         make(st->new_locks, uw, uh, VK_FORMAT_R8_UNORM, "new locks") &&
+         make(st->spd, hw, hh, VK_FORMAT_R16G16_SFLOAT, "SPD mips", spd_mips) &&
+         make(st->far_mip1, hw, hh, VK_FORMAT_R16_SFLOAT, "farthest depth mip 1") &&
+         make(st->spd_atomic, 1, 1, VK_FORMAT_R32_UINT, "SPD counter") &&
+         make(st->reactive_masks, rw, rh, VK_FORMAT_R8G8B8A8_UNORM, "dilated reactive masks") &&
+         make(st->dil_depth, rw, rh, VK_FORMAT_R32_SFLOAT, "dilated depth") &&
+         make(st->dil_mv, rw, rh, VK_FORMAT_R16G16_SFLOAT, "dilated motion") &&
+         make(st->recon_depth, rw, rh, VK_FORMAT_R32_UINT, "reconstructed previous depth") &&
+         make(st->no_mask, 1, 1, VK_FORMAT_R8_UNORM, "default reactivity") &&
+         make(st->def_exposure, 1, 1, VK_FORMAT_R32G32_SFLOAT, "default exposure") &&
+         make(st->frame_info, 1, 1, VK_FORMAT_R32G32B32A32_SFLOAT, "frame info") &&
+         make(st->out, uw, uh, VK_FORMAT_R16G16B16A16_SFLOAT, "output");
+    for (uint32_t m = 0; m < 6 && ok; ++m) {
+        st->spd_mip[m] = create_2d_array_view(st->spd.img.image, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
+                                              std::min(m, spd_mips - 1), 0, VK_IMAGE_VIEW_TYPE_2D);
+        ok = st->spd_mip[m] != VK_NULL_HANDLE;
+    }
+    if (ok) {
+        st->out_array = create_2d_array_view(st->out.img.image, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1);
+        ok = st->out_array != VK_NULL_HANDLE;
+    }
+    if (!ok) {
+        MLR_LOGE(kTag, "MTLFX FSR 3: images for %ux%u -> %ux%u not made; the temporal scaler stays ours", rw, rh, uw, uh);
+        std::lock_guard lock(g_rmtx);
+        g_retired.push_back({st, g_epoch.load(std::memory_order_relaxed)});
+        return nullptr;
+    }
+    MLR_LOGI(kTag, "MTLFX FSR 3: images for render %ux%u, output %ux%u (SPD %ux%u, %u mips)", rw, rh, uw, uh, hw, hh,
+             spd_mips);
+    s->fsr3 = st;
+    return st;
+}
+
+// IEEE half of a float (finite, normal range: the RCAS sharpness), for FsrRcasCon's packed value.
+uint16_t to_half(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const int32_t e = static_cast<int32_t>((x >> 23) & 0xFF) - 127 + 15;
+    if (e <= 0) return static_cast<uint16_t>(sign);
+    if (e >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(e) << 10) | ((x >> 13) & 0x3FFu));
+}
+
+// AMD's setupDeviceDepthToViewSpaceDepthParams with the assumed camera (see the head of this section). The shaders always
+// see reversed depth (standard depth is flipped as it is loaded); reversed is taken as infinite, flipped standard as
+// finite.
+void depth_params(Constants& c, bool standard, uint32_t cw, uint32_t ch) {
+    const float fmin = standard ? kFar : kNear;  // AMD swaps near / far for inverted depth
+    const float fmax = kNear;
+    const float q = fmax / (fmin - fmax);
+    c.device_to_view[0] = -(standard ? q : std::numeric_limits<float>::epsilon());
+    c.device_to_view[1] = standard ? q * fmin : fmax;
+    const float aspect = static_cast<float>(cw) / static_cast<float>(ch);
+    c.device_to_view[2] = kTanHalfFovX;           // 1 / (cot(fovY / 2) / aspect)
+    c.device_to_view[3] = kTanHalfFovX / aspect;  // 1 / cot(fovY / 2)
+    c.tan_half_fov = kTanHalfFovX;
+}
+
+// Records FSR 3.1 for a temporal scaler with motion vectors and depth. False = nothing recorded (see the log): the caller
+// then runs ours for this frame. want_nn (FSR 4): the network (nn::record) runs on FSR 3.1's result before it reaches
+// the output; *nn_ran says whether it did (FSR 3.1 alone otherwise, the reason is in the log and nn::status()).
+bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, MlrMTLTexture* depth, bool direct_out,
+            uint32_t cw, uint32_t ch, uint32_t out_w, uint32_t out_h, bool want_nn = false, bool* nn_ran = nullptr) {
+    if (nn_ran) *nn_ran = false;
+    if (!depth || depth->array_view == VK_NULL_HANDLE || depth->width == 0 || depth->height == 0) return false;
+    // The network works on st->out (RGBA16F, ours) in place, which is then blitted to the output: a storage output
+    // texture is written that way as well, if it can be a blit destination.
+    const bool out_storage = direct_out;
+    if (want_nn && direct_out) {
+        if (vk_format_features(s->output->vk_img.format) & VK_FORMAT_FEATURE_BLIT_DST_BIT) {
+            direct_out = false;
+        } else {
+            ::machlator::gfx::nn::note_fallback("the game's output texture is a storage texture that cannot be a blit destination");
+            want_nn = false;
+        }
+    }
+    if (!ensure()) return false;
+    sweep();
+    // AMD's max sizes: the colour texture (the largest frame) and the output, rounded up so that the 8x8 / 16x16 groups
+    // stay inside the images; at least 64 so that the SPD image has the six mips the passes write.
+    const auto round16 = [](uint64_t v) { return static_cast<uint32_t>(std::max<uint64_t>(64, (v + 15) & ~uint64_t{15})); };
+    State* st = ensure_state(s, round16(std::max<uint64_t>(s->color->width, cw)),
+                             round16(std::max<uint64_t>(s->color->height, ch)), round16(out_w), round16(out_h));
+    if (!st) return false;
+    const bool reset = s->reset || !st->history || !st->cleared;
+    const bool standard_depth = !s->depth_reversed;
+    const bool auto_exposure = s->desc.auto_exposure;
+
+    // --- constants (fsr3upscalerDispatch) ---
+    Constants& c = st->c;
+    std::memcpy(c.prev_jitter, c.jitter, sizeof(c.jitter));
+    std::memcpy(c.prev_render, c.render, sizeof(c.render));
+    std::memcpy(c.prev_upscale, c.upscale, sizeof(c.upscale));
+    // MetalFX's jitter is where the input texel was sampled; FSR's is the shift of the image: the opposite sign (as
+    // SGSR 2, see there).
+    c.jitter[0] = -s->jitter_x;
+    c.jitter[1] = -s->jitter_y;
+    c.render[0] = static_cast<int32_t>(cw);
+    c.render[1] = static_cast<int32_t>(ch);
+    c.upscale[0] = static_cast<int32_t>(out_w);
+    c.upscale[1] = static_cast<int32_t>(out_h);
+    if (reset) {  // AMD starts these at 0; the same values keep the first frame's reprojection inside the images
+        std::memcpy(c.prev_jitter, c.jitter, sizeof(c.jitter));
+        std::memcpy(c.prev_render, c.render, sizeof(c.render));
+        std::memcpy(c.prev_upscale, c.upscale, sizeof(c.upscale));
+    }
+    c.max_render[0] = static_cast<int32_t>(st->rw);
+    c.max_render[1] = static_cast<int32_t>(st->rh);
+    c.max_upscale[0] = static_cast<int32_t>(st->uw);
+    c.max_upscale[1] = static_cast<int32_t>(st->uh);
+    depth_params(c, standard_depth, cw, ch);
+    c.meters_factor = 1.0f;
+    c.downscale[0] = static_cast<float>(cw) / static_cast<float>(out_w);
+    c.downscale[1] = static_cast<float>(ch) / static_cast<float>(out_h);
+    const float pre = s->pre_exposure > 0.0f ? s->pre_exposure : 1.0f;
+    c.delta_pre_exposure = st->pre_exposure > 0.0f ? pre / st->pre_exposure : 1.0f;
+    st->pre_exposure = pre;
+    // MetalFX's motionVectorScale takes a vector to input pixels (prev = cur + mv); FSR wants UV units, same direction.
+    c.mv_scale[0] = s->mv_scale_x / static_cast<float>(cw);
+    c.mv_scale[1] = s->mv_scale_y / static_cast<float>(ch);
+    c.mv_jitter_cancel[0] = c.mv_jitter_cancel[1] = 0.0f;
+    const float ratio = static_cast<float>(out_w) / static_cast<float>(cw);
+    const float phases = static_cast<float>(static_cast<int32_t>(8.0f * ratio * ratio));  // ffxFsr3UpscalerGetJitterPhaseCount
+    if (reset || c.jitter_phases == 0.0f) {
+        c.jitter_phases = phases;
+    } else if (phases > c.jitter_phases) {
+        c.jitter_phases += 1.0f;
+    } else if (phases < c.jitter_phases) {
+        c.jitter_phases -= 1.0f;
+    }
+    const int64_t now = steady_now_ns();
+    c.delta_time = st->last_ns ? std::clamp(static_cast<float>(now - st->last_ns) * 1e-9f, 0.0f, 1.0f) : 1.0f / 60.0f;
+    st->last_ns = now;
+    c.frame_index = reset ? 0.0f : c.frame_index + 1.0f;
+    c.velocity_factor = 1.0f;  // fsr3upscalerCreate's defaults
+    c.reactiveness_scale = 1.0f;
+    c.shading_change_scale = 1.0f;
+    c.accumulation_per_frame = 1.0f / 3.0f;
+    c.min_disocclusion = -1.0f / 3.0f;
+
+    // SPD over the render size (ffxSpdSetup with rectInfo 0, 0, w, h).
+    SpdConstants spd{};
+    const uint32_t spd_gx = (cw - 1) / 64 + 1, spd_gy = (ch - 1) / 64 + 1;
+    spd.groups = spd_gx * spd_gy;
+    spd.mips = std::min<uint32_t>(12, static_cast<uint32_t>(std::floor(std::log2(static_cast<float>(std::max(cw, ch))))));
+    spd.render[0] = cw;
+    spd.render[1] = ch;
+    RcasConstants rcas{};
+    const float sharp = std::exp2(-(2.0f - 2.0f * kSharpness));  // FsrRcasCon(-2 * sharpness + 2)
+    std::memcpy(&rcas.con[0], &sharp, 4);
+    rcas.con[1] = static_cast<uint32_t>(to_half(sharp)) | (static_cast<uint32_t>(to_half(sharp)) << 16);
+
+    const uint64_t n = s->encodes++;
+    g_stat_mtlfx_temporal.fetch_add(1, std::memory_order_relaxed);
+    if (n < 4 || (n & 1023) == 0) {
+        char cd[64], m[64], d[64], o[64];
+        MLR_LOGI(kTag,
+                 "MTLFX encode #%llu temporal FSR 3: color=%s depth=%s(rev=%d) motion=%s output=%s content=%ux%u out=%ux%u "
+                 "jitter=(%.3f,%.3f) mvscale=(%.3f,%.3f) preExposure(game)=%.3f autoExposure=%d reset=%d write=%s",
+                 static_cast<unsigned long long>(n), tex_desc(s->color, cd, sizeof(cd)), tex_desc(depth, d, sizeof(d)),
+                 s->depth_reversed ? 1 : 0, tex_desc(motion, m, sizeof(m)), tex_desc(s->output, o, sizeof(o)), cw, ch,
+                 out_w, out_h, s->jitter_x, s->jitter_y, s->mv_scale_x, s->mv_scale_y, s->pre_exposure,
+                 auto_exposure ? 1 : 0, reset ? 1 : 0, direct_out ? "storage" : "blit");
+    }
+
+    // --- uniform blocks and image descriptors of this ring slot ---
+    const uint32_t slot = g_set_next.fetch_add(1, std::memory_order_relaxed) % kSetRing;
+    uint8_t* blocks = static_cast<uint8_t*>(g_ubo.mapped) + slot * kSlotBytes;
+    std::memcpy(blocks, &c, sizeof(c));
+    std::memcpy(blocks + kBlock, &spd, sizeof(spd));
+    std::memcpy(blocks + 2 * kBlock, &rcas, sizeof(rcas));
+
+    const uint32_t odd = st->frame & 1u;  // AMD: odd frames read the second halves and write the first
+    const uint32_t rd = odd, wr = odd ^ 1u;
+    const auto general = [](VkImageView v) { return VkDescriptorImageInfo{VK_NULL_HANDLE, v, VK_IMAGE_LAYOUT_GENERAL}; };
+    const auto game = [](MlrMTLTexture* t) { return VkDescriptorImageInfo{VK_NULL_HANDLE, t->array_view, tex_home_layout(t)}; };
+    VkDescriptorImageInfo res[kResCount]{};
+    res[kColor] = game(s->color);
+    res[kDepth] = game(depth);
+    res[kMotion] = game(motion);
+    res[kOutput] = general(direct_out ? s->output->storage_view : st->out_array);
+    res[kExposure] = general(auto_exposure ? st->frame_info.img.view : st->def_exposure.img.view);
+    res[kNoMask] = general(st->no_mask.img.view);
+    res[kDilatedMv] = general(st->dil_mv.img.view);
+    res[kDilatedDepth] = general(st->dil_depth.img.view);
+    res[kReconDepth] = general(st->recon_depth.img.view);
+    res[kIntermediate] = general(st->intermediate.img.view);
+    res[kCurLuma] = general(st->luma[odd].img.view);
+    res[kPrevLuma] = general(st->luma[odd ^ 1u].img.view);
+    res[kSpdAtomic] = general(st->spd_atomic.img.view);
+    res[kFrameInfo] = general(st->frame_info.img.view);
+    res[kSpdMips] = general(st->spd.img.view);
+    for (uint32_t m = 0; m < 6; ++m) res[kSpdMip0 + m] = general(st->spd_mip[m]);
+    res[kFarMip1] = general(st->far_mip1.img.view);
+    res[kShading] = general(st->shading.img.view);
+    res[kAccumRead] = general(st->accum[rd].img.view);
+    res[kAccumWrite] = general(st->accum[wr].img.view);
+    res[kReactiveMasks] = general(st->reactive_masks.img.view);
+    res[kNewLocks] = general(st->new_locks.img.view);
+    res[kLumaHistRead] = general(st->luma_hist[rd].img.view);
+    res[kLumaHistWrite] = general(st->luma_hist[wr].img.view);
+    res[kUpscaledRead] = general(st->upscaled[rd].img.view);
+    res[kUpscaledWrite] = general(st->upscaled[wr].img.view);
+    VkWriteDescriptorSet writes[kPasses * 16]{};
+    uint32_t nw = 0;
+    for (uint32_t p = 0; p < kPasses; ++p) {
+        for (const Use& u : g_uses[p]) {
+            if (u.kind != kSampled && u.kind != kStorage) continue;
+            VkWriteDescriptorSet& w = writes[nw++];
+            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w.dstSet = g_sets[p][slot];
+            w.dstBinding = u.binding;
+            w.descriptorCount = 1;
+            w.descriptorType = vk_type(u.kind);
+            w.pImageInfo = &res[u.res];
+        }
+    }
+    vkUpdateDescriptorSets(g_vk->device(), nw, writes, 0, nullptr);
+
+    // --- commands ---
+    RecGuard rg(cb);
+    upload_run_close_locked(cb);
+    VkCommandBuffer cmd = cb->cmd;
+    ScopedBarrierBatch bb(cmd);  // the transitions and the barrier before the clears: one call
+    interp_to_home(cmd, s->color);
+    interp_to_home(cmd, motion);
+    interp_to_home(cmd, depth);
+    if (out_storage) interp_to_home(cmd, s->output);  // also when FSR 4 blits into it (copy_to_output expects home)
+    Img* const all[] = {&st->accum[0], &st->accum[1], &st->luma[0], &st->luma[1], &st->luma_hist[0], &st->luma_hist[1],
+                        &st->upscaled[0], &st->upscaled[1], &st->intermediate, &st->shading, &st->new_locks, &st->spd,
+                        &st->far_mip1, &st->spd_atomic, &st->reactive_masks, &st->dil_depth, &st->dil_mv,
+                        &st->recon_depth, &st->no_mask, &st->def_exposure, &st->frame_info, &st->out};
+    for (Img* m : all) {
+        if (m->img.current_layout == VK_IMAGE_LAYOUT_GENERAL) continue;
+        cmd_transition_image(cmd, m->img.image, VK_IMAGE_ASPECT_COLOR_BIT, m->img.mip_levels, 1, VK_IMAGE_LAYOUT_UNDEFINED,
+                             VK_IMAGE_LAYOUT_GENERAL);
+        m->img.current_layout = VK_IMAGE_LAYOUT_GENERAL;
+    }
+    // The clears AMD schedules (fsr3upscalerDispatch), after the previous FSR 3 frame's passes are done with them.
+    VkMemoryBarrier war{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    war.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+    war.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    bb.flush(&war, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    const auto clear = [&](Img& m, float r, float g) {
+        VkClearColorValue v{};
+        v.float32[0] = r;
+        v.float32[1] = g;  // uint images: 0.0f is all zero bits as well
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, m.img.mip_levels, 0, 1};
+        vkCmdClearColorImage(cmd, m.img.image, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &range);
+    };
+    if (!st->cleared) {
+        // AMD clears accumulation and luma on its first frame; the rest of its images start undefined on Vulkan, which
+        // may hold NaN that a zero weight does not cancel, so they are cleared too. The 1x1 defaults are 0 (AMD's
+        // init data: no reactivity, exposure 0 = 1).
+        for (Img* m : all) clear(*m, 0.0f, 0.0f);
+        st->cleared = true;
+    }
+    if (reset) {
+        clear(st->accum[rd], 0.0f, 0.0f);
+        clear(st->frame_info, -1.0f, 1.0f);  // AMD: exposure -1, log luma 1 = "no previous exposure"
+    }
+    clear(st->recon_depth, 0.0f, 0.0f);  // inverted depth: the farthest value, for the atomic max
+    clear(st->spd_atomic, 0.0f, 0.0f);
+    clear(st->spd, 0.0f, 0.0f);  // AMD clears the SPD mips every frame (never-written texels are read)
+
+    // Earlier command-buffer writes (the game's inputs, the clears) before the first pass.
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                       VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT;
+    vkCmdPipelineBarrier(cmd,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+
+    const uint32_t src_x = (cw + 7) / 8, src_y = (ch + 7) / 8;
+    const uint32_t dst_x = (out_w + 7) / 8, dst_y = (out_h + 7) / 8;
+    const uint32_t groups[kPasses][2] = {
+        {src_x, src_y}, {spd_gx, spd_gy}, {spd_gx, spd_gy}, {(cw / 2 + 7) / 8, (ch / 2 + 7) / 8},
+        {src_x, src_y}, {src_x, src_y},   {dst_x, dst_y},   {(out_w + 15) / 16, (out_h + 15) / 16},
+    };
+    for (uint32_t p = 0; p < kPasses; ++p) {
+        if (p != 0) {
+            VkMemoryBarrier pb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            pb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            pb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &pb,
+                                 0, nullptr, 0, nullptr);
+        }
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                          p == kPrepareInputs && standard_depth ? g_pipe_std_depth : g_pipe[p]);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_layout[p], 0, 1, &g_sets[p][slot], 0, nullptr);
+        vkCmdDispatch(cmd, groups[p][0], groups[p][1], 1);
+    }
+
+    // FSR 4: the network over FSR 3.1's result (its own barriers; nothing recorded when it cannot run).
+    const bool ran = want_nn && ::machlator::gfx::nn::record(*g_vk, cmd, st->out.img.view, out_w, out_h);
+    if (nn_ran) *nn_ran = ran;
+    cb->compute_desc_bound = false;
+    if (!direct_out) copy_to_output(cmd, st->out.img.image, s->output, out_w, out_h);
+    cenc_finish_dispatch(cmd);
+    if (bc_wanted(cb)) {
+        char d[96];
+        std::snprintf(d, sizeof(d), "MetalFX temporal upscale FSR 3 %ux%u->%ux%u", cw, ch, out_w, out_h);
+        breadcrumb(cb, cmd, d);
+    }
+    st->frame = (st->frame + 1) % 16;  // AMD's FSR3UPSCALER_MAX_QUEUED_FRAMES
+    st->history = true;
+    s->reset = false;
+    return true;
+}
+
+}  // namespace fsr3
 
 void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
     static std::atomic<uint32_t> s_err{0};
@@ -951,29 +1746,61 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
         if (impl != s->impl) {
             MLR_LOGI(kTag, "MTLFX temporal scaler (encode %llu): %s -> %s, history restarts",
                      static_cast<unsigned long long>(s->encodes), kImplNames[s->impl], kImplNames[impl]);
+            // FSR 3.1 <-> FSR 4: the same FSR 3.1 history goes on (the network works on its output only).
+            const bool keep_fsr3 = is_fsr3_based(impl) && is_fsr3_based(s->impl);
             s->impl = impl;
             s->hist_valid = false;
             s->sg_hist_valid = false;
+            if (s->fsr3 && !keep_fsr3) s->fsr3->history = false;
         }
-        if (impl == kImplSgsr2) {
+        if (impl == kImplFsr4) {
+            static std::atomic<uint64_t> s_nn_asked{0};
+            if (s_nn_asked.fetch_add(1, std::memory_order_relaxed) == 0) {
+                MLR_LOGI(kTag, "MTLFX FSR 4 chosen: FSR 3.1 upscales, the INT8 network (MLR_FSR4 lines) works on its "
+                         "output; FSR 3.1 alone when the network cannot run");
+            }
+        }
+        if (impl == kImplSgsr2 || is_fsr3_based(impl)) {
             const auto frame_dim = [](float content, uint64_t tex) {
                 return static_cast<uint32_t>(std::clamp<uint64_t>(static_cast<uint64_t>(content), 1, std::max<uint64_t>(tex, 1)));
             };
             const uint32_t icw = frame_dim(cw, s->color->width), ich = frame_dim(chh, s->color->height);
-            if (use_motion && sgsr2::encode(s, cb, motion, depth, direct_out, icw, ich, out_w, out_h)) {
+            // FSR 3 also needs depth, and reads the vectors at input resolution only (its LOW_RESOLUTION_MOTION_VECTORS
+            // permutation): a motion texture of the output's size (SGSR 2's "full size" case) leaves it to ours.
+            const bool mv_fullres = use_motion && motion->width == out_w && motion->height == out_h &&
+                                    motion->width != s->color->width;
+            const bool fsr = is_fsr3_based(impl);
+            const char* why = !use_motion ? "the game set no motion texture"
+                              : fsr && !use_depth ? "the game set no depth texture"
+                              : fsr && mv_fullres ? "motion vectors at output resolution"
+                                                  : "pipeline or images unavailable, see above";
+            const bool can = use_motion && (impl == kImplSgsr2 || (use_depth && !mv_fullres));
+            bool nn_ran = false;
+            if (can && (impl == kImplSgsr2 ? sgsr2::encode(s, cb, motion, depth, direct_out, icw, ich, out_w, out_h)
+                                           : fsr3::encode(s, cb, motion, depth, direct_out, icw, ich, out_w, out_h,
+                                                          impl == kImplFsr4, &nn_ran))) {
                 s->hist_valid = false;
-                note_temporal(kImplSgsr2, icw, ich, out_w, out_h);
+                if (impl == kImplSgsr2 && s->fsr3) s->fsr3->history = false;
+                if (fsr) s->sg_hist_valid = false;
+                // FSR 4 whose network could not run counts as FSR 3.1 (the panel then says FSR 4 is not possible).
+                note_temporal(impl == kImplFsr4 && !nn_ran ? kImplFsr3 : impl, icw, ich, out_w, out_h);
                 return;
+            }
+            if (impl == kImplFsr4) {
+                ::machlator::gfx::nn::note_fallback(
+                    can ? "FSR 3.1 itself could not run (see the MTLFX lines); our upscaler runs"
+                        : (std::string("FSR 3.1 cannot run: ") + why + "; our upscaler runs").c_str());
             }
             static std::atomic<uint32_t> s_fallback{0};
             if (s_fallback.fetch_add(1, std::memory_order_relaxed) < 8) {
-                MLR_LOGW(kTag, "MTLFX SGSR 2 chosen but not possible for encode %llu (%s): ours runs",
-                         static_cast<unsigned long long>(s->encodes),
-                         use_motion ? "pipeline or images unavailable, see above" : "the game set no motion texture");
+                MLR_LOGW(kTag, "MTLFX %s chosen but not possible for encode %llu (%s): ours runs", kImplNames[impl],
+                         static_cast<unsigned long long>(s->encodes), why);
             }
         }
         s->sg_hist_valid = false;
+        if (s->fsr3) s->fsr3->history = false;
     }
+    sgsr2::sweep();  // retired history images of an earlier output size (ensure_history), as SGSR 2 / FSR 3.1 do
     if (!ensure_history(s, out_w, out_h)) return fail("history unavailable");
     const bool use_history = s->temporal && s->hist_valid && !s->reset;
 
@@ -1065,6 +1892,7 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
     RecGuard rg(cb);
     upload_run_close_locked(cb);
     VkCommandBuffer cmd = cb->cmd;
+    ScopedBarrierBatch bb(cmd);  // the transitions and the barrier before pass 1: one call
     interp_to_home(cmd, s->color);
     if (use_motion) interp_to_home(cmd, motion);
     if (use_depth) interp_to_home(cmd, depth);
@@ -1083,11 +1911,11 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    vkCmdPipelineBarrier(cmd,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
-                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
-                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    bb.flush(&mb,
+             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
     const uint32_t gx = (out_w + 7) / 8;
     const uint32_t gy = (out_h + 7) / 8;
@@ -1131,7 +1959,7 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
 }  // namespace mtlfx
 
 void set_mtlfx_upscaler(uint32_t impl) {
-    if (impl > mtlfx::kImplSgsr2) impl = mtlfx::kImplOurs;
+    if (impl > mtlfx::kImplFsr4) impl = mtlfx::kImplOurs;
     const uint32_t prev = mtlfx::g_impl.exchange(impl, std::memory_order_relaxed);
     if (prev != impl) {
         MLR_LOGI(kTag, "MetalFX temporal upscaler: %s -> %s (from the next encode)", mtlfx::kImplNames[prev],
@@ -1730,6 +2558,14 @@ bool make_image(uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage, v
 
 }  // namespace fgen
 
+// AMD FSR 3.1 frame generation (metal_runtime_mtlfx_fsrfg.inl, included below fg_hist): what the snapshots need of it.
+namespace fsrfg {
+bool present_on();      // the present path makes its frames with FSR
+bool prepare_wanted();  // someone will read the frame's depth / motion as FSR's prepared set
+bool prepare_locked(MlrMTLCommandBuffer* cb, uint32_t ring, uint64_t seq, MlrMTLTexture* depth, MlrMTLTexture* motion,
+                    uint32_t cw, uint32_t ch, float mx, float my, bool reversed, uint32_t dw, uint32_t dh);
+}  // namespace fsrfg
+
 namespace fg_snap {
 
 // Images replaced by larger ones go to the deferred release four frames later (caller holds g_mtx).
@@ -1773,9 +2609,12 @@ bool ensure_slot_locked(Slot& s, uint32_t w, uint32_t h) {
 }
 
 // Copies `depth` (and `motion`) into the next ring slot, in `cb` (caller holds g_mtx and no RecGuard).
-// mx / my: motion value -> content UV.
+// mx / my: motion value -> content UV. show_w x show_h: the size the frame is shown at (0: not known), for FSR's
+// prepared set of the same slot (fsrfg::prepare_locked), made when FSR frame generation is chosen and the frame has
+// vectors.
 bool record_locked(MlrMTLCommandBuffer* cb, MlrMTLTexture* depth, MlrMTLTexture* motion, uint32_t cw, uint32_t ch,
-                   float mx, float my, bool reversed, const void* owner, uint64_t index) {
+                   float mx, float my, bool reversed, const void* owner, uint64_t index, uint32_t show_w = 0,
+                   uint32_t show_h = 0) {
     static std::atomic<uint32_t> s_err{0};
     auto fail = [&](const char* why) {
         game_fg::g_snap_failed.fetch_add(1, std::memory_order_relaxed);
@@ -1862,11 +2701,17 @@ bool record_locked(MlrMTLCommandBuffer* cb, MlrMTLTexture* depth, MlrMTLTexture*
     s.index = index;
     game_fg::g_snap_taken.fetch_add(1, std::memory_order_relaxed);
     if (has_mv) game_fg::g_snap_taken_mv.fetch_add(1, std::memory_order_relaxed);
+    if (has_mv && fsrfg::prepare_wanted()) {
+        fsrfg::prepare_locked(cb, static_cast<uint32_t>(s.seq % kRing), s.seq, depth, motion, cw, ch, mx, my, reversed,
+                              show_w, show_h);
+    }
     return true;
 }
 
 void from_scaler(const MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
-    if (!s || !s->temporal || !s->depth || !active()) return;
+    // The game's own frame generation, or FSR frame generation at present (which reads the same snapshots' prepared
+    // sets): both need this frame's depth / motion.
+    if (!s || !s->temporal || !s->depth || (!active() && !fsrfg::present_on())) return;
     const uint32_t dw = static_cast<uint32_t>(s->depth->width), dh = static_cast<uint32_t>(s->depth->height);
     const uint32_t cw = static_cast<uint32_t>(s->content_w ? s->content_w : (s->desc.in_w ? s->desc.in_w : dw));
     const uint32_t ch = static_cast<uint32_t>(s->content_h ? s->content_h : (s->desc.in_h ? s->desc.in_h : dh));
@@ -1876,7 +2721,9 @@ void from_scaler(const MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
     const float my = ch ? s->mv_scale_y / static_cast<float>(ch) : 0.0f;
     std::lock_guard lk(g_mtx);
     // s->encodes: the number this encode gets (counted after the snapshot, metal_runtime_mtlfx.inl encode).
-    if (record_locked(cb, s->depth, s->motion, cw, ch, mx, my, s->depth_reversed, s, s->encodes)) {
+    const uint32_t ow = s->output ? static_cast<uint32_t>(s->output->width) : 0;
+    const uint32_t oh = s->output ? static_cast<uint32_t>(s->output->height) : 0;
+    if (record_locked(cb, s->depth, s->motion, cw, ch, mx, my, s->depth_reversed, s, s->encodes, ow, oh)) {
         g_scaler_ns = mono_now_ns();
     }
 }
@@ -1905,7 +2752,8 @@ void from_interpolator(const MlrMTLFXFrameInterpolator* f, MlrMTLCommandBuffer* 
     // mv_scale = (cw, ch), ApplyMetalFXFrameInterpolation sets mv_scale = (dw, dh), so mx = my = 1.0f).
     const float mx = (f->mv_scale_x < 0.0f) ? -1.0f : 1.0f;
     const float my = (f->mv_scale_y < 0.0f) ? -1.0f : 1.0f;
-    record_locked(cb, depth, motion, cw, ch, mx, my, f->depth_reversed, f, n);
+    record_locked(cb, depth, motion, cw, ch, mx, my, f->depth_reversed, f, n, static_cast<uint32_t>(interp_out_w(f)),
+                  static_cast<uint32_t>(interp_out_h(f)));
 }
 
 // A render pass writes `color` (render thread, no RecGuard held).
@@ -1959,9 +2807,11 @@ struct View {
     bool has_mv = false, reversed = true;
     bool tagged = false;  // the snapshot of the interpolator's own frame (else the newest one)
     uint64_t index = 0;   // its scaler encode
+    uint64_t seq = 0;     // which snapshot (FSR's prepared set of the frame carries the same number)
 };
 
 void fill(const Slot& s, View& v) {
+    v.seq = s.seq;
     v.depth = s.depth_view;
     v.mv = s.mv_view;
     v.w = s.w;
@@ -2129,6 +2979,9 @@ void remember(const MlrMTLFXFrameInterpolator* f, MlrMTLCommandBuffer* cb, uint6
 }
 }  // namespace fg_hist
 
+// Generator 4 and the present path's built-in engine: AMD FSR 3.1 frame generation.
+#include "metal_runtime_mtlfx_fsrfg.inl"
+
 // The previous colour an interpolating generator reads.
 struct PrevSrc {
     VkImageView view = VK_NULL_HANDLE;  // null: none
@@ -2234,6 +3087,7 @@ const char* interpolate_vectors(MlrMTLFXFrameInterpolator* f, MlrMTLCommandBuffe
     RecGuard rg(cb);
     flush_compute_writes_locked(cb);
     VkCommandBuffer cmd = cb->cmd;
+    ScopedBarrierBatch bb(cmd);  // the transitions and the field's barrier before its clear: one call
     interp_to_home(cmd, cur);
     if (interp && pv.tex) interp_to_home(cmd, pv.tex);
     interp_to_home(cmd, out);
@@ -2248,8 +3102,8 @@ const char* interpolate_vectors(MlrMTLFXFrameInterpolator* f, MlrMTLCommandBuffe
     fb.image = g_mv_field.image;
     fb.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     g_mv_field.current_layout = VK_IMAGE_LAYOUT_GENERAL;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
-                         nullptr, 1, &fb);
+    bb.add(fb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    bb.flush();
     const VkClearColorValue zero{};
     const VkImageSubresourceRange rng{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     vkCmdClearColorImage(cmd, g_mv_field.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rng);
@@ -2290,9 +3144,12 @@ constexpr uint32_t kLsfgTargetIndex = 4;  // the present path's targets use 0 / 
 vk::VkAllocatedImage g_lsfg_target{};
 uint32_t g_lsfg_w = 0, g_lsfg_h = 0;
 std::atomic<const char*> g_lsfg_why{nullptr};  // why the last frame did not come from LSFG (status line)
+std::atomic<const char*> g_fsr_why{nullptr};   // the same for FSR 3.1 (fsrfg::interpolate)
 
 const char* interpolate_lsfg(MlrMTLFXFrameInterpolator* f, MlrMTLCommandBuffer* cb) {
     if (!framegen::armed()) return "no frame generation engine is loaded in this run";
+    // Its target is 8-bit UNORM: an HDR frame (scRGB, values above 1) would come out cut to SDR.
+    if (g_vk->hdr_output_active()) return "HDR output is on and the LSFG target is 8-bit";
     MlrMTLTexture* cur = f->color;
     MlrMTLTexture* out = f->output;
     if (layout_now(cur->vk_img) == VK_IMAGE_LAYOUT_UNDEFINED) return "the colour texture was never written";
@@ -2423,6 +3280,7 @@ const char* interpolate_reproject(MlrMTLFXFrameInterpolator* f, MlrMTLCommandBuf
     RecGuard rg(cb);
     flush_compute_writes_locked(cb);
     VkCommandBuffer cmd = cb->cmd;
+    ScopedBarrierBatch bb(cmd);  // the transitions and the barrier before the dispatch: one call
     interp_to_home(cmd, cur);
     if (pv.tex) interp_to_home(cmd, pv.tex);
     if (ds.live) interp_to_home(cmd, ds.live);
@@ -2454,11 +3312,11 @@ const char* interpolate_reproject(MlrMTLFXFrameInterpolator* f, MlrMTLCommandBuf
                        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT |
                        VK_ACCESS_TRANSFER_READ_BIT;
     mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    vkCmdPipelineBarrier(cmd,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
-                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
-                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    bb.flush(&mb,
+             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_fi_pipe);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_fi_layout, 0, 1, &set, 0, nullptr);
     vkCmdPushConstants(cmd, g_fi_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
@@ -2543,6 +3401,7 @@ void interpolate_encode(MlrMTLFXFrameInterpolator* f, MlrMTLCommandBuffer* cb) {
     // the generated frame lies, at the time it is shown.
     const uint32_t engine = game_fg::g_engine.load(std::memory_order_relaxed);
     const bool lsfg = engine == game_fg::kEngineLsfg;
+    const bool fsr = engine == game_fg::kEngineFsr;
     const double back = game_fg::interpolation_back();
 
     // The camera of this frame; it becomes the previous one for the next encode whatever happens below.
@@ -2587,7 +3446,19 @@ void interpolate_encode(MlrMTLFXFrameInterpolator* f, MlrMTLCommandBuffer* cb) {
     if (reset || cut) {
         why_copy = cam_why;
         if (lsfg) framegen::reset_history();
+        if (fsr) fsrfg::note_reset();  // its next frame starts without a previous one
     } else {
+        if (fsr) {
+            // AMD's interpolation has one position, halfway between the frames (`back` is not read).
+            const char* why = fsrfg::interpolate(f, cb, snap ? &sv : nullptr, false);
+            g_fsr_why.store(why, std::memory_order_relaxed);
+            if (!why) {
+                made = game_fg::kEngineFsr;
+            } else {
+                fsrfg::note_reset();  // the frame went by without its passes
+                note_fallback("FSR 3.1", why);
+            }
+        }
         if (lsfg) {
             const char* why = interpolate_lsfg(f, cb);
             g_lsfg_why.store(why, std::memory_order_relaxed);
@@ -2623,7 +3494,9 @@ void interpolate_encode(MlrMTLFXFrameInterpolator* f, MlrMTLCommandBuffer* cb) {
         (pv.own ? game_fg::g_prev_own : game_fg::g_prev_game).fetch_add(1, std::memory_order_relaxed);
     }
     auto remember = [&] {
-        if (!lsfg) fg_hist::remember(f, cb, n);
+        // LSFG and FSR keep the previous frame themselves; a frame FSR could not make was made by another generator,
+        // whose next frame needs the copy.
+        if (!lsfg && made != game_fg::kEngineFsr) fg_hist::remember(f, cb, n);
     };
     if (made) {
         game_fg::g_made[made].fetch_add(1, std::memory_order_relaxed);
@@ -2632,7 +3505,8 @@ void interpolate_encode(MlrMTLFXFrameInterpolator* f, MlrMTLCommandBuffer* cb) {
                               back);
         g_stat_mtlfx_interp_warped.fetch_add(1, std::memory_order_relaxed);
         if (n < 6 || (n & 511) == 0) {
-            static const char* const kBy[game_fg::kEngines] = {"copy", "camera reprojection", "motion vectors", "LSFG"};
+            static const char* const kBy[game_fg::kEngines] = {"copy", "camera reprojection", "motion vectors", "LSFG",
+                                                               "FSR 3.1"};
             char sd[96];
             if (!snap) {
                 std::snprintf(sd, sizeof(sd), "none (live textures)");
@@ -2645,7 +3519,7 @@ void interpolate_encode(MlrMTLFXFrameInterpolator* f, MlrMTLCommandBuffer* cb) {
                      "depth/motion snapshot: %s | previous colour: %s",
                      static_cast<unsigned long long>(n), kBy[made], back, cam_why ? 0.0 : warp.angle_deg,
                      cam_why ? 0.0 : warp.move_m, static_cast<double>(game_fg::present_step_ns()) / 1e6, sd,
-                     made == game_fg::kEngineLsfg ? "not read"
+                     made == game_fg::kEngineLsfg || made == game_fg::kEngineFsr ? "not read (the engine keeps its own)"
                      : pv.own                     ? "our copy of the last frame"
                                                   : "the game's texture");
         }
@@ -2718,7 +3592,55 @@ bool fg_snap_watched(VkImage img) { return mtlfx::fg_snap::watched(img); }
 void fg_snap_tag(MlrMTLCommandBuffer* cb, VkImage color) { mtlfx::fg_snap::tag_color(cb, color); }
 void fg_snap_note_velocity(MlrMTLTexture* depth, MlrMTLTexture* motion) { mtlfx::fg_snap::note_velocity(depth, motion); }
 void fg_snap_note_velocity_viewport(uint32_t cw, uint32_t ch) { mtlfx::fg_snap::note_velocity_viewport(cw, ch); }
+// FSR 3.1 frame generation at present (declared in metal_runtime_present.inl, used by fg_present).
+bool fsr_present_on() { return mtlfx::fsrfg::present_on(); }
+void fsr_present_plan(MlrMTLTexture* src, FsrPresentPlan& plan) {
+    mtlfx::fsrfg::present_plan(src, plan.feed, plan.generate, plan.target16);
+}
+bool fsr_present_record(MlrMTLCommandBuffer* cb, MlrMTLTexture* src, VkImageView target) MLR_REQUIRES(g_vk_cmd_mtx) {
+    return mtlfx::fsrfg::present_record(cb, src, target);
+}
+void fsr_present_reset() { mtlfx::fsrfg::note_reset(); }
+bool fsr_fallback_tick(bool lsfg_available) { return mtlfx::fsrfg::fallback_tick(lsfg_available); }
+void fsr_fallback_idle() { mtlfx::fsrfg::fallback_idle(); }
+void fsr_note_drawable_write(MlrMTLTexture* tex) { mtlfx::fsrfg::note_drawable_write(tex); }
+void fsr_note_drawable_backing(MlrMTLTexture* tex) { mtlfx::fsrfg::note_drawable_backing(tex); }
+void fsr_forget_drawable_backing(MlrMTLTexture* tex) { mtlfx::fsrfg::forget_drawable_backing(tex); }
+void fsr_note_image_write(MlrMTLTexture* tex) { mtlfx::fsrfg::note_image_write(tex); }
+bool fsr_hudless_wanted() { return mtlfx::fsrfg::hudless_wanted(); }
+void fsr_maybe_capture_hudless(MlrMTLCommandBuffer* cb, MlrMTLTexture* tex) {
+    mtlfx::fsrfg::maybe_capture_hudless(cb, tex);
+}
+void fsr_note_pass_end(MlrMTLTexture* tex, bool was_load, bool was_clear, uint32_t draws) {
+    mtlfx::fsrfg::note_pass_end(tex, was_load, was_clear, draws);
+}
+void fsr_note_copy_write(MlrMTLTexture* dst) { mtlfx::fsrfg::note_copy_write(dst); }
 }  // namespace
+
+void set_present_fg_engine(uint32_t engine) {
+    if (engine != mtlfx::fsrfg::kPresentFsr) engine = mtlfx::fsrfg::kPresentLsfg;
+    const uint32_t prev = mtlfx::fsrfg::g_present_engine.exchange(engine, std::memory_order_relaxed);
+    if (prev != engine) {
+        MLR_LOGI(kTag, "Frame generation at present: engine %s -> %s", prev ? "FSR 3.1" : "LSFG",
+                 engine ? "FSR 3.1 (built in; needs the game's MetalFX upscaler for its motion vectors)" : "LSFG");
+    }
+}
+
+void set_present_fg_fsr_ui(bool hudless, bool shader_guard) {
+    mtlfx::fsrfg::set_ui_options(hudless, shader_guard);
+}
+
+uint32_t present_fg_engine() { return mtlfx::fsrfg::g_present_engine.load(std::memory_order_relaxed); }
+
+bool present_fg_fsr_chosen() { return present_fg_engine() == mtlfx::fsrfg::kPresentFsr; }
+
+std::string present_fg_fsr_status_text() { return mtlfx::fsrfg::status_text(); }
+
+int present_fg_fsr_hint() { return present_fg_fsr_chosen() ? mtlfx::fsrfg::hint() : 0; }
+
+bool present_fg_lsfg_standing_in() {
+    return present_fg_fsr_chosen() && mtlfx::fsrfg::g_lsfg_instead.load(std::memory_order_relaxed);
+}
 
 std::string game_fg_status_text() {
     uint64_t made[game_fg::kEngines];
@@ -2729,21 +3651,29 @@ std::string game_fg_status_text() {
     }
     if (total == 0) return "";
     // The fourth generator is LSFG (WFG and Win-FG could take its place 0.1.209-0.1.234).
-    static const char* const kNow[game_fg::kEngines] = {"frame copy (nothing to generate)", "from the camera",
-                                                        "from the game's motion vectors", nullptr};
-    const uint32_t last = game_fg::g_last_made.load(std::memory_order_relaxed);
     const char* fg_name = framegen::engine_name();
-    char buf[320];
-    int len = std::snprintf(buf, sizeof(buf), "Now: %s%s. Total: camera %llu, vectors %llu, %s %llu, copies %llu",
-                            last == game_fg::kEngineLsfg ? fg_name : kNow[last < game_fg::kEngines ? last : 0],
-                            last == 0 ? "" : ", in between",
+    const char* const kNow[game_fg::kEngines] = {"frame copy (nothing to generate)", "from the camera",
+                                                 "from the game's motion vectors", fg_name, "FSR 3.1"};
+    const uint32_t last = game_fg::g_last_made.load(std::memory_order_relaxed);
+    char buf[400];
+    int len = std::snprintf(buf, sizeof(buf),
+                            "Now: %s%s. Total: camera %llu, vectors %llu, %s %llu, FSR 3.1 %llu, copies %llu",
+                            kNow[last < game_fg::kEngines ? last : 0], last == 0 ? "" : ", in between",
                             static_cast<unsigned long long>(made[1]), static_cast<unsigned long long>(made[2]), fg_name,
-                            static_cast<unsigned long long>(made[3]), static_cast<unsigned long long>(made[0]));
-    if (game_fg::g_engine.load(std::memory_order_relaxed) == game_fg::kEngineLsfg && last != game_fg::kEngineLsfg) {
-        const char* why = mtlfx::g_lsfg_why.load(std::memory_order_relaxed);
-        if (why && len > 0 && static_cast<size_t>(len) < sizeof(buf)) {
-            std::snprintf(buf + len, sizeof(buf) - static_cast<size_t>(len), ". %s: %s", fg_name, why);
-        }
+                            static_cast<unsigned long long>(made[3]), static_cast<unsigned long long>(made[4]),
+                            static_cast<unsigned long long>(made[0]));
+    // ". <engine>: <why>" = the chosen engine made no frame (the panel shows the line as a warning).
+    const uint32_t chosen = game_fg::g_engine.load(std::memory_order_relaxed);
+    const char* why = nullptr;
+    const char* who = fg_name;
+    if (chosen == game_fg::kEngineLsfg && last != game_fg::kEngineLsfg) {
+        why = mtlfx::g_lsfg_why.load(std::memory_order_relaxed);
+    } else if (chosen == game_fg::kEngineFsr && last != game_fg::kEngineFsr) {
+        why = mtlfx::g_fsr_why.load(std::memory_order_relaxed);
+        who = "FSR 3.1";
+    }
+    if (why && len > 0 && static_cast<size_t>(len) < sizeof(buf)) {
+        std::snprintf(buf + len, sizeof(buf) - static_cast<size_t>(len), ". %s: %s", who, why);
     }
     return buf;
 }

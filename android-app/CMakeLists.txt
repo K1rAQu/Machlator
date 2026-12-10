@@ -37,20 +37,34 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/darwin/darwin_sysctl_env.cpp"
     "${RUNTIME_DIR}/darwin/darwin_signals.cpp"
     "${RUNTIME_DIR}/darwin/darwin_crt.cpp"
+    "${RUNTIME_DIR}/darwin/darwin_tsd.cpp"
     "${RUNTIME_DIR}/darwin/darwin_mach_host.cpp"
+    "${RUNTIME_DIR}/darwin/darwin_commoncrypto.cpp"
+    "${RUNTIME_DIR}/darwin/darwin_libsystem_ext.cpp"
     "${RUNTIME_DIR}/darwin/libcxx_bridge.cpp"
     "${RUNTIME_DIR}/objc/objc_runtime.cpp"
     "${RUNTIME_DIR}/frameworks/frameworks_core.cpp"
     "${RUNTIME_DIR}/frameworks/frameworks_ext.cpp"
+    "${RUNTIME_DIR}/frameworks/darwin_compat_shims.cpp"
+    "${RUNTIME_DIR}/frameworks/steam_bridge.cpp"
+    "${RUNTIME_DIR}/frameworks/host_net_util.cpp"
+    "${RUNTIME_DIR}/frameworks/carbon_keylayout.cpp"
+    "${RUNTIME_DIR}/frameworks/core_haptics.cpp"
+    "${RUNTIME_DIR}/frameworks/av_media.cpp"
+    "${RUNTIME_DIR}/darwin/darwin_libarchive.cpp"
+    "${RUNTIME_DIR}/frameworks/discord_stub.cpp"
     "${RUNTIME_DIR}/audio/audio_shim.cpp"
     "${RUNTIME_DIR}/graphics/vulkan/vk_context.cpp"
     "${RUNTIME_DIR}/graphics/vulkan/gpu_allocator.cpp"
     "${RUNTIME_DIR}/graphics/vulkan/vk_dispatch.cpp"
     "${RUNTIME_DIR}/graphics/vulkan/vk_driver_loader.cpp"
     "${RUNTIME_DIR}/graphics/vulkan/gpu_turbo.cpp"
+    "${RUNTIME_DIR}/graphics/vulkan/mali_counters.cpp"
     "${RUNTIME_DIR}/graphics/vulkan/perf_hint.cpp"
     "${RUNTIME_DIR}/graphics/framegen/lsfg_host.cpp"
+    "${RUNTIME_DIR}/graphics/nn/nn_vk.cpp"
     "${RUNTIME_DIR}/graphics/metal/metal_shaders.cpp"
+    "${RUNTIME_DIR}/graphics/metal/metal_tess.cpp"
     "${RUNTIME_DIR}/graphics/metal/air_decode.cpp"
     "${RUNTIME_DIR}/graphics/metal/air_layout.cpp"
     "${RUNTIME_DIR}/graphics/metal/air_const_hoist.cpp"
@@ -64,22 +78,32 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/graphics/metal/air_lower_builtins.cpp"
     "${RUNTIME_DIR}/graphics/metal/spirv_relaxed.cpp"
     "${RUNTIME_DIR}/graphics/metal/air_cfg_struct.cpp"
+    "${RUNTIME_DIR}/graphics/metal/msl_preprocess.cpp"
+    "${RUNTIME_DIR}/graphics/metal/msl_lexer.cpp"
+    "${RUNTIME_DIR}/graphics/metal/msl_parser.cpp"
+    "${RUNTIME_DIR}/graphics/metal/msl_to_air.cpp"
+    "${RUNTIME_DIR}/graphics/metal/constexpr_sampler.cpp"
+    "${RUNTIME_DIR}/graphics/metal/compile_governor.cpp"
     "${RUNTIME_DIR}/graphics/metal/metal_runtime.cpp"
     "${RUNTIME_DIR}/game/game_runner.cpp"
     "${RUNTIME_DIR}/game/game_profile.cpp"
     "${RUNTIME_DIR}/game/runner_markers.cpp"
     "${RUNTIME_DIR}/game/verified_patch.cpp"
     "${RUNTIME_DIR}/game/cpu_compat.cpp"
+    "${RUNTIME_DIR}/vfs/net_crypto.cpp"
+    "${RUNTIME_DIR}/vfs/net_client.cpp"
+    "${RUNTIME_DIR}/vfs/net_cache.cpp"
+    "${RUNTIME_DIR}/vfs/net_vfs.cpp"
 )
 
 # Engine modules (runtime/engines/<id>/) and game profiles.
 target_sources(machlator PRIVATE
     "${RUNTIME_DIR}/engines/ue4/ue4_module.cpp"
-    "${RUNTIME_DIR}/engines/ue4/ue4_shims.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/cp2077_profile.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/cp2077_cvars.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/cp2077_memory_budget.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/bink_trace.cpp"
+    "${RUNTIME_DIR}/profiles/palworld/palworld_profile.cpp"
 )
 
 target_include_directories(machlator PRIVATE "${RUNTIME_DIR}")
@@ -90,7 +114,7 @@ target_compile_options(machlator PRIVATE -fno-semantic-interposition)
 # Lock discipline checked at build time (runtime/core/thread_annotations.hpp).
 target_compile_options(machlator PRIVATE -Wthread-safety -D_LIBCPP_ENABLE_THREAD_SAFETY_ANNOTATIONS)
 # No vulkan: entry points are loaded at run time (runtime/graphics/vulkan/vk_dispatch.hpp).
-target_link_libraries(machlator PRIVATE android dl aaudio log)
+target_link_libraries(machlator PRIVATE android dl aaudio mediandk log)
 
 # Custom Vulkan driver hook (see docs/custom_drivers.md): -z global, no libc++.
 add_library(mlr_vkhook SHARED "${RUNTIME_DIR}/graphics/vulkan/vk_driver_hook.cpp")
@@ -150,3 +174,8 @@ target_include_directories(mlr_lsfg PRIVATE
 target_compile_options(mlr_lsfg PRIVATE -fexceptions -frtti -fvisibility=hidden -w -DNDEBUG -DVK_NO_PROTOTYPES=1
     -DVK_USE_PLATFORM_ANDROID_KHR -include "${RUNTIME_DIR}/third_party/lsfg/lsfg_log_redirect.h")
 target_link_libraries(mlr_lsfg PRIVATE log)
+
+# The Steam host (SteamHostService.kt, process ":steam"): signs Valve's Android Steam client - downloaded by the player
+# from Valve's server, never in the APK - in with the launcher's session. Android side only: no runtime code, no game.
+add_library(mlr_steamhost SHARED "src/main/cpp/steam_host/steam_host.cpp")
+target_link_libraries(mlr_steamhost PRIVATE dl log)

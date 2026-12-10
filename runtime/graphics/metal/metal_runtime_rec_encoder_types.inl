@@ -22,6 +22,7 @@ struct EncoderRasterState {
 struct DynRasterValues {
     uint8_t depth_test = 0, depth_write = 0, depth_cmp = 0, stencil_test = 0;
     uint8_t cull = 0, front_face = 0, bias_enable = 0, clamp = 0;
+    uint8_t stencil_sent = 0;  // st_* below are what the command buffer holds (0: never sent while the test was off)
     uint32_t st_op[2][4]{};  // per face: fail, pass, depth fail, compare op
     uint32_t st_cmp_mask[2]{}, st_write_mask[2]{}, st_ref[2]{};
     float bias[3]{};  // constant, clamp, slope
@@ -90,6 +91,9 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     MlrMTLRenderPipelineState* active_pso = nullptr;
     VkPipeline bound_pipeline = VK_NULL_HANDLE;
     VkFramebuffer active_fb = VK_NULL_HANDLE;
+    // Framebuffer fetch (active_sig.fetch): set kFetchSet with the pass's color attachments as input attachments,
+    // owned by the framebuffer cache entry (fetch_set_for_fb). Bound before each draw of a fetch pipeline.
+    VkDescriptorSet fetch_set = VK_NULL_HANDLE;
     VkRenderPass active_render_pass = VK_NULL_HANDLE;
     RtSignature active_sig{};  // attachment formats of the open render pass
     EncoderRasterState raster{};  // objects are calloc'ed: cb_render_encoder assigns the defaults explicitly
@@ -120,6 +124,10 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     VkDeviceSize vb_off[32]{};
     VkDeviceSize vb_base_off[32]{};  // offset of the bound MTLBuffer inside vb_buf (setVertexBufferOffset: adds to it)
     uint64_t vb_stride[32]{};        // attributeStride of the *:attributeStride: setters (0 = not given)
+    // Draw bounds check (g_draw_bounds_check): where the bytes a binding may read end inside vb_buf (the buffer's
+    // size, or the end of a setVertexBytes copy in the args ring; bit set in vb_bytes_mask).
+    VkDeviceSize vb_end[32]{};
+    uint32_t vb_bytes_mask = 0;
     // Vertex / index buffer bindings this encoder last recorded into rec->cmd (redundant binds are skipped). Valid
     // only while the encoder stays rec's raster owner: apply_raster_state_locked clears the flags on an owner change.
     // Zero (calloc) = invalid. vb_last_stride is kVbStrideStatic for a bind without a stride (non-dynamic PSO).
@@ -134,16 +142,48 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     VkIndexType ib_last_type = VK_INDEX_TYPE_UINT16;
     // Frame probe (see frame_probe): attachments of a probed pass (absolute mip/layer), sampled after the pass,
     // and the first fragment textures (sampled after a swapchain pass: the image that ends up on screen).
+    // 3D colour targets of this pass drawn into a 2D-array shadow image (shadow3d::), copied into the 3D image's depth
+    // slices when the pass ends.
+    struct Shadow3d {
+        MlrMTLTexture* tex = nullptr;
+        VkImage shadow = VK_NULL_HANDLE;
+        uint32_t plane = 0, n = 0, w = 0, h = 0;
+    };
+    Shadow3d shadow3d[kMaxColorAttachments]{};
+    uint32_t shadow3d_n = 0;
+    // Colour attachments of this pass that have a resolveTexture (msaa_resolve::). A multisample texture is a
+    // single-sampled image here, so its resolve is a copy into the resolve texture after the pass. `action` starts as
+    // the descriptor's store action and follows setColorStoreAction:atIndex: (Unity leaves MTLStoreActionUnknown in
+    // the descriptor and names the real action before endEncoding); 2 / 3 at the end of the pass = copy.
+    struct MsaaResolve {
+        MlrMTLTexture* src = nullptr;
+        MlrMTLTexture* dst = nullptr;
+        uint32_t index = 0;  // colour attachment index
+        uint32_t src_mip = 0, src_layer = 0, dst_mip = 0, dst_layer = 0;  // absolute, inside the images
+        uint64_t action = 0;
+    };
+    MsaaResolve resolves[kMaxColorAttachments]{};
+    uint32_t resolve_n = 0;
     MlrMTLTexture* probe_tex[kMaxColorAttachments + 1]{};
     uint32_t probe_mip[kMaxColorAttachments + 1]{};
     uint32_t probe_layer[kMaxColorAttachments + 1]{};
     uint32_t probe_n = 0;
     uint32_t probe_pass = 0;
     uint32_t probe_draws = 0;  // draws of the probed pass whose descriptor-table textures were logged
+    char rd_names[120]{};      // render-target dump (frame_probe rtdump): fragment functions of the probed pass's draws
+    // Per-draw sample counts of a probed pass (frame_probe::dp_*): index + 1 of its entry in frame_probe::g_dp (0 =
+    // none), the entry's query pool, and the query index + 1 begun around the draw being recorded (0 = none).
+    uint32_t dp_pass = 0;
+    VkQueryPool dp_pool = VK_NULL_HANDLE;
+    uint32_t dp_active = 0;
     // GPU profile: draws and vertex invocations (indices/vertices x instances; indirect draws count as draws only)
     // recorded in this pass, reported with its timing as "{d=<draws> v=<vertices>}".
     uint32_t prof_draws = 0;
     uint64_t prof_verts = 0;
+    // Auto-HUDLess capture (FSR 3.1 present FG): single colour target of a pass without depth/stencil, noted at pass end.
+    MlrMTLTexture* fg_color0 = nullptr;
+    bool fg_color0_load = false;
+    bool fg_color0_clear = false;
     // Per-draw breadcrumbs (forensic mode with VK_AMD_buffer_marker, draw_breadcrumb_locked): this encoder's draws in
     // recording order. A sub-encoder's list joins its root's when the parallel encoder ends; the root's (or a plain
     // encoder's) goes to its render-pass breadcrumb at endEncoding. Null until the first marked draw.
@@ -187,6 +227,16 @@ struct MlrMTLRenderCommandEncoder : objc::ObjcObject {
     uint32_t vis_active = 0;
     uint32_t vis_active_mode = 0;
     uint64_t vis_active_off = 0;
+    // Vertex source statistics of this encoder's draws (count_vertex_source), added to the run-wide counters when the
+    // encoder ends: a draw only touches its own encoder.
+    uint32_t vsrc_draws_vin = 0, vsrc_draws_pulled = 0;
+    uint64_t vsrc_verts_vin = 0, vsrc_verts_pulled = 0;
+    // "Do not wait for pipeline compiles" (metal_runtime_pso_compile_pool.inl). pass_recurring: a pass with these
+    // attachments was rendered in earlier frames too (note_recurring_pass), so a draw left out of it is drawn again
+    // next frame. pso_pending: the active PSO's pipeline was still being compiled when it was set; draws are skipped
+    // until it is ready.
+    bool pass_recurring = false;
+    bool pso_pending = false;
 };
 
 struct MlrMTLComputeCommandEncoder : objc::ObjcObject {
@@ -204,6 +254,11 @@ struct MlrMTLComputeCommandEncoder : objc::ObjcObject {
     char probe_tags[240]{};
     uint32_t probe_ndisp = 0;
     uint32_t probe_cs = 0;  // probe sequence number of this encoder (assigned at its first probed dispatch)
+    // Render-target dump (frame_probe rtdump): kernel names of the probed dispatches and the bindless slots of the
+    // textures they bind (direct [[texture(n)]] slots and descriptor-table entries), to pick the outputs to dump.
+    char rd_names[120]{};
+    uint32_t rd_slots[48]{};
+    uint32_t rd_nslots = 0;
 };
 
 // Frame probe (defined with the render-pass code): registry of large storage textures (compute outputs).

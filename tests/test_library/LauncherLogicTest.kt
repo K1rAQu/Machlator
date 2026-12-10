@@ -1,0 +1,163 @@
+// PC test of two Android-free pieces of the launcher (0.2.17):
+//  - LaunchScript: a bundle's launch shell script read as data (executable, arguments, folder, variables);
+//  - StoreInstalls: which store tab shows a game as installed, and the migration of entries from before store ids.
+// Run by tests/test_library/run_launcher_logic_test.py. The script samples are written for this test in the shapes such
+// bootstraps take (a .NET / FNA one like ScourgeBringer's, a Unity-style one, a Godot-style one); no game file is used.
+
+import com.K1rAQu.Machlator.LaunchScript
+import com.K1rAQu.Machlator.StoreInstalls
+import com.K1rAQu.Machlator.RunningGameNotice
+
+private var failures = 0
+private var checks = 0
+
+private fun check(what: String, ok: Boolean, detail: String = "") {
+    checks++
+    if (ok) println("ok   $what") else { failures++; println("FAIL $what ${if (detail.isNotEmpty()) "-- $detail" else ""}") }
+}
+
+private fun <T> eq(what: String, got: T, want: T) = check(what, got == want, "got <$got>, want <$want>")
+
+private val APP = "/storage/emulated/0/Games/Demo/Demo.app"
+private val MACOS = "$APP/Contents/MacOS"
+
+private fun parse(text: String, script: String = "$MACOS/Launch.sh") = LaunchScript.parse(text, script)
+
+fun launchScriptTests() {
+    // 1. The .NET Core bootstrap shape (backquoted dirname, uname test, export into DYLD_LIBRARY_PATH, a test on an
+    //    unset variable, chmod, then the binary with $@).
+    val dotnet = """
+        #!/bin/bash
+        # bootstrap for a .NET game
+        cd "`dirname "${'$'}0"`"
+        OSNAME=`uname`
+        if [ "${'$'}OSNAME" == "Darwin" ]; then
+        	export DYLD_LIBRARY_PATH=${'$'}DYLD_LIBRARY_PATH:./
+        	if [ "${'$'}HOST_INSERT" != "" ] && [ "${'$'}DYLD_INSERT_LIBRARIES" == "" ]; then
+        		export DYLD_INSERT_LIBRARIES="${'$'}HOST_INSERT"
+        	fi
+        else
+        	LD_LIBRARY_PATH=./
+        	export LD_LIBRARY_PATH
+        fi
+        chmod +x ./Demo
+        ./Demo ${'$'}@
+    """.trimIndent()
+    val p1 = parse(dotnet)
+    eq("dotnet: executable", p1.executable, "$MACOS/Demo")
+    eq("dotnet: no arguments", p1.args, emptyList<String>())
+    eq("dotnet: working folder", p1.workDir, MACOS)
+    eq("dotnet: DYLD_LIBRARY_PATH", p1.env["DYLD_LIBRARY_PATH"], ":./")
+    check("dotnet: no DYLD_INSERT_LIBRARIES", !p1.env.containsKey("DYLD_INSERT_LIBRARIES"), p1.env.toString())
+    check("dotnet: Linux branch skipped", !p1.env.containsKey("LD_LIBRARY_PATH"), p1.env.toString())
+
+    // 2. $(cd "$(dirname "$0")" && pwd), a variable path, exec, arguments and "$@".
+    val exec = """
+        #!/bin/sh
+        set -e
+        HERE="${'$'}(cd "${'$'}(dirname "${'$'}0")" && pwd)"
+        export GAME_DATA="${'$'}HERE/../Resources/Data"
+        export LANG=${'$'}{LANG:-en_US.UTF-8}
+        exec "${'$'}HERE/Game Binary" -screen-fullscreen 1 --data "${'$'}GAME_DATA" "${'$'}@"
+    """.trimIndent()
+    val p2 = parse(exec)
+    eq("exec: executable", p2.executable, "$MACOS/Game Binary")
+    eq("exec: arguments", p2.args, listOf("-screen-fullscreen", "1", "--data", "$MACOS/../Resources/Data"))
+    eq("exec: LANG default", p2.env["LANG"], "en_US.UTF-8")
+    eq("exec: GAME_DATA", p2.env["GAME_DATA"], "$MACOS/../Resources/Data")
+
+    // 3. A launcher.sh at the bundle's root that cd's into Contents/MacOS, an architecture test, and comments after code.
+    val root = """
+        #!/usr/bin/env bash
+        BASE=${'$'}(dirname "${'$'}0")   # the .app
+        cd "${'$'}BASE/Contents/MacOS"
+        if [[ "${'$'}(uname -m)" == "arm64" ]]; then
+          BIN=./game_arm64
+        elif [ "${'$'}(uname -m)" = "x86_64" ]; then
+          BIN=./game_x86
+        else
+          BIN=./game_any
+        fi
+        "${'$'}BIN" --windowed
+    """.trimIndent()
+    val p3 = parse(root, "$APP/launcher.sh")
+    eq("root: executable (arm64 branch)", p3.executable, "$MACOS/game_arm64")
+    eq("root: arguments", p3.args, listOf("--windowed"))
+    eq("root: working folder", p3.workDir, MACOS)
+
+    // 4. Line continuations, ';'-separated statements and a plain NAME=value prefix on the start line.
+    val cont = "#!/bin/sh\ncd \"\$(dirname \"\$0\")\"; export A=1\nMODE=fast ./Runner \\\n  --level 3 \\\n  \"\$*\"\n"
+    val p4 = parse(cont)
+    eq("cont: executable", p4.executable, "$MACOS/Runner")
+    eq("cont: arguments", p4.args, listOf("--level", "3"))
+    eq("cont: exported A", p4.env["A"], "1")
+    eq("cont: start-line variable", p4.env["MODE"], "fast")
+
+    // 5. A script that starts nothing.
+    val none = "#!/bin/sh\necho hello\n"
+    check("none: no executable", parse(none).executable == null)
+
+    // 6. A test it cannot decide is false, and noted.
+    val unknown = "#!/bin/sh\nif some_command --check; then\n ./A\nelse\n ./B\nfi\n"
+    val p6 = parse(unknown)
+    eq("unknown condition: else branch", p6.executable, "$MACOS/B")
+    check("unknown condition: noted", p6.notes.isNotEmpty())
+}
+
+fun storeInstallsTests() {
+    val dir = "/storage/emulated/0/Games"
+    val recs = listOf(
+        // Steam, with its id (0.2.17 on).
+        StoreInstalls.Rec("steam", "123", "$dir/Demo", "$dir/Demo/Demo.app"),
+        // GOG, before 0.2.17: no id yet.
+        StoreInstalls.Rec("gog", "", "$dir/Other Game", "$dir/Other Game/Other.app"),
+        // Added by hand into a folder named like a store's game.
+        StoreInstalls.Rec("", "", "", "$dir/Hand/Hand.app"),
+    )
+    check("steam row of its own game", StoreInstalls.isInstalled(recs, "steam", "123", "$dir/Demo"))
+    check("gog row of the same title is not installed", !StoreInstalls.isInstalled(recs, "gog", "999", "$dir/Demo"))
+    check("epic row of the same title is not installed", !StoreInstalls.isInstalled(recs, "epic", "Demo", "$dir/Demo"))
+    check("steam row of another id in the same folder", !StoreInstalls.isInstalled(recs, "steam", "124", "$dir/Demo"))
+    check("legacy gog entry matches by folder", StoreInstalls.isInstalled(recs, "gog", "777", "$dir/Other Game/"))
+    check("legacy gog entry is not steam's", !StoreInstalls.isInstalled(recs, "steam", "5", "$dir/Other Game"))
+    check("hand-added game is no store's", !StoreInstalls.isInstalled(recs, "steam", "1", "$dir/Hand"))
+
+    val m = StoreInstalls.migrate(recs, "gog", listOf("777" to "$dir/Other Game", "778" to "$dir/Third"))
+    eq("migration gives the legacy gog entry its id", m, mapOf(1 to "777"))
+    val ambiguous = StoreInstalls.migrate(recs, "gog", listOf("777" to "$dir/Other Game", "778" to "$dir/Other Game"))
+    eq("two games for one folder: no id", ambiguous, emptyMap<Int, String>())
+    eq("migration leaves other stores alone", StoreInstalls.migrate(recs, "steam", listOf("9" to "$dir/Other Game")), emptyMap<Int, String>())
+}
+
+fun runningGameNoticeTests() {
+    // 0.2.26: the ongoing notification named Cyberpunk 2077 for every game (Frostpunk 2 was the report).
+    val en = { e: String, _: String -> e }
+    val ru = { _: String, r: String -> r }
+    eq("notice: title is the running game", RunningGameNotice.title("Frostpunk 2"), "Frostpunk 2")
+    eq("notice: another game, its own title", RunningGameNotice.title("Lies of P"), "Lies of P")
+    eq("notice: text names the app, not a game", RunningGameNotice.text("Frostpunk 2", en), "Running in Machlator")
+    eq("notice: Russian text", RunningGameNotice.text("Frostpunk 2", ru), "Запущена в Machlator")
+    for (g in listOf("Frostpunk 2", "Stray", "Saleblazers", "", null)) {
+        val all = RunningGameNotice.title(g) + " " + RunningGameNotice.text(g, en) + " " + RunningGameNotice.text(g, ru)
+        check("notice: no other game named for <$g>", !all.contains("Cyberpunk"), all)
+    }
+    eq("notice: unknown name, app title", RunningGameNotice.title(""), "Machlator")
+    eq("notice: null name, app title", RunningGameNotice.title(null), "Machlator")
+    eq("notice: blank name, app title", RunningGameNotice.title("  \t\n "), "Machlator")
+    eq("notice: unknown name, generic text", RunningGameNotice.text(" ", en), "A game is running")
+    eq("notice: unknown name, generic Russian text", RunningGameNotice.text(null, ru), "Игра запущена")
+    eq("notice: control characters and runs of spaces", RunningGameNotice.title(" Game\u0000\n  Name\t2 "), "Game Name 2")
+    val long = "N".repeat(200)
+    val cut = RunningGameNotice.title(long)
+    eq("notice: long name capped", cut.length, RunningGameNotice.MAX_TITLE)
+    check("notice: long name ends with an ellipsis", cut.endsWith("…"), cut)
+    eq("notice: unicode name kept", RunningGameNotice.title("Киберпанк — «Ultimate» ✓"), "Киберпанк — «Ultimate» ✓")
+}
+
+fun main() {
+    launchScriptTests()
+    storeInstallsTests()
+    runningGameNoticeTests()
+    println("\n$checks checks, $failures failed")
+    if (failures != 0) kotlin.system.exitProcess(1)
+}

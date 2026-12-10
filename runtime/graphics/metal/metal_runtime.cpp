@@ -1,5 +1,10 @@
 #include "metal_api.hpp"
 #include "metal_shaders.hpp"
+#include "metal_tess.hpp"
+#include "constexpr_sampler.hpp"
+#include "indexed_draw_split.hpp"
+#include "msl_to_air.hpp"
+#include "compile_governor.hpp"
 
 #include <algorithm>
 #include <array>
@@ -7,6 +12,7 @@
 #include <cmath>
 #include <cctype>
 #include <cerrno>
+#include <cstdarg>
 #include <cstdio>
 #include <dlfcn.h>
 #include <cstring>
@@ -40,8 +46,12 @@
 #include "../../objc/objc_runtime.hpp"
 #include "../../frameworks/frameworks_core.hpp"
 #include "../framegen/lsfg_host.hpp"
+#include "../nn/nn_vk.hpp"
+#include "../../vfs/net_vfs.hpp"
 #include "../vulkan/perf_hint.hpp"
 #include "../vulkan/gpu_allocator.hpp"
+#include "../vulkan/gpu_turbo.hpp"
+#include "../vulkan/mali_counters.hpp"
 
 #include <condition_variable>
 #include <deque>
@@ -103,6 +113,9 @@ vk::VkContext* g_vk = nullptr;
 // Recording guards and shared runtime state: metal_runtime_core_state.inl
 #include "metal_runtime_core_state.inl"
 
+// Texture write history (diagnostic a game profile turns on): metal_runtime_diag_texhist.inl
+#include "metal_runtime_diag_texhist.inl"
+
 // Vulkan format helpers, render target views, barriers: metal_runtime_core_formats_barriers.inl
 #include "metal_runtime_core_formats_barriers.inl"
 
@@ -147,6 +160,12 @@ vk::VkContext* g_vk = nullptr;
 
 // Frame probe (per-frame CPU / GPU pacing diagnostics): metal_runtime_frame_probe.inl
 #include "metal_runtime_frame_probe.inl"
+
+// Scheduled shader-input watch a game profile sets up (DIAGWATCH lines): metal_runtime_diag_watch.inl
+#include "metal_runtime_diag_watch.inl"
+
+// Interface audit (UIAUDIT lines; on by itself on Adreno 840, marker machlator_ui_audit): metal_runtime_diag_ui_audit.inl
+#include "metal_runtime_diag_ui_audit.inl"
 
 // Render passes and the render command encoder: metal_runtime_rec_render_encoder.inl
 #include "metal_runtime_rec_render_encoder.inl"
@@ -202,6 +221,21 @@ void set_present_unlocked(bool on) {
 
 bool present_unlocked_requested() { return g_present_unlocked.load(std::memory_order_relaxed); }
 
+void set_present_upscaler(uint32_t mode, float sharpness) {
+    if (mode > 2) {
+        MLR_LOGW(kTag, "set_present_upscaler: unknown mode %u: bilinear", mode);
+        mode = 0;
+    }
+    sharpness = std::clamp(sharpness, 0.0f, 1.0f);
+    const uint32_t prev = present_up::g_mode.exchange(mode, std::memory_order_relaxed);
+    const float prev_sharp = present_up::g_sharp.exchange(sharpness, std::memory_order_relaxed);
+    if (prev != mode || prev_sharp != sharpness) {
+        static const char* const kNames[] = {"bilinear", "AMD FSR 1 (EASU + RCAS)", "Qualcomm SGSR 1"};
+        MLR_LOGI(kTag, "Present upscaler: %s, sharpness %.0f%% (runs while the game's frame is smaller than the "
+                 "swapchain)", kNames[mode], static_cast<double>(sharpness) * 100.0);
+    }
+}
+
 void surface_resized(uint32_t width, uint32_t height) {
     if (width == 0 || height == 0) return;
     g_surface_resized.store((static_cast<uint64_t>(width) << 32) | height, std::memory_order_release);
@@ -246,6 +280,34 @@ void report_pipelines_in_flight(int crash_tid, const char* dump_dir, void (*emit
                               s.spv_file[i][0] ? s.spv_file[i] : "(memory, dumped below)",
                               s.air_file[i][0] ? s.air_file[i] : "(memory, dumped below)");
                 emit(line);
+                // Those files are in the app's private folder, which nothing outside the app can read on a
+                // non-debuggable build (Palworld 0.1.69 log 184638: the driver's crash could only be traced through
+                // the game's own metallib). Copied next to the log, as they are (header included).
+                const char* const src_files[2] = {s.spv_file[i], s.air_file[i]};
+                const char* const dst_suffix[2] = {".cache.spv", ".fn.bin"};
+                for (int k = 0; k < 2; ++k) {
+                    if (!src_files[k][0]) continue;
+                    const int in = ::open(src_files[k], O_RDONLY | O_CLOEXEC);
+                    if (in < 0) continue;
+                    char path[512];
+                    ::mkdir(dump_dir, 0775);
+                    std::snprintf(path, sizeof(path), "%s/crash_%s%s", dump_dir, s.spv_tag[i], dst_suffix[k]);
+                    const int out = ::open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+                    size_t copied = 0;
+                    if (out >= 0) {
+                        char buf[4096];
+                        for (;;) {
+                            const ssize_t n = ::read(in, buf, sizeof(buf));
+                            if (n <= 0) break;
+                            if (::write(out, buf, static_cast<size_t>(n)) != n) break;
+                            copied += static_cast<size_t>(n);
+                        }
+                        ::close(out);
+                    }
+                    ::close(in);
+                    std::snprintf(line, sizeof(line), "  PIPELINE IN FLIGHT: copied %zu bytes -> %s\n", copied, path);
+                    emit(line);
+                }
             }
             const struct {
                 const char* suffix;
@@ -296,6 +358,10 @@ void on_app_background() {
     save_pipeline_cache_now(/*force=*/true, /*wait=*/false);
 }
 
+bool request_frame_probe(const std::string& label, const std::string& log_dir) {
+    return frame_probe::request_on_demand(label, log_dir);
+}
+
 void shutdown_flush() {
     {
         // The runner's Vulkan context goes away after this: surface_lost() must not reach it (and one that is
@@ -326,6 +392,31 @@ void get_perf_stats(MetalPerfStats& out) {
     out.gpu_fault_stubs = gpu_fault_stub_count();
 }
 
+void get_pipeline_hud_stats(PipelineHudStats& out) {
+    constexpr auto r = std::memory_order_relaxed;
+    out.building_gfx = std::max(0, g_hud_building_gfx.load(r));
+    out.building_cs = std::max(0, g_hud_building_cs.load(r));
+    out.queue_urgent = g_hud_q_urgent.load(r);
+    out.queue_background = g_hud_q_background.load(r) + g_hud_q_pool.load(r);
+    out.done_cached = g_hud_done_cached.load(r);
+    out.done_compiled = g_hud_done_compiled.load(r);
+    uint64_t hits = 0, stores = 0;
+    get_shader_disk_cache_stats(hits, stores);
+    out.translated = stores;
+    out.waits = g_pso_pool_waits.load(r) + g_cs_dispatch_compiles.load(r);
+    out.wait_ns = g_pso_pool_wait_ns.load(r) + g_cs_dispatch_compile_ns.load(r);
+    out.skips = g_cs_async_skips.load(r);
+    // The name slot the writer flipped to last; a copy torn by a writer in the same instant is retried once.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const uint64_t gen = g_hud_last_gen.load(std::memory_order_acquire);
+        const uint32_t slot = g_hud_last_slot.load(std::memory_order_acquire) & 1;
+        std::memcpy(out.last_name, g_hud_last_name[slot], sizeof(out.last_name));
+        out.last_name[sizeof(out.last_name) - 1] = 0;
+        out.last_ms_x10 = g_hud_last_ms_x10.load(r);
+        if (g_hud_last_gen.load(std::memory_order_acquire) == gen) break;
+    }
+}
+
 namespace bcn {
 void set_force(bool on);  // metal_runtime_bcn.inl
 }
@@ -345,10 +436,42 @@ void set_debug_options(const MetalDebugOptions& opts) {
     heapmem::g_alias.store(opts.heap_placement && opts.heap_aliasing, std::memory_order_relaxed);
     heapmem::g_small_chunks.store(opts.heap_placement && opts.heap_small_blocks, std::memory_order_relaxed);
     texmem::g_on.store(opts.texture_pool, std::memory_order_relaxed);
+    g_linear_alias.store(opts.linear_alias, std::memory_order_relaxed);
     g_force_shader_quirks.store(opts.force_shader_quirks, std::memory_order_relaxed);
+    set_translator_ab(opts.translator_ab);
+    MLR_LOGI(kTag, "Translator A/B (machlator_translator_ab): D3D-semantic varyings %s, [[sample_mask]] input %s, "
+             "clearUavInt %s, unguarded address offsets %s, dynamic root loads %s, texture-buffer entries %s%s",
+             (opts.translator_ab & kTranslatorAbLegacyVaryings) ? "LEGACY (per-stage fallback Locations)"
+                                                                : "fixed Locations 20..29",
+             (opts.translator_ab & kTranslatorAbLegacySampleMaskIn) ? "LEGACY (reads 0)" : "BuiltIn SampleMask",
+             (opts.translator_ab & kTranslatorAbNoClearUav) ? "LEGACY (not synthesized)" : "synthesized",
+             (opts.translator_ab & kTranslatorAbLegacyAddr64)
+                 ? "LEGACY (OpUConvert + 64-bit multiply)"
+                 : "32-bit, widened by join where the u64 split self-test fails",
+             (opts.translator_ab & kTranslatorAbLegacyRootLoad) ? "LEGACY (one pointer per word)"
+                                                                 : "chained off the first word (vectorizable)",
+             (opts.translator_ab & kTranslatorAbLegacyTexBufEntry) ? "LEGACY (three guarded loads)"
+                                                                    : "one unguarded 16-byte load",
+             (opts.translator_ab & kTranslatorAbCacheBits) ? " -- shader cache variant _a<mask>, shaders are translated anew"
+                                                           : "");
     sync_test::g_sites.store(opts.sync_test_sites, std::memory_order_relaxed);
     sync_test::g_serial.store(opts.sync_test_serial, std::memory_order_relaxed);
     g_args_delay_frames.store(opts.args_ring_delay, std::memory_order_relaxed);
+    if (g_draw_bounds_check.exchange(opts.draw_bounds_check, std::memory_order_relaxed) != opts.draw_bounds_check) {
+        MLR_LOGW(kTag, "Draw bounds check: %s", opts.draw_bounds_check ? "ON (every draw's vertex, index and indirect "
+                 "reads are checked against the buffer sizes; \"DRAW BOUNDS\" lines)" : "off");
+    }
+    g_slot_quarantine_frames.store(opts.slot_quarantine, std::memory_order_relaxed);
+    g_dbg_top_mip_only.store(opts.top_mip_only, std::memory_order_relaxed);
+    g_dbg_black_cubes.store(opts.black_cubes, std::memory_order_relaxed);
+    if (opts.top_mip_only || opts.black_cubes) {
+        MLR_LOGW(kTag, "Debug (launcher): top mip only %s, black cube maps %s (texture garbage hunt; samplers and cube "
+                 "textures made from now on)", opts.top_mip_only ? "ON" : "off", opts.black_cubes ? "ON" : "off");
+    }
+    if (opts.slot_quarantine) {
+        MLR_LOGW(kTag, "Texture slot quarantine: a freed bindless slot is reused only %u presents later (diagnostic)",
+                 opts.slot_quarantine);
+    }
     g_depth_clamp_allowed.store(opts.depth_clamp, std::memory_order_relaxed);
     {
         // Logged at start and whenever the value changes (set_debug_options may be called again).
@@ -452,15 +575,72 @@ void set_debug_options(const MetalDebugOptions& opts) {
                  "the file afterwards.");
     }
     g_clear_new_cubes = opts.clear_new_cubes;
+    g_clear_new_textures = opts.clear_new_textures;
+    if (g_clear_new_textures) {
+        MLR_LOGW(kTag, "DEBUG \"Zero new textures\": every new colour texture (not block-compressed) is cleared to zero "
+                 "when created (\"Cleared new textures\" counts in the perf log)");
+    }
     if (g_clear_new_cubes) {
         MLR_LOGW(kTag, "A/B (machlator_clear_new_cubes): new colour cube textures are cleared to zero when created");
     }
 }
 
+void add_diag_watch(DiagWatch w) { diag_watch::add(std::move(w)); }
+
+void set_diag_schedule(const DiagSchedule& s) { diag_watch::schedule(s); }
+
+void request_diag_window(const char* why) { diag_watch::request(why); }
+
 void set_fps_limit(uint32_t fps) {
     if (fps != 0 && fps < 5) fps = 5;
     if (fps > 240) fps = 240;
     g_fps_limit.store(fps, std::memory_order_relaxed);  // logged where it is applied (pace_next_drawable)
+}
+
+void set_thermal_guard(bool on) {
+    thermal_guard::g_on.store(on, std::memory_order_relaxed);
+    MLR_LOGI(kTag, "Thermal guard: %s (30 fps while the 10 s thermal headroom forecast is >= %.2f, released at <= %.2f)",
+             on ? "on" : "off", thermal_guard::kEngage, thermal_guard::kRelease);
+}
+
+void set_rt_gpu_family(bool on) {
+    g_rt_gpu_family.store(on, std::memory_order_relaxed);
+    MLR_LOGW(kTag, "Ray tracing GPU family: %s (supportsFamily: Apple8 / Apple9 answer yes while ray query is enabled; "
+             "the game may take its ray tracing path and compile shaders for Apple9)", on ? "on" : "off");
+}
+
+void set_hdr_output(bool allowed, float sdr_white_nits, float max_nits) {
+    if (!(sdr_white_nits > 1.0f)) sdr_white_nits = 203.0f;
+    if (!(max_nits > sdr_white_nits)) max_nits = sdr_white_nits;
+    g_hdr_sdr_white_nits.store(sdr_white_nits, std::memory_order_relaxed);
+    g_hdr_max_nits.store(max_nits, std::memory_order_relaxed);
+    g_hdr_allowed.store(allowed, std::memory_order_release);
+    MLR_LOGI(kTag, "HDR output: %s (a layer with wantsExtendedDynamicRangeContent + RGBA16Float gets an HDR10 "
+             "swapchain; scRGB 1.0 = %.0f nits, clipped at %.0f nits)", allowed ? "allowed" : "not allowed",
+             static_cast<double>(sdr_white_nits), static_cast<double>(max_nits));
+}
+
+bool hdr_output_on() { return g_vk && g_vk->hdr_output_active(); }
+
+void set_async_compute(bool on) {
+    if (g_async_compute.exchange(on, std::memory_order_relaxed) != on) {
+        // Since 0.1.87 the switch skips dispatches only together with the marker machlator_compute_skip (A/B): a
+        // skipped dispatch loses output the game may write only once (compute_variant, metal_runtime_pso_library.inl).
+        MLR_LOGI(kTag, "Compute pipelines: %s", !on ? "compiled at their first dispatch on the game's thread"
+                 : g_debug_opts.compute_skip ? "not waited for (compiled in the background, their dispatches skipped "
+                                               "until ready; A/B marker machlator_compute_skip)"
+                                             : "every dispatch waits for its pipeline (\"do not wait\" skips dispatches "
+                                               "only with the marker machlator_compute_skip)");
+    }
+}
+
+void set_render_pipelines_no_wait(bool on) {
+    const bool was = g_gfx_no_wait.exchange(on, std::memory_order_relaxed);
+    if (was != on || on) {
+        MLR_LOGI(kTag, "Render pipelines: %s", on ? "compiled in the background, draws of recurring scene passes are "
+                 "skipped until their pipeline is ready (launcher switch \"Do not wait for pipeline compiles\")"
+                                                  : "every draw waits for its pipeline (default)");
+    }
 }
 
 void set_low_latency(bool on) {
@@ -483,7 +663,8 @@ void set_game_fg(uint32_t engine) {
     const uint32_t pe = game_fg::g_engine.exchange(engine, std::memory_order_relaxed);
     if (pe == engine) return;
     static const char* const kNames[game_fg::kEngines] = {"MetalFX (motion vectors, else camera)", "camera reprojection",
-                                                          "motion vectors", "LSFG on the frame without the interface"};
+                                                          "motion vectors", "LSFG on the frame without the interface",
+                                                          "FSR 3.1 (AMD: the game's vectors and optical flow)"};
     MLR_LOGI(kTag, "Game frame generation: generator %s -> %s (interpolation)", kNames[pe], kNames[engine]);
 }
 
@@ -492,10 +673,17 @@ PipelineWarmupResult warm_up_pipelines() { return warm_up_pipelines_impl(); }
 
 void start_shader_pretranslation(std::vector<std::string> files) {
     if (files.empty()) return;
+    // A network game (runtime/vfs): pre-translation would fetch every shader cache file whole and keep it in the
+    // phone's cache for the run; the shaders are translated as the game asks for them instead.
+    if (vfs::active()) {
+        MLR_LOGI(kTag, "Shader pre-translation: off for a game run from a PC (%zu file(s)); shaders are translated "
+                 "when the game uses them", files.size());
+        return;
+    }
     std::thread([files = std::move(files)] {
         pthread_setname_np(pthread_self(), "mlr-pretrans");
-        // Lowest priority: the game's own threads (and the pipeline compiles) always go first.
-        setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 19);
+        // Lowest priority (the game's own threads and the pipeline compiles always go first), on the middle cores.
+        darwin::apply_compile_thread_policy("mlr-pretrans", 19);
         uint64_t hits0 = 0, stores0 = 0;
         get_shader_disk_cache_stats(hits0, stores0);
         MLR_LOGI(kTag, "Shader pre-translation: started on %zu file(s) in the background", files.size());
@@ -543,6 +731,9 @@ void get_startup_progress(int& stage, uint32_t& done, uint32_t& total) {
 
 // Metal acceleration structures on VK_KHR_acceleration_structure: metal_runtime_raytracing.inl
 #include "metal_runtime_raytracing.inl"
+
+// MTLArgumentEncoder (argument buffers filled by the CPU): metal_runtime_arg_encoder.inl
+#include "metal_runtime_arg_encoder.inl"
 
 // MetalFX classes, storage self-test, pipeline cache per driver: metal_runtime_setup_support.inl
 #include "metal_runtime_setup_support.inl"

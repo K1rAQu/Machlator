@@ -50,15 +50,20 @@ namespace {
 void on_thread_exit(void* raw) {
     auto* state = static_cast<ThreadTlsState*>(raw);
     if (!state) return;
-    // A TLV access from one of the destructors below must not use the table that is being freed: it takes the slow
-    // path and builds a fresh state (pthread runs this destructor again for it).
-    mlr_tlv_set_thread_table(nullptr);
-    // Run destructors in LIFO order like Darwin libdyld
-    for (auto it = state->destructors.rbegin(); it != state->destructors.rend(); ++it) {
-        if (it->fn) {
-            it->fn(it->obj);
-        }
+    // The destructors run with the thread's TLVs still in place, as with Darwin's libdyld: one that reads another
+    // thread_local sees its current value. Until 2026-12-09 the table was dropped first and such a read got a fresh,
+    // template-initialized block. pthread cleared the key before calling here, so it is set again for the slow path;
+    // a destructor that registers another (_tlv_atexit) appends to the list, hence pop-and-call, not iterators.
+    pthread_setspecific(g_thread_state_key, state);
+    mlr_tlv_set_thread_table(state->fast);
+    while (!state->destructors.empty()) {  // LIFO like Darwin libdyld
+        const auto d = state->destructors.back();
+        state->destructors.pop_back();
+        if (d.fn) d.fn(d.obj);
     }
+    // From here a TLV access builds a fresh state (pthread runs this destructor again for it).
+    mlr_tlv_set_thread_table(nullptr);
+    pthread_setspecific(g_thread_state_key, nullptr);
     for (void* ptr : state->fast) std::free(ptr);
     for (auto& [id, ptr] : state->overflow) {
         std::free(ptr);

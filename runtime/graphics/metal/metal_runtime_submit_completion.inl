@@ -94,14 +94,24 @@ void* adopt_cb_transient(MlrMTLCommandBuffer* cb, objc::ObjcObject* obj, bool re
 }
 
 void release_guest_block(void* raw);
+void vis_check_on_complete(MlrMTLCommandBuffer* cb, bool read);  // metal_runtime_rec_draw_dispatch.inl
+void vis_stats_line(double secs);                                  // same
 
 // A command buffer that dies without having been committed: drop what was queued for its completion, so that a
 // later command buffer at the same address does not inherit it. (A committed one has handed it to the completion
 // thread already.)
+void cb_drop_unsubmitted(MlrMTLCommandBuffer* cb);  // metal_runtime_submit_cmd_pools.inl
 void cmd_buffer_dtor(objc::ObjcObject* o) {
     // Phase 2 item 4 state kept in the object itself (all empty for a command buffer that completed: commit dropped its
     // args ring references, trace_submit took its trace, the completion thread released its inline keeps).
     auto* cb = static_cast<MlrMTLCommandBuffer*>(o);
+    // Never committed: its pools, fence and acquire semaphore (a commit hands them to a RetiredCmdBatch and clears them).
+    if (cb->cmd != VK_NULL_HANDLE || cb->pool != VK_NULL_HANDLE || cb->fence != VK_NULL_HANDLE ||
+        cb->acquire_sem != VK_NULL_HANDLE || cb->render_done_sem != VK_NULL_HANDLE) {
+        cb_drop_unsubmitted(cb);
+    }
+    host_read_drop(cb);  // before the keeps below go: never committed, its copies for the CPU never happen
+    vis_check_on_complete(cb, false);  // uncommitted: the slots were never written
     args_release_refs(cb);
     (void)take_cb_trace(cb);
     const uint32_t kept = std::min(cb->keep_n.exchange(0, std::memory_order_acq_rel), MlrMTLCommandBuffer::kKeepInline);
@@ -126,6 +136,23 @@ void cmd_buffer_dtor(objc::ObjcObject* o) {
 }
 
 void drawable_dtor(objc::ObjcObject* o) {
+    {
+        // A composited drawable released without presentDrawable: its acquire semaphore (signalled by the acquire) was
+        // never handed to a command buffer. presentDrawable: retains the drawable, so acquire_taken is final here. (A
+        // direct swapchain drawable shares the semaphore with its texture wrapper, which owns it.)
+        auto* drw = static_cast<MlrCAMetalDrawable*>(o);
+        if (drw->composite && !drw->acquire_taken && drw->acquire_sem != VK_NULL_HANDLE && g_vk &&
+            g_vk->device() != VK_NULL_HANDLE) {
+            vkDestroySemaphore(g_vk->device(), drw->acquire_sem, nullptr);
+            drw->acquire_sem = VK_NULL_HANDLE;
+        }
+        if (drw->texture_retained && drw->texture) {
+            MlrMTLTexture* t = drw->texture;
+            drw->texture = nullptr;
+            drw->texture_retained = false;
+            objc::release_object(t);
+        }
+    }
     std::vector<void*> handlers;
     {
         std::lock_guard lock(g_cbsync_mtx);
@@ -500,6 +527,7 @@ void completion_thread_main() {
             bool warned = false;
             for (;;) {
                 const VkResult r = vkWaitForFences(g_vk->device(), 1, &pc.fence, VK_TRUE, 100000000ULL);
+                bc_sample_landings();  // forensic mode: landing times of the breadcrumbs (dump_breadcrumbs)
                 if (r == VK_SUCCESS) break;
                 if (r == VK_TIMEOUT) {
                     if (!warned && mono_now_ns() - wait_start > 5000000000LL) {
@@ -509,7 +537,16 @@ void completion_thread_main() {
                         // Name the stuck work now, while its command buffer is still inside the breadcrumb
                         // window (the game keeps submitting until the driver declares DEVICE_LOST).
                         static std::atomic<bool> s_hang_dumped{false};
-                        if (!s_hang_dumped.exchange(true)) dump_breadcrumbs(true);
+                        if (!s_hang_dumped.exchange(true)) {
+                            dump_breadcrumbs(true);
+                            // A hang does not always end in DEVICE_LOST: the player closes the game, or the
+                            // system kills it (Frostpunk 2, 0.1.84: command buffer #6103 hung, no device loss, no
+                            // tombstone). Point at the Debug switch here as well, as the DEVICE_LOST path does.
+                            if (!g_bc_forensic) {
+                                MLR_LOGW(kTag, "GPU hang: to find the hanging pass or dispatch, turn on launcher Debug "
+                                         "-> \"GPU breadcrumbs\" and repeat the same steps");
+                            }
+                        }
                     }
                     continue;
                 }
@@ -558,6 +595,7 @@ void completion_thread_main() {
             if (s.value && s.value->load(std::memory_order_acquire) < s.target) set_shared_event_value(s.event, s.value, s.target);
             g_stat_signals.fetch_add(1, std::memory_order_relaxed);
         }
+        if (pc.cb) vis_check_on_complete(pc.cb, status == 4);  // before the game's handlers can read the slots
         g_stat_handlers.fetch_add(pc.sync.completed_handlers.size(), std::memory_order_relaxed);
         invoke_cb_handlers(pc.sync.completed_handlers, pc.cb);
         for (MlrCAMetalDrawable* d : pc.sync.presented) {
@@ -611,6 +649,7 @@ void enqueue_completion(MlrMTLCommandBuffer* cb, VkFence fence) MLR_REQUIRES(g_s
             pc.sync = std::move(it->second);
             g_cbsync.erase(it);
         }
+        cb->sync_taken = true;  // later handlers have no entry to go into (cb_add_scheduled_handler)
     }
     {
         std::lock_guard lock(g_cq_mtx);
@@ -647,13 +686,19 @@ void cb_add_completed_handler(MlrMTLCommandBuffer* cb, objc::SEL, void* block) {
 }
 void cb_add_scheduled_handler(MlrMTLCommandBuffer* cb, objc::SEL, void* block) {
     if (!cb || !block) return;
-    if (cb->status.load(std::memory_order_acquire) >= 3) {
-        std::vector<void*> one{darwin_Block_copy(block)};
-        invoke_cb_handlers(one, cb);
-        return;
+    void* copy = darwin_Block_copy(block);
+    {
+        // Until the completion thread has its entry the handler goes with it; once enqueue_completion took the entry
+        // (sync_taken, same lock) the buffer is submitted, i.e. scheduled: the handler runs now. Up to 2026-12-09 a
+        // handler added between that hand-over and status 3 went into a new entry that nothing ran (dropped at dealloc).
+        std::lock_guard lock(g_cbsync_mtx);
+        if (!cb->sync_taken && cb->status.load(std::memory_order_acquire) < 3) {
+            g_cbsync[cb].scheduled_handlers.push_back(copy);
+            return;
+        }
     }
-    std::lock_guard lock(g_cbsync_mtx);
-    g_cbsync[cb].scheduled_handlers.push_back(darwin_Block_copy(block));
+    std::vector<void*> one{copy};
+    invoke_cb_handlers(one, cb);
 }
 void drawable_add_presented_handler(MlrCAMetalDrawable* d, objc::SEL, void* block) {
     if (!d || !block) return;
@@ -771,7 +816,32 @@ void on_cpu_signal(const void* ev, uint64_t v) {
         e = g_early.erase(e);
     }
 }
+
+// The event is being freed: its entries go, so that an event allocated at the same address later does not inherit
+// "already committed" values (which would let ev_order skip the present gate for it).
+void forget(const void* ev) {
+    std::lock_guard lock(g_cbsync_mtx);
+    g_committed.erase(ev);
+    std::erase_if(g_early, [ev](const Early& e) { return e.event == ev; });
+}
 }  // namespace ev_order
+
+// dtor of MTLSharedEvent objects (newSharedEvent): listeners still waiting for a value that never came are dropped
+// (their blocks released, not run), and the event-order bookkeeping of the address goes. Up to 2026-12-09 nothing
+// was removed when an event died.
+void shared_event_dtor(objc::ObjcObject* ev) {
+    std::vector<void*> blocks;
+    {
+        std::lock_guard lock(g_ev_mtx);
+        auto it = g_ev_listeners.find(ev);
+        if (it != g_ev_listeners.end()) {
+            for (const auto& l : it->second) blocks.push_back(l.block);
+            g_ev_listeners.erase(it);
+        }
+    }
+    for (void* b : blocks) release_guest_block(b);
+    ev_order::forget(ev);
+}
 
 void cb_queue_event_wait(MlrMTLCommandBuffer* cb, void* ev, std::atomic<uint64_t>* value, uint64_t v) {
     if (!cb || !ev || !value) return;
@@ -791,6 +861,14 @@ void cb_queue_event_signal(MlrMTLCommandBuffer* cb, void* ev, std::atomic<uint64
     CbSyncInfo& info = g_cbsync[cb];
     info.signals.push_back({value, ev, v});
     info.keep.push_back(static_cast<objc::ObjcObject*>(ev));
+}
+
+// host_read_wait (mem_resources, declared there): blocks until submission `seq` completed or `max_ns` passed.
+bool host_read_wait_gpu(uint64_t seq, int64_t max_ns) {
+    if (g_completed_seq.load(std::memory_order_acquire) >= seq) return true;
+    std::unique_lock lock(g_cq_mtx);
+    return g_done_cv.wait_for(lock, std::chrono::nanoseconds(max_ns),
+                              [seq] { return g_completed_seq.load(std::memory_order_acquire) >= seq; });
 }
 
 // Blocks until the command buffer's GPU work finished (no-op for never-committed buffers, which Metal
