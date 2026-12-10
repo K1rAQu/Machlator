@@ -145,6 +145,13 @@ class DmgInstallUi(
 
         /** Null when games can be installed into [dir] (it can be made and written to), else why not. */
         fun folderProblem(dir: File): String? {
+            if (StoragePaths.missingVolume(dir.path) != null) return driveAway()
+            if (StorageVolumes.readOnly(dir)) return tr("the drive is connected for reading only. With NTFS this happens when Windows did " +
+                "not let go of it: in Windows use \"Safely remove\", or check the drive for errors, and connect it again",
+                "накопитель подключён только для чтения. С NTFS так бывает, если Windows его не отпустила: в Windows выберите " +
+                    "«Безопасное извлечение» или проверьте диск на ошибки и подключите снова",
+                "накопичувач підключено лише для читання. З NTFS так буває, якщо Windows його не відпустила: у Windows виберіть " +
+                    "«Безпечне вилучення» або перевірте диск на помилки й підключіть знову")
             if (!dir.isDirectory && !dir.mkdirs()) return tr("the folder cannot be created", "папку не удаётся создать", "папку не вдається створити")
             val probe = File(dir, ".machlator_write_test")
             return try {
@@ -152,23 +159,25 @@ class DmgInstallUi(
                 probe.delete()
                 null
             } catch (e: Exception) {
-                tr("the app cannot write there", "приложение не может туда писать", "застосунок не може туди писати")
+                tr("the app cannot write there", "приложение не может туда писать", "застосунок не може туди писати") +
+                    (e.message?.let { " ($it)" } ?: "")
             }
         }
 
+        fun driveAway(): String = tr("the drive is not connected", "накопитель не подключён", "накопичувач не підключено")
+
         /**
-         * The storage volume a path lies on ("/storage/emulated/0", "/storage/1A2B-3C4D"): an image is only used up
+         * The storage volume a path lies on ([StoragePaths.volumeRoot]): an image is only used up
          * in place when the game is unpacked onto the same volume; onto another one the game needs its full size there.
          */
         fun volumeOf(f: File): String {
             val p = f.absolutePath.let { if (it == "/sdcard" || it.startsWith("/sdcard/")) "/storage/emulated/0" + it.removePrefix("/sdcard") else it }
-            Regex("^/storage/emulated/\\d+").find(p)?.let { return it.value }
-            Regex("^/storage/[^/]+").find(p)?.let { return it.value }
-            return "/" + p.trimStart('/').substringBefore('/')
+            return StoragePaths.volumeRoot(p) ?: ("/" + p.trimStart('/').substringBefore('/'))
         }
 
         /** Free bytes on the volume of [dir] (asked of its nearest folder that exists). */
         fun freeBytes(dir: File): Long {
+            if (StoragePaths.missingVolume(dir.path) != null) return 0L
             var d: File? = dir
             while (d != null && !d.exists()) d = d.parentFile
             return runCatching { StatFs((d ?: Environment.getExternalStorageDirectory()).path).availableBytes }.getOrDefault(0L)
@@ -196,7 +205,9 @@ class DmgInstallUi(
                 when {
                     volume == "primary" -> return "/storage/emulated/0/$rest"
                     volume == "raw" -> return rest
-                    volume.matches(Regex("[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}")) -> return "/storage/$volume/$rest"
+                    // A memory card or a USB drive: no other provider names its files "<volume>:<path>".
+                    uri.authority == "com.android.externalstorage.documents" ->
+                        StorageVolumes.resolve(activity, id, folder = false).path?.let { return it }
                     // "Downloads", "Recent" and the media categories (user report, 2026-12-09:
                     // com.android.providers.media.documents/document/document:352442, and the Downloads
                     // provider's "msf:<id>"): the id is the file's row in MediaStore, whose DATA column is its path

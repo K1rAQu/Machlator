@@ -388,11 +388,16 @@ object StoreJob {
 
     private fun storeName(job: Job) = when (job.store) { "steam" -> "Steam"; "gog" -> "GOG"; "epic" -> "Epic"; else -> job.store }
 
+    private fun driveAway(): String = tr("The drive this game is downloaded to is not connected. Connect it and continue: what is downloaded stays.",
+        "Накопитель, на который скачивается игра, не подключён. Подключите его и продолжите: скачанное останется.",
+        "Накопичувач, на який завантажується гра, не підключено. Підключіть його та продовжіть: завантажене залишиться.")
+
     /** A download's error in a few words for its card; the whole text is in the store log. */
     fun shortError(job: Job, e: Throwable): String {
         val m = e.message ?: e.toString()
         val shop = storeName(job)
         return when {
+            m.contains(StoragePaths.NOT_CONNECTED) -> driveAway()
             m.contains("not enough room") -> tr("Not enough free space on the storage.", "Не хватает свободного места в памяти.",
                 "Не вистачає вільного місця в пам'яті.")
             m.contains("could not be written") -> tr("The game's folder could not be written to.", "Не удалось записать в папку игры.",
@@ -449,7 +454,8 @@ object StoreJob {
             job.prep = null
             when {
                 job.stop -> end(app, job, State.PAUSED, null)  // paused or cancelled meanwhile: not a failure
-                p == null || s == null -> end(app, job, State.FAILED, why ?: "?")
+                p == null || s == null -> end(app, job, State.FAILED,
+                    if (why?.contains(StoragePaths.NOT_CONNECTED) == true) driveAway() else why ?: "?")
                 p.dest.absolutePath != job.dest -> end(app, job, State.FAILED, "the folder changed: ${p.dest} / ${job.dest}")
                 else -> { job.plan = p; job.source = s; run(app, job, p, s) }
             }

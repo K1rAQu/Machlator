@@ -243,11 +243,12 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
     }
 
     /**
-     * Takes back what the journal says of files that are no longer there, or not of their full length (the player
-     * deleted the folder or a file of it while the download was paused). Without this [downloadMissing] would make
-     * such a file anew as an empty one of full length, skip its recorded chunks and, where it was also recorded as
-     * checked, never look at it again: the game would be installed with files full of zeros. Written to the journal
-     * before anything is created in the folder, so that a kill in between cannot bring the old records back.
+     * Takes back what the journal says of data that is no longer there: of files that are gone or longer than they
+     * should be, and of chunks behind the end of a file (the player deleted the folder or a file of it while the
+     * download was paused). A file not yet complete is shorter than it will be ([downloadMissing]): its chunks in front
+     * of its end stay. Without this [downloadMissing] would skip the recorded chunks and, where the file was also
+     * recorded as checked, never look at it again: the game would be installed with holes in its files. Written to the
+     * journal before anything is created in the folder, so that a kill in between cannot bring the old records back.
      */
     private fun dropVanished(plan: Plan, journal: Journal, jf: File) {
         if (journal.chunks.isEmpty() && journal.verified.isEmpty()) return
@@ -257,10 +258,12 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
             val recorded = f.chunks.indices.filter { key(fi, it) in journal.chunks }
             val checked = fi in journal.verified
             if (recorded.isEmpty() && !checked) continue
-            val file = File(plan.dest, f.path)
-            if (file.isFile && file.length() == f.size) continue
+            val length = File(plan.dest, f.path).let { if (it.isFile) it.length() else -1L }
+            if (length == f.size) continue
+            val lost = recorded.filter { length > f.size || f.chunks[it].offset + f.chunks[it].size > length }
+            if (lost.isEmpty() && !checked) continue
             files++
-            for (ci in recorded) { lines.append("x\t$fi\t$ci\n"); journal.chunks -= key(fi, ci) }
+            for (ci in lost) { lines.append("x\t$fi\t$ci\n"); journal.chunks -= key(fi, ci) }
             if (checked) { lines.append("u\t$fi\n"); journal.verified -= fi }
         }
         if (files == 0) return
@@ -270,13 +273,15 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
 
     /**
      * Before a download, in its preparation: what the destination already holds of these files is looked at once
-     * (every chunk of a file of the right length whose data matches its checksum is recorded as downloaded), so the
+     * (every chunk of a file not longer than it should be whose data matches its checksum is recorded as downloaded), so the
      * download does not fetch it again and the room asked for is what is really missing. Nothing is looked at, and
      * nothing written, when the folder does not exist yet (a clean install) or this was done before. [progress] gets
      * (files looked at, files to look at). Returns the journal; false in [first] when [stop] said so (what was found
      * so far is kept in the journal, a later look goes on with the rest).
      */
     fun adoptExisting(plan: Plan, progress: (Long, Long) -> Unit = { _, _ -> }, stop: () -> Boolean = { false }): Pair<Boolean, Journal> {
+        // An unplugged drive looks like a folder whose files are all gone: what the journal knows of them must stay.
+        StoragePaths.missingVolume(plan.dest.path)?.let { throw IllegalStateException(StoragePaths.NOT_CONNECTED + it) }
         val journal = readJournal(plan)
         if (journal.adopted && plan.dest.isDirectory) {
             dropVanished(plan, journal, openJournal(plan, journal))
@@ -305,6 +310,8 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
 
     fun run(plan: Plan, threads: Int, progress: (Long, Long, Int) -> Unit, stop: () -> Boolean): Outcome {
         if (source.servers < 1) throw IllegalStateException("no content server")
+        // An unplugged drive looks like a folder whose files are all gone: what the journal knows of them must stay.
+        StoragePaths.missingVolume(plan.dest.path)?.let { throw IllegalStateException(StoragePaths.NOT_CONNECTED + it) }
         val journal = readJournal(plan)
         val jf = openJournal(plan, journal)
         dropVanished(plan, journal, jf)
@@ -317,7 +324,10 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         plan.dest.mkdirs()
         val free = plan.dest.usableSpace
         if (remaining(plan, journal) > 0 && free < need) throw IllegalStateException("not enough room: $need bytes needed, $free free")
-        for (d in plan.folders) File(plan.dest, d).mkdirs()
+        for (d in plan.folders) {
+            if (stop()) return Outcome.PAUSED
+            File(plan.dest, d).mkdirs()
+        }
 
         val total = plan.bytes
         for (round in 1..2) {
@@ -338,8 +348,8 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
     }
 
     /**
-     * Takes over what is already in the folder: every chunk not yet in the journal, of an existing file of the right
-     * length, whose data matches its checksum is recorded as downloaded. [progress] gets (files looked at, files to
+     * Takes over what is already in the folder: every chunk not yet in the journal, of an existing file not longer than
+     * it should be (one whose download was not finished is shorter), whose data matches its checksum is recorded as downloaded. [progress] gets (files looked at, files to
      * look at). Ends with "a" in the journal; returns false when [stop] said so (what was found so far is kept).
      */
     private fun adopt(plan: Plan, journal: Journal, jf: File, progress: (Long, Long) -> Unit, stop: () -> Boolean): Boolean {
@@ -355,11 +365,11 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
                     progress(fi.toLong(), all)
                 }
                 if (f.size > 0 && f.chunks.indices.any { key(fi, it) !in journal.chunks } &&
-                    File(plan.dest, f.path).let { it.isFile && it.length() == f.size }) present += IndexedValue(fi, f)
+                    File(plan.dest, f.path).let { it.isFile && it.length() in 1..f.size }) present += IndexedValue(fi, f)
             }
         }
         if (present.isNotEmpty()) {
-            val bytes = present.sumOf { it.value.size }
+            val bytes = present.sumOf { File(plan.dest, it.value.path).length() }
             log("download: ${present.size} of ${plan.files.size} files are already in the folder: checking them ($bytes bytes)")
             val md = MessageDigest.getInstance(source.hashAlgorithm)
             var buf = ByteArray(1 shl 20)
@@ -369,8 +379,9 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
             for ((n, entry) in present.withIndex()) {
                 val (fi, f) = entry
                 val good = ArrayList<Int>()
+                val length = File(plan.dest, f.path).length()
                 // Pieces without digests of their own (Epic): the whole file against its checksum, all or nothing.
-                if (f.chunks.all { it.id.isEmpty() } && f.hash.isNotEmpty()) {
+                if (length == f.size && f.chunks.all { it.id.isEmpty() } && f.hash.isNotEmpty()) {
                     md.reset()
                     File(plan.dest, f.path).inputStream().use { input ->
                         while (true) {
@@ -388,6 +399,7 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
                     for ((ci, c) in f.chunks.withIndex()) {
                         if (stop()) return false
                         if (key(fi, ci) in journal.chunks || c.id.isEmpty()) continue  // no digest of its own: not adoptable
+                        if (c.offset + c.size > length) break  // the file ends before it
                         if (buf.size < c.size) buf = ByteArray(c.size)
                         raf.seek(c.offset)
                         raf.readFully(buf, 0, c.size)
@@ -415,13 +427,14 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
     }
 
     /** A chunk waiting its turn; after a failure it waits [at] out before it is asked for again. */
-    private class Task(val fi: Int, val ci: Int) : Delayed {
+    private class Task(val fi: Int, val ci: Int, val order: Int) : Delayed {
         @Volatile var at = 0L  // System.nanoTime() from which it may be asked for
         var temporary = 0      // failures that pass (a busy server, the network)
         var refused = 0        // refusals (401/403/404/410) and errors of no known kind
         var damaged = 0        // data that did not match its checksum
         override fun getDelay(unit: TimeUnit): Long = unit.convert(at - System.nanoTime(), TimeUnit.NANOSECONDS)
-        override fun compareTo(other: Delayed): Int = getDelay(TimeUnit.NANOSECONDS).compareTo(other.getDelay(TimeUnit.NANOSECONDS))
+        // Those ready at the same time go in the order of the files: each file grows from its start to its end.
+        override fun compareTo(other: Delayed): Int { val o = other as Task; return if (at != o.at) at.compareTo(o.at) else order.compareTo(o.order) }
     }
 
     private fun downloadMissing(plan: Plan, threads: Int, journal: Journal, jf: File, total: Long,
@@ -432,18 +445,24 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         val leftInFile = HashMap<Int, AtomicInteger>()
         val queue = DelayQueue<Task>()
         var count = 0
-        plan.files.forEachIndexed { fi, f ->
+        val started = System.nanoTime()
+        for ((fi, f) in plan.files.withIndex()) {
+            if (fi % 64 == 0 && stop()) return Outcome.PAUSED
             val file = File(plan.dest, f.path)
             val missing = f.chunks.indices.filter { key(fi, it) !in journal.chunks }
-            if (missing.isEmpty() && file.isFile && file.length() == f.size) return@forEachIndexed
-            file.parentFile?.mkdirs()
-            // The file gets its full length at once (a sparse file: no room is taken until data is written).
-            if (!file.isFile || file.length() != f.size) RandomAccessFile(file, "rw").use { it.setLength(f.size) }
+            val length = if (file.isFile) file.length() else -1L
+            if (missing.isEmpty() && length == f.size) continue
+            if (length < 0) file.parentFile?.mkdirs()
+            // A file is never given its full length ahead of its data. Up to 0.3.15 every file was, before the first
+            // chunk: nothing on the phone's own storage, which keeps holes, but a USB drive (exFAT, NTFS) may fill the
+            // whole length with zeros then - the size of the game written at 0%, deaf to a pause (user, 2026-12-10).
+            if (length > f.size || f.size == 0L) RandomAccessFile(file, "rw").use { it.setLength(f.size) }
             if (missing.isNotEmpty()) {
                 leftInFile[fi] = AtomicInteger(missing.size)
-                for (ci in missing) { queue += Task(fi, ci); count++ }
+                for (ci in missing) { queue += Task(fi, ci, count); count++ }
             }
         }
+        log("download: ${plan.files.size} files looked through in ${(System.nanoTime() - started) / 1_000_000} ms, into ${plan.dest}")
         if (count == 0) return Outcome.DONE
         val workers = threads.coerceIn(1, 16)
         log("download: $count chunks to download, $workers at a time, ${source.servers} servers, at most $PER_SERVER at a time from one server")

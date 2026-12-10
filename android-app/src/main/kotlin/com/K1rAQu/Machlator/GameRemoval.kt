@@ -43,12 +43,8 @@ object GameRemoval {
 
     // ------------------------------------------------------------------ what may be deleted
 
-    /** The storage volume a real path lies on: /storage/emulated/<user> or /storage/<volume>; null off shared storage. */
-    fun volumeRoot(canon: String): String? {
-        Regex("^/storage/emulated/\\d+(?=/|$)").find(canon)?.let { return it.value }
-        Regex("^/storage/[^/]+(?=/|$)").find(canon)?.let { if (it.value != "/storage/self" && it.value != "/storage/emulated") return it.value }
-        return null
-    }
+    /** The storage volume a real path lies on (the phone's storage, a memory card, a USB drive); null off shared storage. */
+    fun volumeRoot(canon: String): String? = StoragePaths.volumeRoot(canon)
 
     private fun canon(f: File): File? = runCatching { f.canonicalFile }.getOrNull()
     private fun inside(child: File, parent: File): Boolean = child.path == parent.path || child.path.startsWith(parent.path + "/")

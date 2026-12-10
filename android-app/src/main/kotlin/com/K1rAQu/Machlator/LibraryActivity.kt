@@ -1154,17 +1154,10 @@ class LibraryActivity : Activity() {
             REQ_PICK_INSTALL_DIR -> {
                 val onPicked = pendingFolderPick
                 pendingFolderPick = null
-                val path = treeUriToPath(uri)
+                val place = treePlace(uri)
+                val path = place?.path
                 if (path == null) {
-                    AlertDialog.Builder(this)
-                        .setTitle(tr("This folder cannot be used", "Эту папку использовать нельзя", "Цю папку використати не можна"))
-                        .setMessage(tr("The chosen place has no ordinary file path ($uri). Choose a folder in the phone's " +
-                            "storage or on a memory card.", "У выбранного места нет обычного пути к файлам ($uri). Выберите папку " +
-                            "в памяти телефона или на карте памяти.",
-                                "У вибраного місця немає звичайного шляху до файлів ($uri). Виберіть папку в пам'яті " +
-                                "телефона або на карті пам'яті."))
-                        .setPositiveButton("OK", null)
-                        .show()
+                    folderWithoutPath(uri, place?.report.orEmpty())
                 } else {
                     onPicked?.invoke(File(path))
                 }
@@ -1191,18 +1184,10 @@ class LibraryActivity : Activity() {
                 }
             }
             REQ_PICK_TREE -> {
-                val path = treeUriToPath(uri)
+                val place = treePlace(uri)
+                val path = place?.path
                 if (path == null) {
-                    AlertDialog.Builder(this)
-                        .setTitle(tr("This folder cannot be used", "Эту папку использовать нельзя", "Цю папку використати не можна"))
-                        .setMessage(tr("The chosen place has no ordinary file path ($uri). Choose a folder in the " +
-                            "phone's storage or on a memory card.",
-                            "У выбранного места нет обычного пути к файлам ($uri). Выберите папку в памяти телефона " +
-                                "или на карте памяти.",
-                            "У вибраного місця немає звичайного шляху до файлів ($uri). Виберіть папку в пам'яті телефона " +
-                            "або на карті пам'яті."))
-                        .setPositiveButton("OK", null)
-                        .show()
+                    folderWithoutPath(uri, place?.report.orEmpty())
                 } else {
                     scanFolder(File(path))
                 }
@@ -1210,22 +1195,22 @@ class LibraryActivity : Activity() {
         }
     }
 
-    /**
-     * Document tree id -> path: "primary:Games/X" is /storage/emulated/0/Games/X, "<volume>:Games/X" (a memory card or
-     * USB drive, e.g. "1A2B-3C4D") is /storage/<volume>/Games/X, "raw:/path" is the path itself.
-     */
-    private fun treeUriToPath(uri: Uri): String? {
-        val docId = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull() ?: return null
-        val colon = docId.indexOf(':')
-        if (colon <= 0) return null
-        val volume = docId.substring(0, colon)
-        val rest = docId.substring(colon + 1)
-        return when {
-            volume == "primary" -> "/storage/emulated/0/$rest".trimEnd('/')
-            volume == "raw" -> rest
-            volume.matches(Regex("[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}")) -> "/storage/$volume/$rest".trimEnd('/')
-            else -> null
-        }
+    /** The folder chosen in the system's picker as a path: the phone's storage, a memory card or a USB drive. */
+    private fun treePlace(uri: Uri): StorageVolumes.Found? =
+        runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull()?.let { StorageVolumes.resolve(this, it, folder = true) }
+
+    /** [tried]: the places looked at and what the system answered, for a report from the player. */
+    private fun folderWithoutPath(uri: Uri, tried: String) {
+        AlertDialog.Builder(this)
+            .setTitle(tr("This folder cannot be used", "Эту папку использовать нельзя", "Цю папку використати не можна"))
+            .setMessage(tr("The phone does not let the app open this place as ordinary files. Choose a folder in the phone's " +
+                "storage, on a memory card or on a USB drive.",
+                "Телефон не даёт приложению открыть это место как обычные файлы. Выберите папку в памяти телефона, на карте " +
+                    "памяти или на USB-накопителе.",
+                "Телефон не дає застосунку відкрити це місце як звичайні файли. Виберіть папку в пам'яті телефона, на карті " +
+                    "пам'яті або на USB-накопичувачі.") + "\n\n" + tried.ifEmpty { uri.toString() })
+            .setPositiveButton("OK", null)
+            .show()
     }
 
     private fun scanFolder(folder: File) {
