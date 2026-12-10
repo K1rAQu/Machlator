@@ -128,8 +128,13 @@ object SteamStore {
     // ---------------------------------------------------------------- the session
 
     /** A session that is connected and logged on with the kept token. Throws with the reason when that fails. */
-    @Synchronized
-    private fun session(ctx: Context): SteamSession {
+    private fun session(ctx: Context): SteamSession = synchronized(logonLock) { sessionNow(ctx) }
+
+    /** Held while Steam is connected to and logged on to (seconds, with a bad network minutes): not the object's own
+     *  monitor, which [load] takes on the UI thread when the tab opens. */
+    private val logonLock = Any()
+
+    private fun sessionNow(ctx: Context): SteamSession {
         session?.let { if (sessionReady && it.alive) return it }
         val p = prefs(ctx)
         val name = p.getString("account", null)
@@ -184,6 +189,7 @@ object SteamStore {
     private fun device() = "Machlator (${android.os.Build.MODEL})"
 
     private fun signedIn(ctx: Context, s: SteamSession, signed: SteamSession.SignedIn, gen: Int) {
+        if (gen != generation) return  // given up meanwhile: what Steam issued is not kept
         prefs(ctx).edit().putString("account", signed.account).putString("token", signed.refreshToken).apply()
         if (account != signed.account) { games = emptyList(); updatedAt = 0; gamesOnAccount = 0 }
         account = signed.account
@@ -273,6 +279,7 @@ object SteamStore {
     fun signOut(ctx: Context) {
         generation++
         prefs(ctx).edit().clear().apply()
+        SteamHost.signOut(ctx.applicationContext)
         libraryFile(ctx).delete()
         account = null; games = emptyList(); updatedAt = 0; gamesOnAccount = 0
         auth = Auth.SIGNED_OUT; error = null
@@ -582,7 +589,7 @@ object SteamStore {
      * Reads the game's file lists, looks at its executable and its files, and - with [adopt] - at what the folder
      * already holds. [prep] shows each stage and can cancel between them ([StorePrep.Cancelled] is thrown).
      */
-    private fun prepareNow(app: Context, game: SteamSession.Game, parent: File, prep: StorePrep?, adopt: Boolean): Prepared =
+    private fun prepareNow(app: Context, game: SteamSession.Game, dest: File, prep: StorePrep?, adopt: Boolean): Prepared =
         synchronized(prepareLocks.getOrPut(game.appId) { Any() }) {
             prep?.check()
             val s = session(app)
@@ -591,7 +598,7 @@ object SteamStore {
                 "Steam не назвав серверів із файлами"))
             prep?.stage(StorePrep.Stage.FILE_LISTS)
             val choice = choiceFor(app, game)
-            val steam = SteamDownload(s, ::log).plan(game, StoreJob.folderFor(parent, game.name, "Steam ${game.appId}"),
+            val steam = SteamDownload(s, ::log).plan(game, dest,
                 StoreJob.journalDir(app, "steam", game.appId.toString()), servers, choice = choice, cacheDir = manifestCache(app), prep = prep,
                 reconnect = { reconnect(app) })
             prep?.stage(StorePrep.Stage.PROCESSOR)
@@ -621,7 +628,7 @@ object SteamStore {
     fun prepare(ctx: Context, game: SteamSession.Game, parent: File, prep: StorePrep, done: (Prepared?, String?) -> Unit) {
         val app = ctx.applicationContext
         worker("prepare") {
-            val p = try { prepareNow(app, game, parent, prep, adopt = true) } catch (e: StorePrep.Cancelled) {
+            val p = try { prepareNow(app, game, StoreJob.destFor(app, "steam", game.appId.toString(), parent, game.name, "Steam ${game.appId}"), prep, adopt = true) } catch (e: StorePrep.Cancelled) {
                 log("prepare: ${game.name}: cancelled by the player")
                 return@worker
             } catch (e: Throwable) {
@@ -642,11 +649,10 @@ object SteamStore {
             "Гри вже немає у списку: оновіть список"))
         else worker("resume") {
             try {
-                val dest = File(job.dest)
-                val p = prepareNow(ctx.applicationContext, game, dest.parentFile ?: dest, job.prep, adopt = false)
-                if (p.remaining > 0 && p.free < p.room) done(null, null, tr("Not enough room to continue", "Не хватает места, чтобы продолжить",
-                    "Не вистачає місця, щоб продовжити"))
-                else done(p.plan, p.steam, null)
+                val p = prepareNow(ctx.applicationContext, game, File(job.dest), job.prep, adopt = false)
+                // No look at the room here: after an update of the game in the store the journal starts anew, and what
+                // the folder holds is taken over only by StoreDownload.run, which then asks for what is really missing.
+                done(p.plan, p.steam, null)
             } catch (e: StorePrep.Cancelled) {
                 log("resume: stopped by the player")
                 done(null, null, "stopped")

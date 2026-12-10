@@ -8,6 +8,7 @@
 #include <android/fdsan.h>
 #endif
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <strings.h>
 #include <sys/statvfs.h>
@@ -377,6 +378,15 @@ struct GameFileOverride {
 std::vector<GameFileOverride> g_file_overrides;  // g_path_mutex
 std::atomic<uint32_t> g_file_override_n{0};      // its size: 0 = no lock and no loop on the hot path
 
+// add_virtual_dir_entry: a file a game folder's listing shows although only the runtime's data folder has it.
+struct VirtualDirEntry {
+    std::string dir_suffix;
+    std::string name;
+    std::string host_path;
+};
+std::vector<VirtualDirEntry> g_virtual_entries;  // g_path_mutex; written before the game starts
+std::atomic<uint32_t> g_virtual_entry_n{0};
+
 int open_flags_darwin_to_linux(int dflags) {
     int lflags = 0;
     int acc = dflags & kDarwinOAccmode;
@@ -413,11 +423,6 @@ void convert_stat(const struct stat& st, DarwinStat* out) {
     out->st_blksize = static_cast<int32_t>(st.st_blksize);
 }
 
-// Folder whose .ini files the engine loads by listing it; the launcher's engine config override is listed in it as
-// user.ini (see remap_darwin_path).
-constexpr char kPlatformConfigDir[] = "/engine/config/platform/mac";
-constexpr char kPlatformUserIni[] = "/engine/config/platform/mac/user.ini";
-
 struct DarwinDirWrapper {
     DIR* host_dir = nullptr;
     // A folder of the game's bundle: its entries come from the table; host_dir is opened only for dirfd().
@@ -426,7 +431,7 @@ struct DarwinDirWrapper {
     dirent table_entry{};
     std::string host_path;
     DarwinDirent current{};
-    // Virtual entry listed after the host entries (engine config override, see kPlatformUserIni).
+    // Virtual entry listed after the host entries (add_virtual_dir_entry).
     std::string extra_name;
     bool saw_extra = false;
     // A network game's folder (vfs::plan_dir): entries only its overlay has, listed after the host entries, and
@@ -699,75 +704,11 @@ void add_game_path_alias(const std::string& macos_dir) {
     MLR_LOGI(kTag, "Game path alias: '%s' -> the game folder", a.c_str());
 }
 
-void log_game_archive_tree(const std::string& game_root) {
-    auto list = [](const std::string& dir, std::vector<std::string>* names, int* err) -> bool {
-        *err = 0;
-        DIR* d = ::opendir(dir.c_str());
-        if (!d) {
-            *err = errno;
-            return false;
-        }
-        errno = 0;
-        while (struct dirent* e = ::readdir(d)) {
-            if (std::strcmp(e->d_name, ".") != 0 && std::strcmp(e->d_name, "..") != 0) names->emplace_back(e->d_name);
-            errno = 0;
-        }
-        *err = errno;
-        ::closedir(d);
-        std::sort(names->begin(), names->end());
-        return true;
-    };
-    auto join = [](const std::vector<std::string>& v) {
-        std::string s;
-        for (const auto& n : v) {
-            if (!s.empty()) s += ' ';
-            s += n;
-        }
-        return s;
-    };
-    // The archive folder in whatever case it has.
-    std::vector<std::string> top;
-    int err = 0;
-    if (!list(game_root, &top, &err)) {
-        MLR_LOGW(kTag, "Game archives: cannot list '%s' (errno=%d)", game_root.c_str(), err);
-        return;
-    }
-    std::vector<std::string> archive_dirs;
-    for (const auto& n : top) {
-        if (strcasecmp(n.c_str(), "archive") == 0) archive_dirs.push_back(n);
-    }
-    if (archive_dirs.empty()) {
-        MLR_LOGW(kTag, "Game archives: '%s' has no archive folder (entries: %s)", game_root.c_str(), join(top).c_str());
-        return;
-    }
-    for (const auto& a : archive_dirs) {
-        const std::string adir = game_root + "/" + a;
-        std::vector<std::string> platforms;
-        list(adir, &platforms, &err);
-        MLR_LOGI(kTag, "Game archives: '%s' holds: %s%s", adir.c_str(), join(platforms).c_str(),
-                 err ? " - LISTING ENDED BY A READ ERROR" : "");
-        for (const auto& p : platforms) {
-            const std::string pdir = adir + "/" + p;
-            std::vector<std::string> subs;
-            if (!list(pdir, &subs, &err)) continue;
-            for (const auto& s : subs) {
-                const std::string sdir = pdir + "/" + s;
-                std::vector<std::string> files;
-                if (!list(sdir, &files, &err)) continue;
-                std::vector<std::string> archives;
-                long long bytes = 0;
-                for (const auto& f : files) {
-                    if (f.size() <= 8 || strcasecmp(f.c_str() + f.size() - 8, ".archive") != 0) continue;
-                    archives.push_back(f);
-                    struct stat st {};
-                    if (::stat((sdir + "/" + f).c_str(), &st) == 0) bytes += st.st_size;
-                }
-                MLR_LOGI(kTag, "Game archives: '%s': %zu entries, %zu .archive (%.2f GB)%s: %s", sdir.c_str(),
-                         files.size(), archives.size(), static_cast<double>(bytes) / 1e9,
-                         err ? " - LISTING ENDED BY A READ ERROR" : "", join(archives).c_str());
-            }
-        }
-    }
+void add_virtual_dir_entry(const std::string& dir_suffix, const std::string& name, const std::string& host_path) {
+    if (dir_suffix.empty() || name.empty() || host_path.empty()) return;
+    std::lock_guard lock(g_path_mutex);
+    g_virtual_entries.push_back({dir_suffix, name, host_path});
+    g_virtual_entry_n.store(static_cast<uint32_t>(g_virtual_entries.size()), std::memory_order_release);
 }
 
 void set_game_file_override(const std::string& suffix, const std::string& host_path) {
@@ -919,39 +860,10 @@ std::string remap_darwin_path(const char* path) {
             }
         }
     }
-    // Engine config overrides (the launcher's old "engine graphics" page). The launcher writes <data>/config_overrides/user.ini (the
-    // game folder is read-only for us) and it is served as
-    //  - <game>/engine/config/platform/mac/user.ini: the engine loads every .ini of that folder, which it lists with
-    //    opendir/readdir (darwin_opendir adds the virtual entry); this is the folder the PC tweak guides use
-    //    (engine/config/platform/pc/user.ini). 0.1.78-0.1.80 served only the next path and the toggles had no
-    //    visible effect;
-    //  - <game>/r6/config/user.ini, which the game also opens (after the config folders).
     auto ends_with_ci = [&](const char* suffix) {
         const size_t n = std::strlen(suffix);
         return p.size() > n && ascii_ieq(p.c_str() + p.size() - n, suffix);
     };
-    if (!user_dir.empty() && (ends_with_ci("/r6/config/user.ini") || ends_with_ci(kPlatformUserIni))) {
-        const std::string ov = user_dir + "/config_overrides/user.ini";
-        struct stat st {};
-        if (::stat(ov.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
-            MLR_LOGI(kTag, "Engine config override served for '%s'", p.c_str());
-            static std::atomic<bool> s_logged{false};
-            if (!s_logged.exchange(true)) {
-                MLR_LOGI(kTag, "Engine config override: '%s' served from '%s' (%lld bytes)", p.c_str(), ov.c_str(),
-                         static_cast<long long>(st.st_size));
-                if (FILE* f = std::fopen(ov.c_str(), "r")) {
-                    char line[256];
-                    while (std::fgets(line, sizeof(line), f)) {
-                        size_t n = std::strlen(line);
-                        while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
-                        if (n) MLR_LOGI(kTag, "  user.ini: %s", line);
-                    }
-                    std::fclose(f);
-                }
-            }
-            return ov;
-        }
-    }
     // Game files the runtime serves changed copies of (set_game_file_override), e.g. the platform options.json of the
     // launcher's FSR 3 test. Most games have none: no lock then.
     if (g_file_override_n.load(std::memory_order_acquire) != 0) {
@@ -979,54 +891,6 @@ extern "C" void darwin_note_opened_file(FILE* f, const char* host_path, const ch
 extern "C" void darwin_note_opened_fd(int fd, const char* host_path, bool writing);           // darwin_crt.cpp
 extern "C" void darwin_note_fd_written(int fd, const void* data, size_t n);                  // darwin_crt.cpp
 extern "C" void darwin_note_fd_closed(int fd);                                                // darwin_crt.cpp
-
-namespace {
-// Evidence for the engine config overrides: once per file, the sections of the game's rendering.ini that control
-// feature toggles, shadows, anti-aliasing and upscaling (exact key names and defaults for user.ini).
-void log_rendering_ini_once(const std::string& mapped) {
-    static const char* kFiles[] = {"engine/config/base/rendering.ini", "engine/config/platform/mac/rendering.ini"};
-    static std::atomic<bool> s_done[2]{};
-    for (int k = 0; k < 2; ++k) {
-        const size_t n = std::strlen(kFiles[k]);
-        if (mapped.size() < n || !ascii_ieq(mapped.c_str() + mapped.size() - n, kFiles[k])) continue;
-        if (s_done[k].exchange(true)) return;
-        FILE* f = std::fopen(mapped.c_str(), "r");
-        if (!f) return;
-        auto interesting = [](const std::string& sec) {
-            static const char* kKeys[] = {"featuretoggles", "shadow", "antialias", "txaa", "taa", "upscal",
-                                          "dynamicres", "fsr", "metalfx", "quality"};
-            std::string l = sec;
-            for (char& c : l) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            for (const char* key : kKeys) {
-                if (l.find(key) != std::string::npos) return true;
-            }
-            return false;
-        };
-        std::string sec;
-        bool show = false;
-        int lines = 0;
-        char buf[512];
-        while (std::fgets(buf, sizeof(buf), f) && lines < 600) {
-            std::string line(buf);
-            while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
-            if (line.empty()) continue;
-            if (line[0] == '[') {
-                sec = line;
-                show = interesting(sec);
-                MLR_LOGI(kTag, "rendering.ini %s: %s", k == 0 ? "base" : "mac", line.c_str());
-                ++lines;
-                continue;
-            }
-            if (show) {
-                MLR_LOGI(kTag, "rendering.ini %s:   %s", k == 0 ? "base" : "mac", line.c_str());
-                ++lines;
-            }
-        }
-        std::fclose(f);
-        return;
-    }
-}
-}  // namespace
 
 // --- Exported Darwin C ABI wrappers ---
 
@@ -1080,7 +944,6 @@ extern "C" int darwin_open_mode(const char* path, int oflag, int mode_arg) {
             MLR_LOGI(kTag, "open ok(%d): '%s' (logged once per path)", fd, mapped.c_str());
         }
         journal_open(mapped.c_str());
-        log_rendering_ini_once(mapped);
         darwin_note_opened_fd(fd, mapped.c_str(), (oflag & 3) != 0);  // O_WRONLY / O_RDWR: a log of the game's?
     }
     return fd;
@@ -1963,6 +1826,14 @@ bool guest_fd_check_replace(int to, const void* caller) {
     return false;
 }
 
+namespace {
+std::atomic<int16_t> g_socket_waits[kGuestFdSlots];
+}  // namespace
+
+void socket_wait_add(int fd, int delta) {
+    if (fd >= 0 && fd < kGuestFdSlots) g_socket_waits[fd].fetch_add(static_cast<int16_t>(delta), std::memory_order_acq_rel);
+}
+
 // Registered directly (_close, _close$NOCANCEL), so the return address is the game's call site.
 extern "C" int darwin_close(int fd) {
     const void* caller = __builtin_return_address(0);
@@ -1984,6 +1855,8 @@ extern "C" int darwin_close(int fd) {
             return refuse_guest_fd("close", fd, kFdStale, caller);
         }
         g_fd_closed_by[fd].store(objc::game_vm_address(caller), std::memory_order_relaxed);
+        // Another thread blocked in recv / accept on it returns now, as on macOS (darwin_libsystem_ext.cpp).
+        if (g_socket_waits[fd].load(std::memory_order_acquire) > 0) ::shutdown(fd, SHUT_RDWR);
         darwin_note_fd_closed(fd);  // a log of the game's: its last line copied, the number forgotten
         // I/O of another thread in flight on it: the last one releases the number (guest_fd_io_end). New I/O on it is
         // refused from here on (the state is kFdClosed).
@@ -2181,17 +2054,19 @@ extern "C" void* darwin_opendir(const char* name) {
         wrap->record = true;
         wrap->path = mapped;
     }
-    // Engine config override: list user.ini in the platform config folder (served by remap_darwin_path).
-    std::string dir = mapped;
-    while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
-    const size_t n = std::strlen(kPlatformConfigDir);
-    if (dir.size() > n && ascii_ieq(dir.c_str() + dir.size() - n, kPlatformConfigDir)) {
-        const std::string& user_dir = path_roots().user_dir;
-        struct stat st {};
-        if (!user_dir.empty() && ::stat((user_dir + "/config_overrides/user.ini").c_str(), &st) == 0 &&
-            S_ISREG(st.st_mode)) {
-            wrap->extra_name = "user.ini";
-            MLR_LOGI(kTag, "Engine config override listed as '%s/user.ini'", dir.c_str());
+    if (g_virtual_entry_n.load(std::memory_order_acquire) != 0) {
+        std::string dir = mapped;
+        while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+        std::lock_guard lock(g_path_mutex);
+        for (const VirtualDirEntry& v : g_virtual_entries) {
+            const size_t n = v.dir_suffix.size();
+            struct stat st {};
+            if (dir.size() <= n || !ascii_ieq(dir.c_str() + dir.size() - n, v.dir_suffix.c_str())) continue;
+            if (::stat(v.host_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+            wrap->extra_name = v.name;
+            MLR_LOGI(kTag, "Virtual file listed: '%s/%s' (served from '%s')", dir.c_str(), v.name.c_str(),
+                     v.host_path.c_str());
+            break;
         }
     }
     return wrap;
@@ -2236,7 +2111,7 @@ extern "C" DarwinDirent* darwin_readdir(void* raw_dir) {
         wrap->current.d_reclen = static_cast<uint16_t>(sizeof(DarwinDirent));
         return &wrap->current;
     }
-    // A real user.ini in the folder wins over the virtual entry (it is then served the override anyway).
+    // A real file of that name in the folder wins over the virtual entry.
     if (e && !wrap->extra_name.empty() && ascii_ieq(e->d_name, wrap->extra_name.c_str())) wrap->saw_extra = true;
     if (!e) {
         if (errno != 0) {
@@ -2306,7 +2181,7 @@ extern "C" int darwin_dirfd(void* raw_dir) {
     return fd;
 }
 
-// rewinddir: the listing starts again, the overlay entries and the virtual user.ini included.
+// rewinddir: the listing starts again, the overlay entries and the virtual entry included.
 extern "C" void darwin_rewinddir(void* raw_dir) {
     auto* wrap = static_cast<DarwinDirWrapper*>(raw_dir);
     if (!wrap || (!wrap->host_dir && !wrap->table)) return;

@@ -529,8 +529,15 @@ int NetCache::cache_fd(File* f) {
     return f->cache_fd;
 }
 
-NetCache::Conn* NetCache::acquire(Pool& p, std::string* err) {
+// fresh: the caller's last connection broke. The idle ones were made over the same link (the phone changed its Wi-Fi, the
+// PC slept) and are most likely dead too: until 0.3.8 each of the four attempts took another dead one and the read failed.
+NetCache::Conn* NetCache::acquire(Pool& p, std::string* err, bool fresh) {
     std::unique_lock lk(p.mu);
+    if (fresh) {
+        p.count -= static_cast<decltype(p.count)>(p.idle.size());
+        p.idle.clear();
+        p.cv.notify_all();
+    }
     for (;;) {
         if (!p.idle.empty()) {
             Conn* c = p.idle.back().release();
@@ -654,11 +661,12 @@ bool NetCache::fetch_claimed(File* f, std::vector<uint32_t> left, bool prefetch)
     Pool& pool = prefetch ? pf_pool_ : demand_pool_;
     thread_local std::vector<uint8_t> body;
     std::string why;
-    bool fatal = false;
+    bool fatal = false, lost = false;
     static const int kBackoffMs[] = {250, 1000, 2000, 4000};
     for (int attempt = 0; attempt < 4 && !left.empty() && !fatal; ++attempt) {
         if (attempt > 0) std::this_thread::sleep_for(std::chrono::milliseconds(kBackoffMs[attempt - 1]));
-        Conn* c = acquire(pool, &why);
+        Conn* c = acquire(pool, &why, lost);
+        lost = true;  // only a broken connection starts another attempt
         if (!c) continue;
         const int h = handle_for(c, f);
         if (h == -1) {

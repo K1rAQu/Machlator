@@ -27,6 +27,13 @@ struct ImageMemoryStats {
     size_t linkedit_file_backed = 0;   // of them mapped from the file; the rest was copied into anonymous memory
 };
 
+// A pointer bound through the weak lookup by chained fixups: coalesced again once the executable is known.
+struct WeakBindSite {
+    uintptr_t at;
+    std::string name;
+    int64_t addend;
+};
+
 struct LoadedImage {
     uint64_t id = 0;
     ParsedImage parsed;
@@ -40,6 +47,7 @@ struct LoadedImage {
     // load fails then, the span stays mapped (leaked) instead of leaving the resolver's keys dangling.
     bool keep_span_mapped = false;
     std::vector<MappedSegment> mapped_segments;
+    std::vector<WeakBindSite> weak_bind_sites;  // until rebind_weak_imports
     TlsTemplate tls_template{};
     ImageMemoryStats memory{};
 

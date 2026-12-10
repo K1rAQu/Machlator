@@ -1296,7 +1296,7 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                         const std::string& s = get_md_str(onode.elems[k]);
                         if (s == "air.position" || s == "air.depth" || s == "air.sample_mask" || s == "air.stencil" ||
                             s == "air.clip_distance" || s == "air.render_target_array_index" ||
-                            s == "air.viewport_array_index") {
+                            s == "air.viewport_array_index" || s == "air.point_size") {
                             om.semantic = s;
                         } else if (s == "air.invariant") {
                             om.invariant = true;
@@ -1376,7 +1376,7 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                         "air.base_vertex", "air.base_instance",
                         // Fragment [[render_target_array_index]] / [[viewport_array_index]]: BuiltIn Layer /
                         // ViewportIndex inputs (layered passes, cache v57).
-                        "air.render_target_array_index", "air.viewport_array_index",
+                        "air.render_target_array_index", "air.viewport_array_index", "air.primitive_id",
                         // Post-tessellation vertex function: the control points, [[position_in_patch]], [[patch_id]];
                         // compute [[stage_in]] (hull kernels fetching through an MTLStageInputOutputDescriptor).
                         "air.patch_control_point_input", "air.position_in_patch", "air.patch_id", "air.stage_in",

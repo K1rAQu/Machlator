@@ -361,6 +361,10 @@ R fw_msg(const void* obj, const char* sel, A... args) {
     return reinterpret_cast<Fn>(&objc::mlr_objc_msgSend)(obj, objc::register_selector(sel), args...);
 }
 
+bool fw_responds(const void* obj, const char* sel) {
+    return obj && fw_msg<bool>(obj, "respondsToSelector:", objc::register_selector(sel));
+}
+
 // String encodings (NSStringEncoding).
 constexpr uint64_t kEncASCII = 1, kEncUTF8 = 4, kEncLatin1 = 5, kEncUnicode = 10, kEncUTF16BE = 0x90000100,
                    kEncUTF16LE = 0x94000100, kEncUTF32 = 0x8c000100, kEncUTF32BE = 0x98000100,
@@ -455,13 +459,14 @@ CFDictObj* new_dict(objc::ObjcClass* cls = nullptr) {
     return static_cast<CFDictObj*>(nsdict_cls_dict(cls ? cls : g_cls_nsdict, nullptr));
 }
 // A container a creator made for the game: an NSMutableArray / NSMutableDictionary itself retains its values (and
-// those added later, make_owning_*); immutable ones and subclasses keep the old non-owning behaviour.
+// those added later, make_owning_*), and since 0.3.8 so does an NSArray / NSDictionary ([NSArray arrayWithObjects:],
+// @[...], @{...}: the game drops its own references after making one). Subclasses keep the old behaviour.
 template <typename T>
 T* own_if_mutable(T* r) {
     if constexpr (std::is_same_v<T, CFArrayObj>) {
-        if (r && r->isa == g_cls_nsmutable_array) make_owning_array(r);
+        if (r && (r->isa == g_cls_nsmutable_array || r->isa == g_cls_nsarray)) make_owning_array(r);
     } else {
-        if (r && r->isa == g_cls_nsmutable_dict) make_owning_dict(r);
+        if (r && (r->isa == g_cls_nsmutable_dict || r->isa == g_cls_nsdict)) make_owning_dict(r);
     }
     return r;
 }
@@ -566,9 +571,307 @@ CondInfo& cond_of(const void* self) {
     return *p;
 }
 
-// NSUserDefaults: values set this run (nothing is persisted; the game keeps its settings in its own .ini files).
+// --- Property-list values in a file (NSUserDefaults, NSUbiquitousKeyValueStore) ------------------------------------
+// One value: kind (1 byte), payload length (4), payload. Kinds: 1 boolean, 2 integer, 3 double, 4 string (UTF-8),
+// 5 data, 6 array (values in a row), 7 dictionary (key length, key, value ...), 8 date. A file: count, then
+// key length, value per entry. Own format, both files are the runtime's (the folder of the game's HOME).
+bool pref_encode(void* v, std::string& out, int depth = 0) {
+    uint8_t kind = 0;
+    std::string payload;
+    auto put_u32 = [](std::string& to, size_t n) {
+        const auto u = static_cast<uint32_t>(n);
+        to.append(reinterpret_cast<const char*>(&u), 4);
+    };
+    if (!v || depth > 32) return false;
+    switch (cf_kind_of(v)) {
+        case CfKind::kBoolean:
+            kind = 1;
+            payload.push_back(v == g_cf_boolean_true_ptr ? 1 : 0);
+            break;
+        case CfKind::kNumber: {
+            CfNumberValue nv{};
+            if (!cf_number_value(v, &nv)) return false;
+            kind = nv.is_float ? 3 : 2;
+            const int64_t iv = static_cast<int64_t>(nv.i);
+            const double dv = nv.f;
+            payload.assign(nv.is_float ? reinterpret_cast<const char*>(&dv) : reinterpret_cast<const char*>(&iv), 8);
+            break;
+        }
+        case CfKind::kString:
+            kind = 4;
+            payload = cf_string_utf8(v);
+            break;
+        case CfKind::kData: {
+            const auto* d = static_cast<const CFDataObj*>(v);
+            kind = 5;
+            payload.assign(reinterpret_cast<const char*>(d->bytes.data()), d->bytes.size());
+            break;
+        }
+        case CfKind::kArray:
+            kind = 6;
+            for (void* item : static_cast<CFArrayObj*>(v)->items) {
+                if (!pref_encode(item, payload, depth + 1)) return false;
+            }
+            break;
+        case CfKind::kDictionary:
+            kind = 7;
+            for (auto& [k, item] : static_cast<CFDictObj*>(v)->kv) {
+                put_u32(payload, k.size());
+                payload += k;
+                if (!pref_encode(item, payload, depth + 1)) return false;
+            }
+            break;
+        default: {
+            static objc::ObjcClass* const s_date = objc::lookup_class("NSDate");
+            if (!s_date || static_cast<objc::ObjcObject*>(v)->isa != s_date) return false;
+            kind = 8;
+            payload.assign(reinterpret_cast<const char*>(&static_cast<NSDateObj*>(v)->abs_time), 8);
+        }
+    }
+    out.push_back(static_cast<char>(kind));
+    put_u32(out, payload.size());
+    out += payload;
+    return true;
+}
+// The value at `pos` as a new object (+1), or null when the bytes are damaged; pos moves past it.
+void* pref_decode(const std::string& in, size_t& pos, size_t end, int depth = 0) {
+    auto get_u32 = [&](size_t& p, size_t limit, uint32_t& u) {
+        if (limit - p < 4) return false;
+        std::memcpy(&u, in.data() + p, 4);
+        p += 4;
+        return u <= limit - p;
+    };
+    if (pos >= end || depth > 32) return nullptr;
+    const auto kind = static_cast<uint8_t>(in[pos++]);
+    uint32_t len = 0;
+    if (!get_u32(pos, end, len)) return nullptr;
+    size_t p = pos;
+    const size_t stop = pos + len;
+    pos = stop;
+    int64_t iv = 0;
+    double dv = 0;
+    if (kind == 2 || kind == 3 || kind == 8) {
+        if (len != 8) return nullptr;
+        std::memcpy(&iv, in.data() + p, 8);
+        std::memcpy(&dv, in.data() + p, 8);
+    }
+    switch (kind) {
+        case 1: return len == 1 ? (in[p] ? g_cf_boolean_true_ptr : g_cf_boolean_false_ptr) : nullptr;
+        case 2: return new_number(iv, static_cast<double>(iv), false);
+        case 3: return new_number(static_cast<int64_t>(dv), dv, true);
+        case 4: return make_nsstring(in.substr(p, len));
+        case 5: {
+            if (!g_cls_nsdata) return nullptr;
+            auto* d = static_cast<CFDataObj*>(objc::alloc_object(g_cls_nsdata, sizeof(CFDataObj)));
+            new (&d->bytes) std::vector<uint8_t>(in.begin() + static_cast<ptrdiff_t>(p), in.begin() + static_cast<ptrdiff_t>(stop));
+            objc::set_object_dtor(d, &cf_data_obj_dtor);
+            return d;
+        }
+        case 6: {
+            auto* a = static_cast<CFArrayObj*>(make_owning_array(cf_array_create(nullptr, nullptr, 0, nullptr)));
+            while (p < stop) {
+                void* item = pref_decode(in, p, stop, depth + 1);
+                if (!item) { objc::release_object(a); return nullptr; }
+                a->items.push_back(item);  // its +1 is the array's
+            }
+            return a;
+        }
+        case 7: {
+            auto* d = static_cast<CFDictObj*>(make_owning_dict(cf_dict_create(nullptr, nullptr, nullptr, 0, nullptr, nullptr)));
+            while (p < stop) {
+                uint32_t klen = 0;
+                if (!get_u32(p, stop, klen)) { objc::release_object(d); return nullptr; }
+                std::string k = in.substr(p, klen);
+                p += klen;
+                void* item = pref_decode(in, p, stop, depth + 1);
+                if (!item || !d->kv.emplace(std::move(k), item).second) {
+                    if (item) objc::release_object(static_cast<objc::ObjcObject*>(item));
+                    objc::release_object(d);
+                    return nullptr;
+                }
+            }
+            return d;
+        }
+        case 8: {
+            objc::ObjcClass* c = objc::lookup_class("NSDate");
+            if (!c) return nullptr;
+            auto* d = static_cast<NSDateObj*>(objc::alloc_object(c, sizeof(NSDateObj)));
+            d->abs_time = dv;
+            return d;
+        }
+        default: return nullptr;
+    }
+}
+// A whole file replaced at once: written beside it, flushed, renamed. False (logged): the old one is as it was.
+bool write_file_whole(const std::string& path, const std::string& bytes) {
+    const std::string tmp = path + ".tmp";
+    std::FILE* f = std::fopen(tmp.c_str(), "wb");
+    bool ok = f && std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size() && std::fflush(f) == 0 && ::fsync(::fileno(f)) == 0;
+    int e = ok ? 0 : errno;
+    if (f && std::fclose(f) != 0 && ok) { ok = false; e = errno; }
+    if (ok && std::rename(tmp.c_str(), path.c_str()) != 0) { ok = false; e = errno; }
+    if (!ok) {
+        MLR_LOGW(kTag, "%s could not be written: %s", path.c_str(), std::strerror(e));
+        ::unlink(tmp.c_str());
+    }
+    return ok;
+}
+using PrefMap = std::unordered_map<std::string, void*>;
+std::string pref_file(const char* name) {
+    const char* h = std::getenv("HOME");
+    const std::string dir = std::string(h ? h : "/data/local/tmp") + "/Library/Preferences";
+    make_dirs(dir, true);
+    return dir + "/" + name;
+}
+void pref_load(const std::string& path, PrefMap& to) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return;
+    std::string in;
+    char buf[16384];
+    for (size_t n; (n = std::fread(buf, 1, sizeof(buf), f)) > 0;) in.append(buf, n);
+    std::fclose(f);
+    uint32_t count = 0;
+    if (in.size() < 4) return;
+    std::memcpy(&count, in.data(), 4);
+    size_t pos = 4;
+    uint32_t i = 0;
+    for (; i < count && in.size() - pos >= 5; ++i) {
+        uint32_t klen = 0;
+        std::memcpy(&klen, in.data() + pos, 4);
+        pos += 4;
+        if (klen >= in.size() - pos) break;
+        std::string k = in.substr(pos, klen);
+        pos += klen;
+        void* v = pref_decode(in, pos, in.size());
+        if (!v) break;
+        if (!to.emplace(std::move(k), v).second) objc::release_object(static_cast<objc::ObjcObject*>(v));
+    }
+    if (i != count) MLR_LOGW(kTag, "%s is damaged after entry %u of %u: the rest is lost", path.c_str(), i, count);
+}
+std::string pref_bytes(const PrefMap& from, const char* what) {
+    std::string body;
+    uint32_t count = 0;
+    for (const auto& [k, v] : from) {
+        std::string one;
+        if (!pref_encode(v, one)) {
+            MLR_LOGW(kTag, "%s: '%s' is not a property-list value and is not kept after this run", what, k.c_str());
+            continue;
+        }
+        const auto klen = static_cast<uint32_t>(k.size());
+        body.append(reinterpret_cast<const char*>(&klen), 4);
+        body += k;
+        body += one;
+        ++count;
+    }
+    return std::string(reinterpret_cast<const char*>(&count), 4) + body;
+}
+// What a store keeps for a value: an array or dictionary is copied deep (the stores keep what was set, not what the
+// container becomes, and the runtime's containers do not all hold their items); anything else is retained. +1.
+void* pref_keep(void* v) {
+    const CfKind k = cf_kind_of(v);
+    if (k == CfKind::kArray || k == CfKind::kDictionary || k == CfKind::kString) {
+        std::string bytes;
+        size_t pos = 0;
+        if (pref_encode(v, bytes)) {
+            if (void* copy = pref_decode(bytes, pos, bytes.size())) return copy;
+        }
+    }
+    objc::retain_object(static_cast<objc::ObjcObject*>(v));
+    return v;
+}
+
+// NSUserDefaults: kept between runs in <HOME>/Library/Preferences/.machlator_defaults.dat since 0.3.8 (until then every
+// value was gone with the process: Unity's PlayerPrefs, the settings of games that use nothing else). As on a Mac, the
+// values of -registerDefaults: are a layer below and are not stored. A change is written a second later by one
+// background thread, and at -synchronize.
 std::mutex g_defaults_mtx;
-std::unordered_map<std::string, void*> g_defaults;
+PrefMap g_defaults;             // under g_defaults_mtx: what was set, +1 each
+PrefMap g_registered_defaults;  // under g_defaults_mtx: registerDefaults:, +1 each
+bool g_defaults_loaded = false, g_defaults_dirty = false, g_defaults_saver = false;
+std::condition_variable g_defaults_cv;
+std::mutex g_defaults_file_mtx;  // one writer of the file at a time; taken before g_defaults_mtx
+
+// Unity keeps the window's size and mode in its PlayerPrefs. Here they come from the launcher at every start, and a
+// size kept from the last run would win over the one the player chose now.
+bool default_not_kept(const std::string& key) { return key.rfind("Screenmanager ", 0) == 0; }
+
+void defaults_load_locked() {
+    if (g_defaults_loaded) return;
+    g_defaults_loaded = true;
+    pref_load(pref_file(".machlator_defaults.dat"), g_defaults);
+    MLR_LOGI(kTag, "NSUserDefaults: %zu values kept from earlier runs", g_defaults.size());
+}
+bool defaults_save() {
+    std::lock_guard file_lock(g_defaults_file_mtx);
+    std::string bytes;
+    {
+        std::lock_guard lock(g_defaults_mtx);
+        if (!g_defaults_dirty) return true;
+        PrefMap kept;
+        for (const auto& [k, v] : g_defaults) {
+            if (!default_not_kept(k)) kept.emplace(k, v);
+        }
+        bytes = pref_bytes(kept, "NSUserDefaults");
+        g_defaults_dirty = false;
+    }
+    if (write_file_whole(pref_file(".machlator_defaults.dat"), bytes)) return true;
+    std::lock_guard lock(g_defaults_mtx);
+    g_defaults_dirty = true;  // the next change or -synchronize tries again
+    return false;
+}
+void defaults_changed_locked() {
+    g_defaults_dirty = true;
+    if (!g_defaults_saver) {
+        g_defaults_saver = true;
+        std::thread([] {
+            pthread_setname_np(pthread_self(), "mlr-defaults");
+            for (;;) {
+                {
+                    std::unique_lock lock(g_defaults_mtx);
+                    g_defaults_cv.wait(lock, [] { return g_defaults_dirty; });
+                }
+                std::this_thread::sleep_for(std::chrono::seconds(1));  // a game sets its settings one by one
+                if (!defaults_save()) std::this_thread::sleep_for(std::chrono::seconds(30));
+            }
+        }).detach();
+    }
+    g_defaults_cv.notify_one();
+}
+void* defaults_get(const std::string& key) {
+    void* v = nullptr;
+    {
+        std::lock_guard lock(g_defaults_mtx);
+        defaults_load_locked();
+        auto it = g_defaults.find(key);
+        if (it != g_defaults.end()) {
+            v = it->second;
+        } else if (it = g_registered_defaults.find(key); it != g_registered_defaults.end()) {
+            v = it->second;
+        }
+        if (!v) return nullptr;
+        objc::retain_object(static_cast<objc::ObjcObject*>(v));  // another thread may replace it at any moment
+    }
+    return objc::autorelease_object(static_cast<objc::ObjcObject*>(v));
+}
+// v: +1, taken over; null removes the key.
+void defaults_put(const std::string& key, void* v) {
+    void* old = nullptr;
+    {
+        std::lock_guard lock(g_defaults_mtx);
+        defaults_load_locked();
+        auto it = g_defaults.find(key);
+        if (it != g_defaults.end()) {
+            old = it->second;
+            if (v) it->second = v; else g_defaults.erase(it);
+        } else if (v) {
+            g_defaults.emplace(key, v);
+        } else {
+            return;
+        }
+        defaults_changed_locked();
+    }
+    if (old) objc::release_object(static_cast<objc::ObjcObject*>(old));
+}
 
 }  // namespace
 
@@ -864,8 +1167,18 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         return make_nsstring(b);
     });
     M(nsobj, "debugDescription", +[](ObjcObject* self, SEL) -> void* { return make_nsstring(ns_describe(self)); });
-    M(nsobj, "copy", +[](ObjcObject* self, SEL) -> void* { objc::retain_object(self); return self; });
-    M(nsobj, "mutableCopy", +[](ObjcObject* self, SEL) -> void* { objc::retain_object(self); return self; });
+    // -copy is -copyWithZone:nil (NSObject). A class without it is immutable here: the same object, retained.
+    M(nsobj, "copy", +[](ObjcObject* self, SEL) -> void* {
+        if (fw_responds(self, "copyWithZone:")) return fw_msg(self, "copyWithZone:", static_cast<void*>(nullptr));
+        objc::retain_object(self);
+        return self;
+    });
+    M(nsobj, "mutableCopy", +[](ObjcObject* self, SEL) -> void* {
+        if (fw_responds(self, "mutableCopyWithZone:")) return fw_msg(self, "mutableCopyWithZone:", static_cast<void*>(nullptr));
+        if (fw_responds(self, "copyWithZone:")) return fw_msg(self, "copyWithZone:", static_cast<void*>(nullptr));
+        objc::retain_object(self);
+        return self;
+    });
     M(nsobj, "self", +[](ObjcObject* self, SEL) -> void* { return self; });
     M(nsobj, "retainCount", +[](ObjcObject*, SEL) -> uint64_t { return 1; });
     M(nsobj, "dealloc", +[](ObjcObject*, SEL) {});  // [super dealloc] of the game's classes; memory is freed by release
@@ -1209,6 +1522,23 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         std::string out;
         for (unsigned char c : t) {
             if (std::isalnum(c) || std::strchr("-._~/:?=&+@!$'()*,;", c)) {
+                out += static_cast<char>(c);
+            } else {
+                char b[4];
+                std::snprintf(b, sizeof(b), "%%%02X", c);
+                out += b;
+            }
+        }
+        return make_nsstring(out);
+    });
+    // The older form, with RFC 2396's set: everything a URL cannot hold is escaped, '%' and '#' too (Unity's movie player
+    // makes the URL of a clip with it; unanswered, the URL was nil). The bytes are those of the encoding asked for.
+    M(s, "stringByAddingPercentEscapesUsingEncoding:", +[](void* self, SEL, uint64_t enc) -> void* {
+        std::string t;
+        if (!encode_string(cf_string_utf8(self), enc, &t)) return nullptr;
+        std::string out;
+        for (unsigned char c : t) {
+            if (c && c < 0x80 && (std::isalnum(c) || std::strchr("-._~/:?=&+@!$'()*,;", c))) {
                 out += static_cast<char>(c);
             } else {
                 char b[4];
@@ -2026,11 +2356,8 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         static ObjcObject* s_ud = objc::alloc_object(c, sizeof(ObjcObject));
         return s_ud;
     });
-    static auto ud_get = [](void* key) -> void* {
-        std::lock_guard lock(g_defaults_mtx);
-        auto it = g_defaults.find(cf_string_utf8(key));
-        return it == g_defaults.end() ? nullptr : it->second;
-    };
+    static auto ud_get = [](void* key) -> void* { return key ? defaults_get(cf_string_utf8(key)) : nullptr; };
+
     M(ud, "objectForKey:", +[](void*, SEL, void* k) -> void* { return ud_get(k); });
     // Key-value coding on the defaults is objectForKey: (Unity's player reads a default with -valueForKey:).
     M(ud, "valueForKey:", +[](void*, SEL, void* k) -> void* { return k ? ud_get(k) : nullptr; });
@@ -2044,36 +2371,37 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         return cf_number_value(ud_get(k), &v) ? (v.is_float ? int64_t(v.f) : v.i) : 0;
     });
     M(ud, "setObject:forKey:", +[](void*, SEL, void* v, void* k) {
-        std::lock_guard lock(g_defaults_mtx);
-        if (v) g_defaults[cf_string_utf8(k)] = v;
-        else g_defaults.erase(cf_string_utf8(k));
+        if (k) defaults_put(cf_string_utf8(k), v ? pref_keep(v) : nullptr);
+
     });
     M(ud, "setBool:forKey:", +[](void*, SEL, bool v, void* k) {
-        std::lock_guard lock(g_defaults_mtx);
-        g_defaults[cf_string_utf8(k)] = v ? g_cf_boolean_true_ptr : g_cf_boolean_false_ptr;
+        defaults_put(cf_string_utf8(k), pref_keep(v ? g_cf_boolean_true_ptr : g_cf_boolean_false_ptr));
+
     });
     M(ud, "setInteger:forKey:", +[](void*, SEL, int64_t v, void* k) {
-        std::lock_guard lock(g_defaults_mtx);
-        g_defaults[cf_string_utf8(k)] = new_number(v, double(v), false);
+        defaults_put(cf_string_utf8(k), new_number(v, double(v), false));
+
     });
     M(ud, "removeObjectForKey:", +[](void*, SEL, void* k) {
-        std::lock_guard lock(g_defaults_mtx);
-        g_defaults.erase(cf_string_utf8(k));
+        if (k) defaults_put(cf_string_utf8(k), nullptr);
+
     });
     M(ud, "registerDefaults:", +[](void*, SEL, CFDictObj* dict) {
         if (!dict || cf_kind_of(dict) != CfKind::kDictionary) return;
         std::lock_guard lock(g_defaults_mtx);
-        for (auto& [k, v] : dict->kv) g_defaults.emplace(k, v);
+        for (auto& [k, v] : dict->kv) {
+            if (v && !g_registered_defaults.count(k)) g_registered_defaults.emplace(k, pref_keep(v));
+        }
     });
-    M(ud, "synchronize", +[](void*, SEL) -> bool { return true; });
+    M(ud, "synchronize", +[](void*, SEL) -> bool { return defaults_save(); });
     // Unity's PlayerPrefs (UnityPlayer.dylib: setFloat:forKey:, dictionaryRepresentation for HasKey / DeleteAll).
     M(ud, "setFloat:forKey:", +[](void*, SEL, float v, void* k) {
-        std::lock_guard lock(g_defaults_mtx);
-        g_defaults[cf_string_utf8(k)] = new_number(int64_t(v), double(v), true);
+        defaults_put(cf_string_utf8(k), new_number(int64_t(v), double(v), true));
+
     });
     M(ud, "setDouble:forKey:", +[](void*, SEL, double v, void* k) {
-        std::lock_guard lock(g_defaults_mtx);
-        g_defaults[cf_string_utf8(k)] = new_number(int64_t(v), v, true);
+        defaults_put(cf_string_utf8(k), new_number(int64_t(v), v, true));
+
     });
     M(ud, "floatForKey:", +[](void*, SEL, void* k) -> float {
         CfNumberValue v;
@@ -2086,8 +2414,10 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     M(ud, "dictionaryRepresentation", +[](void*, SEL) -> void* {
         CFDictObj* d = new_dict();
         std::lock_guard lock(g_defaults_mtx);
-        for (const auto& [k, v] : g_defaults) d->kv[k] = v;
-        return d;
+        defaults_load_locked();
+        d->kv = g_defaults;
+        for (const auto& [k, v] : g_registered_defaults) d->kv.emplace(k, v);
+        return make_owning_dict(d);
     });
 
     // --- NSNull: one object, +null (Unity's player imports the class; it was a placeholder that answered nil) ------
@@ -2123,9 +2453,8 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             lk.release();
         });
         M(c, "waitUntilDate:", +[](void* self, SEL, void* date) -> bool {
-            // NSDate here holds seconds from now (see +[NSDate dateWithTimeIntervalSinceNow:]).
-            struct NSDateObj : ObjcObject { double abs_time; };
-            double sec = date ? static_cast<NSDateObj*>(date)->abs_time : 0.0;
+            double sec = date ? static_cast<NSDateObj*>(date)->abs_time - reference_date_now() : 0.0;
+
             sec = std::clamp(sec, 0.0, 3600.0 * 24);
             CondInfo& ci = cond_of(self);
             std::unique_lock<std::mutex> lk(ci.m, std::adopt_lock);
@@ -2176,7 +2505,9 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             std::vector<void*> items;
             bool autoenables = true;
         };
-        static std::mutex s_menu_mtx;
+        // Recursive: the last release of an item or a submenu runs its destructor, which takes the lock again (until 0.3.8
+        // that was a deadlock of the main thread).
+        static std::recursive_mutex s_menu_mtx;
         static std::unordered_map<const void*, MenuItem> s_items;
         static std::unordered_map<const void*, Menu> s_menus;
         static auto own = +[](void* o) -> void* {  // retained while the item / menu keeps it
@@ -2562,17 +2893,36 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             double timeout = 60.0;
             uint64_t cache_policy = 0;
             std::unordered_map<std::string, void*> headers;
+            std::vector<void*> owned;  // every value ever set, +1 each: released with the request
         };
         static std::mutex s_mtx;
         static std::unordered_map<const void*, UrlReq> s_reqs;
-        static auto kept = +[](void* o) -> void* {  // a field's value is retained while the request keeps it
-            if (o) objc::retain_object(static_cast<ObjcObject*>(o));
+        static auto kept = +[](UrlReq& r, void* o) -> void* {  // a value a getter handed out stays valid with the request
+            if (!o) return nullptr;
+            objc::retain_object(static_cast<ObjcObject*>(o));
+            r.owned.push_back(o);
             return o;
         };
+        // The entry goes when the request does: until 0.3.8 it stayed, its values leaked, and the next request made at
+        // the same address began with the old one's method, body and headers.
+        static auto req_of = +[](void* self) -> UrlReq& {
+            objc::set_object_dtor(static_cast<ObjcObject*>(self), +[](ObjcObject* o) {
+                std::vector<void*> owned;
+                {
+                    std::lock_guard l(s_mtx);
+                    auto it = s_reqs.find(o);
+                    if (it == s_reqs.end()) return;
+                    owned.swap(it->second.owned);
+                    s_reqs.erase(it);
+                }
+                for (void* v : owned) objc::release_object(static_cast<ObjcObject*>(v));
+            });
+            return s_reqs[self];
+        };
         ObjcClass* rq = cls_or_new("NSMutableURLRequest", nsobj);
-        M(rq, "setURL:", +[](void* self, SEL, void* u) { std::lock_guard l(s_mtx); s_reqs[self].url = kept(u); });
+        M(rq, "setURL:", +[](void* self, SEL, void* u) { std::lock_guard l(s_mtx); auto& r = req_of(self); r.url = kept(r, u); });
         M(rq, "URL", +[](void* self, SEL) -> void* { std::lock_guard l(s_mtx); auto it = s_reqs.find(self); return it == s_reqs.end() ? nullptr : it->second.url; });
-        M(rq, "setHTTPMethod:", +[](void* self, SEL, void* m) { std::lock_guard l(s_mtx); s_reqs[self].method = kept(m); });
+        M(rq, "setHTTPMethod:", +[](void* self, SEL, void* m) { std::lock_guard l(s_mtx); auto& r = req_of(self); r.method = kept(r, m); });
         M(rq, "HTTPMethod", +[](void* self, SEL) -> void* {
             std::lock_guard l(s_mtx);
             auto it = s_reqs.find(self);
@@ -2580,11 +2930,11 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             static void* const s_get = make_nsstring("GET");
             return s_get;
         });
-        M(rq, "setHTTPBody:", +[](void* self, SEL, void* b) { std::lock_guard l(s_mtx); s_reqs[self].body = kept(b); });
+        M(rq, "setHTTPBody:", +[](void* self, SEL, void* b) { std::lock_guard l(s_mtx); auto& r = req_of(self); r.body = kept(r, b); });
         M(rq, "HTTPBody", +[](void* self, SEL) -> void* { std::lock_guard l(s_mtx); auto it = s_reqs.find(self); return it == s_reqs.end() ? nullptr : it->second.body; });
-        M(rq, "setTimeoutInterval:", +[](void* self, SEL, double t) { std::lock_guard l(s_mtx); s_reqs[self].timeout = t; });
+        M(rq, "setTimeoutInterval:", +[](void* self, SEL, double t) { std::lock_guard l(s_mtx); req_of(self).timeout = t; });
         M(rq, "timeoutInterval", +[](void* self, SEL) -> double { std::lock_guard l(s_mtx); auto it = s_reqs.find(self); return it == s_reqs.end() ? 60.0 : it->second.timeout; });
-        M(rq, "setCachePolicy:", +[](void* self, SEL, uint64_t p) { std::lock_guard l(s_mtx); s_reqs[self].cache_policy = p; });
+        M(rq, "setCachePolicy:", +[](void* self, SEL, uint64_t p) { std::lock_guard l(s_mtx); req_of(self).cache_policy = p; });
         M(rq, "cachePolicy", +[](void* self, SEL) -> uint64_t { std::lock_guard l(s_mtx); auto it = s_reqs.find(self); return it == s_reqs.end() ? 0 : it->second.cache_policy; });
         // Header names are matched without regard to case, as Foundation does (the name first set is kept).
         static auto find_header = +[](std::unordered_map<std::string, void*>& h, const std::string& name) {
@@ -2595,29 +2945,31 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         };
         M(rq, "setValue:forHTTPHeaderField:", +[](void* self, SEL, void* v, void* f) {
             std::lock_guard l(s_mtx);
-            auto& h = s_reqs[self].headers;
+            auto& r = req_of(self);
+            auto& h = r.headers;
             const std::string name = cf_string_utf8(f);
             auto it = find_header(h, name);
             if (it != h.end()) {
                 if (v) {
-                    it->second = kept(v);
+                    it->second = kept(r, v);
                     return;
                 }
                 h.erase(it);
                 return;
             }
-            if (v) h[name] = kept(v);
+            if (v) h[name] = kept(r, v);
         });
         M(rq, "addValue:forHTTPHeaderField:", +[](void* self, SEL, void* v, void* f) {
             if (!v) return;
             std::lock_guard l(s_mtx);
-            auto& h = s_reqs[self].headers;
+            auto& r = req_of(self);
+            auto& h = r.headers;
             const std::string name = cf_string_utf8(f);
             auto it = find_header(h, name);
             if (it == h.end()) {
-                h[name] = kept(v);
+                h[name] = kept(r, v);
             } else {
-                it->second = kept(make_nsstring(cf_string_utf8(it->second) + "," + cf_string_utf8(v)));
+                r.owned.push_back(it->second = make_nsstring(cf_string_utf8(it->second) + "," + cf_string_utf8(v)));
             }
         });
         M(rq, "valueForHTTPHeaderField:", +[](void* self, SEL, void* f) -> void* {
@@ -2633,16 +2985,18 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
                 std::lock_guard l(s_mtx);
                 auto it = s_reqs.find(self);
                 if (it != s_reqs.end()) d->kv = it->second.headers;
+                make_owning_dict(d);
             }
             return objc::autorelease_object(d);
         });
         M(rq, "setAllHTTPHeaderFields:", +[](void* self, SEL, void* fields) {
             std::lock_guard l(s_mtx);
-            auto& h = s_reqs[self].headers;
+            auto& r = req_of(self);
+            auto& h = r.headers;
             h.clear();
             if (fields && cf_kind_of(fields) == CfKind::kDictionary) {
                 for (const auto& [k, v] : static_cast<CFDictObj*>(fields)->kv) {
-                    if (v && cf_is_string(v)) h[k] = kept(v);
+                    if (v && cf_is_string(v)) h[k] = kept(r, v);
                 }
             }
         });
@@ -2658,8 +3012,8 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         static auto init_url = +[](void* self, void* u, uint64_t policy, double timeout) -> void* {
             if (!self) return nullptr;
             std::lock_guard l(s_mtx);
-            auto& r = s_reqs[self];
-            r.url = kept(u);
+            auto& r = req_of(self);
+            r.url = kept(r, u);
             r.cache_policy = policy;
             r.timeout = timeout;
             return self;
@@ -2686,9 +3040,10 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             auto it = s_reqs.find(self);
             if (copy && it != s_reqs.end()) {
                 UrlReq r = it->second;
-                for (void* o : {r.url, r.method, r.body}) kept(o);
-                for (auto& kv : r.headers) kept(kv.second);
-                s_reqs[copy] = std::move(r);
+                r.owned.clear();
+                for (void* o : {r.url, r.method, r.body}) kept(r, o);
+                for (auto& kv : r.headers) kept(r, kv.second);
+                req_of(copy) = std::move(r);
             }
             return copy;
         });
@@ -2915,6 +3270,48 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             }
             return self;
         });
+        // The bytes are copied (these objects own theirs), and the caller's block, which frees the buffer, still runs
+        // only when the data object goes: until then the caller may use the buffer.
+        struct NoCopy {
+            void* bytes;
+            size_t len;
+            void* block;
+        };
+        static std::mutex s_no_copy_mtx;
+        static std::unordered_map<void*, NoCopy> s_no_copy;
+        M(g_cls_nsdata, "initWithBytesNoCopy:length:deallocator:", +[](CFDataObj* self, SEL, void* bytes, size_t len, void* blk) -> void* {
+            if (!self) return nullptr;
+            new (&self->bytes) std::vector<uint8_t>();
+            if (bytes && len > 0) {
+                const auto* p = static_cast<const uint8_t*>(bytes);
+                self->bytes.assign(p, p + len);
+            }
+            if (!blk) {
+                objc::set_object_dtor(self, &cf_data_obj_dtor);
+                return self;
+            }
+            {
+                std::lock_guard lock(s_no_copy_mtx);
+                s_no_copy[self] = NoCopy{bytes, len, darwin_Block_copy(blk)};
+            }
+            objc::set_object_dtor(self, +[](ObjcObject* o) {
+                NoCopy n{};
+                {
+                    std::lock_guard lock(s_no_copy_mtx);
+                    const auto it = s_no_copy.find(o);
+                    if (it != s_no_copy.end()) {
+                        n = it->second;
+                        s_no_copy.erase(it);
+                    }
+                }
+                cf_data_obj_dtor(o);
+                if (!n.block) return;
+                struct Lit { void* isa; int32_t flags; int32_t reserved; void (*invoke)(void*, void*, uint64_t); void* desc; };
+                static_cast<Lit*>(n.block)->invoke(n.block, n.bytes, n.len);
+                darwin_Block_release(n.block);
+            });
+            return self;
+        });
     }
     // -[NSUserDefaults initWithSuiteName:] (0x1081e1f38): the suite's defaults are the standard ones (one domain here,
     // not kept between runs either way). The +alloc'ed receiver is dropped; the shared object is returned retained,
@@ -3077,8 +3474,11 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             if (sl != std::string::npos && sl > 0) make_dirs(d.substr(0, sl), true);
             std::FILE* in = std::fopen(s.c_str(), "rb");
             if (!in) { set_error_out(err, errno, "cannot open " + s); return false; }
+            // Into a file beside it and renamed once it is whole on the disk: a full disk or a killed process leaves
+            // the old file (a save) as it was, never a part of the new one under its name.
+            const std::string part = d + ".mlr_part";
             darwin::note_host_path_changed(d);
-            std::FILE* out = std::fopen(d.c_str(), "wb");
+            std::FILE* out = std::fopen(part.c_str(), "wb");
             if (!out) { const int e = errno; std::fclose(in); set_error_out(err, e, "cannot write " + d); return false; }
             char buf[32768];
             size_t n = 0;
@@ -3086,24 +3486,36 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             while ((n = std::fread(buf, 1, sizeof(buf), in)) > 0) {
                 if (std::fwrite(buf, 1, n, out) != n) { ok = false; break; }
             }
-            if (std::ferror(in)) ok = false;
+            if (std::ferror(in) || (ok && (std::fflush(out) != 0 || ::fsync(::fileno(out)) != 0))) ok = false;
+            int e = ok ? 0 : (errno ? errno : EIO);
             std::fclose(in);
-            std::fclose(out);
-            if (!ok) set_error_out(err, errno ? errno : EIO, "copy failed " + d);
+            if (std::fclose(out) != 0 && ok) { ok = false; e = errno; }
+            if (ok && std::rename(part.c_str(), d.c_str()) != 0) { ok = false; e = errno; }
+            if (!ok) {
+                ::unlink(part.c_str());
+                MLR_LOGW(kTag, "Copy of %s to %s failed: %s", s.c_str(), d.c_str(), std::strerror(e));
+                set_error_out(err, e, "copy failed " + d);
+            }
             return ok;
         };
 
     if (ObjcClass* dt = objc::lookup_class("NSDate")) {
-        struct NSDateObj : ObjcObject { double abs_time; };
-        CM(dt, "dateWithTimeIntervalSinceReferenceDate:", +[](ObjcClass* c, SEL, double ref_sec) -> void* {
+        static auto new_date = [](ObjcClass* c, double abs_time) -> void* {
             auto* d = static_cast<NSDateObj*>(objc::alloc_object(c, sizeof(NSDateObj)));
-            const double cf_now = static_cast<double>(std::time(nullptr)) - 978307200.0;
-            d->abs_time = ref_sec - cf_now;
+            d->abs_time = abs_time;
             return objc::autorelease_object(d);
+        };
+        CM(dt, "dateWithTimeIntervalSinceReferenceDate:", +[](ObjcClass* c, SEL, double s) -> void* { return new_date(c, s); });
+        CM(dt, "dateWithTimeIntervalSince1970:", +[](ObjcClass* c, SEL, double s) -> void* { return new_date(c, s - kReferenceDateUnix); });
+        M(dt, "dateByAddingTimeInterval:", +[](NSDateObj* self, SEL, double s) -> void* { return new_date(self->isa, self->abs_time + s); });
+        M(dt, "timeIntervalSinceReferenceDate", +[](NSDateObj* self, SEL) -> double { return self ? self->abs_time : 0.0; });
+        M(dt, "timeIntervalSince1970", +[](NSDateObj* self, SEL) -> double { return self ? self->abs_time + kReferenceDateUnix : 0.0; });
+        M(dt, "timeIntervalSinceNow", +[](NSDateObj* self, SEL) -> double { return self ? self->abs_time - reference_date_now() : 0.0; });
+        M(dt, "timeIntervalSinceDate:", +[](NSDateObj* self, SEL, NSDateObj* other) -> double {
+            return self && other ? self->abs_time - other->abs_time : 0.0;
         });
-        M(dt, "timeIntervalSinceReferenceDate", +[](NSDateObj* self, SEL) -> double {
-            const double cf_now = static_cast<double>(std::time(nullptr)) - 978307200.0;
-            return cf_now + (self ? self->abs_time : 0.0);
+        M(dt, "compare:", +[](NSDateObj* self, SEL, NSDateObj* other) -> int64_t {
+            return !self || !other || self->abs_time == other->abs_time ? 0 : self->abs_time < other->abs_time ? -1 : 1;
         });
         M(dt, "isEqualToDate:", +[](NSDateObj* self, SEL, NSDateObj* other) -> bool {
             if (self == other) return true;
@@ -3123,7 +3535,6 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             auto it = s_opq_names.find(self);
             return objc::autorelease_object(make_nsstring(it == s_opq_names.end() ? "" : it->second));
         });
-        M(opq, "setMaxConcurrentOperationCount:", +[](void*, SEL, int64_t) {});
     }
     if (g_cls_nsdata) {
         CM(g_cls_nsdata, "dataWithContentsOfURL:", +[](ObjcClass*, SEL, void* url) -> void* {
@@ -3199,88 +3610,33 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         static std::mutex s_kvs_mtx;
         static std::unordered_map<std::string, void*> s_kvs;
         static bool s_kvs_loaded = false;
-        static std::string (*const kvs_file_path)() = +[]() -> std::string {
-            const char* h = std::getenv("HOME");
-            const std::string dir = std::string(h ? h : "/data/local/tmp") + "/Library/Preferences";
-            make_dirs(dir, true);
-            return dir + "/.machlator_ubikvs.dat";
-        };
         static void (*const kvs_load_locked)() = +[]() {
             if (s_kvs_loaded) return;
             s_kvs_loaded = true;
-            std::FILE* fp = std::fopen(kvs_file_path().c_str(), "rb");
+            pref_load(pref_file(".machlator_ubikvs2.dat"), s_kvs);
+            if (!s_kvs.empty()) return;
+            // The file of 0.3.7 and older: key length, kind, value length, key, value (kinds 1 to 5).
+            std::FILE* fp = std::fopen(pref_file(".machlator_ubikvs.dat").c_str(), "rb");
             if (!fp) return;
             uint32_t count = 0;
-            if (std::fread(&count, sizeof(count), 1, fp) == 1 && count < 4096) {
-                for (uint32_t i = 0; i < count; ++i) {
-                    uint32_t klen = 0, vlen = 0;
-                    uint8_t kind = 0;
-                    if (std::fread(&klen, 4, 1, fp) != 1 || std::fread(&kind, 1, 1, fp) != 1 ||
-                        std::fread(&vlen, 4, 1, fp) != 1 || klen > 4096 || vlen > (4u << 20)) break;
-                    std::string k(klen, '\0'), v(vlen, '\0');
-                    if ((klen && std::fread(k.data(), 1, klen, fp) != klen) ||
-                        (vlen && std::fread(v.data(), 1, vlen, fp) != vlen)) break;
-                    void* obj = nullptr;
-                    if (kind == 1 && vlen == 1) obj = v[0] ? g_cf_boolean_true_ptr : g_cf_boolean_false_ptr;
-                    else if (kind == 2 && vlen == 8) {
-                        int64_t iv = 0; std::memcpy(&iv, v.data(), 8);
-                        obj = new_number(iv, double(iv), false);
-                    } else if (kind == 3 && vlen == 8) {
-                        double dv = 0; std::memcpy(&dv, v.data(), 8);
-                        obj = new_number(int64_t(dv), dv, true);
-                    } else if (kind == 4) {
-                        obj = make_nsstring(v);
-                    } else if (kind == 5 && g_cls_nsdata) {
-                        auto* d = static_cast<CFDataObj*>(objc::alloc_object(g_cls_nsdata, sizeof(CFDataObj)));
-                        new (&d->bytes) std::vector<uint8_t>(v.begin(), v.end());
-                        objc::set_object_dtor(d, &cf_data_obj_dtor);
-                        obj = d;
-                    }
-                    if (obj) {
-                        objc::retain_object(static_cast<ObjcObject*>(obj));
-                        s_kvs.emplace(std::move(k), obj);
-                    }
-                }
+            if (std::fread(&count, sizeof(count), 1, fp) != 1) count = 0;
+            for (uint32_t i = 0; i < count && i < 4096; ++i) {
+                uint32_t klen = 0;
+                char head[5];  // kind, value length: as in the new file
+                uint32_t vlen = 0;
+                if (std::fread(&klen, 4, 1, fp) != 1 || std::fread(head, 1, 5, fp) != 5) break;
+                std::memcpy(&vlen, head + 1, 4);
+                if (klen > 4096 || vlen > (4u << 20)) break;
+                std::string k(klen, '\0'), v(vlen, '\0');
+                if (std::fread(k.data(), 1, klen, fp) != klen || std::fread(v.data(), 1, vlen, fp) != vlen) break;
+                const std::string one = std::string(head, 5) + v;
+                size_t pos = 0;
+                if (void* obj = pref_decode(one, pos, one.size())) s_kvs.emplace(std::move(k), obj);
             }
             std::fclose(fp);
         };
-        static void (*const kvs_save_locked)() = +[]() {
-            std::FILE* fp = std::fopen(kvs_file_path().c_str(), "wb");
-            if (!fp) return;
-            const uint32_t count = static_cast<uint32_t>(s_kvs.size());
-            std::fwrite(&count, sizeof(count), 1, fp);
-            for (const auto& [k, v] : s_kvs) {
-                const uint32_t klen = static_cast<uint32_t>(k.size());
-                uint8_t kind = 0;
-                std::string payload;
-                const CfKind ck = cf_kind_of(v);
-                if (ck == CfKind::kBoolean) {
-                    kind = 1;
-                    payload.push_back(v == g_cf_boolean_true_ptr ? 1 : 0);
-                } else if (ck == CfKind::kNumber) {
-                    CfNumberValue nv{};
-                    if (cf_number_value(v, &nv)) {
-                        if (nv.is_float) {
-                            kind = 3; payload.resize(8); std::memcpy(payload.data(), &nv.f, 8);
-                        } else {
-                            kind = 2; int64_t iv = static_cast<int64_t>(nv.i); payload.resize(8);
-                            std::memcpy(payload.data(), &iv, 8);
-                        }
-                    }
-                } else if (ck == CfKind::kString) {
-                    kind = 4; payload = cf_string_utf8(v);
-                } else if (ck == CfKind::kData) {
-                    const auto* d = static_cast<const CFDataObj*>(v);
-                    kind = 5; payload.assign(reinterpret_cast<const char*>(d->bytes.data()), d->bytes.size());
-                }
-                const uint32_t vlen = static_cast<uint32_t>(payload.size());
-                std::fwrite(&klen, 4, 1, fp);
-                std::fwrite(&kind, 1, 1, fp);
-                std::fwrite(&vlen, 4, 1, fp);
-                if (klen) std::fwrite(k.data(), 1, klen, fp);
-                if (vlen) std::fwrite(payload.data(), 1, vlen, fp);
-            }
-            std::fclose(fp);
+        static bool (*const kvs_save_locked)() = +[]() -> bool {
+            return write_file_whole(pref_file(".machlator_ubikvs2.dat"), pref_bytes(s_kvs, "NSUbiquitousKeyValueStore"));
         };
         static void* (*const kvs_get_locked)(void*) = +[](void* k) -> void* {
             kvs_load_locked();
@@ -3291,7 +3647,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             kvs_load_locked();
             const std::string key = cf_string_utf8(k);
             auto it = s_kvs.find(key);
-            if (v) objc::retain_object(static_cast<ObjcObject*>(v));
+            if (v) v = pref_keep(v);
             if (it != s_kvs.end()) {
                 if (it->second) objc::release_object(static_cast<ObjcObject*>(it->second));
                 if (v) it->second = v; else s_kvs.erase(it);
@@ -3307,8 +3663,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         M(kvs, "synchronize", +[](ObjcObject*, SEL) -> bool {
             std::lock_guard l(s_kvs_mtx);
             kvs_load_locked();
-            kvs_save_locked();
-            return true;
+            return kvs_save_locked();
         });
         M(kvs, "objectForKey:", +[](ObjcObject*, SEL, void* k) -> void* {
             std::lock_guard l(s_kvs_mtx);
@@ -3426,8 +3781,8 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             CFDictObj* d = new_dict();
             std::lock_guard l(s_kvs_mtx);
             kvs_load_locked();
-            for (auto& [k, v] : s_kvs) d->kv.emplace(k, v);
-            return objc::autorelease_object(d);
+            d->kv = s_kvs;
+            return objc::autorelease_object(static_cast<ObjcObject*>(make_owning_dict(d)));
         });
     }
 
@@ -3668,8 +4023,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             if (darwin_stat(p.c_str(), &st) != 0) return nullptr;
             auto* o = static_cast<FileVersionObj*>(objc::alloc_object(c, sizeof(FileVersionObj)));
             new (&o->url_str) std::string(p);
-            const double now_epoch = static_cast<double>(std::time(nullptr));
-            o->mtime_abs = static_cast<double>(st.st_mtimespec.tv_sec) - now_epoch;
+            o->mtime_abs = static_cast<double>(st.st_mtimespec.tv_sec) - kReferenceDateUnix;
             objc::set_object_dtor(o, +[](ObjcObject* x) { static_cast<FileVersionObj*>(x)->url_str.~basic_string(); });
             return objc::autorelease_object(o);
         });
@@ -3680,7 +4034,6 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             return self ? objc::autorelease_object(static_cast<ObjcObject*>(nsurl_fileURLWithPath(g_cls_nsurl, nullptr, make_nsstring(self->url_str)))) : nullptr;
         });
         M(fv, "modificationDate", +[](FileVersionObj* self, SEL) -> void* {
-            struct NSDateObj : ObjcObject { double abs_time; };
             ObjcClass* dt = objc::lookup_class("NSDate");
             if (!self || !dt) return nullptr;
             auto* d = static_cast<NSDateObj*>(objc::alloc_object(dt, sizeof(NSDateObj)));

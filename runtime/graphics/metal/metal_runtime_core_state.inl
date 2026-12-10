@@ -257,20 +257,58 @@ std::atomic<uint64_t> g_stat_rp_begun{0}, g_stat_rp_atts{0}, g_stat_rp_att_load{
 // at an arbitrary moment (released MTLBuffers/MTLTextures, args-ring chunks). Command buffers being
 // recorded at that moment are committed later, so the ticket first waits 3 presents (or 256 submissions
 // when nothing is presented, e.g. loading screens), then for completion of everything submitted by then.
+//
+// Since 0.3.8 also by the command buffers themselves: a command buffer still open when the ticket was made may hold the
+// object however many frames later it is committed (a game's async upload buffer), so the ticket waits until each of
+// those was committed or dropped. `open_mark`: the serial the next created command buffer gets.
+std::mutex g_open_cb_mtx;
+std::set<uint64_t> g_open_cbs MLR_GUARDED_BY(g_open_cb_mtx);  // serials of command buffers not committed yet
+std::atomic<uint64_t> g_next_cb_serial{1};                    // written under g_open_cb_mtx
+std::atomic<uint64_t> g_oldest_open_cb{UINT64_MAX};           // smallest of g_open_cbs
+uint64_t cb_open_register() {
+    std::lock_guard lock(g_open_cb_mtx);
+    const uint64_t serial = g_next_cb_serial.fetch_add(1, std::memory_order_acq_rel);
+    g_open_cbs.insert(serial);
+    g_oldest_open_cb.store(*g_open_cbs.begin(), std::memory_order_release);
+    return serial;
+}
+// After the command buffer got its submission number (g_last_submitted_seq covers it), or when it dies uncommitted.
+void cb_open_unregister(uint64_t& serial) {
+    if (serial == 0) return;
+    std::lock_guard lock(g_open_cb_mtx);
+    g_open_cbs.erase(serial);
+    serial = 0;
+    g_oldest_open_cb.store(g_open_cbs.empty() ? UINT64_MAX : *g_open_cbs.begin(), std::memory_order_release);
+}
+// A command buffer nobody commits (leaked by the game) must not keep every later released object for ever.
+constexpr uint64_t kOpenCbGiveUpPresents = 1800;
+
 struct RetireTicket {
     uint64_t present = 0;
     uint64_t submits = 0;
     uint64_t seq_target = 0;
+    uint64_t open_mark = 0;
 };
 RetireTicket make_retire_ticket() {
-    return {g_present_count.load(std::memory_order_relaxed), g_last_submitted_seq.load(std::memory_order_relaxed), 0};
+    return {g_present_count.load(std::memory_order_relaxed), g_last_submitted_seq.load(std::memory_order_relaxed), 0,
+            g_next_cb_serial.load(std::memory_order_acquire)};
 }
 // Step 1: once the ticket is old enough (3 presents or 256 submissions after it was made), it takes the number of the
 // last submitted command buffer. False: not old enough yet.
 bool retire_ticket_arm(RetireTicket& t) {
     if (t.seq_target != 0) return true;
-    const uint64_t subs = g_last_submitted_seq.load(std::memory_order_relaxed);
-    if (g_present_count.load(std::memory_order_relaxed) < t.present + 3 && subs < t.submits + 256) return false;
+    const uint64_t presents = g_present_count.load(std::memory_order_relaxed);
+    if (presents < t.present + 3 && g_last_submitted_seq.load(std::memory_order_relaxed) < t.submits + 256) return false;
+    if (g_oldest_open_cb.load(std::memory_order_acquire) < t.open_mark) {
+        if (presents < t.present + kOpenCbGiveUpPresents) return false;
+        static std::atomic<uint32_t> s_log{0};
+        if (s_log.fetch_add(1, std::memory_order_relaxed) < 3) {
+            MLR_LOGW(kTag, "A command buffer stays uncommitted for more than %llu frames: released resources no longer "
+                     "wait for it", static_cast<unsigned long long>(kOpenCbGiveUpPresents));
+        }
+    }
+    // Read after the check above: it covers every command buffer that was open then.
+    const uint64_t subs = g_last_submitted_seq.load(std::memory_order_acquire);
     t.seq_target = std::max<uint64_t>(subs, 1);
     return true;
 }
@@ -541,25 +579,9 @@ SamplerDiag* sampler_diag_locked(uint64_t gpu_id) {
     if (g_sampler_diag.empty()) g_sampler_diag.resize(kMaxBindlessSamplers);
     return &g_sampler_diag[gpu_id - 0x20000001ULL];
 }
-// Shadow-map texture id of the newest cs:53f4e96f7f11 dispatch (53F4SLOT), re-checked when DEVICE_LOST hits.
-std::atomic<uint64_t> g_53f4_last_tex_id{~0ULL};
-void log_53f4_slot_at_fault() {
-    const uint64_t id = g_53f4_last_tex_id.load(std::memory_order_relaxed);
-    if (id == ~0ULL) return;
-    std::lock_guard lock(g_bindless_mtx);
-    const SlotDiag* d = slot_diag_locked(id);
-    if (!d) {
-        MLR_LOGE("MLR_MTL", "53F4SLOT at DEVICE_LOST: last shadow tex id=0x%llx is outside the bindless table",
-                 static_cast<unsigned long long>(id));
-        return;
-    }
-    MLR_LOGE("MLR_MTL", "53F4SLOT at DEVICE_LOST: last shadow tex id=0x%llx state=%u (1 live, 2 released, 3 reset) "
-             "gen=%u vk_fmt=%u %ux%u layers=%u depth_view=%u live@%llu released@%llu now=%llu",
-             static_cast<unsigned long long>(id), d->state, d->generation, d->vk_fmt, d->w, d->h, d->layers,
-             d->depth_view, static_cast<unsigned long long>(d->live_frame),
-             static_cast<unsigned long long>(d->released_frame),
-             static_cast<unsigned long long>(g_present_count.load(std::memory_order_relaxed)));
-}
+// set_dispatch_guard: written before the game starts, read by the recording threads.
+uint8_t g_dispatch_guard_hash[6] = {};
+DispatchGuardFn g_dispatch_guard_fn = nullptr;
 namespace tex_hist {
 void on_live(const MlrMTLTexture* t);  // metal_runtime_diag_texhist.inl (diagnostic, off unless a profile asks)
 }  // namespace tex_hist
@@ -667,6 +689,21 @@ std::string describe_indirect_args(uint64_t addr) {
         return std::string(o);
     }();
 }
+// The argument words of an indirect draw as they are in memory now (dump_pass_draws, at DEVICE_LOST). A Private buffer is
+// mapped on demand.
+bool read_indirect_draw_args(uint64_t addr, uint32_t words, uint32_t* out, std::string* label) {
+    std::lock_guard lock(g_buf_range_mtx);
+    auto it = g_buf_ranges.upper_bound(addr);
+    if (it == g_buf_ranges.begin()) return false;
+    --it;
+    BufRange& r = it->second;
+    if (addr + words * 4ull > it->first + r.size) return false;
+    if (!r.mapped && r.vkb && g_vk) r.mapped = g_vk->map_lazily(*r.vkb);
+    if (!r.mapped) return false;
+    std::memcpy(out, static_cast<const uint8_t*>(r.mapped) + (addr - it->first), words * 4ull);
+    if (label) *label = r.label;
+    return true;
+}
 // Reads a qword at GPU address `addr` through the owning buffer's host mapping (false: unknown/unmapped).
 bool read_gpu_qword(uint64_t addr, uint64_t& out, std::string* label = nullptr) {
     std::lock_guard lock(g_buf_range_mtx);
@@ -677,16 +714,6 @@ bool read_gpu_qword(uint64_t addr, uint64_t& out, std::string* label = nullptr) 
     std::memcpy(&out, static_cast<const uint8_t*>(it->second.mapped) + (addr - it->first), 8);
     if (label) *label = it->second.label;
     return true;
-}
-std::string describe_gpu_address(uint64_t addr) {
-    std::lock_guard lock(g_buf_range_mtx);
-    auto it = g_buf_ranges.upper_bound(addr);
-    if (it == g_buf_ranges.begin()) return "?";
-    --it;
-    if (addr >= it->first + it->second.size) return "?";
-    char o[48];
-    std::snprintf(o, sizeof(o), " +0x%llx", static_cast<unsigned long long>(addr - it->first));
-    return it->second.label + o;
 }
 // Per-draw breadcrumbs (dump_pass_draws): one buffer argument of the unfinished draw, at DEVICE_LOST time. Names the
 // live buffer that starts at `base` (size, and whether `addr` lies past its end), else the live buffer holding `addr`,
@@ -988,8 +1015,19 @@ void init_dynamic_topology() {
              VK_VERSION_MAJOR(props.apiVersion), VK_VERSION_MINOR(props.apiVersion));
 }
 
-// Applies Metal's MTLPrimitiveType for the next draw. Returns false when the draw must be skipped
-// (points/lines need a different pipeline topology class, not implemented yet).
+// The Vulkan topology of an MTLPrimitiveType. Points and lines are another topology class than the triangles the game's
+// pipelines are built for: PrimitiveClassScope (rec_cmd_buffer.inl) draws them with a variant of the pipeline.
+VkPrimitiveTopology primitive_topology(uint64_t prim) {
+    switch (prim) {
+        case 0: return VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+        case 1: return VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+        case 2: return VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;
+        case 4: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+        default: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    }
+}
+
+// Applies Metal's MTLPrimitiveType for the next draw. Returns false when the draw must be skipped (an unknown type).
 // `no_raster`: the bound PSO has rasterizationEnabled = NO (vertex shader used for buffer writes, e.g.
 // the engine's CopyBufferRender / ClearBufferRender drawn as points). Such pipelines are built as point
 // lists so every vertex runs exactly once, whatever MTLPrimitiveType the draw uses.
@@ -1005,19 +1043,18 @@ bool cmd_set_primitive_type(MlrMTLCommandBuffer* cb, uint64_t prim, bool no_rast
                      no_raster ? " (rasterization disabled)" : "");
         }
     }
-    if (!no_raster && prim != 3 && prim != 4) {
+    if (!no_raster && prim > 4) {
         static std::atomic<uint32_t> warn{0};
         if (warn.fetch_add(1, std::memory_order_relaxed) < 10) {
-            MLR_LOGW(kTag, "draw with MTLPrimitiveType %llu (0=point 1=line 2=lineStrip) skipped: not supported yet",
+            MLR_LOGW(kTag, "draw with unknown MTLPrimitiveType %llu skipped",
                      static_cast<unsigned long long>(prim));
         }
         return false;
     }
     if (!g_dyn_topology) return true;
     const VkPrimitiveTopology topo =
-        no_raster ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
-                  : (prim == 4 ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-    const VkBool32 restart = (!no_raster && prim == 4) ? VK_TRUE : VK_FALSE;
+        no_raster ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST : primitive_topology(prim);
+    const VkBool32 restart = (!no_raster && (prim == 4 || prim == 2)) ? VK_TRUE : VK_FALSE;
     if (cb->cur_prim_topology != static_cast<int32_t>(topo)) {
         g_pfn_set_topology(cb->cmd, topo);
         cb->cur_prim_topology = static_cast<int32_t>(topo);
@@ -1036,6 +1073,11 @@ inline draw_split::Topology draw_topology(uint64_t prim, bool no_raster, bool* r
     if (no_raster) {
         *restart = false;
         return draw_split::Topology::PointList;
+    }
+    if (prim <= 2) {  // drawn by a variant of their own topology
+        *restart = prim == 2;
+        return prim == 0 ? draw_split::Topology::PointList
+                         : (prim == 1 ? draw_split::Topology::LineList : draw_split::Topology::LineStrip);
     }
     const bool strip = prim == 4 && g_dyn_topology;
     *restart = strip;  // Metal always restarts strips (cmd_set_primitive_type)

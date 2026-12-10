@@ -40,6 +40,15 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // instead of starting a second nativeRunGame in the same process.
         @Volatile
         private var gameRunning = false
+        /** The store's sign-in of this run is over: a screen made anew while the game runs does not show it again. */
+        @Volatile
+        private var storeStepDone = false
+        /** The screen in front; the start's thread talks to this one (the system may have made it anew meanwhile). */
+        @Volatile
+        private var front: GameActivity? = null
+        /** nativeRunGame returned: nothing native may be called any more, from any screen of this process. */
+        @Volatile
+        private var gameReturned = false
 
         /** After the system reports the end of this screen's coming up (and of the turn): the last frames of it. */
         private const val SCREEN_SETTLE_MS = 120L
@@ -86,6 +95,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         /** Render width for `height` at the screen's aspect ratio (a multiple of 8). */
         fun wideWidth(height: Int, aspect: Double): Int =
             (Math.round(height * aspect / 8.0).toInt() * 8).coerceAtLeast(16)
+        /** How long the game may take to save and end when the player quits (quitGame). */
+        private const val QUIT_GAME_MS = 6000L
         private const val LOG_ROWS = 3
 
         /** 16:9 render resolutions offered by the launcher: label, width, height. */
@@ -152,6 +163,20 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     // The HUD card over the game (GameHud): its rows are filled here, from the runtime's counters and the phone's sensors.
     private lateinit var hud: GameHud
     private val perfHandler = Handler(Looper.getMainLooper())
+    /** Reads the temperatures, /proc and sysfs for the HUD and the log ([onSensorThread]). */
+    private val sensorThread by lazy { android.os.HandlerThread("mlr-sensors", Process.THREAD_PRIORITY_BACKGROUND).apply { start() } }
+    private val sensorHandler by lazy { Handler(sensorThread.looper) }
+    private val sensorJobs = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /** [work] on the sensor thread; left out while that thread is behind, and once the runtime is gone. */
+    private fun onSensorThread(work: () -> Unit) {
+        if (sensorJobs.get() >= 2 || isDestroyed) return
+        sensorJobs.incrementAndGet()
+        val posted = sensorHandler.post {
+            try { if (!gameReturned) work() } catch (e: Exception) { android.util.Log.w("MLR_UI", "sensors: $e") } finally { sensorJobs.decrementAndGet() }
+        }
+        if (!posted) sensorJobs.decrementAndGet()
+    }
     // [4]: frames added by frame generation (cumulative), [5]: stub shaders, [6]: GPU busy ns seen from the CPU
     private val perfStats = LongArray(7)
     private var stubToastShown = false
@@ -428,7 +453,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         val saver = pm.isPowerSaveMode
         if (pct in 0..15 && !plugged) parts += tr("charge", "заряд", "заряд") to hud.colored("$pct%", Ui.DANGER)
-        hud.temps.text = hud.line(*parts.toTypedArray())
+        val tempsText = hud.line(*parts.toTypedArray())
+        runOnUiThread { hud.temps.text = tempsText }
         val batteryKey = "${when { pct < 0 -> -1; pct <= 5 -> 5; pct <= 10 -> 10; pct <= 15 -> 15; pct <= 20 -> 20; else -> 100 }}" +
             "/$plugged/$saver"
         if (batteryKey != lastBatteryKey) {
@@ -500,11 +526,9 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     /** CPU / GPU / RAM line, refreshed once a second (rates over that second). */
-    private fun updateLoadLine() {
+    private fun updateLoadLine(gpuBusyNs: Long, gpuQueueNs: Long) {
         val now = SystemClock.elapsedRealtime()
         val cpuMs = Process.getElapsedCpuTime()
-        val gpuBusyNs = perfStats[3]
-        val gpuQueueNs = perfStats[6]
         val dtMs = now - lastLoadWallMs
         // The busiest thread: read only while the detailed HUD shows it (a hundred-odd small files a second).
         val topThreadPct = if (hud.detailed) busiestThreadPct(now) else { threadTicksMs = 0L; -1 }
@@ -527,7 +551,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             val gb = 1024.0 * 1024.0 * 1024.0
             // The row is built only while it is on screen; the counters below stay current either way.
             if (hud.detailed) {
-                hud.load.text = hud.line(
+                val loadText = hud.line(
                     "CPU" to "$cpuPct%",
                     // The busiest thread's share of one core: a game held back by one thread (its main or render
                     // thread at 100 %) shows a low total above.
@@ -536,6 +560,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                     tr("RAM", "ОЗУ", "ОЗП") to String.format(Locale.US, tr("%.1f / %.1f GB", "%.1f / %.1f ГБ", "%.1f / %.1f ГБ"), usedB / gb, memInfo.totalMem / gb),
                     tr("game", "игра", "гра") to String.format(Locale.US, tr("%.1f GB", "%.1f ГБ", "%.1f ГБ"), readProcessRss() / gb),
                 )
+                runOnUiThread { hud.load.text = loadText }
             }
         }
         lastLoadWallMs = now
@@ -591,15 +616,33 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         if (!turning) return
         turning = false
         if (!gameReturned) MachlatorJni.nativeLogLine("Start screen: stood upright while loading, turned on its side at the game's first frame ($how)")
+        showGameUi()
         loadingView.finish()
         reportGameState(loading = false)
     }
 
+    /** The on-screen controls and the HUD, held back while the screen stood upright (onCreate). */
+    private fun showGameUi() {
+        if (controlsView.visibility != View.VISIBLE) {
+            controlsView.visibility = View.VISIBLE
+            controlsView.wake()
+        }
+        hud.held = false
+    }
+
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
-        // The new shape arrives when the system starts its animation of the turn: the picture goes after it.
-        if (turning && newConfig.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) {
+        if (newConfig.orientation != android.content.res.Configuration.ORIENTATION_LANDSCAPE) return
+        if (turning) {
+            // The new shape arrives when the system starts its animation of the turn: the picture goes after it.
             perfHandler.postDelayed({ endTurn("turned") }, TURN_SETTLE_MS)
+        } else if (turnWhenReady) {
+            // The player turned the phone while the game loads: the loading goes on, on its side from here on (no
+            // way back upright), with the controls and the HUD as in a start from a launcher on its side.
+            turnWhenReady = false
+            requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            perfHandler.postDelayed({ if (!isDestroyed) showGameUi() }, TURN_SETTLE_MS)
+            if (launched && !gameReturned) MachlatorJni.nativeLogLine("Start screen: the player turned the phone on its side while the game loads")
         }
     }
 
@@ -760,7 +803,9 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             val fgStr = if (fgRate > 0.5) String.format(Locale.US, tr("%.1f with $fgName", "%.1f с $fgName", "%.1f с $fgName"), fpsX10 / 10.0 + fgRate) else ""
             val mode = hudMode
             // Temperatures (every 2 s) also when the HUD is off: their thermal-status log line keeps working.
-            if (tick % 8 == 0) updateTemps()
+            // The sensors and /proc are read on a thread of their own (up to 0.3.7 here: hundreds of small files on the
+            // thread that draws the controls and takes the touches).
+            if (tick % 8 == 0) onSensorThread { updateTemps() }
             // Frame count and draws per second are in the log ("Present frame" lines), not on screen.
             if (mode != LiveSettings.HUD_OFF) hud.setFps(fpsStr, msStr, fgStr)
             showShaderStubs(perfStats[5])
@@ -770,9 +815,13 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             updateHdrWindowMode()
             // The saved presets of the game's graphics groups go in once the game can take them (its config system
             // exists and it draws); the runtime keeps them if the game applies its own settings later.
-            if (!gfxApplied && frames > 0 && tick % 4 == 0) gfxApplied = GameGraphics.applyAll(live)
+            if (!gfxApplied && frames > 0 && tick % 4 == 0) gfxApplied = GameGraphics.applyAll(live, intent.getStringExtra(EXTRA_PROFILE_ID) ?: "")
             // The load line keeps its counters current even while hidden (its rates are differences).
-            if (tick % 4 == 0) updateLoadLine()
+            if (tick % 4 == 0) {
+                val gpuBusyNs = perfStats[3]
+                val gpuQueueNs = perfStats[6]
+                onSensorThread { updateLoadLine(gpuBusyNs, gpuQueueNs) }
+            }
             if (tick % 2 == 0 && hud.showsPipelines) updatePipelineRows()
             if (tick % 2 == 0) updateFsr4Row(mode >= LiveSettings.HUD_FULL)
             if (tick % 4 == 0 && mode >= LiveSettings.HUD_FULL) updateNetRow()
@@ -973,13 +1022,17 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        front = this
         // Which way the screen stands (the manifest fixes none). The launcher standing upright: the loading picture
         // stays upright, as the launcher's own picture of the start was, and the screen turns on its side only when the
         // game has a frame to show (user, 2026-12-10: turned at the start, in the middle of the heaviest work, it
         // stuttered). The launcher on its side, or a game that already runs: on its side from the start.
         turnWhenReady = !launched &&
             resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT
-        requestedOrientation = if (turnWhenReady) android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LOCKED
+        // Upright is not locked: a player who turns the phone while the game loads gets the loading picture on its
+        // side at once (user, 2026-12-10), as far as the phone's own auto-rotate setting lets the screen turn
+        // (SCREEN_ORIENTATION_USER); onConfigurationChanged then keeps it on its side.
+        requestedOrientation = if (turnWhenReady) android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER
                                else android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         L10n.load(this)  // the ":game" process: the language the launcher had when the game was started
         // Which game: before any setting is read (live settings and the control layout are filed per game).
@@ -1036,11 +1089,11 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // there), over the game's surface.
         // It opens on the store's sign-in when the game has one; the shaders and the game follow.
         loadingView = LoadingView(this, GameLibrary.current?.name ?: "", GameLibrary.current?.let { GameLibrary.iconFile(this, it.id) },
-            store = launchStore())
+            store = if (storeStepDone) "" else launchStore())
         // Nothing on it moves until the screen has turned and the start begins (settleScreen).
         loadingView.still = screenSettled.count != 0L
         // The sign-in's buttons take touches over the on-screen controls until it is done (finishStoreStep).
-        if (launchStore().isNotEmpty()) {
+        if (!storeStepDone && launchStore().isNotEmpty()) {
             storeSigningIn = true
             loadingView.translationZ = 1000f
         }
@@ -1083,7 +1136,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
         // What this run was started with: the overlay offers what can change now and reports the rest as facts that
         // take a restart (OverlayModel).
-        val facts = OverlayFacts(
+        overlayFacts = OverlayFacts(
             profileId = intent.getStringExtra(EXTRA_PROFILE_ID) ?: "",
             // LSFG can be switched on in a run that shows the game and got a Lossless.dll from the launcher. (The
             // built-in FSR 3.1 engine needs nothing from the launch: the frame generation card offers it in any run.)
@@ -1104,7 +1157,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         settingsPanel = GameSettingsPanel(
             this,
             live,
-            facts,
+            overlayFacts,
             onAspect = { mode -> applyAspect(mode) },
             controls = { controls },
             onPadChanged = { applyPadSettings() },
@@ -1126,6 +1179,14 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         (getSystemService(Context.INPUT_SERVICE) as InputManager).registerInputDeviceListener(inputListener, perfHandler)
         refreshControllers(announce = false)
 
+        // A start that stands upright shows the loading picture alone (user, 2026-12-10): the on-screen controls and
+        // the HUD are laid out for a screen on its side and come when it has turned (endTurn). The warm-up run never
+        // turns and keeps its log card.
+        if (turnWhenReady && !psoWarmupOnly) {
+            controlsView.visibility = View.INVISIBLE
+            hud.held = true
+        }
+
         setContentView(root)
         window.insetsController?.let { ctrl ->
             ctrl.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
@@ -1135,6 +1196,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
     private lateinit var surfaceView: AspectSurfaceView
     private lateinit var textInput: GameTextInput
+    private lateinit var overlayFacts: OverlayFacts
     /** Widescreen: the screen's aspect ratio the game renders at (0 = off, 16:9 sizes). */
     private var screenAspect = 0.0
     private var lastSurfaceW = 0
@@ -1174,6 +1236,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             return false
         }
         surfaceView.setAspect(gameWidth, gameHeight)
+        overlayFacts.renderWidth = gameWidth
         applySurfaceSize()
         MachlatorJni.nativeSetDisplaySize(gameWidth, gameHeight)
         return true
@@ -1288,6 +1351,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun openSettings() {
+        // Not over a start that still stands upright (a controller's button): the panel is made for a screen on its side.
+        if (turnWhenReady || turning) return
         if (::editor.isInitialized && editor.isShown) finishLayoutEditor()
         // Whatever was held on the controls is released: the panel takes the touches from here on.
         controlsView.reset()
@@ -1375,6 +1440,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // The HUD updater re-posts itself every 250 ms and holds this Activity: it stops with the window (a recreated
         // window starts its own in surfaceCreated). The process-exit timers stay: they are posted when the game ends.
         perfHandler.removeCallbacks(perfUpdater)
+        sensorThread.quitSafely()
+        if (front === this) front = null
         super.onDestroy()
     }
 
@@ -1628,25 +1695,35 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
      */
     private fun askOnStartScreen(stage: String, detail: String, hint: String, choices: List<Pair<String, StoreAnswer>>): StoreAnswer {
         val answer = java.util.concurrent.LinkedBlockingQueue<StoreAnswer>()
-        runOnUiThread {
-            if (isFinishing || isDestroyed) { answer.offer(StoreAnswer.CLOSE); return@runOnUiThread }
-            loadingView.signIn(stage, detail, hint, choices.map { (label, a) -> label to { answer.offer(a); Unit } })
-        }
+        var shownOn: GameActivity? = null
         while (true) {
+            // The system may take the screen away and make it anew (the app in the background): the question goes on
+            // the new one. Only a screen the player closed is an answer.
+            val a = front
+            if (a != null && a !== shownOn) {
+                shownOn = a
+                a.runOnUiThread {
+                    if (a.isFinishing) { answer.offer(StoreAnswer.CLOSE); return@runOnUiThread }
+                    if (!a.isDestroyed) a.loadingView.signIn(stage, detail, hint, choices.map { (label, c) -> label to { answer.offer(c); Unit } })
+                }
+            }
             answer.poll(500, java.util.concurrent.TimeUnit.MILLISECONDS)?.let { return it }
-            if (isDestroyed) return StoreAnswer.CLOSE
+            if (front == null && (shownOn ?: this).isFinishing) return StoreAnswer.CLOSE
         }
     }
 
     private fun showSignIn(stage: String, detail: String, hint: String = "", choices: List<Pair<String, () -> Unit>> = emptyList()) =
-        runOnUiThread { if (!isDestroyed) loadingView.signIn(stage, detail, hint, choices) }
+        runOnUiThread { front?.let { if (!it.isDestroyed) it.loadingView.signIn(stage, detail, hint, choices) } }
 
     /** The store's step is over: the start screen goes on to the shaders, the runtime's own stages take over. */
     private fun finishStoreStep() = runOnUiThread {
+        storeStepDone = true
         storeSigningIn = false
-        if (isDestroyed) return@runOnUiThread
-        loadingView.translationZ = 0f
-        loadingView.signedIn()
+        val a = front ?: return@runOnUiThread
+        a.storeSigningIn = false
+        if (a.isDestroyed) return@runOnUiThread
+        a.loadingView.translationZ = 0f
+        a.loadingView.signedIn()
     }
 
     /**
@@ -1723,7 +1800,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                     listOf(tr("Start without Steam", "Запустить без Steam", "Запустити без Steam") to { steamSkipped = true }))
                 SteamHost.waitReady(applicationContext, 60_000, { steamSkipped }) { stage ->
                     val s = (SystemClock.elapsedRealtime() - t0) / 1000
-                    runOnUiThread { if (storeSigningIn && !isDestroyed) loadingView.signInDetail(tr("$stage · $s s", "$stage · $s с", "$stage · $s с")) }
+                    runOnUiThread { front?.takeIf { it.storeSigningIn && !it.isDestroyed }?.loadingView?.signInDetail(tr("$stage · $s s", "$stage · $s с", "$stage · $s с")) }
                 }
             }
             if (steamSkipped) {
@@ -1797,22 +1874,30 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         return runCatching { File(dir, "machlator_probe").writeText(label + "\n"); true }.getOrDefault(false)
     }
 
-    @Volatile
-    private var gameReturned = false
     private var quitting = false
+
 
     /**
      * Ends the game process. The runtime first writes the pipeline cache (if it gained entries) and the tail of the
-     * log; before 0.1.96 the process was killed at once and both were lost. A 6 s timer ends the process anyway if
-     * the native side does not come back.
+     * log; before 0.1.96 the process was killed at once and both were lost. Since 0.3.8 the game is asked to end first,
+     * as by Cmd+Q on a Mac, so that it can save: it has [QUIT_GAME_MS] for that (a game that ends by itself returns from
+     * nativeRunGame, which closes this screen). A timer ends the process anyway if the native side does not come back.
      */
     private fun quitGame() {
         if (quitting) return
         quitting = true
         hud.say(tr("Quitting: saving the shader cache and the log…", "Выход: сохраняю кэш шейдеров и лог…", "Вихід: зберігаю кеш шейдерів і лог…"))
-        perfHandler.postDelayed({ Process.killProcess(Process.myPid()) }, 6000L)
+        perfHandler.postDelayed({ Process.killProcess(Process.myPid()) }, QUIT_GAME_MS + 6000L)
         Thread({
             try {
+                if (launched && !gameReturned && !psoWarmupOnly) {
+                    MachlatorJni.nativeRequestQuit()
+                    val until = SystemClock.elapsedRealtime() + QUIT_GAME_MS
+                    while (!gameReturned && SystemClock.elapsedRealtime() < until && MachlatorJni.nativeQuitState() != 2) Thread.sleep(50)
+                    // Told that it ends, the game returns from its main() on its own when its loop was AppKit's.
+                    val grace = SystemClock.elapsedRealtime() + 1000L
+                    while (!gameReturned && MachlatorJni.nativeQuitState() == 2 && SystemClock.elapsedRealtime() < grace) Thread.sleep(50)
+                }
                 if (launched && !gameReturned) MachlatorJni.nativeShutdown()
             } catch (_: Throwable) {
             }

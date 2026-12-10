@@ -21,6 +21,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -48,6 +49,7 @@
 #include "../objc/objc_runtime.hpp"
 #include "../vfs/net_vfs.hpp"
 #include "av_media.hpp"
+#include "av_objects.hpp"
 #include "host_net.hpp"
 #include "host_net_util.hpp"
 
@@ -100,6 +102,10 @@ struct NSPoint {
 // --- Minimal CoreFoundation / Foundation backing objects ---
 struct CFStringObj : objc::ObjcObject {
     std::string utf8;
+};
+
+struct NSDateObj : objc::ObjcObject {
+    double abs_time;  // seconds since 2001-01-01 UTC
 };
 
 struct CFDataObj : objc::ObjcObject {
@@ -453,7 +459,11 @@ void input_enqueue_locked(const PendingInputEvent& e, bool coalesce) {
             return;
         }
     }
-    if (g_input_queue.size() - g_input_head >= kInputQueueCap) {
+    // A game that does not read its events for a while loses moves and presses, never a release: a key whose "up" was
+    // dropped stayed down for the rest of the run.
+    const bool release = e.type == kEvKeyUp || e.type == kEvLeftMouseUp || e.type == kEvRightMouseUp ||
+                         e.type == kEvOtherMouseUp || e.type == kEvFlagsChanged;
+    if (!release && g_input_queue.size() - g_input_head >= kInputQueueCap) {
         g_input_dropped.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -1072,7 +1082,9 @@ const void* cf_array_get_value(void* arr_raw, long idx) {
 // Dictionary keys: cf_dictionary_key (string contents; numbers by value; other objects by identity, logged). Until
 // the runtime audit of 2026-11-30 every key went through extract_cfstring, which read any non-string as a constant
 // string (its +16 / +24 words as a char pointer and a length).
-void* cf_dict_create(void*, const void** keys, const void** vals, long count, void*, void*) {
+void* make_owning_dict(void* raw);
+// value_callbacks (kCFTypeDictionaryValueCallBacks): the dictionary holds its values, as the mutable one does.
+void* cf_dict_create(void*, const void** keys, const void** vals, long count, void*, void* value_callbacks) {
     auto* d = static_cast<CFDictObj*>(objc::alloc_object(g_cls_nsdict, sizeof(CFDictObj)));
     new (&d->kv) std::unordered_map<std::string, void*>();
     objc::set_object_dtor(d, &cf_dict_obj_dtor);
@@ -1081,6 +1093,7 @@ void* cf_dict_create(void*, const void** keys, const void** vals, long count, vo
             d->kv[cf_dictionary_key(keys[i])] = vals ? const_cast<void*>(vals[i]) : nullptr;
         }
     }
+    if (value_callbacks) make_owning_dict(d);
     return d;
 }
 bool cf_dict_get_value_if_present(void* dict_raw, const void* key, const void** out_val) {
@@ -1122,8 +1135,15 @@ bool nsstr_getFileSystemRepresentation(objc::ObjcObject* self, objc::SEL, char* 
     std::memcpy(buf, s.c_str(), s.size() + 1);
     return true;
 }
+// In UTF-16 units, as Foundation counts (and -characterAtIndex:, -rangeOfString: here). Until 0.3.8 these were UTF-8
+// bytes: a loop over the characters of a Russian string ran past its end.
 uint64_t nsstr_length(objc::ObjcObject* self, objc::SEL) {
-    return extract_cfstring(self).size();
+    uint64_t n = 0;
+    for (const char ch : extract_cfstring(self)) {
+        const auto b = static_cast<uint8_t>(ch);
+        if ((b & 0xC0) != 0x80) n += b >= 0xF0 ? 2 : 1;
+    }
+    return n;
 }
 uint64_t nsstr_lengthOfBytesUsingEncoding(objc::ObjcObject* self, objc::SEL, uint64_t /*enc*/) {
     return extract_cfstring(self).size();
@@ -1516,8 +1536,49 @@ void nsapp_finishLaunching(objc::ObjcObject*, objc::SEL) {
         MLR_LOGI(kTag, "Returned from [delegate applicationDidFinishLaunching:]");
     }
 }
+// --- The player's "quit" (request_app_quit) -----------------------------------------------------------------------
+// As Cmd+Q does on a Mac, on the main thread: -applicationShouldTerminate: of the delegate (it may save and answer
+// "later"), then -applicationWillTerminate:, then the end of -run. A game that runs its own event loop would be ended
+// by exit() at that point: here its main thread stops and the launcher ends the process (app_quit_state).
+std::atomic<bool> g_quit_requested{false};
+std::atomic<int> g_quit_state{0};  // 0 none, 1 asked, 2 the game is done
+bool g_in_nsapp_run = false;       // main thread only
+
+bool delegate_responds(const char* name) {
+    return g_app_delegate && reinterpret_cast<bool (*)(void*, objc::SEL, objc::SEL)>(objc::mlr_objc_msgSend)(
+        g_app_delegate, objc::register_selector("respondsToSelector:"), objc::register_selector(name));
+}
+void finish_quit_on_main() {
+    if (delegate_responds("applicationWillTerminate:")) {
+        objc::mlr_objc_msgSend(g_app_delegate, objc::register_selector("applicationWillTerminate:"), nullptr);
+    }
+    MLR_LOGI(kTag, "Quit: the game was told it ends (%s)", g_in_nsapp_run ? "-run returns" : "its own event loop stops here");
+    g_quit_state.store(2, std::memory_order_release);
+    if (g_in_nsapp_run) {
+        g_should_quit.store(true, std::memory_order_relaxed);
+        return;
+    }
+    for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));  // exit() does not return either
+}
+void quit_if_asked_on_main() {
+    if (!g_quit_requested.load(std::memory_order_relaxed) || !g_quit_requested.exchange(false)) return;
+    int64_t answer = 1;  // NSTerminateNow
+    if (delegate_responds("applicationShouldTerminate:")) {
+        answer = static_cast<int64_t>(reinterpret_cast<uint64_t (*)(void*, objc::SEL, void*)>(objc::mlr_objc_msgSend)(
+            g_app_delegate, objc::register_selector("applicationShouldTerminate:"), g_shared_app));
+    }
+    MLR_LOGI(kTag, "Quit asked by the player: the game's delegate answers %lld (0 no, 1 now, 2 later)",
+             static_cast<long long>(answer));
+    if (answer == 1) finish_quit_on_main();
+}
+void nsapp_replyToShouldTerminate(objc::ObjcObject*, objc::SEL, bool yes) {
+    MLR_LOGI(kTag, "replyToApplicationShouldTerminate: %s", yes ? "YES" : "NO");
+    if (yes) finish_quit_on_main();
+}
+
 void nsapp_run(objc::ObjcObject* self, objc::SEL sel) {
     MLR_LOGI(kTag, "nsapp_run entered");
+    g_in_nsapp_run = true;
     nsapp_finishLaunching(self, sel);
     int64_t start_ms = now_steady_ms();
     uint64_t max_ms = g_run_loop_max_ms.load(std::memory_order_relaxed);
@@ -1527,6 +1588,7 @@ void nsapp_run(objc::ObjcObject* self, objc::SEL sel) {
     int64_t stats_ms = start_ms;
     uint64_t ticks = 0;
     while (!g_should_quit.load(std::memory_order_relaxed)) {
+        quit_if_asked_on_main();
         tick_run_loop_timers();
         // -[NSApplication run] dequeues the events itself (UE4 never calls nextEventMatchingMask:): local monitors
         // first, then -sendEvent: for what they let through.
@@ -1703,7 +1765,10 @@ int ns_application_main(int argc, const char** argv) {
 // sources are serviced once per pump, on the first call (no event handed out since the last nil).
 void* nsapp_nextEventMatchingMask(objc::ObjcObject*, objc::SEL, uint64_t mask, void*, void*, bool dequeue) {
     static bool s_mid_pump = false;  // main thread only
-    if (!s_mid_pump) tick_run_loop_timers();
+    if (!s_mid_pump) {
+        quit_if_asked_on_main();
+        tick_run_loop_timers();
+    }
     void* ev = input_next_event(mask, dequeue);
     // Local monitors see a dequeued event before the caller does; a swallowed one is skipped.
     while (ev && dequeue) {
@@ -2091,6 +2156,9 @@ void gc_fire_button(GCElementObj* e, float ov, float nv) {
     gc_fire_gamepad(e);
 }
 
+// Under g_gp_mtx: everything pressed since the last pump.
+uint32_t g_gp_tap_buttons = 0;
+float g_gp_tap_lt = 0.0f, g_gp_tap_rt = 0.0f;
 void pump_virtual_gamepad() {
     if (!g_vctrl || !g_vctrl->gamepad) return;
     const uint32_t seq = g_gp_seq.load(std::memory_order_acquire);
@@ -2136,8 +2204,20 @@ void pump_virtual_gamepad() {
     {
         std::lock_guard lock(g_gp_mtx);
         st = g_gp_pending;
+        // A button pressed and let go between two turns of the run loop (a short tap, a slow frame) is shown to the
+        // game as held for this turn; its release comes with the next one.
+        const bool tapped = (g_gp_tap_buttons & ~st.buttons) != 0 || (g_gp_tap_lt > 0.5f && st.lt < 0.1f) ||
+                            (g_gp_tap_rt > 0.5f && st.rt < 0.1f);
+        if (tapped) {
+            st.buttons |= g_gp_tap_buttons;
+            if (st.lt < 0.1f) st.lt = std::max(st.lt, g_gp_tap_lt);
+            if (st.rt < 0.1f) st.rt = std::max(st.rt, g_gp_tap_rt);
+        }
+        g_gp_tap_buttons = 0;
+        g_gp_tap_lt = g_gp_tap_rt = 0.0f;
+        g_gp_seen_seq = tapped ? seq - 1 : seq;
+        if (tapped) wake_main_run_loop();
     }
-    g_gp_seen_seq = seq;
     float nv[kSlotCount], ov[kSlotCount];
     gp_compute(st, nv);
     // Publish the whole snapshot first: a handler may read -value of other elements.
@@ -2930,6 +3010,9 @@ void set_virtual_gamepad_state(const VirtualGamepadState& st) {
     {
         std::lock_guard lock(g_gp_mtx);
         g_gp_pending = st;
+        g_gp_tap_buttons |= st.buttons;
+        g_gp_tap_lt = std::max(g_gp_tap_lt, st.lt);
+        g_gp_tap_rt = std::max(g_gp_tap_rt, st.rt);
     }
     g_gp_seq.fetch_add(1, std::memory_order_release);
     wake_main_run_loop();
@@ -3140,9 +3223,11 @@ void set_app_identity(const std::string& bundle_id, const std::string& executabl
 const std::string& app_executable_name() { return g_executable_name; }
 void set_run_loop_max_ms(uint64_t max_ms) { g_run_loop_max_ms.store(max_ms, std::memory_order_relaxed); }
 void request_app_quit() {
-    g_should_quit.store(true, std::memory_order_relaxed);
+    g_quit_state.store(1, std::memory_order_release);
+    g_quit_requested.store(true, std::memory_order_release);
     wake_main_run_loop();
 }
+int app_quit_state() { return g_quit_state.load(std::memory_order_acquire); }
 
 #include "frameworks_core_extra.inl"
 #include "frameworks_net.inl"
@@ -3172,9 +3257,9 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::register_method(g_cls_nsstring, "pathExtension", reinterpret_cast<objc::IMP>(&nsstr_pathExtension));
     objc::register_method(g_cls_nsstring, "stringByDeletingPathExtension", reinterpret_cast<objc::IMP>(&nsstr_stringByDeletingPathExtension));
     objc::register_method(g_cls_nsstring, "substringWithRange:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, uint64_t loc, uint64_t len) -> void* {
-        std::string s = extract_cfstring(self);
+        const std::u16string s = cf_string_utf16(self);
         if (loc >= s.size()) return make_nsstring("");
-        return make_nsstring(s.substr(static_cast<size_t>(loc), static_cast<size_t>(len)));
+        return make_nsstring(utf16_to_utf8(s.data() + loc, std::min<size_t>(static_cast<size_t>(len), s.size() - loc)));
     }));
     objc::register_method(g_cls_nsstring, "stringByTrimmingCharactersInSet:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, void*) -> void* {
         std::string s = extract_cfstring(self);
@@ -3357,6 +3442,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::register_method(g_cls_nsapp, "run", reinterpret_cast<objc::IMP>(&nsapp_run));
     objc::register_method(g_cls_nsapp, "terminate:", reinterpret_cast<objc::IMP>(&nsapp_terminate));
     objc::register_method(g_cls_nsapp, "stop:", reinterpret_cast<objc::IMP>(&nsapp_terminate));
+    objc::register_method(g_cls_nsapp, "replyToApplicationShouldTerminate:", reinterpret_cast<objc::IMP>(&nsapp_replyToShouldTerminate));
     objc::register_method(g_cls_nsapp, "nextEventMatchingMask:untilDate:inMode:dequeue:", reinterpret_cast<objc::IMP>(&nsapp_nextEventMatchingMask));
     {
         static uint64_t s_pres_opts = 0;
@@ -3848,6 +3934,47 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             static_cast<Lit*>(b)->invoke(b);
             darwin_Block_release(b);
         };
+        // A private queue's operations in order, on at most `limit` threads (-setMaxConcurrentOperationCount:). Until
+        // 0.3.8 the limit was ignored and every block got a thread at once: a queue of one, which a game uses to run
+        // things one after another, ran them all together.
+        static constexpr int64_t kDefaultOps = 64;  // NSOperationQueueDefaultMaxConcurrentOperationCount: GCD's thread limit
+        struct OpQueue {
+            std::mutex m;
+            std::condition_variable idle;
+            std::deque<void*> ops;
+            int64_t limit = kDefaultOps, asked = -1, threads = 0;
+        };
+        static std::mutex s_queues_mtx;
+        static std::unordered_map<const void*, std::shared_ptr<OpQueue>> s_queues;
+        static std::shared_ptr<OpQueue> (*const queue_of)(void*) = +[](void* self) -> std::shared_ptr<OpQueue> {
+            std::lock_guard lock(s_queues_mtx);
+            auto& q = s_queues[self];
+            if (!q) {
+                q = std::make_shared<OpQueue>();
+                objc::set_object_dtor(static_cast<objc::ObjcObject*>(self), +[](objc::ObjcObject* o) {
+                    std::lock_guard l(s_queues_mtx);
+                    s_queues.erase(o);  // running threads hold the state and finish what is queued, as on a Mac
+                });
+            }
+            return q;
+        };
+        static void (*const run_queue)(void*) = +[](void* p) {
+            std::unique_ptr<std::shared_ptr<OpQueue>> held(static_cast<std::shared_ptr<OpQueue>*>(p));
+            OpQueue& q = **held;
+            std::unique_lock lock(q.m);
+            while (!q.ops.empty() && q.threads <= q.limit) {
+                void* op = q.ops.front();
+                q.ops.pop_front();
+                lock.unlock();
+                {
+                    objc::AutoreleasePoolScope pool;
+                    run_op(op);
+                }
+                lock.lock();
+            }
+            --q.threads;
+            if (q.threads == 0 && q.ops.empty()) q.idle.notify_all();
+        };
         objc::register_method(opq, "addOperationWithBlock:", reinterpret_cast<objc::IMP>(+[](void* self, objc::SEL, void* blk) {
             if (!blk) return;
             void* copy = darwin_Block_copy(blk);
@@ -3856,23 +3983,47 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
                 darwin_dispatch_async_f(darwin_dispatch_main_q, copy, run_op);
                 return;
             }
+            const std::shared_ptr<OpQueue> q = queue_of(self);
+            {
+                std::lock_guard lock(q->m);
+                q->ops.push_back(copy);
+                if (q->threads >= q->limit) return;  // one of the running ones takes it
+                ++q->threads;
+            }
             pthread_attr_t attr;
             pthread_attr_init(&attr);
             pthread_attr_setstacksize(&attr, 8u << 20);  // macOS gives such threads 512 KiB; a game's main may run here
             pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
             pthread_t t;
-            const int rc = pthread_create(&t, &attr, +[](void* b) -> void* {
+            auto* arg = new std::shared_ptr<OpQueue>(q);
+            const int rc = pthread_create(&t, &attr, +[](void* p) -> void* {
                 pthread_setname_np(pthread_self(), "NSOperationQ");
-                run_op(b);
+                run_queue(p);
                 return nullptr;
-            }, copy);
+            }, arg);
             pthread_attr_destroy(&attr);
             static std::atomic<int> s_logged{0};
             if (s_logged.fetch_add(1, std::memory_order_relaxed) < 4) {
                 MLR_LOGI(kTag, "NSOperationQueue %p (not the main queue): -addOperationWithBlock: runs the block on a "
                          "thread of its own (rc=%d), as on macOS", self, rc);
             }
-            if (rc != 0) darwin_dispatch_async_f(darwin_dispatch_get_global_queue(0, 0), copy, run_op);
+            if (rc != 0) darwin_dispatch_async_f(darwin_dispatch_get_global_queue(0, 0), arg, run_queue);
+        }));
+        objc::register_method(opq, "setMaxConcurrentOperationCount:", reinterpret_cast<objc::IMP>(+[](void* self, objc::SEL, int64_t n) {
+            const std::shared_ptr<OpQueue> q = queue_of(self);
+            std::lock_guard lock(q->m);
+            q->asked = n;
+            q->limit = n < 0 ? kDefaultOps : std::max<int64_t>(n, 1);
+        }));
+        objc::register_method(opq, "maxConcurrentOperationCount", reinterpret_cast<objc::IMP>(+[](void* self, objc::SEL) -> int64_t {
+            const std::shared_ptr<OpQueue> q = queue_of(self);
+            std::lock_guard lock(q->m);
+            return q->asked;
+        }));
+        objc::register_method(opq, "waitUntilAllOperationsAreFinished", reinterpret_cast<objc::IMP>(+[](void* self, objc::SEL) {
+            const std::shared_ptr<OpQueue> q = queue_of(self);
+            std::unique_lock lock(q->m);
+            q->idle.wait(lock, [&] { return q->ops.empty() && q->threads == 0; });
         }));
     }
     // AVFoundation movie playback (0.2.49): AVURLAsset reads the file with the NDK's media extractor (frameworks/av_media),
@@ -3885,6 +4036,11 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     // GetBytesPerRowOfPlane, presentationSize bytes a row) and sleeps until -currentTime reaches its next frame; the end
     // comes as AVPlayerItemDidPlayToEndTimeNotification. A file no decoder here takes is still played, as a movie of a
     // tenth of a second with no pictures (logged), so the game goes on.
+    // Unity's player (AVFoundationMediaLoader; disassembly of 2020.3's UnityPlayer 0xe70d00..0xe77c00, DREDGE's log of
+    // 2026-12-10) asks for more: a clip inside a .resource file comes through -[AVURLAsset resourceLoader]'s delegate,
+    // the item plays an AVMutableComposition made of the asset (its time scale is how Unity gets rates above 2), the
+    // output is set up only after the player's "currentItem" was observed, the pictures are BGRA and become textures
+    // through CVMetalTextureCache, and the sound passes an MTAudioProcessingTap of the item's audio mix.
     {
         struct CMTimeV {
             int64_t value;
@@ -3927,23 +4083,93 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             });
         };
         // +alloc gives zeroed memory: the C++ part of these objects is built in -init (or the class factory).
-        struct AssetObj : objc::ObjcObject {
-            std::string path;
+        // What an item can play: an asset or a composition of one.
+        struct MediaObj : objc::ObjcObject {
+            av::MediaLocation where;
             av::MediaInfo info;
+            // Media seconds in one second of this object's time (a composition's -scaleTimeRange:toDuration:).
+            std::shared_ptr<std::atomic<double>> scale = std::make_shared<std::atomic<double>>(1.0);
+            std::mutex mu;                                     // the members below
+            std::vector<std::weak_ptr<av::Playback>> playing;  // items made of it: a later change of the scale reaches them
+            objc::ObjcObject* tracks[2] = {};  // AVAssetTrack: video, sound; made once (games compare the pointers)
+            ~MediaObj() {
+                for (objc::ObjcObject* t : tracks) {
+                    if (t) objc::release_object(t);
+                }
+            }
+        };
+        struct AssetObj : MediaObj {
+            objc::ObjcObject* url = nullptr;
+            objc::ObjcObject* loader = nullptr;  // AVAssetResourceLoader
+            std::mutex load_mu;                  // one load at a time
+            std::atomic<bool> loaded{false};
+            const std::shared_ptr<std::atomic<bool>> cancelled = std::make_shared<std::atomic<bool>>(false);
+            ~AssetObj() {
+                cancelled->store(true);
+                if (loader) objc::release_object(loader);
+                if (url) objc::release_object(url);
+            }
+        };
+        struct CompositionObj : MediaObj {
+            objc::ObjcObject* source = nullptr;  // the asset it was made of (its resource loader is still read from)
+            ~CompositionObj() {
+                if (source) objc::release_object(source);
+            }
         };
         struct ItemObj : objc::ObjcObject {
             objc::ObjcObject* asset = nullptr;
             std::shared_ptr<av::Playback> pb;
+            objc::ObjcObject* tracks[2] = {};  // AVPlayerItemTrack: video, sound
+            objc::ObjcObject* mix = nullptr;   // AVAudioMix
         };
         struct PlayerObj : objc::ObjcObject {
             objc::ObjcObject* item = nullptr;
+            int64_t at_end = 1;  // AVPlayerActionAtItemEndPause
         };
         struct OutputObj : objc::ObjcObject {
             std::shared_ptr<av::Playback> pb;
+            uint32_t format = av::kPixelFormatNv12;
         };
         struct TrackObj : objc::ObjcObject {
             av::MediaInfo info;
             bool video = true;
+            std::shared_ptr<std::atomic<double>> scale;
+            objc::ObjcObject* format = nullptr;  // CMFormatDescription, lives as long as the track
+            ~TrackObj() {
+                if (format) objc::release_object(format);
+            }
+        };
+        struct ItemTrackObj : objc::ObjcObject {
+            objc::ObjcObject* track = nullptr;
+            std::weak_ptr<av::Playback> pb;
+            bool video = true;
+            bool enabled = true;
+            ~ItemTrackObj() {
+                if (track) objc::release_object(track);
+            }
+        };
+        struct MixParamsObj : objc::ObjcObject {
+            objc::ObjcObject* track = nullptr;
+            objc::ObjcObject* tap = nullptr;
+            float volume = 1.0f;
+            ~MixParamsObj() {
+                for (objc::ObjcObject* o : {track, tap}) {
+                    if (o) objc::release_object(o);
+                }
+            }
+        };
+        struct MixObj : objc::ObjcObject {
+            objc::ObjcObject* params = nullptr;  // NSArray of AVAudioMixInputParameters
+            ~MixObj() {
+                if (params) objc::release_object(params);
+            }
+        };
+        // Item time <-> media time.
+        static auto to_item = +[](int64_t media_us, double scale) -> int64_t {
+            return scale == 1.0 ? media_us : static_cast<int64_t>(std::llround(static_cast<double>(media_us) / scale));
+        };
+        static auto to_media = +[](int64_t item_us, double scale) -> int64_t {
+            return scale == 1.0 ? item_us : static_cast<int64_t>(std::llround(static_cast<double>(item_us) * scale));
         };
         // Items alive (the end of a movie reaches its item on the main queue only while it lives).
         static std::mutex s_items_mu;
@@ -3954,16 +4180,64 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         objc::ObjcClass* item_cls = objc::register_class("AVPlayerItem", nsobj, sizeof(ItemObj));
         objc::ObjcClass* player_cls = objc::register_class("AVPlayer", nsobj, sizeof(PlayerObj));
         objc::ObjcClass* output_cls = objc::register_class("AVPlayerItemVideoOutput", nsobj, sizeof(OutputObj));
+        objc::ObjcClass* comp_cls = objc::register_class("AVMutableComposition", nsobj, sizeof(CompositionObj));
+        objc::ObjcClass* item_track_cls = objc::register_class("AVPlayerItemTrack", nsobj, sizeof(ItemTrackObj));
+        objc::ObjcClass* mix_cls = objc::register_class("AVMutableAudioMix", nsobj, sizeof(MixObj));
+        objc::ObjcClass* mix_params_cls = objc::register_class("AVMutableAudioMixInputParameters", nsobj, sizeof(MixParamsObj));
         av::register_pixel_buffer_class(nsobj);
+        av::register_av_object_classes(nsobj);
+        static auto media_of = +[](objc::ObjcObject* o) -> MediaObj* {
+            const objc::ObjcClass* c = o ? o->isa : nullptr;
+            if (!c) return nullptr;
+            if (c == objc::lookup_class("AVURLAsset")) return static_cast<AssetObj*>(o);
+            if (c == objc::lookup_class("AVMutableComposition")) return static_cast<CompositionObj*>(o);
+            return nullptr;
+        };
 
+        // Reads what the movie holds (once). An asset read through a delegate gets here from its load thread, or from the
+        // first method that needs an answer.
+        static auto ensure_loaded = +[](MediaObj* m) {
+            if (!m || m->isa != objc::lookup_class("AVURLAsset")) return;
+            auto* a = static_cast<AssetObj*>(m);
+            if (a->loaded.load(std::memory_order_acquire)) return;
+            std::lock_guard<std::mutex> lk(a->load_mu);
+            if (a->loaded.load(std::memory_order_acquire)) return;
+            a->info = av::probe(a->where, a->cancelled);
+            if (a->info.ok) {
+                MLR_LOGI(kTag, "AVURLAsset '%s': %dx%d %.2f fps, %.2f s, %s%s", a->where.path.c_str(), a->info.width, a->info.height,
+                         a->info.fps, a->info.duration_us / 1e6, a->info.video_mime.c_str(),
+                         a->info.has_audio ? (", sound " + a->info.audio_mime).c_str() : ", no sound");
+            } else {
+                MLR_LOGE(kTag, "AVURLAsset '%s': not playable here (%s): played as a tenth of a second with no pictures",
+                         a->where.path.c_str(), a->info.error.c_str());
+                a->info.width = a->info.height = 16;
+                a->info.fps = 30.0f;
+                a->info.duration_us = 100000;
+                a->info.video_fourcc = 0;
+                a->info.has_audio = false;
+            }
+            a->loaded.store(true, std::memory_order_release);
+        };
         static auto asset_init = +[](objc::ObjcObject* self, void* url) -> void* {
             if (!self) return nullptr;
             objc::ObjcClass* isa = self->isa;
             auto* a = new (self) AssetObj();
             a->isa = isa;
             objc::set_object_dtor(a, +[](objc::ObjcObject* o) { static_cast<AssetObj*>(o)->~AssetObj(); });
+            if (url) {
+                a->url = static_cast<objc::ObjcObject*>(url);
+                objc::retain_object(a->url);
+            }
             std::string s = url ? cf_string_utf8(objc::mlr_objc_msgSend(url, objc::register_selector("absoluteString"))) : std::string();
             if (s.rfind("file://", 0) == 0) s = s.substr(7);
+            a->loader = av::make_resource_loader(a->url);
+            if (s.find("://") != std::string::npos) {
+                // Not a file: read through the delegate, which the game sets after -init. Loaded when first asked for.
+                a->where.path = s;
+                a->where.bytes = av::resource_loader_bytes(a->loader);
+                MLR_LOGI(kTag, "AVURLAsset '%s': read through its resource loader", s.c_str());
+                return a;
+            }
             std::string path;
             for (size_t i = 0; i < s.size(); ++i) {
                 if (s[i] == '%' && i + 2 < s.size() && std::isxdigit(uint8_t(s[i + 1])) && std::isxdigit(uint8_t(s[i + 2]))) {
@@ -3973,20 +4247,8 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
                     path += s[i];
                 }
             }
-            a->path = darwin::remap_darwin_path(path.c_str());
-            a->info = av::probe(a->path);
-            if (a->info.ok) {
-                MLR_LOGI(kTag, "AVURLAsset '%s': %dx%d %.2f fps, %.2f s, %s%s", a->path.c_str(), a->info.width, a->info.height,
-                         a->info.fps, a->info.duration_us / 1e6, a->info.video_mime.c_str(),
-                         a->info.has_audio ? (", sound " + a->info.audio_mime).c_str() : ", no sound");
-            } else {
-                MLR_LOGE(kTag, "AVURLAsset '%s': not playable here (%s): played as a tenth of a second with no pictures",
-                         a->path.c_str(), a->info.error.c_str());
-                a->info.width = a->info.height = 16;
-                a->info.fps = 30.0f;
-                a->info.duration_us = 100000;
-                a->info.video_fourcc = 0;
-            }
+            a->where.path = darwin::remap_darwin_path(path.c_str());
+            ensure_loaded(a);
             return a;
         };
         objc::register_class_method(asset_cls, "URLAssetWithURL:options:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL, void* url, void*) -> void* {
@@ -3998,15 +4260,29 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         objc::register_method(asset_cls, "initWithURL:options:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, void* url, void*) -> void* {
             return asset_init(self, url);
         }));
-        objc::register_method(asset_cls, "loadValuesAsynchronouslyForKeys:completionHandler:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, void*, void* blk) {
+        objc::register_method(asset_cls, "URL", reinterpret_cast<objc::IMP>(+[](AssetObj* a, objc::SEL) -> void* { return a->url; }));
+        objc::register_method(asset_cls, "resourceLoader", reinterpret_cast<objc::IMP>(+[](AssetObj* a, objc::SEL) -> void* { return a->loader; }));
+        objc::register_method(asset_cls, "loadValuesAsynchronouslyForKeys:completionHandler:", reinterpret_cast<objc::IMP>(+[](AssetObj* a, objc::SEL, void*, void* blk) {
             MLR_AV_TRACE("-[AVURLAsset loadValuesAsynchronouslyForKeys:completionHandler:] (handler %s)", blk ? "queued" : "none");
             // A global queue (AVFoundation's handler runs on an arbitrary one; the main thread may be the one waiting).
-            run_block_async(blk, false, false);
+            if (a->loaded.load(std::memory_order_acquire)) return run_block_async(blk, false, false);
+            // A thread of its own: the load waits for the delegate, which answers on a queue.
+            objc::retain_object(a);
+            void* copy = blk ? darwin_Block_copy(blk) : nullptr;
+            std::thread([a, copy] {
+                pthread_setname_np(pthread_self(), "mlr-movie-load");
+                ensure_loaded(a);
+                run_block_async(copy, false, false);
+                if (copy) darwin_Block_release(copy);
+                objc::release_object(a);
+            }).detach();
         }));
-        objc::register_method(asset_cls, "statusOfValueForKey:error:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, void* key, void** err) -> int64_t {
-            MLR_AV_TRACE("-[AVURLAsset statusOfValueForKey:'%s'] -> Loaded", key ? cf_string_utf8(key).c_str() : "");
+        objc::register_method(asset_cls, "statusOfValueForKey:error:", reinterpret_cast<objc::IMP>(+[](AssetObj* a, objc::SEL, void* key, void** err) -> int64_t {
+            // AVKeyValueStatus: 0 unknown (not loaded yet), 2 loaded, 4 cancelled.
+            const int64_t st = !a->loaded.load(std::memory_order_acquire) ? 0 : a->cancelled->load() ? 4 : 2;
+            MLR_AV_TRACE("-[AVURLAsset statusOfValueForKey:'%s'] -> %d", key ? cf_string_utf8(key).c_str() : "", static_cast<int>(st));
             if (err) *err = nullptr;
-            return 2;  // AVKeyValueStatusLoaded
+            return st;
         }));
         for (const char* sel : {"isPlayable", "isReadable"}) {
             objc::register_method(asset_cls, sel, reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return true; }));
@@ -4014,33 +4290,106 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         for (const char* sel : {"isExportable", "hasProtectedContent", "isComposable"}) {
             objc::register_method(asset_cls, sel, reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return false; }));
         }
-        objc::register_method(asset_cls, "cancelLoading", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) {}));
-        objc::register_method(asset_cls, "duration", reinterpret_cast<objc::IMP>(+[](AssetObj* a, objc::SEL) -> CMTimeV {
-            MLR_AV_TRACE("-[AVURLAsset duration]");
-            return cm_from_us(a ? a->info.duration_us : 0);
+        objc::register_method(asset_cls, "cancelLoading", reinterpret_cast<objc::IMP>(+[](AssetObj* a, objc::SEL) {
+            if (!a->loaded.load(std::memory_order_acquire)) a->cancelled->store(true);
         }));
-        static auto tracks_of = +[](AssetObj* a, void* media_type) -> void* {
+        for (objc::ObjcClass* c : {asset_cls, comp_cls}) {
+            objc::register_method(c, "duration", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) -> CMTimeV {
+                MLR_AV_TRACE("-[%s duration]", self->isa->name);
+                MediaObj* m = media_of(self);
+                ensure_loaded(m);
+                return cm_from_us(m ? to_item(m->info.duration_us, m->scale->load()) : 0);
+            }));
+        }
+        static auto tracks_of = +[](objc::ObjcObject* self, void* media_type) -> void* {
             objc::ObjcClass* ma = objc::lookup_class("NSMutableArray");
             void* arr = ma ? objc::mlr_objc_msgSend(ma, objc::register_selector("array")) : nullptr;
             const std::string type = media_type ? cf_string_utf8(media_type) : std::string();
             objc::ObjcClass* tc = objc::lookup_class("AVAssetTrack");
+            MediaObj* a = media_of(self);
             if (!a || !arr || !tc) return arr;
+            ensure_loaded(a);
+            if (a->info.duration_us <= 0) return arr;  // a composition nothing was put into yet
+            std::lock_guard<std::mutex> lk(a->mu);
             for (bool video : {true, false}) {
                 if (!video && !a->info.has_audio) continue;
                 if (!type.empty() && type != (video ? "vide" : "soun")) continue;
-                auto* t = objc::make_object<TrackObj>(tc);
-                t->info = a->info;
-                t->video = video;
-                objc::mlr_objc_msgSend(arr, objc::register_selector("addObject:"), t);
-                objc::release_object(t);
+                objc::ObjcObject*& slot = a->tracks[video ? 0 : 1];
+                if (!slot) {
+                    auto* t = objc::make_object<TrackObj>(tc);
+                    t->info = a->info;
+                    t->video = video;
+                    t->scale = a->scale;
+                    if (!video || a->info.video_fourcc != 0) {
+                        t->format = static_cast<objc::ObjcObject*>(av::make_format_description(a->info, video));
+                    }
+                    slot = t;
+                }
+                objc::mlr_objc_msgSend(arr, objc::register_selector("addObject:"), slot);
             }
             return arr;
         };
-        objc::register_method(asset_cls, "tracksWithMediaType:", reinterpret_cast<objc::IMP>(+[](AssetObj* a, objc::SEL, void* type) -> void* {
-            MLR_AV_TRACE("-[AVURLAsset tracksWithMediaType:'%s']", type ? cf_string_utf8(type).c_str() : "(nil)");
-            return tracks_of(a, type);
+        for (objc::ObjcClass* c : {asset_cls, comp_cls}) {
+            objc::register_method(c, "tracksWithMediaType:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* a, objc::SEL, void* type) -> void* {
+                MLR_AV_TRACE("-[%s tracksWithMediaType:'%s']", a->isa->name, type ? cf_string_utf8(type).c_str() : "(nil)");
+                return tracks_of(a, type);
+            }));
+            objc::register_method(c, "tracks", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* a, objc::SEL) -> void* { return tracks_of(a, nullptr); }));
+        }
+
+        // AVMutableComposition of one whole movie, which may then be stretched or squeezed as a whole.
+        static auto comp_init = +[](objc::ObjcObject* self) -> void* {
+            if (!self) return nullptr;
+            objc::ObjcClass* isa = self->isa;
+            auto* c = new (self) CompositionObj();
+            c->isa = isa;
+            objc::set_object_dtor(c, +[](objc::ObjcObject* o) { static_cast<CompositionObj*>(o)->~CompositionObj(); });
+            return c;
+        };
+        objc::register_method(comp_cls, "init", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) -> void* { return comp_init(self); }));
+        objc::register_class_method(comp_cls, "composition", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+            return objc::autorelease_object(static_cast<objc::ObjcObject*>(comp_init(objc::alloc_object(c, sizeof(CompositionObj)))));
         }));
-        objc::register_method(asset_cls, "tracks", reinterpret_cast<objc::IMP>(+[](AssetObj* a, objc::SEL) -> void* { return tracks_of(a, nullptr); }));
+        objc::register_method(comp_cls, "insertTimeRange:ofAsset:atTime:error:",
+            reinterpret_cast<objc::IMP>(+[](CompositionObj* c, objc::SEL, const CMTimeRangeV* range, objc::ObjcObject* asset, const CMTimeV* at, void** err) -> bool {
+                if (err) *err = nullptr;
+                MediaObj* m = media_of(asset);
+                ensure_loaded(m);
+                const int64_t start = range ? us_from_cm(&range->start) : 0, len = range ? us_from_cm(&range->duration) : 0;
+                const bool whole = m && start == 0 && len >= m->info.duration_us - 1000;
+                if (!whole || c->source || us_from_cm(at) != 0) {
+                    MLR_LOGE(kTag, "AVMutableComposition insertTimeRange:%.3f s + %.3f s ofAsset:%s atTime:%.3f s: only one whole movie "
+                             "at the beginning is supported: refused", start / 1e6, len / 1e6, asset ? asset->isa->name : "nil", us_from_cm(at) / 1e6);
+                    return false;
+                }
+                objc::retain_object(asset);
+                c->source = asset;
+                c->where = m->where;
+                c->info = m->info;
+                c->scale->store(m->scale->load());
+                MLR_AV_TRACE("-[AVMutableComposition insertTimeRange:ofAsset:atTime:error:] (%.3f s)", len / 1e6);
+                return true;
+            }));
+        objc::register_method(comp_cls, "scaleTimeRange:toDuration:", reinterpret_cast<objc::IMP>(+[](CompositionObj* c, objc::SEL, const CMTimeRangeV* range, const CMTimeV* to) {
+            const int64_t start = range ? us_from_cm(&range->start) : 0, len = range ? us_from_cm(&range->duration) : 0;
+            const int64_t now = to_item(c->info.duration_us, c->scale->load()), want = us_from_cm(to);
+            if (start != 0 || std::llabs(len - now) > std::max<int64_t>(10000, now / 100) || want <= 0 || now <= 0) {
+                MLR_LOGE(kTag, "AVMutableComposition scaleTimeRange:%.3f s + %.3f s toDuration:%.3f s: only the whole movie (%.3f s) "
+                         "can be scaled: left as it is", start / 1e6, len / 1e6, want / 1e6, now / 1e6);
+                return;
+            }
+            double scale = static_cast<double>(c->info.duration_us) / static_cast<double>(want);
+            if (scale > 0.5 && std::fabs(scale - std::round(scale)) < 1e-4) scale = std::round(scale);  // microseconds were rounded
+            c->scale->store(scale);
+            MLR_LOGI(kTag, "AVMutableComposition: %.3f s of movie in %.3f s", c->info.duration_us / 1e6, want / 1e6);
+            std::lock_guard<std::mutex> lk(c->mu);
+            for (const auto& w : c->playing) {
+                if (const auto pb = w.lock()) pb->set_time_scale(scale);
+            }
+        }));
+        for (const char* sel : {"isPlayable", "isReadable", "isComposable"}) {
+            objc::register_method(comp_cls, sel, reinterpret_cast<objc::IMP>(+[](CompositionObj* c, objc::SEL) -> bool { return c->source != nullptr; }));
+        }
         objc::register_method(track_cls, "nominalFrameRate", reinterpret_cast<objc::IMP>(+[](TrackObj* t, objc::SEL) -> float {
             return t && t->video ? t->info.fps : 0.0f;
         }));
@@ -4048,55 +4397,125 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             MLR_AV_TRACE("-[AVAssetTrack formatDescriptions]");
             objc::ObjcClass* ma = objc::lookup_class("NSMutableArray");
             void* arr = ma ? objc::mlr_objc_msgSend(ma, objc::register_selector("array")) : nullptr;
-            if (arr && t && t->video && t->info.video_fourcc) {
-                objc::mlr_objc_msgSend(arr, objc::register_selector("addObject:"), av::make_format_description(t->info.video_fourcc));
-            }
+            if (arr && t && t->format) objc::mlr_objc_msgSend(arr, objc::register_selector("addObject:"), t->format);
             return arr;
         }));
         objc::register_method(track_cls, "naturalSize", reinterpret_cast<objc::IMP>(+[](TrackObj* t, objc::SEL) -> CGSizeV {
             return t && t->video ? CGSizeV{double(t->info.width), double(t->info.height)} : CGSizeV{0.0, 0.0};
         }));
         objc::register_method(track_cls, "timeRange", reinterpret_cast<objc::IMP>(+[](TrackObj* t, objc::SEL) -> CMTimeRangeV {
-            return CMTimeRangeV{cm_from_us(0), cm_from_us(t ? t->info.duration_us : 0)};
+            return CMTimeRangeV{cm_from_us(0), cm_from_us(t ? to_item(t->info.duration_us, t->scale->load()) : 0)};
         }));
+        // The time scale cm_from_us answers in (the extractor does not tell the file's own).
+        objc::register_method(track_cls, "naturalTimeScale", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> int32_t { return 90000; }));
+        objc::register_method(track_cls, "estimatedDataRate", reinterpret_cast<objc::IMP>(+[](TrackObj* t, objc::SEL) -> float {
+            return t->video ? t->info.video_bit_rate : t->info.audio_bit_rate;
+        }));
+        objc::register_method(track_cls, "languageCode", reinterpret_cast<objc::IMP>(+[](TrackObj* t, objc::SEL) -> void* {
+            return cf_make_string(t->video || t->info.audio_language.empty() ? std::string("und") : t->info.audio_language);
+        }));
+        objc::register_method(track_cls, "isEnabled", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return true; }));
+        objc::register_method(track_cls, "isPlayable", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> bool { return true; }));
         objc::register_method(track_cls, "mediaType", reinterpret_cast<objc::IMP>(+[](TrackObj* t, objc::SEL) -> void* {
             return cf_make_string(t && !t->video ? "soun" : "vide");
         }));
 
-        // Key-value observing of "status": the observer is told once, on the main queue a moment later (after the
-        // asset's load handler, which the game queues there from the global queue), that it is ReadyToPlay.
-        struct KvoNote {
+        // Key-value observing. "status" (items and players): the observer is told once, on the main queue a moment later
+        // (after the asset's load handler, which the game queues there from the global queue), that it is ReadyToPlay.
+        // "currentItem" (players): told at every change, on the thread that makes it, and at once if the observer asked
+        // for the initial value. Observers are not retained, as in Foundation: they remove themselves.
+        struct KvoEntry {
             objc::ObjcObject* target;
             objc::ObjcObject* observer;
-            void* key;
+            std::string key;
+            uint64_t options;  // 1 new, 2 old, 4 initial
             void* context;
+            uint64_t id;
         };
-        static void (*kvo_deliver)(void*) = +[](void* p) {
-            auto* n = static_cast<KvoNote*>(p);
-            MLR_AV_TRACE("observeValueForKeyPath:\"status\" sent (ReadyToPlay)");
-            objc::ObjcClass* dc = objc::lookup_class("NSDictionary");
-            void* change = dc ? objc::mlr_objc_msgSend(dc, objc::register_selector("dictionary")) : nullptr;
-            objc::mlr_objc_msgSend(n->observer, objc::register_selector("observeValueForKeyPath:ofObject:change:context:"),
-                                   n->key, n->target, change, n->context);
-            objc::release_object(n->observer);
-            objc::release_object(n->target);
-            delete n;
+        static std::mutex s_kvo_mu;
+        static std::vector<KvoEntry> s_kvo;
+        static uint64_t s_kvo_next = 0;
+        static auto kvo_send = +[](const KvoEntry& e, void* value) {
+            MLR_AV_TRACE("observeValueForKeyPath:\"%s\" sent (%s)", e.key.c_str(), value ? objc_class_name(value) : "nil");
+            void* change = objc::mlr_objc_msgSend(objc::lookup_class("NSMutableDictionary"), objc::register_selector("dictionary"));
+            if (change) {
+                objc::mlr_objc_msgSend(change, objc::register_selector("setObject:forKey:"), new_number(1, 1.0, false), cf_make_string("kind"));
+                if (e.options & 1) {
+                    if (!value) value = objc::mlr_objc_msgSend(objc::lookup_class("NSNull"), objc::register_selector("null"));
+                    objc::mlr_objc_msgSend(change, objc::register_selector("setObject:forKey:"), value, cf_make_string("new"));
+                }
+            }
+            objc::mlr_objc_msgSend(e.observer, objc::register_selector("observeValueForKeyPath:ofObject:change:context:"),
+                                   cf_make_string(e.key), e.target, change, e.context);
         };
-        static auto add_observer = +[](objc::ObjcObject* self, objc::SEL, objc::ObjcObject* observer, void* key, uint64_t, void* ctx) {
+        // Sends `key` to the observers of `target` there are now (each retained while it is told).
+        static auto kvo_changed = +[](objc::ObjcObject* target, const char* key, void* value) {
+            std::vector<KvoEntry> to;
+            {
+                std::lock_guard<std::mutex> lk(s_kvo_mu);
+                for (const KvoEntry& e : s_kvo) {
+                    if (e.target != target || e.key != key) continue;
+                    objc::retain_object(e.observer);
+                    to.push_back(e);
+                }
+            }
+            for (const KvoEntry& e : to) {
+                kvo_send(e, value);
+                objc::release_object(e.observer);
+            }
+        };
+        static auto kvo_forget = +[](objc::ObjcObject* target) {
+            std::lock_guard<std::mutex> lk(s_kvo_mu);
+            s_kvo.erase(std::remove_if(s_kvo.begin(), s_kvo.end(), [target](const KvoEntry& e) { return e.target == target; }), s_kvo.end());
+        };
+        static auto add_observer = +[](objc::ObjcObject* self, objc::SEL, objc::ObjcObject* observer, void* key, uint64_t options, void* ctx) {
             const std::string k = cf_string_utf8(key);
-            if (!observer || k != "status") {
+            const bool item_key = k == "currentItem" && self && self->isa == objc::lookup_class("AVPlayer");
+            if (!observer || (k != "status" && !item_key)) {
                 MLR_LOGW(kTag, "%s addObserver for \"%s\": key not observed here", self && self->isa ? self->isa->name : "?", k.c_str());
+                return;
+            }
+            KvoEntry e{self, observer, k, options, ctx, 0};
+            {
+                std::lock_guard<std::mutex> lk(s_kvo_mu);
+                e.id = ++s_kvo_next;
+                s_kvo.push_back(e);
+            }
+            if (item_key) {
+                MLR_LOGI(kTag, "AVPlayer addObserver for \"currentItem\"");
+                if (options & 4) kvo_send(e, static_cast<PlayerObj*>(self)->item);
                 return;
             }
             MLR_LOGI(kTag, "%s addObserver for \"status\": told once, a moment later, that it is ReadyToPlay",
                      self && self->isa ? self->isa->name : "?");
             objc::retain_object(self);
-            objc::retain_object(observer);
-            auto* note = new KvoNote{self, observer, cf_make_string(k), ctx};
+            auto* note = new KvoEntry(e);
             std::thread([note] {
                 std::this_thread::sleep_for(std::chrono::milliseconds(250));
-                darwin_dispatch_async_f(darwin_dispatch_main_q, note, kvo_deliver);
+                darwin_dispatch_async_f(darwin_dispatch_main_q, note, +[](void* p) {
+                    const std::unique_ptr<KvoEntry> n(static_cast<KvoEntry*>(p));
+                    bool there = false;
+                    {
+                        std::lock_guard<std::mutex> lk(s_kvo_mu);
+                        for (const KvoEntry& x : s_kvo) there = there || x.id == n->id;
+                        if (there) objc::retain_object(n->observer);
+                    }
+                    if (there) {  // not removed in the meantime
+                        kvo_send(*n, new_number(1, 1.0, false));
+                        objc::release_object(n->observer);
+                    }
+                    objc::release_object(n->target);
+                });
             }).detach();
+        };
+        static auto remove_observer = +[](objc::ObjcObject* self, objc::ObjcObject* observer, void* key) {
+            const std::string k = cf_string_utf8(key);
+            std::lock_guard<std::mutex> lk(s_kvo_mu);
+            for (auto it = s_kvo.begin(); it != s_kvo.end(); ++it) {
+                if (it->target != self || it->observer != observer || it->key != k) continue;
+                s_kvo.erase(it);
+                return;
+            }
         };
 
         static auto item_init = +[](objc::ObjcObject* self, objc::ObjcObject* asset) -> void* {
@@ -4110,22 +4529,32 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
                     std::lock_guard<std::mutex> lk(s_items_mu);
                     s_items.erase(item);
                 }
+                kvo_forget(item);
                 if (item->pb) item->pb->shutdown();
-                if (item->asset) objc::release_object(item->asset);
+                for (objc::ObjcObject* held : {item->tracks[0], item->tracks[1], item->mix, item->asset}) {
+                    if (held) objc::release_object(held);
+                }
                 item->~ItemObj();
             });
-            if (asset && asset->isa == objc::lookup_class("AVURLAsset")) {
+            MediaObj* m = media_of(asset);
+            ensure_loaded(m);
+            if (asset) {
                 objc::retain_object(asset);
                 it->asset = asset;
-                const auto* a = static_cast<AssetObj*>(asset);
-                it->pb = std::make_shared<av::Playback>(a->info.ok ? a->path : std::string(), a->info);
+            }
+            if (m && m->info.duration_us > 0) {
+                it->pb = std::make_shared<av::Playback>(m->where, m->info);
+                it->pb->set_time_scale(m->scale->load());
+                std::lock_guard<std::mutex> lk(m->mu);
+                m->playing.erase(std::remove_if(m->playing.begin(), m->playing.end(), [](const auto& w) { return w.expired(); }), m->playing.end());
+                m->playing.push_back(it->pb);
             } else {
                 av::MediaInfo none;
                 none.width = none.height = 16;
                 none.fps = 30.0f;
                 none.duration_us = 100000;
-                MLR_LOGE(kTag, "AVPlayerItem without an AVURLAsset: a tenth of a second with no pictures");
-                it->pb = std::make_shared<av::Playback>(std::string(), none);
+                MLR_LOGE(kTag, "AVPlayerItem without a movie (asset %s): a tenth of a second with no pictures", asset ? asset->isa->name : "nil");
+                it->pb = std::make_shared<av::Playback>(av::MediaLocation{}, none);
             }
             {
                 std::lock_guard<std::mutex> lk(s_items_mu);
@@ -4155,8 +4584,10 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             auto* p = static_cast<PlayerObj*>(self);
             if (item) objc::retain_object(item);
             p->item = item;
+            p->at_end = 1;
             objc::set_object_dtor(p, +[](objc::ObjcObject* o) {
                 auto* pl = static_cast<PlayerObj*>(o);
+                kvo_forget(pl);
                 if (pl->item) objc::release_object(pl->item);
             });
             return p;
@@ -4191,43 +4622,140 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         objc::register_method(player_cls, "initWithPlayerItem:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, objc::ObjcObject* item) -> void* {
             return player_init(self, item);
         }));
+        objc::register_method(player_cls, "init", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) -> void* { return player_init(self, nullptr); }));
         objc::register_method(player_cls, "replaceCurrentItemWithPlayerItem:", reinterpret_cast<objc::IMP>(+[](PlayerObj* p, objc::SEL, objc::ObjcObject* item) {
             if (!p || p->item == item) return;
             if (av::Playback* old = item_pb(p)) old->pause();
             if (item) objc::retain_object(item);
-            if (p->item) objc::release_object(p->item);
+            objc::ObjcObject* const old_item = p->item;
             p->item = item;
+            if (av::Playback* pb = item_pb(p)) pb->set_keep_rate_at_end(p->at_end == 2);
+            kvo_changed(p, "currentItem", item);
+            if (old_item) objc::release_object(old_item);
         }));
         for (objc::ObjcClass* c : {item_cls, player_cls}) {
             objc::register_method(c, "status", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> int64_t { return 1; }));  // ReadyToPlay
             objc::register_method(c, "error", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> void* { return nullptr; }));
             objc::register_method(c, "addObserver:forKeyPath:options:context:", reinterpret_cast<objc::IMP>(add_observer));
-            objc::register_method(c, "removeObserver:forKeyPath:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, void*, void*) {}));
-            objc::register_method(c, "removeObserver:forKeyPath:context:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, void*, void*, void*) {}));
+            objc::register_method(c, "removeObserver:forKeyPath:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, objc::ObjcObject* o, void* key) {
+                remove_observer(self, o, key);
+            }));
+            objc::register_method(c, "removeObserver:forKeyPath:context:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, objc::ObjcObject* o, void* key, void*) {
+                remove_observer(self, o, key);
+            }));
             objc::register_method(c, "currentTime", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) -> CMTimeV {
                 av::Playback* pb = item_pb(self);
-                return cm_from_us(pb ? pb->time_us() : 0);
+                return cm_from_us(pb ? to_item(pb->time_us(), pb->time_scale()) : 0);
             }));
             objc::register_method(c, "seekToTime:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, const void* t) {
-                if (av::Playback* pb = item_pb(self)) pb->seek(us_from_cm(t));
+                if (av::Playback* pb = item_pb(self)) pb->seek(to_media(us_from_cm(t), pb->time_scale()));
             }));
             objc::register_method(c, "seekToTime:completionHandler:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, const void* t, void* blk) {
-                if (av::Playback* pb = item_pb(self)) pb->seek(us_from_cm(t));
+                if (av::Playback* pb = item_pb(self)) pb->seek(to_media(us_from_cm(t), pb->time_scale()));
                 run_block_async(blk, true, true);
             }));
             objc::register_method(c, "seekToTime:toleranceBefore:toleranceAfter:completionHandler:",
                 reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, const void* t, const void*, const void*, void* blk) {
-                    if (av::Playback* pb = item_pb(self)) pb->seek(us_from_cm(t));
+                    if (av::Playback* pb = item_pb(self)) pb->seek(to_media(us_from_cm(t), pb->time_scale()));
                     run_block_async(blk, true, true);
                 }));
             objc::register_method(c, "seekToTime:toleranceBefore:toleranceAfter:",
                 reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, const void* t, const void*, const void*) {
-                    if (av::Playback* pb = item_pb(self)) pb->seek(us_from_cm(t));
+                    if (av::Playback* pb = item_pb(self)) pb->seek(to_media(us_from_cm(t), pb->time_scale()));
                 }));
         }
         objc::register_method(item_cls, "asset", reinterpret_cast<objc::IMP>(+[](ItemObj* it, objc::SEL) -> void* { return it ? it->asset : nullptr; }));
         objc::register_method(item_cls, "duration", reinterpret_cast<objc::IMP>(+[](ItemObj* it, objc::SEL) -> CMTimeV {
-            return cm_from_us(it && it->pb ? it->pb->info().duration_us : 0);
+            return cm_from_us(it && it->pb ? to_item(it->pb->info().duration_us, it->pb->time_scale()) : 0);
+        }));
+        objc::register_method(item_cls, "tracks", reinterpret_cast<objc::IMP>(+[](ItemObj* it, objc::SEL) -> void* {
+            void* arr = objc::mlr_objc_msgSend(objc::lookup_class("NSMutableArray"), objc::register_selector("array"));
+            MediaObj* m = media_of(it->asset);
+            if (!m || !arr) return arr;
+            tracks_of(it->asset, nullptr);  // makes the asset's tracks
+            std::lock_guard<std::mutex> lk(m->mu);
+            for (int i = 0; i < 2; ++i) {
+                if (!m->tracks[i]) continue;
+                if (!it->tracks[i]) {
+                    auto* t = objc::make_object<ItemTrackObj>(objc::lookup_class("AVPlayerItemTrack"));
+                    objc::retain_object(m->tracks[i]);
+                    t->track = m->tracks[i];
+                    t->pb = it->pb;
+                    t->video = i == 0;
+                    it->tracks[i] = t;
+                }
+                objc::mlr_objc_msgSend(arr, objc::register_selector("addObject:"), it->tracks[i]);
+            }
+            return arr;
+        }));
+        objc::register_method(item_track_cls, "assetTrack", reinterpret_cast<objc::IMP>(+[](ItemTrackObj* t, objc::SEL) -> void* { return t->track; }));
+        objc::register_method(item_track_cls, "isEnabled", reinterpret_cast<objc::IMP>(+[](ItemTrackObj* t, objc::SEL) -> bool { return t->enabled; }));
+        objc::register_method(item_track_cls, "setEnabled:", reinterpret_cast<objc::IMP>(+[](ItemTrackObj* t, objc::SEL, bool on) {
+            t->enabled = on;
+            if (t->video) return;  // pictures nobody asks for cost nothing but their decoding
+            if (const auto pb = t->pb.lock()) pb->set_audio_enabled(on);
+        }));
+        // The sound keeps step with the rate by resampling (AVAudioTimePitchAlgorithmVarispeed), whichever is asked for.
+        objc::register_method(item_cls, "setAudioTimePitchAlgorithm:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, void*) {}));
+        for (const char* sel : {"canStepForward", "canStepBackward"}) {
+            objc::register_method(item_cls, sel, reinterpret_cast<objc::IMP>(+[](ItemObj* it, objc::SEL) -> bool { return it->pb && it->pb->info().ok; }));
+        }
+        objc::register_method(item_cls, "stepByCount:", reinterpret_cast<objc::IMP>(+[](ItemObj* it, objc::SEL, int64_t n) {
+            if (it->pb) it->pb->seek(it->pb->time_us() + n * it->pb->frame_us());
+        }));
+
+        // The audio mix: what each input's parameters say (a volume, a processing tap) is applied when the mix is set.
+        objc::register_class_method(mix_params_cls, "audioMixInputParametersWithTrack:", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL, objc::ObjcObject* track) -> void* {
+            auto* p = objc::make_object<MixParamsObj>(c);
+            if (track) objc::retain_object(track);
+            p->track = track;
+            return objc::autorelease_object(p);
+        }));
+        objc::register_method(mix_params_cls, "setAudioTapProcessor:", reinterpret_cast<objc::IMP>(+[](MixParamsObj* p, objc::SEL, objc::ObjcObject* tap) {
+            if (tap) objc::retain_object(tap);
+            if (p->tap) objc::release_object(p->tap);
+            p->tap = tap;
+        }));
+        objc::register_method(mix_params_cls, "audioTapProcessor", reinterpret_cast<objc::IMP>(+[](MixParamsObj* p, objc::SEL) -> void* { return p->tap; }));
+        objc::register_method(mix_params_cls, "setVolume:atTime:", reinterpret_cast<objc::IMP>(+[](MixParamsObj* p, objc::SEL, float v, const void* t) {
+            if (us_from_cm(t) > 0) MLR_LOGW(kTag, "AVMutableAudioMixInputParameters setVolume:%.2f atTime:%.3f s: from the beginning", v, us_from_cm(t) / 1e6);
+            p->volume = v;
+        }));
+        objc::register_class_method(mix_cls, "audioMix", reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) -> void* {
+            return objc::autorelease_object(objc::make_object<MixObj>(c));
+        }));
+        objc::register_method(mix_cls, "setInputParameters:", reinterpret_cast<objc::IMP>(+[](MixObj* m, objc::SEL, void* arr) {
+            // The property is a copy: later changes of the game's array do not reach the mix.
+            auto* copy = arr ? static_cast<objc::ObjcObject*>(objc::mlr_objc_msgSend(objc::lookup_class("NSMutableArray"), objc::register_selector("array"))) : nullptr;
+            if (copy) {
+                objc::retain_object(copy);
+                const auto n = reinterpret_cast<uint64_t>(objc::mlr_objc_msgSend(arr, objc::register_selector("count")));
+                for (uint64_t i = 0; i < n; ++i) {
+                    objc::mlr_objc_msgSend(copy, objc::register_selector("addObject:"), objc::mlr_objc_msgSend(arr, objc::register_selector("objectAtIndex:"), i));
+                }
+            }
+            if (m->params) objc::release_object(m->params);
+            m->params = copy;
+        }));
+        objc::register_method(mix_cls, "inputParameters", reinterpret_cast<objc::IMP>(+[](MixObj* m, objc::SEL) -> void* { return m->params; }));
+        objc::register_method(item_cls, "audioMix", reinterpret_cast<objc::IMP>(+[](ItemObj* it, objc::SEL) -> void* { return it->mix; }));
+        objc::register_method(item_cls, "setAudioMix:", reinterpret_cast<objc::IMP>(+[](ItemObj* it, objc::SEL, objc::ObjcObject* mix) {
+            if (mix && mix->isa != objc::lookup_class("AVMutableAudioMix")) mix = nullptr;
+            if (mix) objc::retain_object(mix);
+            if (it->mix) objc::release_object(it->mix);
+            it->mix = mix;
+            float volume = 1.0f;
+            void* tap = nullptr;
+            void* params = mix ? static_cast<MixObj*>(mix)->params : nullptr;
+            const uint64_t n = params ? reinterpret_cast<uint64_t>(objc::mlr_objc_msgSend(params, objc::register_selector("count"))) : 0;
+            for (uint64_t i = 0; i < n; ++i) {
+                auto* o = static_cast<objc::ObjcObject*>(objc::mlr_objc_msgSend(params, objc::register_selector("objectAtIndex:"), i));
+                if (!o || o->isa != objc::lookup_class("AVMutableAudioMixInputParameters")) continue;
+                volume = static_cast<MixParamsObj*>(o)->volume;  // one sound track is played
+                tap = static_cast<MixParamsObj*>(o)->tap;
+            }
+            MLR_AV_TRACE("-[AVPlayerItem setAudioMix:] (volume %.2f, %s)", volume, tap ? "with a processing tap" : "no tap");
+            if (it->pb) it->pb->set_mix(volume, av::audio_tap_for_playback(tap));
         }));
         objc::register_method(item_cls, "presentationSize", reinterpret_cast<objc::IMP>(+[](ItemObj* it, objc::SEL) -> CGSizeV {
             MLR_AV_TRACE("-[AVPlayerItem presentationSize]");
@@ -4235,7 +4763,11 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         }));
         objc::register_method(item_cls, "addOutput:", reinterpret_cast<objc::IMP>(+[](ItemObj* it, objc::SEL, objc::ObjcObject* out) {
             MLR_AV_TRACE("-[AVPlayerItem addOutput:%s]", out && out->isa ? out->isa->name : "nil");
-            if (it && out && out->isa == objc::lookup_class("AVPlayerItemVideoOutput")) static_cast<OutputObj*>(out)->pb = it->pb;
+            if (it && out && out->isa == objc::lookup_class("AVPlayerItemVideoOutput")) {
+                auto* o = static_cast<OutputObj*>(out);
+                o->pb = it->pb;
+                if (o->format == av::kPixelFormatBgra && it->pb) it->pb->set_want_bgra();
+            }
         }));
         objc::register_method(item_cls, "removeOutput:", reinterpret_cast<objc::IMP>(+[](ItemObj*, objc::SEL, objc::ObjcObject* out) {
             if (out && out->isa == objc::lookup_class("AVPlayerItemVideoOutput")) static_cast<OutputObj*>(out)->pb.reset();
@@ -4248,19 +4780,20 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             if (av::Playback* pb = item_pb(self)) pb->play();
         }));
         objc::register_method(player_cls, "playImmediatelyAtRate:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, float r) {
-            if (av::Playback* pb = item_pb(self)) r > 0.0f ? pb->play() : pb->pause();
+            if (av::Playback* pb = item_pb(self)) pb->set_rate(r);
         }));
         objc::register_method(player_cls, "pause", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) {
             MLR_AV_TRACE("-[AVPlayer pause]");
             if (av::Playback* pb = item_pb(self)) pb->pause();
         }));
         objc::register_method(player_cls, "setRate:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, float r) {
-            if (av::Playback* pb = item_pb(self)) r > 0.0f ? pb->play() : pb->pause();
-            if (r != 0.0f && r != 1.0f) MLR_LOGW(kTag, "AVPlayer setRate:%.2f: played at rate 1", r);
+            MLR_AV_TRACE("-[AVPlayer setRate:%.2f]", r);
+            if (av::Playback* pb = item_pb(self)) pb->set_rate(r);
+            if (r < 0.0f) MLR_LOGW(kTag, "AVPlayer setRate:%.2f: not played backwards (paused)", r);
         }));
         objc::register_method(player_cls, "rate", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) -> float {
             av::Playback* pb = item_pb(self);
-            return pb && pb->wants_play() ? 1.0f : 0.0f;
+            return pb ? pb->rate() : 0.0f;
         }));
         objc::register_method(player_cls, "timeControlStatus", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL) -> int64_t {
             av::Playback* pb = item_pb(self);
@@ -4282,26 +4815,37 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             av::Playback* pb = item_pb(self);
             return pb && pb->muted();
         }));
-        objc::register_method(player_cls, "setActionAtItemEnd:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, int64_t a) {
-            if (a != 1) MLR_LOGW(kTag, "AVPlayer setActionAtItemEnd:%lld: the player pauses at the end", static_cast<long long>(a));
+        objc::register_method(player_cls, "setActionAtItemEnd:", reinterpret_cast<objc::IMP>(+[](PlayerObj* p, objc::SEL, int64_t a) {
+            // 1 pause, 2 none: the rate stays, and a seek back goes on playing (how games loop a movie).
+            MLR_LOGI(kTag, "AVPlayer setActionAtItemEnd:%lld", static_cast<long long>(a));
+            p->at_end = a;
+            if (av::Playback* pb = item_pb(p)) pb->set_keep_rate_at_end(a == 2);
         }));
-        objc::register_method(player_cls, "actionAtItemEnd", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) -> int64_t { return 1; }));
-        objc::register_method(output_cls, "initWithPixelBufferAttributes:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, void*) -> void* {
-            MLR_AV_TRACE("-[AVPlayerItemVideoOutput initWithPixelBufferAttributes:]");
+        objc::register_method(player_cls, "actionAtItemEnd", reinterpret_cast<objc::IMP>(+[](PlayerObj* p, objc::SEL) -> int64_t { return p->at_end ? p->at_end : 1; }));
+        objc::register_method(output_cls, "initWithPixelBufferAttributes:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* self, objc::SEL, void* attrs) -> void* {
             if (!self) return nullptr;
             auto* o = static_cast<OutputObj*>(self);
             new (&o->pb) std::shared_ptr<av::Playback>();
+            // kCVPixelBufferPixelFormatTypeKey: a number, or an array of them in order of preference.
+            void* want = attrs ? objc::mlr_objc_msgSend(attrs, objc::register_selector("objectForKey:"), cf_make_string("PixelFormatType")) : nullptr;
+            if (want && cf_kind_of(want) == CfKind::kArray) want = objc::mlr_objc_msgSend(want, objc::register_selector("firstObject"));
+            const uint32_t fmt = want ? static_cast<uint32_t>(reinterpret_cast<uintptr_t>(objc::mlr_objc_msgSend(want, objc::register_selector("unsignedIntValue")))) : 0u;
+            o->format = fmt == av::kPixelFormatBgra ? av::kPixelFormatBgra : av::kPixelFormatNv12;
+            MLR_LOGI(kTag, "AVPlayerItemVideoOutput: pixel format 0x%08x asked for, pictures are %s", fmt, o->format == av::kPixelFormatBgra ? "BGRA" : "NV12");
+            if (fmt && fmt != av::kPixelFormatBgra && fmt != av::kPixelFormatNv12 && fmt != 0x34323066u /* '420f' */) {
+                MLR_LOGE(kTag, "AVPlayerItemVideoOutput: that pixel format is not made here");
+            }
             objc::set_object_dtor(o, +[](objc::ObjcObject* x) { static_cast<OutputObj*>(x)->pb.~shared_ptr(); });
             return o;
         }));
         objc::register_method(output_cls, "itemTimeForHostTime:", reinterpret_cast<objc::IMP>(+[](OutputObj* o, objc::SEL, double) -> CMTimeV {
-            return cm_from_us(o && o->pb ? o->pb->time_us() : 0);
+            return cm_from_us(o && o->pb ? to_item(o->pb->time_us(), o->pb->time_scale()) : 0);
         }));
         objc::register_method(output_cls, "itemTimeForMachAbsoluteTime:", reinterpret_cast<objc::IMP>(+[](OutputObj* o, objc::SEL, int64_t) -> CMTimeV {
-            return cm_from_us(o && o->pb ? o->pb->time_us() : 0);
+            return cm_from_us(o && o->pb ? to_item(o->pb->time_us(), o->pb->time_scale()) : 0);
         }));
         objc::register_method(output_cls, "hasNewPixelBufferForItemTime:", reinterpret_cast<objc::IMP>(+[](OutputObj* o, objc::SEL, const void* t) -> bool {
-            const bool r = o && o->pb && o->pb->has_new_frame(us_from_cm(t));
+            const bool r = o && o->pb && o->pb->has_new_frame(to_media(us_from_cm(t), o->pb->time_scale()));
             MLR_AV_TRACE("-[AVPlayerItemVideoOutput hasNewPixelBufferForItemTime:%.3f s] -> %s", us_from_cm(t) / 1e6, r ? "YES" : "NO");
             return r;
         }));
@@ -4309,11 +4853,12 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             reinterpret_cast<objc::IMP>(+[](OutputObj* o, objc::SEL, const void* t, CMTimeV* shown) -> void* {
                 if (!o || !o->pb) return nullptr;
                 int64_t pts = 0;
-                std::shared_ptr<av::VideoFrame> f = o->pb->frame_for(us_from_cm(t), &pts);
+                std::shared_ptr<av::VideoFrame> f = o->pb->frame_for(to_media(us_from_cm(t), o->pb->time_scale()), &pts);
+                pts = to_item(pts, o->pb->time_scale());
                 if (shown) *shown = cm_from_us(pts);
                 MLR_AV_TRACE("-[AVPlayerItemVideoOutput copyPixelBufferForItemTime:%.3f s] -> %s (picture %.3f s)",
                              us_from_cm(t) / 1e6, f ? "a picture" : "nil", pts / 1e6);
-                return f ? av::make_pixel_buffer(std::move(f)) : nullptr;
+                return f ? av::make_pixel_buffer(std::move(f), o->format) : nullptr;
             }));
         objc::register_method(output_cls, "setSuppressesPlayerRendering:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, bool) {}));
         objc::register_method(output_cls, "requestNotificationOfMediaDataChangeWithAdvanceInterval:", reinterpret_cast<objc::IMP>(+[](void*, objc::SEL, double) {
@@ -4796,10 +5341,9 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     if (auto* cls_nsdate = objc::lookup_class("NSDate")) {
         objc::register_class_method(cls_nsdate, "date",
             reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) {
-                struct NSDateObj : objc::ObjcObject { double abs_time; };
                 auto* d = static_cast<NSDateObj*>(objc::alloc_object(c, sizeof(NSDateObj)));
-                d->abs_time = 0.0;
-                return static_cast<objc::ObjcObject*>(d);
+                d->abs_time = reference_date_now();
+                return static_cast<objc::ObjcObject*>(objc::autorelease_object(d));
             }));
         // +distantPast / +distantFuture are constants: one object each for the whole run, holding the creation
         // reference so a balanced retain / release by the caller never frees it. They used to allocate a new object
@@ -4807,7 +5351,6 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         // minutes; an event-loop poll passes distantPast every frame).
         objc::register_class_method(cls_nsdate, "distantPast",
             reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) {
-                struct NSDateObj : objc::ObjcObject { double abs_time; };
                 static objc::ObjcObject* const past = [c] {
                     auto* d = static_cast<NSDateObj*>(objc::alloc_object(c, sizeof(NSDateObj)));
                     d->abs_time = -63114076800.0;
@@ -4817,7 +5360,6 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             }));
         objc::register_class_method(cls_nsdate, "distantFuture",
             reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL) {
-                struct NSDateObj : objc::ObjcObject { double abs_time; };
                 static objc::ObjcObject* const future = [c] {
                     auto* d = static_cast<NSDateObj*>(objc::alloc_object(c, sizeof(NSDateObj)));
                     d->abs_time = 63114076800.0;
@@ -4827,19 +5369,15 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             }));
         objc::register_class_method(cls_nsdate, "dateWithTimeIntervalSinceNow:",
             reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* c, objc::SEL, double sec) {
-                struct NSDateObj : objc::ObjcObject { double abs_time; };
                 auto* d = static_cast<NSDateObj*>(objc::alloc_object(c, sizeof(NSDateObj)));
-                d->abs_time = sec;
-                return static_cast<objc::ObjcObject*>(d);
+                d->abs_time = reference_date_now() + sec;
+                return static_cast<objc::ObjcObject*>(objc::autorelease_object(d));
             }));
     }
 
     if (auto* cls_gc = objc::lookup_class("GCController")) {
-        register_virtual_game_controller();
-        objc::register_class_method(cls_gc, "startWirelessControllerDiscoveryWithCompletionHandler:",
-            reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL, void*) {}));
-        objc::register_class_method(cls_gc, "stopWirelessControllerDiscovery",
-            reinterpret_cast<objc::IMP>(+[](objc::ObjcClass*, objc::SEL) {}));
+        (void)cls_gc;
+        register_virtual_game_controller();  // with the wireless discovery methods and their completion handler
     }
 
     if (auto* cls_ev = objc::lookup_class("NSEvent")) {
@@ -5094,11 +5632,19 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
 }
 
 // --- Main run loop access for other shims (engine modules: CFRunLoop sources, NSRunLoop of the main thread) ---
+double reference_date_now() {
+    timespec ts{};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) / 1e9 - kReferenceDateUnix;
+}
 void set_main_run_loop_extra_tick(void (*fn)()) { g_main_loop_extra_tick = fn; }
 void set_nslog_observer(void (*fn)(const std::string&)) { g_nslog_observer.store(fn, std::memory_order_release); }
 void set_open_url_sink(OpenUrlSink sink) { g_open_url_sink.store(sink, std::memory_order_release); }
 void wake_main_run_loop_now() { wake_main_run_loop(); }
-void main_run_loop_tick() { tick_run_loop_timers(); }
+void main_run_loop_tick() {
+    quit_if_asked_on_main();
+    tick_run_loop_timers();
+}
 void main_run_loop_wait(int64_t wait_ms) {
     if (wait_ms > 0) wait_main_run_loop(wait_ms);
 }

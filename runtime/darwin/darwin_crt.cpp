@@ -192,6 +192,23 @@ size_t darwin_dispatch_data_get_size(void*);
 bool darwin_dispatch_data_apply(void*, void*);
 void darwin_dispatch_sync(void*, void*);
 void darwin_dispatch_sync_f(void*, void*, void (*)(void*));
+void darwin_dispatch_barrier_sync(void*, void*);
+void darwin_dispatch_barrier_sync_f(void*, void*, void (*)(void*));
+void darwin_dispatch_barrier_async(void*, void*);
+void darwin_dispatch_barrier_async_f(void*, void*, void (*)(void*));
+void darwin_dispatch_activate(void*);
+const char* darwin_dispatch_queue_get_label(void*);
+void* darwin_dispatch_queue_attr_make_with_qos_class(void*, unsigned, int);
+void* darwin_dispatch_queue_attr_make_with_autorelease_frequency(void*, unsigned long);
+void* darwin_dispatch_queue_attr_make_initially_inactive(void*);
+void* darwin_dispatch_group_create();
+void darwin_dispatch_group_enter(void*);
+void darwin_dispatch_group_leave(void*);
+void darwin_dispatch_group_async(void*, void*, void*);
+void darwin_dispatch_group_async_f(void*, void*, void*, void (*)(void*));
+void darwin_dispatch_group_notify(void*, void*, void*);
+void darwin_dispatch_group_notify_f(void*, void*, void*, void (*)(void*));
+long darwin_dispatch_group_wait(void*, uint64_t);
 void darwin_dispatch_apply(size_t, void*, void*);
 void darwin_dispatch_apply_f(size_t, void*, void*, void (*)(void*, size_t));
 
@@ -370,8 +387,54 @@ static va_list make_stack_va(void* darwin_sp) {
     return ap;
 }
 
+// `long double` is 8 bytes on macOS arm64 and 16 here: %Lf and its kin read (printf) or wrote (scanf) twice the argument
+// and shifted every one after it. The format with L turned into l for those conversions (%lf: a double in both families);
+// a format without them is used as it is.
+template <class Char>
+class DarwinFormat {
+public:
+    explicit DarwinFormat(const Char* fmt) : fmt_(fmt) {
+        if (!fmt) return;
+        for (const Char* p = fmt; *p; ++p) {
+            if (*p != Char('%')) continue;
+            ++p;
+            const Char* at = nullptr;
+            while (*p && !is_letter_conversion(*p) && *p != Char('%') && *p != Char('[')) {
+                if (*p == Char('L')) at = p;
+                ++p;
+            }
+            if (!*p) break;
+            if (at && is_float(*p)) {
+                if (copy_.empty()) copy_ = fmt;
+                copy_[static_cast<size_t>(at - fmt)] = Char('l');
+            }
+        }
+        if (!copy_.empty()) fmt_ = copy_.c_str();
+    }
+    operator const Char*() const { return fmt_; }
+
+private:
+    static bool is_float(Char c) {
+        switch (static_cast<int>(c)) {
+            case 'a': case 'A': case 'e': case 'E': case 'f': case 'F': case 'g': case 'G': return true;
+            default: return false;
+        }
+    }
+    static bool is_letter_conversion(Char c) {  // not the length modifiers h l L q j z t
+        if (is_float(c)) return true;
+        switch (static_cast<int>(c)) {
+            case 'd': case 'i': case 'o': case 'u': case 'x': case 'X': case 'c': case 'C': case 's': case 'S':
+            case 'p': case 'n': case 'D': case 'O': case 'U': case '@': return true;
+            default: return false;
+        }
+    }
+    const Char* fmt_;
+    std::basic_string<Char> copy_;
+};
+
 extern "C" {
-int mlr_vprintf_stk(const char* fmt, void* stk) {
+int mlr_vprintf_stk(const char* raw_fmt, void* stk) {
+    const DarwinFormat<char> fmt(raw_fmt);
     va_list ap = make_stack_va(stk);
     char buf[1024] = {};  // vsnprintf < 0 may leave it untouched: printed as "" then, not stack garbage
     int r = std::vsnprintf(buf, sizeof(buf), fmt ? fmt : "", ap);
@@ -379,7 +442,8 @@ int mlr_vprintf_stk(const char* fmt, void* stk) {
     std::fputs(buf, stdout);
     return r;
 }
-int mlr_vfprintf_stk(FILE* fp, const char* fmt, void* stk) {
+int mlr_vfprintf_stk(FILE* fp, const char* raw_fmt, void* stk) {
+    const DarwinFormat<char> fmt(raw_fmt);
     va_list ap = make_stack_va(stk);
     if (fp == stdout || fp == stderr) {
         char buf[1024] = {};
@@ -396,32 +460,44 @@ int mlr_vfprintf_stk(FILE* fp, const char* fmt, void* stk) {
     }
     return std::vfprintf(fp, fmt, ap);
 }
-int mlr_vsprintf_stk(char* dst, const char* fmt, void* stk) {
+int mlr_vsprintf_stk(char* dst, const char* raw_fmt, void* stk) {
+    const DarwinFormat<char> fmt(raw_fmt);
     va_list ap = make_stack_va(stk);
     return std::vsprintf(dst, fmt, ap);
 }
-int mlr_vsnprintf_stk(char* dst, size_t n, const char* fmt, void* stk) {
+int mlr_vsnprintf_stk(char* dst, size_t n, const char* raw_fmt, void* stk) {
+    const DarwinFormat<char> fmt(raw_fmt);
     va_list ap = make_stack_va(stk);
     return std::vsnprintf(dst, n, fmt, ap);
 }
-int mlr_vsscanf_stk(const char* s, const char* fmt, void* stk) {
+int mlr_vfscanf_stk(FILE* fp, const char* raw_fmt, void* stk) {
+    const DarwinFormat<char> fmt(raw_fmt);
+    va_list ap = make_stack_va(stk);
+    return std::vfscanf(fp, fmt, ap);
+}
+int mlr_vsscanf_stk(const char* s, const char* raw_fmt, void* stk) {
+    const DarwinFormat<char> fmt(raw_fmt);
     va_list ap = make_stack_va(stk);
     return std::vsscanf(s, fmt, ap);
 }
-int mlr_vswprintf_stk(wchar_t* dst, size_t n, const wchar_t* fmt, void* stk) {
+int mlr_vswprintf_stk(wchar_t* dst, size_t n, const wchar_t* raw_fmt, void* stk) {
+    const DarwinFormat<wchar_t> fmt(raw_fmt);
     va_list ap = make_stack_va(stk);
     return std::vswprintf(dst, n, fmt, ap);
 }
-int mlr_vsprintf_chk_stk(char* dst, int /*flag*/, size_t dstlen, const char* fmt, void* stk) {
+int mlr_vsprintf_chk_stk(char* dst, int /*flag*/, size_t dstlen, const char* raw_fmt, void* stk) {
+    const DarwinFormat<char> fmt(raw_fmt);
     va_list ap = make_stack_va(stk);
     return (dstlen == static_cast<size_t>(-1)) ? std::vsprintf(dst, fmt, ap)
                                                : std::vsnprintf(dst, dstlen, fmt, ap);
 }
-int mlr_vsnprintf_chk_stk(char* dst, size_t n, int /*flag*/, size_t /*dstlen*/, const char* fmt, void* stk) {
+int mlr_vsnprintf_chk_stk(char* dst, size_t n, int /*flag*/, size_t /*dstlen*/, const char* raw_fmt, void* stk) {
+    const DarwinFormat<char> fmt(raw_fmt);
     va_list ap = make_stack_va(stk);
     return std::vsnprintf(dst, n, fmt, ap);
 }
-void mlr_vsyslog_stk(int /*pri*/, const char* fmt, void* stk) {
+void mlr_vsyslog_stk(int /*pri*/, const char* raw_fmt, void* stk) {
+    const DarwinFormat<char> fmt(raw_fmt);
     char buf[1024];
     va_list ap = make_stack_va(stk);
     std::vsnprintf(buf, sizeof(buf), fmt ? fmt : "", ap);
@@ -431,7 +507,8 @@ void mlr_vsyslog_stk(int /*pri*/, const char* fmt, void* stk) {
 // On failure *out is NULL and -1 is returned, as in Apple's libc. Songs of Conquest (Unity Mono, 0.1.95):
 // libmonobdwgc-2.0.dylib resolves vasprintf flat (eglib g_strdup_vprintf); unresolved, the logging stub returned 0
 // and left *out uninitialised, and the next strlen on it crashed the game at start.
-int mlr_vasprintf_stk(char** out, const char* fmt, void* stk) {
+int mlr_vasprintf_stk(char** out, const char* raw_fmt, void* stk) {
+    const DarwinFormat<char> fmt(raw_fmt);
     va_list ap = make_stack_va(stk);
     char* p = nullptr;
     const int r = ::vasprintf(&p, fmt ? fmt : "", ap);
@@ -453,6 +530,7 @@ int mlr_darwin_fprintf(FILE*, const char*, ...);
 int mlr_darwin_sprintf(char*, const char*, ...);
 int mlr_darwin_snprintf(char*, size_t, const char*, ...);
 int mlr_darwin_sscanf(const char*, const char*, ...);
+int mlr_darwin_fscanf(FILE*, const char*, ...);
 void mlr_darwin_syslog(int, const char*, ...);
 int mlr_darwin_sprintf_chk(char*, int, size_t, const char*, ...);
 int mlr_darwin_snprintf_chk(char*, size_t, int, size_t, const char*, ...);
@@ -485,6 +563,10 @@ __asm__(
     "mlr_darwin_sscanf:\n"
     "  mov x2, sp\n"
     "  b mlr_vsscanf_stk\n"
+    ".global mlr_darwin_fscanf\n"
+    "mlr_darwin_fscanf:\n"
+    "  mov x2, sp\n"
+    "  b mlr_vfscanf_stk\n"
     ".global mlr_darwin_syslog\n"
     "mlr_darwin_syslog:\n"
     "  mov x2, sp\n"
@@ -1417,7 +1499,11 @@ void register_darwin_symbols(
         }
         return v;
     });
-    reg("_readlink", errno_synced<&readlink, Fails::kMinusOne>);
+    reg("_readlink", +[](const char* path, char* buf, size_t n) -> ssize_t {
+        const ssize_t r = ::readlink(remap_darwin_path(path).c_str(), buf, n);
+        if (r < 0) sync_darwin_errno_from_host();
+        return r;
+    });
     reg("_symlink", errno_synced<&symlink, Fails::kMinusOne>);
     reg("_link", errno_synced<&link, Fails::kMinusOne>);
     reg("_dirname", &dirname);
@@ -1467,6 +1553,8 @@ void register_darwin_symbols(
     reg("_snprintf", &mlr_darwin_snprintf);
     reg("_vsnprintf", &mlr_vsnprintf_stk);
     reg("_sscanf", &mlr_darwin_sscanf);
+    reg("_fscanf", &mlr_darwin_fscanf);
+    reg("_vfscanf", &mlr_vfscanf_stk);
     reg("_vsscanf", &mlr_vsscanf_stk);
     reg("_vswprintf", &mlr_vswprintf_stk);
     reg("_swprintf", &mlr_darwin_swprintf);  // Civilization VI 1.4.6 (unresolved until 0.2.89)
@@ -1527,6 +1615,10 @@ void register_darwin_symbols(
     reg("_strtok_r", &strtok_r);
     reg("_strtod", errno_synced<&std::strtod, Fails::kErrnoSet>);
     reg("_strtod_l", errno_synced<&strtod_l, Fails::kErrnoSet>);
+    // macOS arm64: long double is double.
+    reg("_strtold", errno_synced<&std::strtod, Fails::kErrnoSet>);
+    reg("_strtold_l", errno_synced<&strtod_l, Fails::kErrnoSet>);
+    reg("_wcstold", errno_synced<&std::wcstod, Fails::kErrnoSet>);
     reg("_strtof", errno_synced<&std::strtof, Fails::kErrnoSet>);
     reg("_strtol", errno_synced<&std::strtol, Fails::kErrnoSet>);
     reg("_strtoll", errno_synced<&std::strtoll, Fails::kErrnoSet>);
@@ -1974,6 +2066,24 @@ void register_darwin_symbols(
         return darwin_dispatch_queue_create(label, attr);
     });
     reg("_dispatch_release", &darwin_dispatch_release);
+    reg("_dispatch_activate", &darwin_dispatch_activate);
+    reg("_dispatch_barrier_async", &darwin_dispatch_barrier_async);
+    reg("_dispatch_barrier_async_f", &darwin_dispatch_barrier_async_f);
+    reg("_dispatch_barrier_sync", &darwin_dispatch_barrier_sync);
+    reg("_dispatch_barrier_sync_f", &darwin_dispatch_barrier_sync_f);
+    reg("_dispatch_queue_get_label", &darwin_dispatch_queue_get_label);
+    reg("_dispatch_queue_attr_make_with_qos_class", &darwin_dispatch_queue_attr_make_with_qos_class);
+    reg("_dispatch_queue_attr_make_with_autorelease_frequency",
+        &darwin_dispatch_queue_attr_make_with_autorelease_frequency);
+    reg("_dispatch_queue_attr_make_initially_inactive", &darwin_dispatch_queue_attr_make_initially_inactive);
+    reg("_dispatch_group_create", &darwin_dispatch_group_create);
+    reg("_dispatch_group_enter", &darwin_dispatch_group_enter);
+    reg("_dispatch_group_leave", &darwin_dispatch_group_leave);
+    reg("_dispatch_group_async", &darwin_dispatch_group_async);
+    reg("_dispatch_group_async_f", &darwin_dispatch_group_async_f);
+    reg("_dispatch_group_notify", &darwin_dispatch_group_notify);
+    reg("_dispatch_group_notify_f", &darwin_dispatch_group_notify_f);
+    reg("_dispatch_group_wait", &darwin_dispatch_group_wait);
     reg("_dispatch_semaphore_create", &darwin_dispatch_semaphore_create);
     reg("_dispatch_semaphore_signal", &darwin_dispatch_semaphore_signal);
     reg("_dispatch_semaphore_wait", &darwin_dispatch_semaphore_wait);
@@ -2047,7 +2157,26 @@ void register_darwin_symbols(
         }
         return r;
     });
-    reg("_select", errno_synced<&select, Fails::kMinusOne>);
+    // struct timeval has a 32-bit tv_usec on macOS (the four bytes after it are padding, anything may be there), and
+    // select leaves it as it was; fd_set is laid out the same.
+    static const auto darwin_select = +[](int n, fd_set* r, fd_set* w, fd_set* e, const void* darwin_tv) -> int {
+        struct DarwinTimeval {
+            int64_t sec;
+            int32_t usec;
+        };
+        timeval tv{};
+        if (darwin_tv) {
+            const auto* d = static_cast<const DarwinTimeval*>(darwin_tv);
+            tv.tv_sec = static_cast<decltype(tv.tv_sec)>(d->sec);
+            tv.tv_usec = d->usec;
+        }
+        const int rc = ::select(n, r, w, e, darwin_tv ? &tv : nullptr);
+        if (rc < 0) sync_darwin_errno_from_host();
+        return rc;
+    };
+    reg("_select", darwin_select);
+    reg("_select$DARWIN_EXTSN", darwin_select);
+    reg("_select$1050", darwin_select);
     reg("_connect", errno_synced<&connect, Fails::kMinusOne>);
     reg("_bind", errno_synced<&bind, Fails::kMinusOne>);
     reg("_listen", errno_synced<&listen, Fails::kMinusOne>);

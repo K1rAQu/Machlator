@@ -99,18 +99,39 @@ class GameHud(private val ctx: Context) {
         fps.text = sb
     }
 
+    /**
+     * True: the card is not on screen whatever the mode. The game screen holds it while a start stands upright (the
+     * card is placed for a screen on its side and comes with it). A message or a warning of the app ends the hold:
+     * those are always shown.
+     */
+    var held = false
+        set(v) {
+            field = v
+            show(wanted)
+        }
+
+    /** What the mode and the messages ask for; [held] keeps a visible card off the screen. */
+    private var wanted = View.VISIBLE
+
+    private fun show(visibility: Int) {
+        wanted = visibility
+        root.visibility = if (held && visibility == View.VISIBLE) View.INVISIBLE else visibility
+    }
+
     /** A message of the app itself; it stays on screen whatever the mode. */
     fun say(text: String) {
         message.text = text
         message.visibility = View.VISIBLE
-        root.visibility = View.VISIBLE
+        held = false
+        show(View.VISIBLE)
     }
 
     /** The stub-shader warning (shown with the HUD off too). */
     fun warn(text: String) {
         warning.text = text
         warning.visibility = View.VISIBLE
-        root.visibility = View.VISIBLE
+        held = false
+        show(View.VISIBLE)
     }
 
     /**
@@ -121,7 +142,7 @@ class GameHud(private val ctx: Context) {
         this.mode = mode
         this.pipelines = pipelines
         val always = warning.visibility == View.VISIBLE || message.visibility == View.VISIBLE
-        root.visibility = if (mode == LiveSettings.HUD_OFF && !always) View.GONE else View.VISIBLE
+        show(if (mode == LiveSettings.HUD_OFF && !always) View.GONE else View.VISIBLE)
         fps.visibility = if (mode == LiveSettings.HUD_OFF) View.GONE else View.VISIBLE
         val full = if (mode >= LiveSettings.HUD_FULL) View.VISIBLE else View.GONE
         load.visibility = full

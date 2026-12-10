@@ -117,6 +117,21 @@ struct AUGraphInstance {
 #ifdef __ANDROID__
     AAudioStream* stream = nullptr;
 #endif
+    std::atomic<int> in_callback{0};  // the render callback is running (AudioOutputUnitStop waits for it)
+};
+thread_local const AUGraphInstance* t_rendering = nullptr;
+struct RenderMark {
+    AUGraphInstance* g;
+    explicit RenderMark(AUGraphInstance* graph) : g(graph) {
+        if (!g) return;
+        g->in_callback.fetch_add(1);
+        t_rendering = g;
+    }
+    ~RenderMark() {
+        if (!g) return;
+        t_rendering = nullptr;
+        g->in_callback.fetch_sub(1);
+    }
 };
 
 // Output gain (launcher / in-game panel "Volume", 0.1.41). Wwise's mix is mastered for desktop speakers and
@@ -167,10 +182,11 @@ aaudio_data_callback_result_t aaudio_callback(
     void* audio_data,
     int32_t num_frames) {
     auto* g = static_cast<AUGraphInstance*>(user_data);
+    const RenderMark mark(g);
     const uint32_t out_ch = g ? g->channels : 2;
     auto* out = static_cast<float*>(audio_data);
     const size_t out_bytes = static_cast<size_t>(num_frames) * out_ch * sizeof(float);
-    if (!g || !g->callback || !g->running.load(std::memory_order_relaxed)) {
+    if (!g || !g->callback || !g->running.load()) {
         std::memset(audio_data, 0, out_bytes);
         return AAUDIO_CALLBACK_RESULT_CONTINUE;
     }
@@ -287,12 +303,20 @@ aaudio_result_t au_open_stream_locked(AUGraphInstance* g) {
 }
 
 void au_stream_restart_worker(AUGraphInstance* g, AAudioStream* dead) {
-    std::lock_guard lock(g_au_streams_mtx);
+    std::unique_lock lock(g_au_streams_mtx);
     if (g_au_live.count(g) == 0 || g->stream != dead) return;  // disposed meanwhile, or replaced already
     AAudioStream_requestStop(dead);
     AAudioStream_close(dead);  // waits for a running data callback
     g->stream = nullptr;
-    const aaudio_result_t rc = au_open_stream_locked(g);
+    aaudio_result_t rc = au_open_stream_locked(g);
+    // The new device is not ready at once (Bluetooth): a few more attempts.
+    for (int i = 0; i < 10 && rc != AAUDIO_OK; ++i) {
+        lock.unlock();
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        lock.lock();
+        if (g_au_live.count(g) == 0 || g->stream) return;
+        rc = au_open_stream_locked(g);
+    }
     MLR_LOGI(kTag, "AU output: AAudio stream reopened after an error: %s",
              rc == AAUDIO_OK ? "ok" : AAudio_convertResultToText(rc));
 }
@@ -354,7 +378,19 @@ int32_t au_graph_start(AUGraphInstance* g) {
     if (!g) return -50;
     g->running.store(true);
     if (g->format.mSampleRate >= 8000.0 && g->format.mSampleRate <= 192000.0) {
-        g->sample_rate = static_cast<uint32_t>(g->format.mSampleRate);
+        const auto rate = static_cast<uint32_t>(g->format.mSampleRate);
+#ifdef __ANDROID__
+        if (rate != g->sample_rate && t_rendering != g) {
+            // The stream of the last start plays at the old rate: the sound would be too high or too low.
+            std::lock_guard lock(g_au_streams_mtx);
+            if (g->stream) {
+                AAudioStream_requestStop(g->stream);
+                AAudioStream_close(g->stream);
+                g->stream = nullptr;
+            }
+        }
+#endif
+        g->sample_rate = rate;
     }
     g->channels = 2;  // mono is duplicated, channels past the second are dropped (read_sample)
     MLR_LOGI(kTag, "AU start: client format %.0f Hz, %u ch, flags 0x%x, %u bits, callback %p",
@@ -375,7 +411,13 @@ int32_t au_graph_start(AUGraphInstance* g) {
     return 0;
 }
 int32_t au_graph_stop(AUGraphInstance* g) {
-    if (g) g->running.store(false);
+    if (!g) return 0;
+    g->running.store(false);
+    // CoreAudio returns once the render callback is over: the game frees what the callback reads right after. Called
+    // from the callback itself it must not wait.
+    if (t_rendering == g) return 0;
+    for (int i = 0; i < 500 && g->in_callback.load() != 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (g->in_callback.load() != 0) MLR_LOGW(kTag, "AudioOutputUnitStop: the render callback did not end in 0.5 s");
     return 0;
 }
 
@@ -617,22 +659,11 @@ AVAudioState& av_audio_state() {
 // --- Output mode and the cost of the audio path (runtime audit O2, audio_shim.hpp) ---------------------------------
 std::atomic<bool> g_legacy_spatial{false};
 
-// What apply_output_mode did with the Wwise sink's spatial gate; shown in the engine-start and "Audio 10.0s" lines so
-// a log proves which path the game took.
-enum GateState : int { kGateNotApplied = 0, kGatePatched, kGateAlreadyPatched, kGateLegacy, kGateRefused };
-std::atomic<int> g_gate_state{kGateNotApplied};
+// What the game's profile did for the output mode (note_output_mode); shown in the engine-start and "Audio 10.0s" lines
+// so a log proves which path the game took.
+std::atomic<const char*> g_mode_note{"nothing patched"};
 
 const char* output_mode_text() { return g_legacy_spatial.load(std::memory_order_relaxed) ? "spatial (legacy)" : "stereo"; }
-
-const char* gate_state_text() {
-    switch (g_gate_state.load(std::memory_order_relaxed)) {
-        case kGatePatched: return "Wwise spatial gate patched";
-        case kGateAlreadyPatched: return "Wwise spatial gate already patched";
-        case kGateLegacy: return "Wwise spatial gate left as it is";
-        case kGateRefused: return "Wwise spatial gate NOT patched: unexpected code, see the load-time warning";
-        default: return "Wwise spatial gate NOT patched: apply_output_mode was not called";
-    }
-}
 
 // Cost of the AAudio mixer callback (av_aaudio_callback), summed by the callback and taken by the stats thread.
 std::atomic<uint64_t> g_mix_ns{0};
@@ -798,12 +829,19 @@ aaudio_result_t aq_open_stream_locked(AudioQueueObj* q) {
 }
 
 void aq_stream_restart_worker(AudioQueueObj* q, AAudioStream* dead) {
-    std::lock_guard lock(g_aq_streams_mtx);
+    std::unique_lock lock(g_aq_streams_mtx);
     if (g_aq_live.count(q) == 0 || q->stream != dead) return;  // disposed meanwhile, or replaced already
     AAudioStream_requestStop(dead);
     AAudioStream_close(dead);  // waits for a running data callback
     q->stream = nullptr;
-    const aaudio_result_t rc = aq_open_stream_locked(q);
+    aaudio_result_t rc = aq_open_stream_locked(q);
+    for (int i = 0; i < 10 && rc != AAUDIO_OK; ++i) {
+        lock.unlock();
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        lock.lock();
+        if (g_aq_live.count(q) == 0 || q->stream) return;
+        rc = aq_open_stream_locked(q);
+    }
     if (rc == AAUDIO_OK) AAudioStream_requestStart(q->stream);
     MLR_LOGI(kTag, "AudioQueue #%u: AAudio stream reopened after an error: %s", q->id,
              rc == AAUDIO_OK ? "ok" : AAudio_convertResultToText(rc));
@@ -1252,8 +1290,10 @@ void open_av_stream_locked(AVAudioState& st);
 // next launch. The stream must not be closed from this callback: a worker closes it and opens a new one on the
 // current default device.
 std::atomic<bool> g_av_restart_pending{false};
+std::atomic<uint32_t> g_av_errors{0};  // counts the error callbacks: one that comes while the worker runs is not lost
 
-void av_stream_restart_worker() {
+// True: the sound plays, or no engine wants it.
+bool av_stream_restart_once() {
     auto& st = av_audio_state();
     AAudioStream* old = nullptr;
     {
@@ -1272,15 +1312,31 @@ void av_stream_restart_worker() {
         for (const auto& e : st.engines) any_running = any_running || e.running;
         if (any_running) open_av_stream_locked(st);
         MLR_LOGI(kTag, "AVAudioEngine AAudio stream reopened after an error: %s",
-                 st.stream ? "ok" : (any_running ? "FAILED (silent until the next engine start)" : "no engine running"));
+                 st.stream ? "ok" : (any_running ? "FAILED" : "no engine running"));
+        return st.stream || !any_running;
     }
-    g_av_restart_pending.store(false, std::memory_order_release);
+}
+void av_stream_restart_worker() {
+    for (;;) {
+        uint32_t seen = g_av_errors.load();
+        for (int i = 0; i < 10; ++i) {
+            const bool ok = av_stream_restart_once();
+            const uint32_t now = g_av_errors.load();
+            if (ok && now == seen) break;  // else: the new stream died as well (a second quick change of the output)
+            seen = now;
+            std::this_thread::sleep_for(std::chrono::milliseconds(ok ? 100 : 500));
+        }
+        g_av_restart_pending.store(false);
+        // An error between the last check and the line above started no worker.
+        if (g_av_errors.load() == seen || g_av_restart_pending.exchange(true)) return;
+    }
 }
 
 void av_aaudio_error_callback(AAudioStream* /*stream*/, void* /*user*/, aaudio_result_t error) {
     MLR_LOGW(kTag, "AVAudioEngine AAudio stream error %d (%s): reopening the stream", static_cast<int>(error),
              AAudio_convertResultToText(error));
-    if (g_av_restart_pending.exchange(true, std::memory_order_acq_rel)) return;
+    g_av_errors.fetch_add(1);
+    if (g_av_restart_pending.exchange(true)) return;
     std::thread(av_stream_restart_worker).detach();
 }
 
@@ -1446,7 +1502,7 @@ std::vector<WwiseThread> scan_wwise_threads(const std::vector<WwiseThread>& prev
         MLR_LOGI(kTag,
                  "Audio %.1fs (O2): output %s, %s; %s; other AK:: threads %.1f %% (%zu); mixer callback %.1f %% "
                  "(%llu calls, avg %.0f us, max %.0f us, %.1f sources/call)",
-                 win_ns / 1e9, output_mode_text(), gate_state_text(), mgr, 100.0 * other_ns / win_ns, others,
+                 win_ns / 1e9, output_mode_text(), g_mode_note.load(std::memory_order_relaxed), mgr, 100.0 * other_ns / win_ns, others,
                  100.0 * static_cast<double>(mix_ns) / win_ns, static_cast<unsigned long long>(calls),
                  calls ? static_cast<double>(mix_ns) / 1e3 / static_cast<double>(calls) : 0.0,
                  static_cast<double>(mix_max) / 1e3,
@@ -1688,7 +1744,7 @@ void av_engine_start(void* engine) {
                  "AVAudioEngine %p start: %zu source nodes attached, %zu connected; Wwise renders %s, %zu mono object "
                  "voices (%zu connected); audio output mode %s, %s",
                  engine, attached, connected, busses.c_str(), mono, mono_connected, output_mode_text(),
-                 gate_state_text());
+                 g_mode_note.load(std::memory_order_relaxed));
     }
     en.running = true;
 #ifdef __ANDROID__
@@ -1724,7 +1780,7 @@ bool av_engine_is_running(void* engine) {
 
 void set_legacy_spatial_output(bool legacy) {
     g_legacy_spatial.store(legacy, std::memory_order_relaxed);
-    // Usually called before the log file is open: this line then only reaches logcat, apply_output_mode repeats it.
+    // Usually called before the log file is open: this line then only reaches logcat, the profile that applies it repeats it.
     MLR_LOGI(kTag, "Audio output mode set: %s",
              legacy ? "spatial (legacy: Wwise renders its 36-channel ambisonic bed + object voices, folded to stereo)"
                     : "stereo (Wwise renders a 2-channel main mix)");
@@ -1742,94 +1798,7 @@ void set_output_gain_percent(int percent) {
     }
 }
 
-void apply_output_mode(const loader::LoadedImage& main_img) {
-    // AkAVAudioEngineSink spatial gate (function vm 0x100498f5c, called from Init at 0x10049865c), after it has read
-    // [[engine outputNode] outputFormatForBus:0].channelCount into w23:
-    //   ldr w9,[x20,#4]  (requested AkChannelConfig) ; ldr x8,[x19,#0x10] ; ldrb w10,[x8,#8] (Allow3DAudio)
-    //   cmp w10,#1 ; ccmp w23,#2,#0,eq ; mov w10,#0x4101 (mono) ; ccmp w9,w10,#4,eq
-    //   b.ne 0x100499034        <- all true: go ask the context for its panning rule (vtable +0x98), spatial if 1
-    //   mov w9,#0 ; ...         <- spatial = 0: clears flag bits 1|2 at sink+0x93, then the non-spatial setup
-    // The b.ne becomes a nop, so the sink always takes the non-spatial path. The words around it, the panning-rule
-    // call included, are compared first; another build of the game is left as it is.
-    constexpr uint64_t kWindowVm = 0x100498ff4ULL;
-    constexpr uint64_t kBranchVm = 0x100499010ULL;
-    constexpr uint32_t kNop = 0xd503201fu;
-    static constexpr std::array<uint32_t, 20> kExpected = {
-        0xb9400689u, 0xf9400a68u, 0x3940210au, 0x7100055fu, 0x7a420ae0u, 0x5288202au, 0x7a4a0124u,
-        0x54000121u,  // vm 0x100499010: b.ne 0x100499034
-        0x52800009u, 0x39424e6au, 0x121d754au, 0x2a09054au, 0x2a09014au, 0x39024e6au, 0x35000209u, 0x1400001cu,
-        0xf9400660u, 0xf9400008u, 0xf9404d08u, 0xd63f0100u,
-    };
-    constexpr size_t kBranchIdx = (kBranchVm - kWindowVm) / 4;
-    static_assert(kBranchIdx < kExpected.size());
-
-    if (g_legacy_spatial.load(std::memory_order_relaxed)) {
-        g_gate_state.store(kGateLegacy, std::memory_order_relaxed);
-        MLR_LOGI(kTag, "Audio output mode: spatial (legacy) - the Wwise sink keeps its spatial gate (vm 0x%llx); with "
-                 "headphones panning it renders a 36-channel ambisonic bed + object voices, folded to stereo here",
-                 static_cast<unsigned long long>(kBranchVm));
-        return;
-    }
-
-    auto* first = static_cast<uint32_t*>(main_img.vm_to_host(kWindowVm));
-    const auto* last = static_cast<const uint8_t*>(main_img.vm_to_host(kWindowVm + kExpected.size() * 4 - 1));
-    if (!first || last != reinterpret_cast<const uint8_t*>(first) + kExpected.size() * 4 - 1) {
-        g_gate_state.store(kGateRefused, std::memory_order_relaxed);
-        MLR_LOGW(kTag, "Audio output mode: stereo requested, but vm 0x%llx..0x%llx is not inside the game image; "
-                 "nothing patched (the game renders its spatial mix when it asks for headphones panning)",
-                 static_cast<unsigned long long>(kWindowVm),
-                 static_cast<unsigned long long>(kWindowVm + kExpected.size() * 4));
-        return;
-    }
-
-    bool already = false;
-    for (size_t i = 0; i < kExpected.size(); ++i) {
-        if (i == kBranchIdx && first[i] == kNop) {
-            already = true;
-            continue;
-        }
-        if (first[i] == kExpected[i]) continue;
-        g_gate_state.store(kGateRefused, std::memory_order_relaxed);
-        char found[20 * 9 + 1] = {};
-        for (size_t j = 0; j < kExpected.size(); ++j) {
-            std::snprintf(found + j * 9, sizeof(found) - j * 9, "%08x%s", first[j], j + 1 < kExpected.size() ? " " : "");
-        }
-        MLR_LOGW(kTag, "Audio output mode: stereo requested, but the Wwise sink code differs at vm 0x%llx (0x%08x, "
-                 "expected 0x%08x; another game build?); nothing patched, the game renders its spatial mix when it "
-                 "asks for headphones panning. Words at vm 0x%llx: %s",
-                 static_cast<unsigned long long>(kWindowVm + i * 4), first[i], kExpected[i],
-                 static_cast<unsigned long long>(kWindowVm), found);
-        return;
-    }
-    if (already) {
-        g_gate_state.store(kGateAlreadyPatched, std::memory_order_relaxed);
-        MLR_LOGI(kTag, "Audio output mode: stereo - Wwise spatial gate at vm 0x%llx already a nop (20 words checked)",
-                 static_cast<unsigned long long>(kBranchVm));
-        return;
-    }
-
-    // Same sequence as game/verified_patch.cpp's apply_patch_group: RW, write, flush, back to R-X. The game's code has not run
-    // yet, so no thread executes this page while it is not executable.
-    uint32_t* insn = first + kBranchIdx;
-    const auto page_sz = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
-    void* page = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(insn) & ~(page_sz - 1));
-    if (mprotect(page, page_sz, PROT_READ | PROT_WRITE) != 0) {
-        g_gate_state.store(kGateRefused, std::memory_order_relaxed);
-        MLR_LOGE(kTag, "Audio output mode: stereo requested, but mprotect(%p, RW) failed (errno %d); nothing patched",
-                 page, errno);
-        return;
-    }
-    *insn = kNop;
-    __builtin___clear_cache(reinterpret_cast<char*>(insn), reinterpret_cast<char*>(insn + 1));
-    if (mprotect(page, page_sz, PROT_READ | PROT_EXEC) != 0) {
-        MLR_LOGE(kTag, "Audio output mode: restoring r-x on page %p failed (errno %d); running code there will fault",
-                 page, errno);
-    }
-    g_gate_state.store(kGatePatched, std::memory_order_relaxed);
-    MLR_LOGI(kTag, "Audio output mode: stereo - Wwise spatial gate patched (vm 0x%llx b.ne -> nop @ %p, 20 words "
-             "verified): the sink takes its non-spatial path and renders the output node's stereo layout",
-             static_cast<unsigned long long>(kBranchVm), static_cast<void*>(insn));
-}
+void note_output_mode(const char* text) { g_mode_note.store(text, std::memory_order_relaxed); }
 
 // --- AudioUnit properties (AUHAL output unit) ---
 constexpr uint32_t kAUPropSampleRate = 2;
@@ -1958,7 +1927,9 @@ void register_audio_shims(loader::SymbolResolver& resolver) {
     reg_at("_AudioUnitUninitialize", +[](void*) -> int32_t { return 0; });
     reg_at("_AudioOutputUnitStart", +[](AUGraphInstance* u) -> int32_t { return au_graph_start(u); });
     reg_at("_AudioOutputUnitStop", &au_graph_stop);
-    reg_at("_AudioComponentFindNext", +[](void*, const void*) -> void* { return reinterpret_cast<void*>(1); });
+    reg_at("_AudioComponentFindNext", +[](void* prev, const void*) -> void* {
+        return prev ? nullptr : reinterpret_cast<void*>(1);  // one component; NULL ends the caller's loop over them
+    });
     reg_at("_AudioComponentInstanceNew", +[](void*, void** out_unit) -> int32_t {
         if (out_unit) *out_unit = new AUGraphInstance();
         return 0;

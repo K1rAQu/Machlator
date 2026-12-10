@@ -184,11 +184,11 @@ Tag g_tags[kColors];
 std::vector<Retired> g_retired;
 MlrMTLTexture* g_fi_depth = nullptr;  // the interpolator's depth texture (retained): the source without an upscaler
 bool g_fi_reversed = true;
-// When MetalFX Upscaler is off (FSR 2.1 / XeSS / TAA), ApplyMetalFXFrameInterpolation (0x10439c34c) passes the depth
-// texture handle for both depth and motion. However, the game's G-buffer and velocity render passes (0x10451f2b0,
-// 0x104520380, 0x104520f40) always render the RG16Float (MTLPixelFormat 65) motion-vector texture 0x15eab19c alongside
-// the scene depth attachment 0x61f178d4. Capturing that pair and its dynamic-resolution viewport lets MetalFX Frame
-// Generation run the full motion-vector scatter + gather pipeline with FSR 2.1 / XeSS / no upscaler too.
+// A game may give its interpolator no motion texture of its own (the depth texture in its place) although it renders
+// one: an RG16Float target next to the scene depth. Where that holds is knowledge about one game, so only its profile
+// turns the capture on (set_velocity_pass_capture; Cyberpunk 2077 without the MetalFX upscaler): the pair and the
+// pass's dynamic-resolution viewport are kept for from_interpolator. Off: such a game's frames have no motion vectors.
+std::atomic<bool> g_vel_capture{false};
 MlrMTLTexture* g_vel_depth = nullptr;
 MlrMTLTexture* g_vel_motion = nullptr;
 std::atomic<uint32_t> g_vel_cw{0}, g_vel_ch{0};
@@ -809,11 +809,13 @@ bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, M
     up.inter_rcp[1] = 1.0f / static_cast<float>(s->sg_in_h);
     up.display[0] = static_cast<float>(out_w);
     up.display[1] = static_cast<float>(out_h);
-    // MetalFX's jitter is where the input texel was sampled (texel centre + jitter); SGSR's (FSR 2's) is the shift of
-    // the image (texel centre - jitter): the same offset with the opposite sign. mtlfx_upscale.comp reads it the
-    // MetalFX way (docs/workarounds.md).
-    up.jitter[0] = -s->jitter_x;
-    up.jitter[1] = -s->jitter_y;
+    // MetalFX's jitter is the shift of the image in input pixels (right, down), the same value and sign as SGSR's and
+    // FSR's: the sample of a texel lies at its centre - jitter. Until 2026-12-10 it was passed on negated, which put
+    // every sample up to a pixel off. Evidence: Cyberpunk gives its FSR dispatches and MetalFX the same (x, -y) of its
+    // camera; Unreal Engine gives MetalFX TemporalJitterPixels, the shift it adds to the projection; and the shift
+    // measured between an upscaler's input and output in frame dumps of two games has this sign.
+    up.jitter[0] = s->jitter_x;
+    up.jitter[1] = s->jitter_y;
     up.pre_exposure = kPreExposure;
     up.min_lerp = kMinLerp;
     up.reset = reset ? 1.0f : 0.0f;
@@ -1478,10 +1480,9 @@ bool encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb, MlrMTLTexture* motion, M
     std::memcpy(c.prev_jitter, c.jitter, sizeof(c.jitter));
     std::memcpy(c.prev_render, c.render, sizeof(c.render));
     std::memcpy(c.prev_upscale, c.upscale, sizeof(c.upscale));
-    // MetalFX's jitter is where the input texel was sampled; FSR's is the shift of the image: the opposite sign (as
-    // SGSR 2, see there).
-    c.jitter[0] = -s->jitter_x;
-    c.jitter[1] = -s->jitter_y;
+    // MetalFX's jitter is the shift of the image, as FSR's: the same sign (see the SGSR 2 pass above).
+    c.jitter[0] = s->jitter_x;
+    c.jitter[1] = s->jitter_y;
     c.render[0] = static_cast<int32_t>(cw);
     c.render[1] = static_cast<int32_t>(ch);
     c.upscale[0] = static_cast<int32_t>(out_w);
@@ -1817,8 +1818,10 @@ void encode(MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
     pc.reactive[1] = use_reactive ? static_cast<float>(reactive->height) : 1.0f;
     pc.out[0] = static_cast<float>(out_w);
     pc.out[1] = static_cast<float>(out_h);
-    pc.jitter[0] = s->jitter_x;
-    pc.jitter[1] = s->jitter_y;
+    // The shader samples at (output position - jitter), so it takes the opposite of the image's shift (see the SGSR 2
+    // pass above).
+    pc.jitter[0] = -s->jitter_x;
+    pc.jitter[1] = -s->jitter_y;
     pc.mscale[0] = s->mv_scale_x;
     pc.mscale[1] = s->mv_scale_y;
     pc.history_weight = use_history ? kHistoryWeight : 0.0f;
@@ -2575,10 +2578,14 @@ void bury_locked(vk::VkAllocatedImage& img, VkImageView& view) {
     view = VK_NULL_HANDLE;
 }
 
+// Without an interpolator running (FSR at present alone) the count of its encodes stands still and nothing of ours is
+// being recorded with these images: they go at once (the release itself waits for the GPU).
 void sweep_locked() {
+    if (g_retired.empty()) return;
     const uint64_t e = g_epoch.load(std::memory_order_relaxed);
+    const bool idle = !active();
     for (size_t i = 0; i < g_retired.size();) {
-        if (g_retired[i].epoch + 4 <= e) {
+        if (idle || g_retired[i].epoch + 4 <= e) {
             fgen::release_image(g_retired[i].img, g_retired[i].view);
             g_retired[i] = g_retired.back();
             g_retired.pop_back();
@@ -2611,10 +2618,11 @@ bool ensure_slot_locked(Slot& s, uint32_t w, uint32_t h) {
 // Copies `depth` (and `motion`) into the next ring slot, in `cb` (caller holds g_mtx and no RecGuard).
 // mx / my: motion value -> content UV. show_w x show_h: the size the frame is shown at (0: not known), for FSR's
 // prepared set of the same slot (fsrfg::prepare_locked), made when FSR frame generation is chosen and the frame has
-// vectors.
+// vectors. copies: the snapshot images are read by someone (the game's interpolator runs); without them only FSR's
+// prepared set is made, which reads the game's textures itself (the copy was 1 wasted pass per frame until 2026-12-10).
 bool record_locked(MlrMTLCommandBuffer* cb, MlrMTLTexture* depth, MlrMTLTexture* motion, uint32_t cw, uint32_t ch,
                    float mx, float my, bool reversed, const void* owner, uint64_t index, uint32_t show_w = 0,
-                   uint32_t show_h = 0) {
+                   uint32_t show_h = 0, bool copies = true) {
     static std::atomic<uint32_t> s_err{0};
     auto fail = [&](const char* why) {
         game_fg::g_snap_failed.fetch_add(1, std::memory_order_relaxed);
@@ -2629,12 +2637,19 @@ bool record_locked(MlrMTLCommandBuffer* cb, MlrMTLTexture* depth, MlrMTLTexture*
     }
     const bool has_mv = motion && motion != depth && motion->array_view != VK_NULL_HANDLE && motion->width > 0 &&
                         motion->height > 0;
-    if (!fgen::ensure()) return fail("pipelines unavailable");
     sweep_locked();
     const uint32_t dw = static_cast<uint32_t>(depth->width), dh = static_cast<uint32_t>(depth->height);
     cw = std::clamp<uint32_t>(cw, 1, dw);
     ch = std::clamp<uint32_t>(ch, 1, dh);
     Slot& s = g_ring[(g_seq + 1) % kRing];
+    if (!copies) {
+        if (!has_mv || !fsrfg::prepare_wanted()) return false;
+        s.seq = 0;  // the slot holds no snapshot (fg_snap::lookup passes it over)
+        ++g_seq;
+        return fsrfg::prepare_locked(cb, static_cast<uint32_t>(g_seq % kRing), g_seq, depth, motion, cw, ch, mx, my,
+                                     reversed, show_w, show_h);
+    }
+    if (!fgen::ensure()) return fail("pipelines unavailable");
     if (!ensure_slot_locked(s, cw, ch)) return fail("snapshot images unavailable");
 
     fgen::Push pc;
@@ -2709,9 +2724,11 @@ bool record_locked(MlrMTLCommandBuffer* cb, MlrMTLTexture* depth, MlrMTLTexture*
 }
 
 void from_scaler(const MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
-    // The game's own frame generation, or FSR frame generation at present (which reads the same snapshots' prepared
-    // sets): both need this frame's depth / motion.
-    if (!s || !s->temporal || !s->depth || (!active() && !fsrfg::present_on())) return;
+    // The game's own frame generation, or FSR frame generation at present (which reads only the prepared sets): both
+    // need this frame's depth / motion.
+    if (!s || !s->temporal || !s->depth) return;
+    const bool game_fg_runs = active();
+    if (!game_fg_runs && !fsrfg::present_on()) return;
     const uint32_t dw = static_cast<uint32_t>(s->depth->width), dh = static_cast<uint32_t>(s->depth->height);
     const uint32_t cw = static_cast<uint32_t>(s->content_w ? s->content_w : (s->desc.in_w ? s->desc.in_w : dw));
     const uint32_t ch = static_cast<uint32_t>(s->content_h ? s->content_h : (s->desc.in_h ? s->desc.in_h : dh));
@@ -2723,13 +2740,15 @@ void from_scaler(const MlrMTLFXScaler* s, MlrMTLCommandBuffer* cb) {
     // s->encodes: the number this encode gets (counted after the snapshot, metal_runtime_mtlfx.inl encode).
     const uint32_t ow = s->output ? static_cast<uint32_t>(s->output->width) : 0;
     const uint32_t oh = s->output ? static_cast<uint32_t>(s->output->height) : 0;
-    if (record_locked(cb, s->depth, s->motion, cw, ch, mx, my, s->depth_reversed, s, s->encodes, ow, oh)) {
+    if (record_locked(cb, s->depth, s->motion, cw, ch, mx, my, s->depth_reversed, s, s->encodes, ow, oh,
+                      game_fg_runs)) {
         g_scaler_ns = mono_now_ns();
     }
 }
 
-// When MetalFX Upscaler is off (FSR 2.1 / XeSS / TAA / no upscaler), snapshots this frame's depth and the RG16Float
-// motion-vector texture captured from the velocity render pass (0x15eab19c) right at the start of interpolate_encode.
+// An interpolator without a MetalFX temporal upscaler: snapshots this frame's depth and motion vectors right at the
+// start of interpolate_encode. The vectors are the interpolator's own motion texture, or, for a game whose profile asked
+// for it, the ones captured from its velocity render pass (g_vel_capture).
 void from_interpolator(const MlrMTLFXFrameInterpolator* f, MlrMTLCommandBuffer* cb, uint64_t n) {
     if (!f || !f->depth || (f->desc.scaler && f->desc.scaler->temporal)) return;
     MlrMTLTexture* depth = f->depth;
@@ -2748,10 +2767,11 @@ void from_interpolator(const MlrMTLFXFrameInterpolator* f, MlrMTLCommandBuffer* 
         cw = static_cast<uint32_t>(f->desc.in_w && f->desc.in_w <= dw ? f->desc.in_w : dw);
         ch = static_cast<uint32_t>(f->desc.in_h && f->desc.in_h <= dh ? f->desc.in_h : dh);
     }
-    // The RG16Float velocity texture 0x15eab19c stores motion in content UV units (ApplyMetalFXTemporalScaler sets
-    // mv_scale = (cw, ch), ApplyMetalFXFrameInterpolation sets mv_scale = (dw, dh), so mx = my = 1.0f).
-    const float mx = (f->mv_scale_x < 0.0f) ? -1.0f : 1.0f;
-    const float my = (f->mv_scale_y < 0.0f) ? -1.0f : 1.0f;
+    // motion * motionVectorScale is the offset in pixels of the interpolator's input, which is the size of its motion
+    // texture: over that size it is the offset in UV. (Cyberpunk 2077 stores UV and sets the scale to the texture's size,
+    // e.g. 1067 x 600 for 1067 x 600: 1.0. Until 2026-12-10 every game got 1.0 and only the sign of its scale.)
+    const float mx = motion ? f->mv_scale_x / static_cast<float>(motion->width) : 0.0f;
+    const float my = motion ? f->mv_scale_y / static_cast<float>(motion->height) : 0.0f;
     record_locked(cb, depth, motion, cw, ch, mx, my, f->depth_reversed, f, n, static_cast<uint32_t>(interp_out_w(f)),
                   static_cast<uint32_t>(interp_out_h(f)));
 }
@@ -3424,8 +3444,8 @@ void interpolate_encode(MlrMTLFXFrameInterpolator* f, MlrMTLCommandBuffer* cb) {
         std::memcpy(f->prev_view_to_clip, f->view_to_clip, sizeof(f->view_to_clip));
     }
     f->has_prev = has_cam;
-    // When MetalFX Upscaler is off (FSR 2.1 / XeSS / TAA / no upscaler), snapshot depth + the velocity render pass's
-    // RG16Float motion-vector texture (0x15eab19c) now so the motion-vector scatter + gather pipeline runs here too.
+    // Without the MetalFX upscaler: snapshot the interpolator's depth and motion vectors now, so the motion-vector
+    // scatter + gather pipeline runs here too.
     fg_snap::from_interpolator(f, cb, n);
     // The depth / motion snapshot of this frame.
     fg_snap::View sv;
@@ -3590,6 +3610,7 @@ namespace {  // the same unnamed namespace as their declarations in metal_runtim
 bool fg_snap_on() { return mtlfx::fg_snap::active(); }
 bool fg_snap_watched(VkImage img) { return mtlfx::fg_snap::watched(img); }
 void fg_snap_tag(MlrMTLCommandBuffer* cb, VkImage color) { mtlfx::fg_snap::tag_color(cb, color); }
+bool fg_snap_velocity_capture() { return mtlfx::fg_snap::g_vel_capture.load(std::memory_order_relaxed); }
 void fg_snap_note_velocity(MlrMTLTexture* depth, MlrMTLTexture* motion) { mtlfx::fg_snap::note_velocity(depth, motion); }
 void fg_snap_note_velocity_viewport(uint32_t cw, uint32_t ch) { mtlfx::fg_snap::note_velocity_viewport(cw, ch); }
 // FSR 3.1 frame generation at present (declared in metal_runtime_present.inl, used by fg_present).
@@ -3616,6 +3637,17 @@ void fsr_note_pass_end(MlrMTLTexture* tex, bool was_load, bool was_clear, uint32
 }
 void fsr_note_copy_write(MlrMTLTexture* dst) { mtlfx::fsrfg::note_copy_write(dst); }
 }  // namespace
+
+void set_dispatch_guard(const uint8_t hash[6], DispatchGuardFn fn) {
+    std::memcpy(g_dispatch_guard_hash, hash, sizeof(g_dispatch_guard_hash));
+    g_dispatch_guard_fn = fn;
+}
+
+void set_velocity_pass_capture(bool on) {
+    if (mtlfx::fg_snap::g_vel_capture.exchange(on, std::memory_order_relaxed) == on) return;
+    MLR_LOGI(kTag, "Game frame generation: motion vectors from the game's velocity pass (RG16Float next to the depth) when "
+             "its interpolator gets none: %s", on ? "on (asked for by the game's profile)" : "off");
+}
 
 void set_present_fg_engine(uint32_t engine) {
     if (engine != mtlfx::fsrfg::kPresentFsr) engine = mtlfx::fsrfg::kPresentLsfg;

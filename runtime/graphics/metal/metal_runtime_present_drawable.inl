@@ -207,7 +207,8 @@ void* layer_next_drawable(MlrCAMetalLayer* l, objc::SEL) {
     uint32_t img_idx = 0;
     VkResult acq_res = VK_SUCCESS;
     const int64_t acq_t0 = mono_now_ns();
-    bool acquired = acquire_drawable_image(img_idx, acq_sem, acq_res);
+    AcquiredFrom from;
+    bool acquired = acquire_drawable_image(img_idx, acq_sem, acq_res, from);
     const int64_t acq_t1 = mono_now_ns();
     game_fg::g_acquire_ns.fetch_add(acq_t1 - acq_t0, std::memory_order_relaxed);
     stage0::note_pace(stage0::kPaceAcquire, acq_t0, acq_t1);
@@ -229,7 +230,7 @@ void* layer_next_drawable(MlrCAMetalLayer* l, objc::SEL) {
                          g_vk->swapchain_extent().width, g_vk->swapchain_extent().height);
             }
         }
-        if (remade) acquired = acquire_drawable_image(img_idx, acq_sem, acq_res);
+        if (remade) acquired = acquire_drawable_image(img_idx, acq_sem, acq_res, from);
     }
     if (!acquired) {
         static std::atomic<uint64_t> s_fail{0};
@@ -247,7 +248,7 @@ void* layer_next_drawable(MlrCAMetalLayer* l, objc::SEL) {
     auto* drw = static_cast<MlrCAMetalDrawable*>(objc::alloc_object(g_cls_drawable, sizeof(MlrCAMetalDrawable)));
     drw->layer = l;
     drw->image_index = img_idx;
-    drw->swap_gen = g_swapchain_gen.load(std::memory_order_relaxed);
+    drw->swap_gen = from.gen;
     drw->drawable_id = next_drw_id.fetch_add(1, std::memory_order_relaxed);
     drw->acquire_sem = acq_sem;
     // +0 like -[CAMetalLayer nextDrawable]: the caller's pool owns it; presentDrawable: retains it until the
@@ -259,7 +260,7 @@ void* layer_next_drawable(MlrCAMetalLayer* l, objc::SEL) {
     // output from NSScreen (1920x1080) while the Android surface is wider (2362x1080 on the target phone): the
     // game then renders into an offscreen drawableSize texture (shaders see exactly the coordinates they
     // expect, [[position]] included) and presenting composites it centered into the swapchain image.
-    const VkExtent2D sc_ext = g_vk->swapchain_extent();
+    const VkExtent2D sc_ext = from.extent;
     const uint32_t lw = (l && l->width) ? l->width : sc_ext.width;
     const uint32_t lh = (l && l->height) ? l->height : sc_ext.height;
     // Frame generation reads the game's frame as a texture and presents several swapchain images per frame: it
@@ -282,7 +283,7 @@ void* layer_next_drawable(MlrCAMetalLayer* l, objc::SEL) {
             drw->texture_retained = true;
             drw->texture = backing;
             drw->composite = true;
-            drw->swap_image = g_vk->swapchain_images()[img_idx];
+            drw->swap_image = from.image;
             drw->swap_extent = sc_ext;
             return drw;
         }
@@ -296,11 +297,11 @@ void* layer_next_drawable(MlrCAMetalLayer* l, objc::SEL) {
     tex->mtl_pixel_format = l ? l->pixel_format : 80;
     tex->width = sc_ext.width;
     tex->height = sc_ext.height;
-    tex->vk_img.image = g_vk->swapchain_images()[img_idx];
-    tex->vk_img.view = g_vk->swapchain_views()[img_idx];
+    tex->vk_img.image = from.image;
+    tex->vk_img.view = from.view;
     tex->vk_img.width = sc_ext.width;
     tex->vk_img.height = sc_ext.height;
-    tex->vk_img.format = g_vk->swapchain_format();
+    tex->vk_img.format = from.format;
     drw->texture = tex;
     return drw;
 }

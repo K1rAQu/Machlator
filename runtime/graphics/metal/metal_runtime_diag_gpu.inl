@@ -223,7 +223,10 @@ struct DrawBcInfo {
     uint64_t ib_base = 0, ib_size = 0, ib_off = 0, ib_count = 0;  // indexed draws: index buffer and range
     uint32_t ib_type_bytes = 0;
     int64_t base_vertex = 0;
+    uint64_t indirect = 0;  // indirect draws: GPU address of the arguments (the counts above are 0)
 };
+// Defined with the buffer-range registry: the `words` argument words of an indirect draw as they are in memory now.
+bool read_indirect_draw_args(uint64_t addr, uint32_t words, uint32_t* out, std::string* label);
 std::mutex g_draw_bc_mtx;
 std::vector<DrawBcInfo>* g_draw_bc_info = nullptr;           // kDrawBcSlots entries, guarded by g_draw_bc_mtx
 std::array<std::vector<uint32_t>, kBcSlots> g_bc_pass_draws;  // render-pass breadcrumb -> its draws (g_trace_mtx)
@@ -945,7 +948,6 @@ void gpu_timing_note_submit(uint64_t submit_seq) {
 // Every MTLBuffer is host-mapped, so a hang dump can show the group counts the GPU actually read.
 std::array<uint64_t, kBcSlots> g_bc_indirect_addr{};
 std::string describe_indirect_args(uint64_t addr);  // defined with the buffer-range registry
-void log_53f4_slot_at_fault();                       // defined with the bindless slot diagnostics
 
 // True when `cb` records breadcrumbs (callers skip building the description and the pre-breadcrumb barrier otherwise).
 bool bc_wanted(const MlrMTLCommandBuffer* cb) {
@@ -1062,6 +1064,19 @@ void dump_pass_draws(uint32_t pass_seq) {
                  "layout change) or in work overlapping it");
         return;
     }
+    // The unfinished draw's shaders go to the dump folder (a pass with several pipelines is never blamed as a whole, so
+    // dump_blamed_shader did not run for it and the report had only their tags).
+    std::string sus_desc;
+    {
+        std::lock_guard dlock(g_draw_bc_mtx);
+        sus_desc = (*g_draw_bc_info)[draws[first_open] % kDrawBcSlots].desc;
+    }
+    for (const std::string& tok : breadcrumb_shader_tokens(sus_desc)) {
+        for (const char* stage : {"vs:", "fs:"}) {
+            const std::string tag = breadcrumb_stage_tag(tok, stage);
+            if (!tag.empty()) dump_shader_by_tag(tag, "first unfinished draw at a GPU fault");
+        }
+    }
     std::lock_guard dlock(g_draw_bc_mtx);
     const size_t from = first_open > 3 ? first_open - 3 : 0;
     const size_t to = std::min(draws.size(), first_open + 4);
@@ -1071,10 +1086,35 @@ void dump_pass_draws(uint32_t pass_seq) {
         MLR_LOGE("MLR_MTL", "  %s draw %zu of %zu (#%u, frame %llu): %s",
                  k == first_open ? "FIRST UNFINISHED" : (landed(s) ? "finished        " : "not finished    "), k + 1,
                  draws.size(), s, static_cast<unsigned long long>(in.frame), in.desc.c_str());
+        // Indirect draws: the counts are in GPU memory. What is there now may be a later frame's if the game reuses the
+        // buffer and the GPU went on past the fault (the line below the list says so); the same draw of the next frame
+        // differs little.
+        uint64_t ib_off = in.ib_off, ib_count = in.ib_count;
+        int64_t base_vertex = in.base_vertex;
+        if (in.indirect) {
+            uint32_t a[5] = {};
+            std::string label;
+            const bool indexed = in.ib_type_bytes != 0;
+            if (!read_indirect_draw_args(in.indirect, indexed ? 5 : 4, a, &label)) {
+                MLR_LOGE("MLR_MTL", "      indirect arguments at 0x%llx: not readable",
+                         static_cast<unsigned long long>(in.indirect));
+            } else if (indexed) {
+                MLR_LOGE("MLR_MTL", "      indirect arguments at 0x%llx (%s): %u indices x %u instances, first index %u, "
+                         "base vertex %d, first instance %u", static_cast<unsigned long long>(in.indirect), label.c_str(),
+                         a[0], a[1], a[2], static_cast<int32_t>(a[3]), a[4]);
+                ib_off += static_cast<uint64_t>(a[2]) * in.ib_type_bytes;
+                ib_count = a[0];
+                base_vertex = static_cast<int32_t>(a[3]);
+            } else {
+                MLR_LOGE("MLR_MTL", "      indirect arguments at 0x%llx (%s): %u vertices x %u instances, first vertex %u, "
+                         "first instance %u", static_cast<unsigned long long>(in.indirect), label.c_str(), a[0], a[1], a[2],
+                         a[3]);
+            }
+        }
         if (k < first_open || k > first_open + 1) continue;  // buffers: the first unfinished draw and the one after it
         if (in.ib_type_bytes) {
             MLR_LOGE("MLR_MTL", "      index buffer: %s",
-                     describe_index_range(in.ib_base, in.ib_off, in.ib_count, in.ib_type_bytes, in.base_vertex).c_str());
+                     describe_index_range(in.ib_base, ib_off, ib_count, in.ib_type_bytes, base_vertex).c_str());
         }
         for (const DrawBcBuf& b : in.bufs) {
             MLR_LOGE("MLR_MTL", "      %s buffer(%u): %s", b.stage ? "fragment" : "vertex", b.slot,
@@ -1365,7 +1405,6 @@ void dump_breadcrumbs(bool from_hang_watchdog = false) {
         MLR_LOGE("MLR_MTL", "  #%u already runs only stubs: nothing left to disable", seqs[pick]);
         return;
     }
-    if (tag == "cs:53f4e96f7f11") log_53f4_slot_at_fault();
     dump_blamed_shader(tag);  // its AIR / SPIR-V: the evidence for finding why it faulted
     bool data_bad = sus_data_bad;
     if (pick != sus_idx) {

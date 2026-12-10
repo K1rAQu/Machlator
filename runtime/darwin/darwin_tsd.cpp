@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <mutex>
+#include <unordered_set>
 
 #include "../core/logger.hpp"
 
@@ -23,6 +24,7 @@ static_assert(kEndKey <= kTsdSlots);
 constexpr int kDestructorPasses = 4;  // PTHREAD_DESTRUCTOR_ITERATIONS
 
 std::mutex g_keys_mtx;
+auto& g_tables = *new std::unordered_set<void**>;  // every living thread's table (g_keys_mtx); never destroyed
 std::atomic<bool> g_in_use[kTsdSlots];
 std::atomic<void (*)(void*)> g_destructor[kTsdSlots];
 std::atomic<unsigned> g_key_end{kFirstKey};  // one past the highest key handed out so far
@@ -61,6 +63,10 @@ void thread_exit(void* p) {
         if (!ran) break;
     }
     if (slot_value() == t) set_slot_value(nullptr);
+    {
+        std::lock_guard lock(g_keys_mtx);
+        g_tables.erase(t);
+    }
     std::free(t);
 }
 
@@ -81,6 +87,10 @@ void** tsd_table() {
         std::abort();
     }
     t[0] = t;
+    {
+        std::lock_guard lock(g_keys_mtx);
+        g_tables.insert(t);
+    }
     set_slot_value(t);
     pthread_once(&g_exit_once, &make_exit_key);
     pthread_setspecific(g_exit_key, t);
@@ -107,13 +117,16 @@ int tsd_key_create(unsigned long* key, void (*destructor)(void*)) {
     return kDarwinEAGAIN;
 }
 
-// As on macOS, the values the threads hold for the key stay where they are (no destructor runs for them).
+// As in macOS's libpthread, no destructor runs, and the key's value is cleared in every thread: the next
+// pthread_key_create may hand out the same number, and its new owner must read NULL (until 0.3.8 it read what the old
+// owner had left there).
 int tsd_key_delete(unsigned long key) {
     if (key < kFirstKey || key >= kEndKey) return kDarwinEINVAL;
     std::lock_guard lock(g_keys_mtx);
     if (!g_in_use[key].load(std::memory_order_relaxed)) return kDarwinEINVAL;
     g_in_use[key].store(false, std::memory_order_release);
     g_destructor[key].store(nullptr, std::memory_order_release);
+    for (void** t : g_tables) __atomic_store_n(&t[key], nullptr, __ATOMIC_RELEASE);
     return 0;
 }
 

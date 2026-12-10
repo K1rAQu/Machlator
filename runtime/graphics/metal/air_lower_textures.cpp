@@ -215,10 +215,17 @@ bool AirLowering::call_sample_texture_3d_cube(const AirInst& inst, const std::st
     };
     const bool is_sint3 = cname.find(".s.") != std::string::npos;
     const bool is_uint3 = cname.find(".u.") != std::string::npos;
+    // Integer textures go through a view of their binding with the integer texel type (a float one is undefined for
+    // them), as the 2D reads do; the texel is bitcast into the float carrier.
+    const uint32_t int_k = is_sint3 ? 1u : 0u;
+    const bool int_view = !is_rw_3d && (is_sint3 || is_uint3) && (is_cube ? var_texcube_i[int_k] : var_tex3d_i[int_k]) != 0;
     const uint32_t img_t = is_rw_3d ? (is_sint3 ? t_simg3d_s : (is_uint3 ? t_simg3d_u : t_simg3d_f))
-                                    : (is_cube ? t_imgcube : t_img3d);
+                           : int_view ? (is_cube ? t_imgcube_i[int_k] : t_img3d_i[int_k])
+                                      : (is_cube ? t_imgcube : t_img3d);
     const uint32_t img_var = is_rw_3d ? (is_sint3 ? var_simg3d_s : (is_uint3 ? var_simg3d_u : var_simg3d_f))
-                                      : (is_cube ? var_texcube : var_tex3d);
+                             : int_view ? (is_cube ? var_texcube_i[int_k] : var_tex3d_i[int_k])
+                                        : (is_cube ? var_texcube : var_tex3d);
+    const uint32_t texel_t = int_view ? spv.type_vector(is_sint3 ? t_i32 : t_u32, 4) : t_v4f32;
     uint32_t tid32 = slot_of(get_val(inst.args[0]), kTexGpuIdBase);
     uint32_t tex_ptr = spv.alloc_id();
     spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, img_t), tex_ptr, img_var, tid32});
@@ -246,7 +253,9 @@ bool AirLowering::call_sample_texture_3d_cube(const AirInst& inst, const std::st
                 lod = get_val(inst.args[2]);
             }
         }
-        spv.emit_op(95 /* OpImageFetch */, {t_v4f32, col, tex_obj, xyz, 0x2 /* Lod */, lod});
+        const uint32_t raw = int_view ? spv.alloc_id() : col;
+        spv.emit_op(95 /* OpImageFetch */, {texel_t, raw, tex_obj, xyz, 0x2 /* Lod */, lod});
+        if (int_view) spv.emit_op(124 /* OpBitcast */, {t_v4f32, col, raw});
     } else {
         uint32_t sid32 = slot_of(get_val(inst.args[1]), kSmpGpuIdBase);
         uint32_t smp_ptr = spv.alloc_id();
@@ -256,7 +265,8 @@ bool AirLowering::call_sample_texture_3d_cube(const AirInst& inst, const std::st
         spv.emit_op(61, {t_sampler, smp_obj, smp_ptr});
         spv.add_decorate(smp_obj, kSpvDecNonUniform);
         uint32_t si = spv.alloc_id();
-        spv.emit_op(86 /* OpSampledImage */, {is_cube ? t_sampled_imgcube : t_sampled_img3d, si, tex_obj, smp_obj});
+        spv.emit_op(86 /* OpSampledImage */, {int_view ? spv.type_sampled_image(img_t) : is_cube ? t_sampled_imgcube : t_sampled_img3d, si,
+                                                    tex_obj, smp_obj});
         spv.add_decorate(si, kSpvDecNonUniform);
         uint32_t coord = get_val(inst.args[2]);
         uint32_t c[3];
@@ -296,9 +306,11 @@ bool AirLowering::call_sample_texture_3d_cube(const AirInst& inst, const std::st
             fail_reason = "min_lod_clamp is not translated: " + cname;
             return true;
         }
-        std::vector<uint32_t> sop{t_v4f32, col, si, coord_v};
+        const uint32_t raw = int_view ? spv.alloc_id() : col;
+        std::vector<uint32_t> sop{texel_t, raw, si, coord_v};
         sop.insert(sop.end(), sl.ops.begin(), sl.ops.end());
         spv.emit_op(sl.opcode, sop);
+        if (int_view) spv.emit_op(124 /* OpBitcast */, {t_v4f32, col, raw});
     }
     uint32_t ret_st = map_type(inst.explicit_type);
     if (inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Struct) {
@@ -660,11 +672,12 @@ bool AirLowering::call_sample_texture_2d(const AirInst& inst, const std::string&
     uint32_t sid32 = emit_slot32(smp_h, kSmpGpuIdBase);
     spv.add_decorate(sid32, kSpvDecNonUniform);
 
+    const Tex2DView view = tex2d_view_for(cname);  // an integer texture: the integer view of binding 0
     uint32_t tex_ptr = spv.alloc_id();
-    spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, t_img2d_arr), tex_ptr, var_textures, tid32});
+    spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, view.img_t), tex_ptr, view.var, tid32});
     spv.add_decorate(tex_ptr, kSpvDecNonUniform);
     uint32_t tex_obj = spv.alloc_id();
-    spv.emit_op(61, {t_img2d_arr, tex_obj, tex_ptr});
+    spv.emit_op(61, {view.img_t, tex_obj, tex_ptr});
     spv.add_decorate(tex_obj, kSpvDecNonUniform);
     uint32_t smp_ptr = spv.alloc_id();
     spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, t_sampler), smp_ptr, var_samplers, sid32});
@@ -674,7 +687,7 @@ bool AirLowering::call_sample_texture_2d(const AirInst& inst, const std::string&
     spv.add_decorate(smp_obj, kSpvDecNonUniform);
 
     uint32_t si = spv.alloc_id();
-    spv.emit_op(86 /* OpSampledImage */, {t_sampled_img, si, tex_obj, smp_obj});
+    spv.emit_op(86 /* OpSampledImage */, {view.is_int ? spv.type_sampled_image(view.img_t) : t_sampled_img, si, tex_obj, smp_obj});
     spv.add_decorate(si, kSpvDecNonUniform);
     // Append slice 0 (or args[3]) to make vec3 UVW for arrayed 2D image
     uint32_t u0 = 0, v0 = 0;
@@ -722,9 +735,11 @@ bool AirLowering::call_sample_texture_2d(const AirInst& inst, const std::string&
         fail_reason = "min_lod_clamp is not translated: " + cname;
         return true;
     }
-    std::vector<uint32_t> sop{t_v4f32, col, si, uvw};
+    const uint32_t raw = view.is_int ? spv.alloc_id() : col;
+    std::vector<uint32_t> sop{view.is_int ? view.texel_t : t_v4f32, raw, si, uvw};
     sop.insert(sop.end(), sl.ops.begin(), sl.ops.end());
     spv.emit_op(sl.opcode, sop);
+    if (view.is_int) spv.emit_op(124 /* OpBitcast */, {t_v4f32, col, raw});
     auto pack_tex_ret = [&](uint32_t c_v4f) {
         uint32_t ret_st = map_type(inst.explicit_type);
         if (inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Struct) {
@@ -946,8 +961,8 @@ bool AirLowering::call_read_texture_2d(const AirInst& inst, const std::string& c
 // air.write_texture_2d, air.write_texture_3d, air.write_texture_1d
 bool AirLowering::call_write_texture(const AirInst& inst, const std::string& cname) {
     const bool is_1d = cname.rfind("air.write_texture_1d", 0) == 0;
-    if (!(((cname.rfind("air.write_texture_2d", 0) == 0 || is_1d) && (var_simg_f != 0 || var_simg_u != 0)) ||
-        (cname.rfind("air.write_texture_3d", 0) == 0 && (var_simg3d_f != 0 || var_simg3d_u != 0)))) {
+    if (!(((cname.rfind("air.write_texture_2d", 0) == 0 || is_1d) && (var_simg_f != 0 || var_simg_u != 0 || var_simg_s != 0)) ||
+        (cname.rfind("air.write_texture_3d", 0) == 0 && (var_simg3d_f != 0 || var_simg3d_u != 0 || var_simg3d_s != 0)))) {
         return false;
     }
     // 2D: (tex, uint2 coord, [uint layer,] color, uint lod, access)
@@ -957,10 +972,14 @@ bool AirLowering::call_write_texture(const AirInst& inst, const std::string& cna
     // 3D: (tex, uint3 coord, color, uint lod, access) -> binding 5
     const bool is_3d = cname.rfind("air.write_texture_3d", 0) == 0;
     bool is_arr = cname.rfind("air.write_texture_2d_array", 0) == 0 || cname.rfind("air.write_texture_1d_array", 0) == 0;
-    bool is_int = cname.find(".u.") != std::string::npos || cname.find(".s.") != std::string::npos;
+    // A signed texture is written through the signed view: the sampled type must match the format's signedness.
+    const bool is_signed = cname.find(".s.") != std::string::npos;
+    bool is_int = is_signed || cname.find(".u.") != std::string::npos;
     size_t color_arg = is_arr ? 3 : 2;
-    uint32_t img_t = is_3d ? (is_int ? t_simg3d_u : t_simg3d_f) : (is_int ? t_simg_u : t_simg_f);
-    uint32_t img_var = is_3d ? (is_int ? var_simg3d_u : var_simg3d_f) : (is_int ? var_simg_u : var_simg_f);
+    uint32_t img_t = is_3d ? (is_signed ? t_simg3d_s : is_int ? t_simg3d_u : t_simg3d_f)
+                           : (is_signed ? t_simg_s : is_int ? t_simg_u : t_simg_f);
+    uint32_t img_var = is_3d ? (is_signed ? var_simg3d_s : is_int ? var_simg3d_u : var_simg3d_f)
+                             : (is_signed ? var_simg_s : is_int ? var_simg_u : var_simg_f);
     if (inst.args.size() <= color_arg || img_var == 0) {
         fail_reason = "Unsupported call " + cname + " (argc=" + std::to_string(inst.args.size()) + ")";
         return true;
@@ -1000,7 +1019,7 @@ bool AirLowering::call_write_texture(const AirInst& inst, const std::string& cna
         spv.emit_op(80 /* OpCompositeConstruct */, {t_v3u32, xyz, x, y, layer});
     }
     uint32_t color = get_val(inst.args[color_arg]);
-    uint32_t want_t = is_int ? spv.type_vector(t_u32, 4) : t_v4f32;
+    uint32_t want_t = is_int ? spv.type_vector(is_signed ? t_i32 : t_u32, 4) : t_v4f32;
     uint32_t have_t = mod.values[inst.args[color_arg]].spv_type
                           ? mod.values[inst.args[color_arg]].spv_type
                           : map_type(mod.values[inst.args[color_arg]].type_id);
@@ -1746,6 +1765,13 @@ void AirLowering::emit_tb_read_fn() {
         uint32_t v_rgba16i = vec4(lo16(word, true), hi16(word, true), lo16(w1, true), hi16(w1, true));
         uint32_t v_rg16u = vec4(lo16(word, false), hi16(word, false), z, one_bits);
         uint32_t v_rg16i = vec4(lo16(word, true), hi16(word, true), z, one_bits);
+        // 8- and 16-bit signed integers: the sign goes into the upper bits (until 0.3.8 they were read as unsigned).
+        auto sext8 = [&](uint32_t bv) {
+            return op2(195 /* OpShiftRightArithmetic */, t_u32, op2(196 /* OpShiftLeftLogical */, t_u32, bv, u32c(24)), u32c(24));
+        };
+        uint32_t v_r8i = vec4(sext8(b0), z, z, one_bits);
+        uint32_t v_rgba8i = vec4(sext8(byte_k(0)), sext8(byte_k(1)), sext8(byte_k(2)), sext8(byte_k(3)));
+        uint32_t v_r16i = vec4(lo16(h0, true), z, z, one_bits);
         res = v_raw;
         auto pick = [&](uint32_t k, uint32_t v) {
             uint32_t is_k = op2(170 /* OpIEqual */, t_bool, kind, u32c(k));
@@ -1773,6 +1799,9 @@ void AirLowering::emit_tb_read_fn() {
         pick(20, v_rgba16i);
         pick(21, v_rg16u);
         pick(22, v_rg16i);
+        pick(kTexBufKindR8Sint, v_r8i);
+        pick(kTexBufKindRGBA8Sint, v_rgba8i);
+        pick(kTexBufKindR16Sint, v_r16i);
     }
     spv.emit_op(249 /* OpBranch */, {l_merge});
     spv.add_label_id(l_merge);
@@ -1857,7 +1886,8 @@ void AirLowering::emit_tb_write_fn() {
         uint32_t pack16f = spv.alloc_id();
         spv.emit_op(12 /* OpExtInst */, {t_u32, pack16f, glsl_ext, 58 /* PackHalf2x16 */, c2z});
         uint32_t half_v = op2(199, t_u32, sel(is_k(7), pack16n, sel(is_k(9), pack16f, w_raw)), u32c(0xFFFF));
-        uint32_t is_half = op2(166 /* OpLogicalOr */, t_bool, is_k(7), op2(166, t_bool, is_k(8), is_k(9)));
+        uint32_t is_half = op2(166 /* OpLogicalOr */, t_bool, op2(166, t_bool, is_k(7), is_k(kTexBufKindR16Sint)),
+                               op2(166, t_bool, is_k(8), is_k(9)));
         // Multi-component kinds 10..18: first word packed from xy (or all four for RGBA8Snorm).
         uint32_t xy = spv.alloc_id(), zw = spv.alloc_id();
         spv.emit_op(79 /* OpVectorShuffle */, {t_v2f32, xy, cf, cf, 0, 1});
@@ -1876,7 +1906,7 @@ void AirLowering::emit_tb_write_fn() {
                        op2(196 /* OpShiftLeftLogical */, t_u32, comp(cu, t_u32, b), u32c(16)));
         };
         uint32_t is_i16 = op2(166, t_bool, either(19, 20), either(21, 22));
-        uint32_t word_v = sel(is_k(5), packn, sel(is_k(6), w_rgba8u, sel(is_i16, pair16(0, 1),
+        uint32_t word_v = sel(is_k(5), packn, sel(either(6, kTexBufKindRGBA8Sint), w_rgba8u, sel(is_i16, pair16(0, 1),
                           sel(is_k(10), packs4,
                           sel(either(13, 14), pack2(58 /* PackHalf2x16 */, xy),
                           sel(either(15, 16), pack2(56 /* PackSnorm2x16 */, xy),
@@ -1897,7 +1927,7 @@ void AirLowering::emit_tb_write_fn() {
                 spv.emit_op(62 /* OpStore */, {pk, words[k - 1], 0x2 /* Aligned */, 4});
             }
         }
-        uint32_t is_byte = op2(166 /* OpLogicalOr */, t_bool, is_k(3), is_k(4));
+        uint32_t is_byte = op2(166 /* OpLogicalOr */, t_bool, is_k(3), either(4, kTexBufKindR8Sint));
         uint32_t bmask = op2(196, t_u32, sel(is_half, u32c(0xFFFF), u32c(0xFF)), sh);
         uint32_t nmask = spv.alloc_id();
         spv.emit_op(200 /* OpNot */, {t_u32, nmask, bmask});
@@ -1937,19 +1967,18 @@ void AirLowering::declare_images() {
             const std::string& n = mod.values[ins.callee_val_idx].name;
             const bool is_uint = n.find(".u.") != std::string::npos;
             const bool is_sint = n.find(".s.") != std::string::npos;
-            const bool is_int = is_uint || is_sint;
             if (n.rfind("air.atomic_", 0) == 0 && n.find("_explicit_texture_2d") != std::string::npos) {
                 want_atom = true;
                 continue;
             }
             if (n.rfind("air.write_texture_3d", 0) == 0) {
                 want_w = true;
-                (is_int ? want3_u : want3_f) = true;
+                (is_sint ? want3_s : (is_uint ? want3_u : want3_f)) = true;
                 continue;
             }
             if (n.rfind("air.write_texture_2d", 0) == 0 || n.rfind("air.write_texture_1d", 0) == 0) {
                 want_w = true;
-                (is_int ? want_u : want_f) = true;
+                (is_sint ? want_s : (is_uint ? want_u : want_f)) = true;
                 continue;
             }
             if (is_rw_tex_read_3d(ins, n)) {
@@ -2108,22 +2137,42 @@ void AirLowering::declare_images() {
     }
     {
         bool want_u = false, want_s = false;
+        bool want3_i[2] = {false, false}, want_cube_i[2] = {false, false};  // [0] uint, [1] int
         for (const auto& ins : mod.insts) {
             if (ins.rec_code != 34 /* CALL */ || ins.callee_val_idx >= mod.values.size()) continue;
             const std::string& n = mod.values[ins.callee_val_idx].name;
-            if (n.rfind("air.read_texture_2d", 0) != 0 && n.rfind("air.gather_texture_2d", 0) != 0) continue;
+            const bool is_u = n.find(".u.") != std::string::npos, is_s = n.find(".s.") != std::string::npos;
+            if (!is_u && !is_s) continue;
+            if (n.rfind("air.sample_texture_cube", 0) == 0) {
+                want_cube_i[is_s ? 1 : 0] = true;
+                continue;
+            }
+            if (n.rfind("air.sample_texture_3d", 0) == 0 ||
+                (n.rfind("air.read_texture_3d", 0) == 0 && !is_rw_tex_read_3d(ins, n))) {
+                want3_i[is_s ? 1 : 0] = true;
+                continue;
+            }
+            if (n.rfind("air.read_texture_2d", 0) != 0 && n.rfind("air.gather_texture_2d", 0) != 0 &&
+                n.rfind("air.read_texture_1d", 0) != 0 && n.rfind("air.sample_texture_2d", 0) != 0 &&
+                n.rfind("air.sample_texture_1d", 0) != 0) {
+                continue;
+            }
             if (is_rw_tex_read_2d(ins, n)) continue;
-            if (n.find(".u.") != std::string::npos) want_u = true;
-            if (n.find(".s.") != std::string::npos) want_s = true;
+            (is_s ? want_s : want_u) = true;
         }
-        auto declare_int_view = [&](uint32_t elem_t, uint32_t& out_t, uint32_t& out_var) {
-            out_t = spv.type_image(elem_t, 1 /* Dim2D */, 0, 1 /* arrayed */, 0, 1 /* sampled */, 0 /* Unknown */);
+        auto declare_int_view = [&](uint32_t elem_t, uint32_t& out_t, uint32_t& out_var, uint32_t dim = 1 /* Dim2D */,
+                                    uint32_t arrayed = 1, uint32_t binding = 0) {
+            out_t = spv.type_image(elem_t, dim, 0, arrayed, 0, 1 /* sampled */, 0 /* Unknown */);
             out_var = spv.add_variable(spv.type_pointer(kSpvStorageUniformConstant, spv.type_runtime_array(out_t)),
                                        kSpvStorageUniformConstant);
             spv.add_decorate(out_var, kSpvDecDescriptorSet, {0});
-            spv.add_decorate(out_var, kSpvDecBinding, {0});
+            spv.add_decorate(out_var, kSpvDecBinding, {binding});
             iface_vars.push_back(out_var);
         };
+        for (uint32_t k = 0; k < 2; ++k) {
+            if (want3_i[k]) declare_int_view(k ? t_i32 : t_u32, t_img3d_i[k], var_tex3d_i[k], 2 /* Dim3D */, 0, 3);
+            if (want_cube_i[k]) declare_int_view(k ? t_i32 : t_u32, t_imgcube_i[k], var_texcube_i[k], 3 /* DimCube */, 1, 4);
+        }
         if (want_u) declare_int_view(t_u32, t_img2d_arr_u, var_tex_u);
         if (want_s) declare_int_view(t_i32, t_img2d_arr_s, var_tex_s);
     }

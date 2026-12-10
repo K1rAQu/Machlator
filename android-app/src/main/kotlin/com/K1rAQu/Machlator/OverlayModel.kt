@@ -33,7 +33,8 @@ class OverlayFacts(
     val frameGenLaunched: Boolean = false,
     /** The shader warm-up run: no game picture. */
     val warmupRun: Boolean = false,
-    val renderWidth: Int = 0,
+    /** Follows the aspect ratio chosen while the game runs (GameActivity.applyAspect). */
+    var renderWidth: Int = 0,
     val renderHeight: Int = 0,
     /** The Vulkan driver's library name, "" = the system driver. */
     val driver: String = "",
@@ -71,6 +72,8 @@ class OverlayItem(
 object OverlayModel {
     /** = MachlatorJni.PROFILE_CP2077: the game whose engine variables the "game graphics" presets are made of. */
     const val PROFILE_CP2077 = "cp2077"
+    /** Palworld: its own groups of GameGraphics (view distance, far world pieces, LOD, foliage). */
+    const val PROFILE_PALWORLD = "palworld"
 
     private val G = OverlaySection.GAME
     private val P = OverlaySection.PICTURE
@@ -113,7 +116,7 @@ object OverlayModel {
         OverlayItem("haptics", C),
         OverlayItem("gyro", C),
         // The game engine's own switches: only the game they were measured in has them.
-        OverlayItem("gfx_groups", X, shown = { it.profileId == PROFILE_CP2077 }),
+        OverlayItem("gfx_groups", X, shown = { it.profileId == PROFILE_CP2077 || it.profileId == PROFILE_PALWORLD }),
         OverlayItem("population", X, shown = { it.profileId == PROFILE_CP2077 }),
         // Service things.
         OverlayItem("hud_pipelines", D),

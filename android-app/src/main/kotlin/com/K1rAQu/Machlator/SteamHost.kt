@@ -361,6 +361,17 @@ object SteamHost {
         runCatching { ctx.startService(Intent(ctx, SteamHostService::class.java).setAction(ACTION_STOP)) }
     }
 
+    /** The player signed out of Steam: the host, signed in with the same account, goes too (also one still starting,
+     *  whose status file does not name its process yet). */
+    fun signOut(ctx: Context) {
+        val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+        val running = runCatching { am.runningAppProcesses?.any { it.processName.endsWith(":steam") } == true }.getOrDefault(false)
+        if (!running && !alive(ctx)) return
+        Log.i("MLR_STEAM", "steam host: signed out with the store")
+        runCatching { ctx.startService(Intent(ctx, SteamHostService::class.java).setAction(ACTION_STOP)) }
+            .onFailure { Log.w("MLR_STEAM", "steam host: stop at sign-out: $it") }
+    }
+
     /**
      * Waits (off the UI thread) until the host is ready or has failed, at most [timeoutMs]. Returns null when ready,
      * else the host's own words on why not.

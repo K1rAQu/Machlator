@@ -121,6 +121,7 @@ void AirLowering::emit_aux_functions() {
     }
     if (rbuf_on) note_rbuf_translation(rbuf_loads);
     if (tb_write_fn != 0) emit_tb_write_fn();
+    emit_wg_store_fns();
     if (demote_fn == 0) return;
     spv.begin_function(t_void, demote_fn, demote_fn_t);
     const uint32_t cond = spv.alloc_id();
@@ -680,7 +681,8 @@ bool AirLowering::call_fast_ceil(const AirInst& inst, const std::string& cname) 
 bool AirLowering::call_fast_rint(const AirInst& inst, const std::string& cname) {
     if (!(cname.find("air.fast_rint") != std::string::npos)) return false;
     if (!inst.args.empty()) {
-        mod.values[inst.val_idx].spv_id = glsl1(inst, 1 /* Round */, get_val(inst.args[0]));
+        mod.values[inst.val_idx].spv_id = glsl1(inst, 2 /* RoundEven: rint is round-half-to-even, Round leaves the half to the driver */,
+                                               get_val(inst.args[0]));
         mod.values[inst.val_idx].spv_type = map_type(inst.explicit_type);
     }
     return true;
@@ -1723,13 +1725,14 @@ uint32_t AirLowering::float_splat(uint32_t air_type, float v) {
     if (k == AirType::Float) {
         s = spv.const_f32(v);
     } else if (k == AirType::Half) {
-        // f32 -> f16 bits for the few constants used here (0, 1, log2(10), log10(2)): normal range, round down.
+        // f32 -> f16 bits for the few constants used here (0, 0.5, 1, log2(10), log10(2), NaN): normal range, round down.
         uint32_t bits = 0;
         std::memcpy(&bits, &v, sizeof(bits));
         const uint32_t sign = (bits >> 16) & 0x8000u;
         const int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFFu) - 127 + 15;
         const uint32_t mant = (bits >> 13) & 0x3FFu;
-        const uint16_t h = (v == 0.0f || exp <= 0) ? static_cast<uint16_t>(sign)
+        const uint16_t h = std::isnan(v)            ? uint16_t{0x7E00}
+                           : (v == 0.0f || exp <= 0) ? static_cast<uint16_t>(sign)
                                                    : static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | mant);
         s = spv.const_f16_bits(h);
     } else {
@@ -1745,10 +1748,13 @@ uint32_t AirLowering::float_splat(uint32_t air_type, float v) {
 // in accuracy, which the Vulkan driver chooses anyway.
 bool AirLowering::call_generic_math(const AirInst& inst, const std::string& cname) {
     std::string base;
-    bool is_llvm = false;
+    bool is_llvm = false, is_fast = false;
     if (cname.rfind("air.", 0) == 0) {
         base = cname.substr(4);
-        if (base.rfind("fast_", 0) == 0) base = base.substr(5);
+        if (base.rfind("fast_", 0) == 0) {
+            base = base.substr(5);
+            is_fast = true;
+        }
     } else if (cname.rfind("llvm.", 0) == 0) {
         base = cname.substr(5);
         is_llvm = true;
@@ -1763,19 +1769,22 @@ bool AirLowering::call_generic_math(const AirInst& inst, const std::string& cnam
     const bool is_signed = suffix.rfind(".s.", 0) == 0;
 
     struct Op { const char* name; uint8_t argc; uint16_t glsl; };
+    // fmin / fmax / clamp are NMin / NMax / NClamp (79 / 80 / 81): with one NaN operand Metal returns the other one, and
+    // engines lean on it (max(x, 0) to drop a NaN). FMin / FMax leave that case undefined. The fast_ variants promise
+    // nothing for NaN and keep FMin / FMax / FClamp (entries above).
     static const Op kAir[] = {
         {"sqrt", 1, 31}, {"rsqrt", 1, 32}, {"sin", 1, 13}, {"cos", 1, 14}, {"tan", 1, 15}, {"asin", 1, 16},
         {"acos", 1, 17}, {"atan", 1, 18}, {"sinh", 1, 19}, {"cosh", 1, 20}, {"tanh", 1, 21}, {"asinh", 1, 22},
         {"acosh", 1, 23}, {"atanh", 1, 24}, {"exp", 1, 27}, {"log", 1, 28}, {"exp2", 1, 29}, {"log2", 1, 30},
         {"floor", 1, 8}, {"ceil", 1, 9}, {"trunc", 1, 3}, {"round", 1, 1}, {"rint", 1, 2}, {"fract", 1, 10},
-        {"fabs", 1, 4}, {"sign", 1, 6}, {"pow", 2, 26}, {"powr", 2, 26}, {"fmin", 2, 37}, {"fmax", 2, 40},
-        {"atan2", 2, 25}, {"step", 2, 48}, {"mix", 3, 46}, {"clamp", 3, 43}, {"fclamp", 3, 43}, {"fma", 3, 50},
+        {"fabs", 1, 4}, {"sign", 1, 6}, {"pow", 2, 26}, {"powr", 2, 26}, {"fmin", 2, 79}, {"fmax", 2, 80},
+        {"atan2", 2, 25}, {"step", 2, 48}, {"mix", 3, 46}, {"clamp", 3, 81}, {"fclamp", 3, 81}, {"fma", 3, 50},
         {"smoothstep", 3, 49},
     };
     static const Op kLlvm[] = {
         {"fmuladd", 3, 50}, {"fma", 3, 50}, {"sqrt", 1, 31}, {"fabs", 1, 4}, {"floor", 1, 8}, {"ceil", 1, 9},
         {"trunc", 1, 3}, {"rint", 1, 2}, {"nearbyint", 1, 2}, {"roundeven", 1, 2}, {"round", 1, 1},
-        {"minnum", 2, 37}, {"maxnum", 2, 40}, {"minimum", 2, 37}, {"maximum", 2, 40}, {"pow", 2, 26},
+        {"minnum", 2, 79}, {"maxnum", 2, 80}, {"minimum", 2, 37}, {"maximum", 2, 40}, {"pow", 2, 26},
         {"exp", 1, 27}, {"exp2", 1, 29}, {"log", 1, 28}, {"log2", 1, 30}, {"sin", 1, 13}, {"cos", 1, 14},
     };
     const uint32_t rt = map_type(inst.explicit_type);
@@ -1807,7 +1816,7 @@ bool AirLowering::call_generic_math(const AirInst& inst, const std::string& cnam
         if (base == "saturate" && !inst.args.empty()) {
             const uint32_t lo = float_splat(inst.explicit_type, 0.0f), hi = float_splat(inst.explicit_type, 1.0f);
             if (lo == 0 || hi == 0) return false;
-            return finish(ext(43 /* FClamp */, {get_val(inst.args[0]), lo, hi}));
+            return finish(ext(is_fast ? 43 /* FClamp */ : 81 /* NClamp: saturate(NaN) is 0 */, {get_val(inst.args[0]), lo, hi}));
         }
         if ((base == "exp10" || base == "log10") && !inst.args.empty()) {
             const bool exp10 = base == "exp10";
@@ -1856,6 +1865,52 @@ bool AirLowering::call_generic_math(const AirInst& inst, const std::string& cnam
             const uint32_t r = spv.alloc_id();
             spv.emit_op(169 /* OpSelect */, {rt, r, ge, away, t});
             return finish(r);
+        }
+    }
+    uint32_t bool_t = t_bool;  // i1, or a vector of it with the lanes of the result
+    if (inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Vector) {
+        bool_t = spv.type_vector(t_bool, std::max(2u, mod.types[inst.explicit_type].count));
+    }
+    auto op3 = [&](uint16_t op, uint32_t type, std::initializer_list<uint32_t> args) {
+        std::vector<uint32_t> ops{type, spv.alloc_id()};
+        const uint32_t res = ops[1];
+        ops.insert(ops.end(), args.begin(), args.end());
+        spv.emit_op(op, ops);
+        return res;
+    };
+    if (is_llvm && (base == "minimum" || base == "maximum") && inst.args.size() >= 2) {
+        // IEEE 754-2019 minimum / maximum: a NaN operand makes the result NaN (a + b is one then).
+        const uint32_t a = get_val(inst.args[0]), b = get_val(inst.args[1]);
+        const uint32_t m = ext(base == "minimum" ? 37 /* FMin */ : 40 /* FMax */, {a, b});
+        const uint32_t na = op3(156 /* OpIsNan */, bool_t, {a});
+        const uint32_t nb = op3(156 /* OpIsNan */, bool_t, {b});
+        const uint32_t any = op3(166 /* OpLogicalOr */, bool_t, {na, nb});
+        const uint32_t sum = op3(129 /* OpFAdd */, rt, {a, b});
+        return finish(op3(169 /* OpSelect */, rt, {any, sum, m}));
+    }
+    if (base == "pow" && !is_fast && inst.args.size() >= 2) {
+        // Precise pow is defined for a negative base: pow(-2, 3) = -8, pow(-2, 2) = 4, NaN for a non-integer exponent,
+        // and pow(x, 0) = 1 for every x. GLSL.std.450 Pow leaves x < 0 and pow(0, 0) undefined (exp2(y * log2(x)): NaN).
+        // powr and fast_pow promise nothing there and stay a plain Pow. With a constant y the driver folds the tests.
+        const uint32_t zero = float_splat(inst.explicit_type, 0.0f), one = float_splat(inst.explicit_type, 1.0f);
+        const uint32_t half = float_splat(inst.explicit_type, 0.5f);
+        const uint32_t nan = float_splat(inst.explicit_type, std::numeric_limits<float>::quiet_NaN());
+        if (zero != 0 && one != 0 && half != 0 && nan != 0) {
+            const uint32_t x = get_val(inst.args[0]), y = get_val(inst.args[1]);
+            const uint32_t ax = ext(4 /* FAbs */, {x});
+            const uint32_t p = ext(26 /* Pow */, {ax, y});
+            const uint32_t yt = ext(3 /* Trunc */, {y});
+            const uint32_t y_int = op3(180 /* OpFOrdEqual */, bool_t, {y, yt});
+            const uint32_t yh = op3(133 /* OpFMul */, rt, {y, half});
+            const uint32_t yht = ext(3 /* Trunc */, {yh});
+            const uint32_t y_odd = op3(182 /* OpFOrdNotEqual */, bool_t, {yh, yht});
+            const uint32_t np = op3(127 /* OpFNegate */, rt, {p});
+            const uint32_t sp = op3(169 /* OpSelect */, rt, {y_odd, np, p});
+            const uint32_t neg_r = op3(169 /* OpSelect */, rt, {y_int, sp, nan});
+            const uint32_t x_neg = op3(184 /* OpFOrdLessThan */, bool_t, {x, zero});
+            const uint32_t r = op3(169 /* OpSelect */, rt, {x_neg, neg_r, p});
+            const uint32_t y0 = op3(180 /* OpFOrdEqual */, bool_t, {y, zero});
+            return finish(op3(169 /* OpSelect */, rt, {y0, one, r}));
         }
     }
     const Op* table = is_llvm ? kLlvm : kAir;
@@ -2014,7 +2069,12 @@ bool AirLowering::call_atomic_memory(const AirInst& inst, const std::string& cna
     else if (opn == "max") op = is_signed ? 238 : 239;
     uint32_t pvi = inst.args[0];
     bool wg_ptr = local_ptrs.count(pvi) && local_ptrs[pvi].storage == kSpvStorageWorkgroup;
-    if (op == 0 || (local_ptrs.count(pvi) && !wg_ptr)) {
+    // Float atomics (atomic<float>): only the exchange is a plain SPIR-V atomic; add / min / max need
+    // VK_EXT_shader_atomic_float. The integer opcodes on a float type are invalid SPIR-V.
+    const bool is_float = inst.explicit_type < mod.types.size() &&
+                          (mod.types[inst.explicit_type].kind == AirType::Float ||
+                           mod.types[inst.explicit_type].kind == AirType::Half);
+    if (op == 0 || (local_ptrs.count(pvi) && !wg_ptr) || (is_float && op != 229)) {
         fail_reason = "Unsupported call " + cname + " (argc=" + std::to_string(inst.args.size()) + ")";
     } else {
         uint32_t rt = map_type(inst.explicit_type);
@@ -2028,8 +2088,10 @@ bool AirLowering::call_atomic_memory(const AirInst& inst, const std::string& cna
             spv.emit_op(120 /* OpConvertUToPtr */, {spv.type_pointer(kSpvStoragePhysicalStorageBuffer, rt), ptr_id,
                                                     store_addr_of(pvi)});
         }
+        uint32_t val = get_val(inst.args[1]);
+        if (wg_ptr) val = wg_atomic_operand(op, rt, val);
         uint32_t res = spv.alloc_id();
-        spv.emit_op(op, {rt, res, ptr_id, spv.const_u32(scope), spv.const_u32(0), get_val(inst.args[1])});
+        spv.emit_op(op, {rt, res, ptr_id, spv.const_u32(scope), spv.const_u32(0), val});
         mod.values[inst.val_idx].spv_id = res;
         mod.values[inst.val_idx].spv_type = rt;
     }
@@ -2071,12 +2133,64 @@ bool AirLowering::call_tan(const AirInst& inst, const std::string& cname) {
 // air.reverse_bits.
 bool AirLowering::call_reverse_bits(const AirInst& inst, const std::string& cname) {
     if (!(cname.rfind("air.reverse_bits.", 0) == 0 && !inst.args.empty() && inst.val_idx != ~0u)) return false;
-    uint32_t rt = map_type(inst.explicit_type);
-    uint32_t res = spv.alloc_id();
-    spv.emit_op(204 /* OpBitReverse */, {rt, res, get_val(inst.args[0])});
+    lower_bit_op(inst, cname, true);
+    return true;
+}
+
+// popcount / reverse_bits. OpBitCount and OpBitReverse take 32-bit operands only in Vulkan (VUID-RuntimeSpirv-Base-04781):
+// narrower lanes go through uint, a 64-bit one through its two words.
+void AirLowering::lower_bit_op(const AirInst& inst, const std::string& cname, bool reverse) {
+    const uint16_t op = reverse ? 204 /* OpBitReverse */ : 205 /* OpBitCount */;
+    const uint32_t rt = map_type(inst.explicit_type);
+    const uint32_t a = get_val(inst.args[0]);
+    uint32_t bits = 0, lanes = 1;
+    if (inst.explicit_type < mod.types.size()) {
+        const AirType* t = &mod.types[inst.explicit_type];
+        if (t->kind == AirType::Vector && !t->elems.empty() && t->elems[0] < mod.types.size()) {
+            lanes = std::max(2u, t->count);
+            t = &mod.types[t->elems[0]];
+        }
+        if (t->kind == AirType::Int) bits = t->bits;
+    }
+    auto un = [&](uint16_t opcode, uint32_t type, uint32_t v) {
+        const uint32_t r = spv.alloc_id();
+        spv.emit_op(opcode, {type, r, v});
+        return r;
+    };
+    auto bin = [&](uint16_t opcode, uint32_t type, uint32_t x, uint32_t y) {
+        const uint32_t r = spv.alloc_id();
+        spv.emit_op(opcode, {type, r, x, y});
+        return r;
+    };
+    uint32_t res = 0;
+    if (bits == 32) {
+        res = un(op, rt, a);
+    } else if (bits == 16 || bits == 8) {
+        const uint32_t wide_t = lanes > 1 ? spv.type_vector(t_u32, lanes) : t_u32;
+        uint32_t v = un(op, wide_t, un(113 /* OpUConvert */, wide_t, a));
+        if (reverse) {  // the lane's bits came out at the top of the word
+            const uint32_t c = spv.const_u32(32 - bits);
+            const uint32_t sh = lanes > 1 ? spv.const_composite(wide_t, std::vector<uint32_t>(lanes, c)) : c;
+            v = bin(194 /* OpShiftRightLogical */, wide_t, v, sh);
+        }
+        res = un(113 /* OpUConvert */, rt, v);
+    } else if (bits == 64 && lanes == 1 && rt == t_u64) {
+        uint32_t lo = 0, hi = 0;
+        split_u64(a, lo, hi);
+        const uint32_t rlo = un(op, t_u32, lo), rhi = un(op, t_u32, hi);
+        if (reverse) {
+            const uint32_t v2 = spv.alloc_id();
+            spv.emit_op(80 /* OpCompositeConstruct */, {t_v2u32, v2, rhi, rlo});
+            res = un(124 /* OpBitcast */, t_u64, v2);
+        } else {
+            res = zext_u64(bin(128 /* OpIAdd */, t_u32, rlo, rhi));
+        }
+    } else {
+        fail_reason = "Unsupported operand type: " + cname;
+        res = spv.const_null(rt);
+    }
     mod.values[inst.val_idx].spv_id = res;
     mod.values[inst.val_idx].spv_type = rt;
-    return true;
 }
 
 // air.simd_or., air.simd_and., air.simd_xor., air.simd_max., air.simd_min., air.simd_sum., air.simd_any, air.simd_all
@@ -2305,11 +2419,7 @@ bool AirLowering::call_ctz(const AirInst& inst, const std::string& cname) {
 // llvm.ctpop.
 bool AirLowering::call_llvm_ctpop(const AirInst& inst, const std::string& cname) {
     if (!(cname.rfind("llvm.ctpop.", 0) == 0 && !inst.args.empty() && inst.val_idx != ~0u)) return false;
-    uint32_t rt = map_type(inst.explicit_type);
-    uint32_t res = spv.alloc_id();
-    spv.emit_op(205 /* OpBitCount */, {rt, res, get_val(inst.args[0])});
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    lower_bit_op(inst, cname, false);
     return true;
 }
 
@@ -2338,25 +2448,14 @@ bool AirLowering::call_llvm_abs(const AirInst& inst, const std::string& cname) {
 // air.popcount.
 bool AirLowering::call_popcount(const AirInst& inst, const std::string& cname) {
     if (!(cname.rfind("air.popcount.", 0) == 0 && !inst.args.empty() && inst.val_idx != ~0u)) return false;
-    uint32_t rt = map_type(inst.explicit_type);
-    uint32_t res = spv.alloc_id();
-    spv.emit_op(205 /* OpBitCount */, {rt, res, get_val(inst.args[0])});
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    lower_bit_op(inst, cname, false);
     return true;
 }
 
 // llvm.bitreverse.
 bool AirLowering::call_llvm_bitreverse(const AirInst& inst, const std::string& cname) {
-    if (!(cname.rfind("llvm.bitreverse.", 0) == 0 && !inst.args.empty() && inst.val_idx != ~0u &&
-        map_type(inst.explicit_type) == t_u32)) {
-        return false;
-    }
-    // Vulkan OpBitReverse is 32-bit only.
-    uint32_t res = spv.alloc_id();
-    spv.emit_op(204 /* OpBitReverse */, {t_u32, res, get_val(inst.args[0])});
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = t_u32;
+    if (!(cname.rfind("llvm.bitreverse.", 0) == 0 && !inst.args.empty() && inst.val_idx != ~0u)) return false;
+    lower_bit_op(inst, cname, true);
     return true;
 }
 

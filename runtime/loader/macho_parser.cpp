@@ -518,6 +518,8 @@ bool parse_file_bytes(const std::string& name, FileBytes bytes, ParsedImage& out
         } else if (lc.cmd == macho::kLcDyldChainedFixups && lc.cmdsize >= sizeof(macho::LinkeditDataCommand)) {
             std::memcpy(&out_image.chained_fixups, data + pos, sizeof(macho::LinkeditDataCommand));
             out_image.has_chained_fixups = true;
+        } else if (lc.cmd == macho::kLcDataInCode && lc.cmdsize >= sizeof(macho::LinkeditDataCommand)) {
+            std::memcpy(&out_image.data_in_code, data + pos, sizeof(macho::LinkeditDataCommand));
         } else if (lc.cmd == macho::kLcDyldExportsTrie && lc.cmdsize >= sizeof(macho::LinkeditDataCommand)) {
             std::memcpy(&out_image.exports_trie, data + pos, sizeof(macho::LinkeditDataCommand));
             out_image.has_exports_trie = true;

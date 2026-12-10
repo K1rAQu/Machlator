@@ -184,7 +184,38 @@ class LiveSettings {
         else tr("${java.lang.Long.bitCount(cpuMask)} of $CPU_COUNT", "${java.lang.Long.bitCount(cpuMask)} из $CPU_COUNT",
             "${java.lang.Long.bitCount(cpuMask)} із $CPU_COUNT")
 
+    /** The values as this object last read or wrote them: what differs from them now was changed here ([save]). */
+    private var known = Properties()
+
+    /**
+     * Writes what was changed through this object. The launcher and the game each hold the settings for as long as
+     * their screen lives: a value the other one changed meanwhile is in the file only, and it stays (until 0.3.8 a save
+     * wrote everything, and the older of the two put its stale values back).
+     */
     fun save(ctx: Context) {
+        val mine = toProperties()
+        val p = Properties()
+        val target = file(ctx)
+        if (target.exists()) runCatching { target.inputStream().use { p.load(it) } }
+        for (key in mine.stringPropertyNames() + known.stringPropertyNames()) {
+            val now = mine.getProperty(key)
+            if (now == known.getProperty(key) && p.getProperty(key) != null) continue
+            if (now == null) p.remove(key) else if (now != known.getProperty(key) || p.getProperty(key) == null) p.setProperty(key, now)
+        }
+        val tmp = File(target.parentFile, target.name + ".tmp")
+        try {
+            java.io.FileOutputStream(tmp).use { p.store(it, "Machlator live settings"); it.fd.sync() }
+            if (!tmp.renameTo(target)) {
+                target.delete()
+                tmp.renameTo(target)
+            }
+            known = mine
+        } catch (_: Exception) {
+            tmp.delete()
+        }
+    }
+
+    private fun toProperties(): Properties {
         val p = Properties()
         p.setProperty(K_MTLFX_UPSCALER, mtlfxUpscaler.toString())
         p.setProperty(K_FSR4_BENCHMARK, fsr4Benchmark.toString())
@@ -228,17 +259,7 @@ class LiveSettings {
         for ((id, label) in gfxLevels) p.setProperty(K_GFX_PREFIX + id, label)
         p.setProperty(K_POPULATION, population.toString())
         overlay.write { key, value -> p.setProperty(key, value) }
-        val target = file(ctx)
-        val tmp = File(target.parentFile, target.name + ".tmp")
-        try {
-            tmp.outputStream().use { p.store(it, "Machlator live settings") }
-            if (!tmp.renameTo(target)) {
-                target.delete()
-                tmp.renameTo(target)
-            }
-        } catch (_: Exception) {
-            tmp.delete()
-        }
+        return p
     }
 
     companion object {
@@ -526,6 +547,7 @@ class LiveSettings {
             }
             s.population = (int(K_POPULATION, 100).coerceIn(0, 100) / 5) * 5
             s.overlay.read { key -> p.getProperty(key) }
+            s.known = s.toProperties()
             return s
         }
     }

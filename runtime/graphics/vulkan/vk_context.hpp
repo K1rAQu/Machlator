@@ -366,6 +366,8 @@ public:
     bool sampler_anisotropy_enabled() const { return has_sampler_aniso_; }
     float max_sampler_anisotropy() const { return max_sampler_aniso_; }
     bool sampler_mirror_clamp_enabled() const { return has_mirror_clamp_; }
+    // descriptorBindingUpdateUnusedWhilePending: free table slots may be written while the GPU uses the set.
+    bool update_unused_while_pending() const { return update_unused_while_pending_; }
 
     // VK_EXT_device_fault: after VK_ERROR_DEVICE_LOST, logs the driver's fault report (faulting GPU
     // virtual addresses with their access type, vendor fault codes) and returns the non-zero reported
@@ -515,6 +517,7 @@ private:
     bool has_dyn_depth_clamp_ = false;
     bool has_sampler_aniso_ = false;
     float max_sampler_aniso_ = 1.0f;
+    bool update_unused_while_pending_ = false;
     bool has_mirror_clamp_ = false;
     bool has_headless_ = false;
     bool has_swapchain_colorspace_ = false;  // VK_EXT_swapchain_colorspace (instance): HDR / wide-gamut color spaces

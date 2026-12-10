@@ -57,7 +57,7 @@ layout(push_constant) uniform Params
     vec2  renderSize;           // the frame's size in input texels (MetalFX inputContentWidth / Height)
     vec2  interRcp;             // 1 / size of pass 1's images
     vec2  displaySize;          // output size
-    vec2  jitterOffset;         // input pixels, the original's sign (= -MetalFX jitterOffset)
+    vec2  jitterOffset;         // input pixels, the original's sign (= MetalFX jitterOffset)
     float preExposure;
     float MinLerpContribution;
     float reset;                // 1 = drop the history

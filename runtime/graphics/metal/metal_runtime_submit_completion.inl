@@ -101,6 +101,42 @@ void vis_stats_line(double secs);                                  // same
 // later command buffer at the same address does not inherit it. (A committed one has handed it to the completion
 // thread already.)
 void cb_drop_unsubmitted(MlrMTLCommandBuffer* cb);  // metal_runtime_submit_cmd_pools.inl
+
+// -[MTLCommandBuffer enqueue] fixes the buffer's place in its queue before it is committed. Here the order of -commit
+// is the order of execution, which is the same thing unless a game commits out of its enqueued order: that is
+// checked and logged (no game seen so far does it), not reordered.
+namespace enqueue_order {
+std::mutex g_mtx;
+uint64_t g_next MLR_GUARDED_BY(g_mtx) = 1;
+std::map<uint64_t, const MlrMTLCommandBuffer*> g_waiting MLR_GUARDED_BY(g_mtx);  // enqueued, not committed
+std::atomic<uint32_t> g_used{0};
+void note(MlrMTLCommandBuffer* cb) {
+    if (!cb || cb->committed.load(std::memory_order_acquire)) return;
+    std::lock_guard lock(g_mtx);
+    if (cb->enqueue_serial != 0) return;
+    cb->enqueue_serial = g_next++;
+    g_waiting.emplace(cb->enqueue_serial, cb);
+    if (g_used.exchange(1, std::memory_order_acq_rel) == 0) MLR_LOGI(kTag, "-[MTLCommandBuffer enqueue] is used by the game");
+}
+void forget(MlrMTLCommandBuffer* cb) {
+    if (g_used.load(std::memory_order_acquire) == 0) return;
+    std::lock_guard lock(g_mtx);
+    if (cb->enqueue_serial != 0) g_waiting.erase(cb->enqueue_serial);
+}
+void on_commit(MlrMTLCommandBuffer* cb) {
+    if (g_used.load(std::memory_order_acquire) == 0) return;
+    std::lock_guard lock(g_mtx);
+    const uint64_t serial = cb->enqueue_serial ? cb->enqueue_serial : g_next;
+    if (!g_waiting.empty() && g_waiting.begin()->first < serial) {
+        static std::atomic<uint32_t> s_log{0};
+        if (s_log.fetch_add(1, std::memory_order_relaxed) < 10) {
+            MLR_LOGW(kTag, "Command buffer %p committed before %p, which was enqueued earlier: it runs first here, last "
+                     "on a Mac", static_cast<void*>(cb), static_cast<const void*>(g_waiting.begin()->second));
+        }
+    }
+    if (cb->enqueue_serial != 0) g_waiting.erase(cb->enqueue_serial);
+}
+}  // namespace enqueue_order
 void cmd_buffer_dtor(objc::ObjcObject* o) {
     // Phase 2 item 4 state kept in the object itself (all empty for a command buffer that completed: commit dropped its
     // args ring references, trace_submit took its trace, the completion thread released its inline keeps).
@@ -110,6 +146,8 @@ void cmd_buffer_dtor(objc::ObjcObject* o) {
         cb->acquire_sem != VK_NULL_HANDLE || cb->render_done_sem != VK_NULL_HANDLE) {
         cb_drop_unsubmitted(cb);
     }
+    cb_open_unregister(cb->open_serial);
+    enqueue_order::forget(cb);
     host_read_drop(cb);  // before the keeps below go: never committed, its copies for the CPU never happen
     vis_check_on_complete(cb, false);  // uncommitted: the slots were never written
     args_release_refs(cb);
@@ -141,8 +179,32 @@ void drawable_dtor(objc::ObjcObject* o) {
         // never handed to a command buffer. presentDrawable: retains the drawable, so acquire_taken is final here. (A
         // direct swapchain drawable shares the semaphore with its texture wrapper, which owns it.)
         auto* drw = static_cast<MlrCAMetalDrawable*>(o);
-        if (drw->composite && !drw->acquire_taken && drw->acquire_sem != VK_NULL_HANDLE && g_vk &&
-            g_vk->device() != VK_NULL_HANDLE) {
+        if (!drw->shown && g_vk && g_vk->device() != VK_NULL_HANDLE &&
+            drw->swap_gen == g_swapchain_gen.load(std::memory_order_relaxed)) {
+            // Never presented: its swapchain image goes to the next -nextDrawable, with the semaphore if no command
+            // buffer took it.
+            ReturnedImage back{drw->image_index, VK_NULL_HANDLE, drw->swap_gen};
+            if (drw->composite) {
+                if (!drw->acquire_taken) back.sem = std::exchange(drw->acquire_sem, VK_NULL_HANDLE);
+            } else if (drw->texture) {
+                // Nobody records into the image any more (its drawable is gone): the wrapper's semaphore is still ours.
+                VkSemaphore mine = drw->acquire_sem;
+                if (mine != VK_NULL_HANDLE &&
+                    __atomic_compare_exchange_n(&drw->texture->pending_acquire_sem, &mine, VkSemaphore{VK_NULL_HANDLE},
+                                                false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    back.sem = drw->acquire_sem;
+                }
+            }
+            static std::atomic<uint64_t> s_n{0};
+            const uint64_t n = s_n.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 3 || (n & (n - 1)) == 0) {
+                MLR_LOGI(kTag, "Drawable released without being presented (image %u, x%llu): its swapchain image goes to "
+                         "the next one", drw->image_index, static_cast<unsigned long long>(n));
+            }
+            std::lock_guard lock(g_returned_mtx);
+            g_returned_images.push_back(back);
+        } else if (drw->composite && !drw->acquire_taken && drw->acquire_sem != VK_NULL_HANDLE && g_vk &&
+                   g_vk->device() != VK_NULL_HANDLE) {
             vkDestroySemaphore(g_vk->device(), drw->acquire_sem, nullptr);
             drw->acquire_sem = VK_NULL_HANDLE;
         }
@@ -168,6 +230,7 @@ struct PendingCompletion {
     uint64_t seq = 0;
     VkFence fence = VK_NULL_HANDLE;
     MlrMTLCommandBuffer* cb = nullptr;  // retained until the handlers ran
+    bool failed = false;                // never reached the GPU (no command buffer, vkQueueSubmit failed)
     CbSyncInfo sync;
 };
 std::mutex g_cq_mtx;
@@ -175,6 +238,10 @@ std::condition_variable g_cq_cv;    // new work for the completion thread
 std::condition_variable g_done_cv;  // g_completed_seq advanced
 std::deque<PendingCompletion> g_cq;
 std::atomic<uint64_t> g_completed_seq{0};
+// ... and its signals and completed handlers have run: what -waitUntilCompleted waits for (Metal returns from it after
+// the handlers).
+std::atomic<uint64_t> g_handled_seq{0};
+thread_local bool t_completion_thread = false;
 // When each of the last kDoneTimes submissions finished on the GPU (mono_now_ns on the completion thread), for
 // gpu_done_ns: the pacer reaches a frame later than that when it held the previous one.
 struct DoneTime {
@@ -358,7 +425,18 @@ bool fence_polls_needed() {
 struct EventListener {
     uint64_t value = 0;
     void* block = nullptr;  // void (^)(id<MTLSharedEvent>, uint64_t)
+    void* queue = nullptr;  // the listener's dispatch queue (queues are never freed); null: run where the value changed
 };
+struct ListenerCall {  // a listener block on its way to its queue
+    void* ev;
+    EventListener l;
+};
+void call_event_listener(void* ev, const EventListener& l) {
+    auto* b = static_cast<GuestBlockLiteral*>(l.block);
+    if (b && b->invoke) reinterpret_cast<void (*)(void*, void*, uint64_t)>(b->invoke)(b, ev, l.value);
+    release_guest_block(l.block);
+    g_stat_listeners.fetch_add(1, std::memory_order_relaxed);
+}
 std::mutex g_ev_mtx;
 std::condition_variable g_ev_cv;  // any MTLSharedEvent value changed
 std::unordered_map<const void*, std::vector<EventListener>> g_ev_listeners;
@@ -383,13 +461,28 @@ void fire_event_listeners(void* ev, std::atomic<uint64_t>* value) {
         if (v.empty()) g_ev_listeners.erase(it);
     }
     for (const auto& l : ready) {
-        auto* b = static_cast<GuestBlockLiteral*>(l.block);
-        if (b && b->invoke) {
-            reinterpret_cast<void (*)(void*, void*, uint64_t)>(b->invoke)(b, ev, l.value);
+        if (!l.queue) {
+            call_event_listener(ev, l);
+            continue;
         }
-        release_guest_block(l.block);
-        g_stat_listeners.fetch_add(1, std::memory_order_relaxed);
+        objc::retain_object(static_cast<objc::ObjcObject*>(ev));
+        darwin_dispatch_async_f(l.queue, new ListenerCall{ev, l}, +[](void* p) {
+            auto* c = static_cast<ListenerCall*>(p);
+            call_event_listener(c->ev, c->l);
+            objc::release_object(static_cast<objc::ObjcObject*>(c->ev));
+            delete c;
+        });
     }
+}
+
+// MTLSharedEventListener: the dispatch queue its blocks run on.
+struct MlrMTLSharedEventListener : objc::ObjcObject {
+    void* queue;
+};
+objc::ObjcClass* g_cls_event_listener = nullptr;
+void* event_listener_queue(void* listener) {
+    if (!listener || static_cast<objc::ObjcObject*>(listener)->isa != g_cls_event_listener) return nullptr;
+    return static_cast<MlrMTLSharedEventListener*>(listener)->queue;
 }
 
 void set_shared_event_value(void* ev, std::atomic<uint64_t>* value, uint64_t v) {
@@ -402,12 +495,12 @@ void set_shared_event_value(void* ev, std::atomic<uint64_t>* value, uint64_t v) 
     fire_event_listeners(ev, value);
 }
 
-void add_event_listener(void* ev, std::atomic<uint64_t>* value, uint64_t at, void* block) {
+void add_event_listener(void* ev, std::atomic<uint64_t>* value, uint64_t at, void* block, void* queue) {
     if (!ev || !value || !block) return;
     void* copy = darwin_Block_copy(block);
     {
         std::lock_guard lock(g_ev_mtx);
-        g_ev_listeners[ev].push_back({at, copy});
+        g_ev_listeners[ev].push_back({at, copy, queue});
     }
     // Already reached: Metal notifies right away.
     fire_event_listeners(ev, value);
@@ -505,6 +598,7 @@ void invoke_cb_handlers(std::vector<void*>& handlers, MlrMTLCommandBuffer* cb) {
 void completion_thread_main() {
     // Its own name: it inherited its creator's (possibly "GameThread", which ADPF's scan counts as a game thread).
     pthread_setname_np(pthread_self(), "mlr-mtl-done");
+    t_completion_thread = true;
     machlator::darwin::apply_runtime_thread_policy("completion");  // docs/runtime-audit.md D4
     for (;;) {
         PendingCompletion pc;
@@ -521,7 +615,11 @@ void completion_thread_main() {
         g_stat_sched_handlers.fetch_add(pc.sync.scheduled_handlers.size(), std::memory_order_relaxed);
         invoke_cb_handlers(pc.sync.scheduled_handlers, pc.cb);
 
-        uint32_t status = 4;  // MTLCommandBufferStatusCompleted
+        uint32_t status = pc.failed ? 5 : 4;  // MTLCommandBufferStatusError / Completed
+        if (pc.failed && g_stat_gpu_errors.fetch_add(1, std::memory_order_relaxed) < 10) {
+            MLR_LOGE(kTag, "GPU: command buffer #%llu never reached the GPU: reported to the game as failed",
+                     static_cast<unsigned long long>(pc.seq));
+        }
         const int64_t wait_start = mono_now_ns();
         if (pc.fence != VK_NULL_HANDLE && g_vk && g_vk->device() != VK_NULL_HANDLE) {
             bool warned = false;
@@ -569,6 +667,7 @@ void completion_thread_main() {
             // For the hangcheck guard the clock starts when the driver had the whole command buffer (queued_ns).
             const int64_t ran_ns =
                 done_ns - std::max(pc.cb->queued_ns != 0 ? pc.cb->queued_ns : pc.cb->submit_ns, s_prev_done);
+            pc.cb->gpu_start_ns.store(begin, std::memory_order_relaxed);
             s_prev_done = done_ns;
             stage0::note_cmdbuf_done(pc.cb, done_ns, pc.fence != VK_NULL_HANDLE);
             if (status == 4 && pc.fence != VK_NULL_HANDLE) split_heavy_compute_update(pc.cb, ran_ns, done_ns);
@@ -576,7 +675,6 @@ void completion_thread_main() {
             uint64_t prev_max = g_stat_max_latency_ns.load(std::memory_order_relaxed);
             while (lat > prev_max && !g_stat_max_latency_ns.compare_exchange_weak(prev_max, lat)) {}
             pc.cb->complete_ns.store(done_ns, std::memory_order_release);
-            pc.cb->status.store(status, std::memory_order_release);
         }
         g_stat_cmdbufs_done.fetch_add(1, std::memory_order_relaxed);
         {
@@ -596,8 +694,16 @@ void completion_thread_main() {
             g_stat_signals.fetch_add(1, std::memory_order_relaxed);
         }
         if (pc.cb) vis_check_on_complete(pc.cb, status == 4);  // before the game's handlers can read the slots
+        // Last: a game polling -status goes on to read what the signals and the query slots above hold (up to 0.3.7 it
+        // was visible before them).
+        if (pc.cb) pc.cb->status.store(status, std::memory_order_release);
         g_stat_handlers.fetch_add(pc.sync.completed_handlers.size(), std::memory_order_relaxed);
         invoke_cb_handlers(pc.sync.completed_handlers, pc.cb);
+        {
+            std::lock_guard lock(g_cq_mtx);
+            g_handled_seq.store(pc.seq, std::memory_order_release);
+        }
+        g_done_cv.notify_all();
         for (MlrCAMetalDrawable* d : pc.sync.presented) {
             d->presented_time = static_cast<double>(done_ns) * 1e-9;
             std::vector<void*> hs;
@@ -636,8 +742,9 @@ void completion_thread_main() {
 
 // Called by cb_commit after vkQueueSubmit (fence may be VK_NULL_HANDLE when the command buffer could not be recorded:
 // it then completes immediately). Under g_submit_mtx: the completion queue's order is the submission order.
-void enqueue_completion(MlrMTLCommandBuffer* cb, VkFence fence) MLR_REQUIRES(g_submit_mtx) {
+void enqueue_completion(MlrMTLCommandBuffer* cb, VkFence fence, bool failed) MLR_REQUIRES(g_submit_mtx) {
     PendingCompletion pc;
+    pc.failed = failed;
     pc.seq = cb->submit_seq;
     pc.fence = fence;
     pc.cb = cb;
@@ -875,11 +982,22 @@ bool host_read_wait_gpu(uint64_t seq, int64_t max_ns) {
 // would wait on forever).
 void cb_wait_completed(MlrMTLCommandBuffer* cb, objc::SEL) {
     if (!cb || cb->submit_seq == 0) return;
-    if (g_completed_seq.load(std::memory_order_acquire) >= cb->submit_seq) return;
+    if (g_handled_seq.load(std::memory_order_acquire) >= cb->submit_seq) return;
     const int64_t t0 = mono_now_ns();
     {
         std::unique_lock lock(g_cq_mtx);
         g_done_cv.wait(lock, [cb] { return g_completed_seq.load(std::memory_order_acquire) >= cb->submit_seq; });
+        // From inside a handler: the handlers cannot be waited for. Elsewhere at most two seconds, so a handler that
+        // itself waits for this thread is a hitch and a log line, not a hang.
+        if (!t_completion_thread && !g_done_cv.wait_for(lock, std::chrono::seconds(2), [cb] {
+                return g_handled_seq.load(std::memory_order_acquire) >= cb->submit_seq;
+            })) {
+            static std::atomic<uint32_t> s_log{0};
+            if (s_log.fetch_add(1, std::memory_order_relaxed) < 5) {
+                MLR_LOGW(kTag, "waitUntilCompleted: the handlers of command buffer #%llu still run after 2 s, not waited for",
+                         static_cast<unsigned long long>(cb->submit_seq));
+            }
+        }
     }
     g_stat_wait_completed.fetch_add(1, std::memory_order_relaxed);
     g_stat_wait_completed_ns.fetch_add(static_cast<uint64_t>(mono_now_ns() - t0), std::memory_order_relaxed);

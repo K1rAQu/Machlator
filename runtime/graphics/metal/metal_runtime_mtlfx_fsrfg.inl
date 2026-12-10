@@ -549,6 +549,11 @@ struct Prep {
     int64_t taken_ns = 0;
 };
 Prep g_prep[fg_snap::kRing];
+// One size for all sets (fg_snap::g_mtx). Until 2026-12-10 each set grew on its own: with dynamic resolution they could
+// end up with different sizes, and the state, which is made for the set's size, was then rebuilt at every change.
+uint32_t g_prep_w = 0, g_prep_h = 0;
+constexpr int64_t kRetryNs = 5'000'000'000LL;  // after images could not be made: the next try
+int64_t g_prep_retry_ns = 0;                   // fg_snap::g_mtx
 uint64_t g_present_consumed = 0;  // newest snapshot the present path used (fg_snap::g_mtx)
 std::atomic<uint64_t> g_newest_prep_seq{0};   // the snapshot prepare_locked prepared last (note_drawable_write)
 std::atomic<int64_t> g_newest_prep_ns{0};     // when (mono_now_ns; 0 = never): the game's vectors still arrive
@@ -582,8 +587,22 @@ bool prepare_locked(MlrMTLCommandBuffer* cb, uint32_t ring, uint64_t seq, MlrMTL
     Prep& pr = g_prep[ring % fg_snap::kRing];
     pr.seq = 0;
     pr.hudless_seq = 0;
-    if (pr.dil_depth.image == VK_NULL_HANDLE || pr.w < cw || pr.h < ch) {
-        const uint32_t nw = std::max(round16(cw), pr.w), nh = std::max(round16(ch), pr.h);
+    if (cw > g_prep_w || ch > g_prep_h) {
+        // The first size is the frame's. One that grows later is dynamic resolution: the most it can need at once (the
+        // depth texture, at most the size the frame is shown at), so that the images are made again only once.
+        uint32_t nw = cw, nh = ch;
+        if (g_prep_w != 0) {
+            const uint32_t tw = static_cast<uint32_t>(depth->width), th = static_cast<uint32_t>(depth->height);
+            nw = std::max(cw, dw ? std::min(tw, dw) : tw);
+            nh = std::max(ch, dh ? std::min(th, dh) : th);
+        }
+        g_prep_w = std::max(g_prep_w, round16(nw));
+        g_prep_h = std::max(g_prep_h, round16(nh));
+    }
+    if (pr.dil_depth.image == VK_NULL_HANDLE || pr.w != g_prep_w || pr.h != g_prep_h) {
+        const int64_t now = mono_now_ns();
+        if (now < g_prep_retry_ns) return false;
+        const uint32_t nw = g_prep_w, nh = g_prep_h;
         fgen::release_image(pr.dil_depth, VK_NULL_HANDLE);
         fgen::release_image(pr.dil_mv, VK_NULL_HANDLE);
         fgen::release_image(pr.recon, VK_NULL_HANDLE);
@@ -594,6 +613,7 @@ bool prepare_locked(MlrMTLCommandBuffer* cb, uint32_t ring, uint64_t seq, MlrMTL
             fgen::release_image(pr.dil_depth, VK_NULL_HANDLE);
             fgen::release_image(pr.dil_mv, VK_NULL_HANDLE);
             fgen::release_image(pr.recon, VK_NULL_HANDLE);
+            g_prep_retry_ns = now + kRetryNs;
             return false;
         }
         pr.w = nw;
@@ -981,8 +1001,34 @@ struct State {
     bool history = false;         // src[previous] and the optical flow's previous input are the previous frame's
     bool was_hudless = false;     // whether src[previous] holds a HUD-less frame (a switch restarts history)
     int64_t last_ns = 0;
+    uint64_t last_seq = 0;    // the present path: the snapshot of the frame in src[previous]
+    uint64_t seq_step = 1;    // ... and how far apart the snapshots of two shown frames usually are (note_gap)
+    uint64_t last_delta = 0;
 };
 State* g_state = nullptr;  // present thread only
+std::atomic<uint64_t> g_stat_gaps{0};  // frames whose history restarted because the game skipped one (note_gap)
+
+// The present path, for the frame of snapshot `seq` about to be recorded: true when the game's upscaler ran for a frame
+// that was never shown. The vectors then cover one step and src[previous] lies two back: they do not belong together
+// (AMD's host restarts the history on such a jump of the frame number too). A game that runs the upscaler twice per
+// shown frame jumps by two every time: the same jump twice in a row is its normal step.
+bool note_gap(State* st, uint64_t seq) {
+    const uint64_t delta = st->last_seq != 0 && seq > st->last_seq ? seq - st->last_seq : 0;
+    bool gap = false;
+    if (delta > st->seq_step) {
+        if (delta == st->last_delta) {
+            st->seq_step = delta;
+        } else {
+            gap = st->history;
+        }
+    } else if (delta != 0) {
+        st->seq_step = delta;
+    }
+    st->last_seq = seq;
+    st->last_delta = delta;
+    if (gap) g_stat_gaps.fetch_add(1, std::memory_order_relaxed);
+    return gap;
+}
 
 template <typename F>
 void for_each_image(State& st, F&& f) {
@@ -1028,6 +1074,11 @@ State* ensure_state(uint32_t dw, uint32_t dh, uint32_t rw, uint32_t rh, VkFormat
         }
         return st;
     }
+    // A size that could not be made is not tried again on every frame (present thread only).
+    static uint32_t s_fail_dw = 0, s_fail_dh = 0, s_fail_rw = 0, s_fail_rh = 0;
+    static int64_t s_retry_ns = 0;
+    const int64_t mono = mono_now_ns();
+    if (mono < s_retry_ns && s_fail_dw == dw && s_fail_dh == dh && s_fail_rw == rw && s_fail_rh == rh) return nullptr;
     if (st) {
         MLR_LOGI(kTag, "FSR frame generation: frame %ux%u -> %ux%u, depth / motion %ux%u -> %ux%u, VkFormat %d -> %d: "
                  "new images, history restarts", st->dw, st->dh, dw, dh, st->rw, st->rh, rw, rh,
@@ -1083,8 +1134,13 @@ State* ensure_state(uint32_t dw, uint32_t dh, uint32_t rw, uint32_t rh, VkFormat
         ok = st->pyr_mip[m] != VK_NULL_HANDLE;
     }
     if (!ok) {
-        MLR_LOGE(kTag, "FSR frame generation: images for a %ux%u frame (depth / motion %ux%u) not made; unavailable", dw,
-                 dh, rw, rh);
+        MLR_LOGE(kTag, "FSR frame generation: images for a %ux%u frame (depth / motion %ux%u) not made; the next try in "
+                 "%.0f s", dw, dh, rw, rh, static_cast<double>(kRetryNs) / 1e9);
+        s_fail_dw = dw;
+        s_fail_dh = dh;
+        s_fail_rw = rw;
+        s_fail_rh = rh;
+        s_retry_ns = mono + kRetryNs;
         release_state(st);
         return nullptr;
     }
@@ -1626,11 +1682,11 @@ void present_plan(MlrMTLTexture* src, bool& feed, bool& generate, bool& target16
     g_pending.st = nullptr;
     const int64_t mono = mono_now_ns();
     const bool room = room_for_frame(mono);
-    const auto skip = [&](const char* why) {
+    const auto skip = [&](const char* why, bool keep_history = false) {
         if (g_why.exchange(why, std::memory_order_relaxed) != why) {
             MLR_LOGI(kTag, "FSR frame generation: no frame is made (%s)", why);
         }
-        note_reset();
+        if (!keep_history) note_reset();
     };
     VkFormat src_fmt = VK_FORMAT_UNDEFINED;
     bool out16 = false;
@@ -1692,10 +1748,13 @@ void present_plan(MlrMTLTexture* src, bool& feed, bool& generate, bool& target16
     }
     if (mono - s_pair.since_ns >= 10'000'000'000LL) {
         MLR_LOGI(kTag, "FSR frame generation 10s pairing: by tag %llu, newest set %llu | refused: no set %llu, shown "
-                 "before %llu, overwritten %llu | last tag %llu, used last %llu, newest %llu%s",
+                 "before %llu, overwritten %llu | history restarted for a frame the game did not show %llu | last tag "
+                 "%llu, used last %llu, newest %llu%s",
                  static_cast<unsigned long long>(s_pair.tagged), static_cast<unsigned long long>(s_pair.newest),
                  static_cast<unsigned long long>(s_pair.no_set), static_cast<unsigned long long>(s_pair.repeat),
-                 static_cast<unsigned long long>(s_pair.overwritten), static_cast<unsigned long long>(tag),
+                 static_cast<unsigned long long>(s_pair.overwritten),
+                 static_cast<unsigned long long>(g_stat_gaps.exchange(0, std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(tag),
                  static_cast<unsigned long long>(consumed), static_cast<unsigned long long>(newest),
                  g_untagged_mode ? " (untagged mode)" : "");
         s_pair = PairStats{};
@@ -1707,14 +1766,16 @@ void present_plan(MlrMTLTexture* src, bool& feed, bool& generate, bool& target16
                      static_cast<unsigned long long>(tag), static_cast<unsigned long long>(consumed),
                      static_cast<unsigned long long>(newest));
         }
-        return skip(why);
+        // A frame shown twice changes nothing for the next new one: the frame before it is still the one in the history.
+        return skip(why, miss == kMissRepeat);
     }
     // Not worth the optical flow of every frame while no frame can be shown: the history restarts when there is room.
     if (!room) return skip(kWhyNoRoom);
     if (!ensure()) return skip("pipelines unavailable (see the log)");
     State* st = ensure_state(src->vk_img.width, src->vk_img.height, in.prep.w, in.prep.h, src_fmt, 0);
     if (!st) return skip("images unavailable (see the log)");
-    // The camera is not known here: the assumed one, reversed depth as infinite and standard depth (flipped) as finite.
+    // The camera is not known here: the assumed one with an infinite far plane (in.cam as it is). The passes
+    // compare view depths mostly relative to each other, so the near plane's value matters little.
     const int64_t now = steady_now_ns();
     in.dt = st->last_ns ? std::clamp(static_cast<float>(now - st->last_ns) * 1e-9f, 0.0f, 1.0f) : 1.0f / 60.0f;
     st->last_ns = now;
@@ -1744,8 +1805,9 @@ bool present_record(MlrMTLCommandBuffer* cb, MlrMTLTexture* src, VkImageView tar
     VkCommandBuffer cmd = cb->cmd;
     Input in = g_pending.in;
     in.target = target;
+    in.reset = note_gap(st, in.prep.seq);
     const bool use_hudless = in.hudless && in.prep.hudless_img != VK_NULL_HANDLE && src->vk_img.view != VK_NULL_HANDLE;
-    const bool was_reset = !st->history || (st->was_hudless != use_hudless);
+    const bool was_reset = in.reset || !st->history || (st->was_hudless != use_hudless);
     begin_images(cmd, st);
     const VkImageLayout home = src->vk_img.current_layout;
     if (use_hudless) {

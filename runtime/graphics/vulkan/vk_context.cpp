@@ -249,13 +249,15 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     if (device_ != VK_NULL_HANDLE) return true;
 
     std::vector<const char*> inst_exts;
-    if (window) {
 #ifdef __ANDROID__
-        inst_exts.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
-        inst_exts.push_back(VK_KHR_ANDROID_SURFACE_EXTENSION_NAME);
+    // Also without a window yet (the surface went away while the game was starting): replace_surface brings it later,
+    // and an instance made without these extensions could never show a picture.
+    inst_exts.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+    inst_exts.push_back(VK_KHR_ANDROID_SURFACE_EXTENSION_NAME);
 #endif
-    } else {
+    if (!window) {
         has_headless_ = true;
+        MLR_LOGW(kTag, "Vulkan starts without a window: the picture appears when the surface comes");
     }
 
     if (!create_instance(inst_exts, driver)) return false;
@@ -372,7 +374,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     }
 
     std::vector<const char*> dev_exts;
-    if (surface_ != VK_NULL_HANDLE && avail_set.count(VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
+    if (!inst_exts.empty() && avail_set.count(VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
         dev_exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
         // When each present reached the screen (Android's own swapchain offers it for every driver): the
         // "Display timing" log line and the swapchain's refresh cycle (0.1.182).
@@ -585,9 +587,9 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     enable_feat2.features.multiDrawIndirect = feat2.features.multiDrawIndirect;
     // Metal's indirect draws take baseInstance from the argument buffer, and GPU-driven engines put each draw's
     // instance-data offset there (RE Engine's G-buffer draws are all drawIndexedIndirect). Without this feature a
-    // nonzero firstInstance in VkDraw(Indexed)IndirectCommand is invalid: Turnip honours it anyway, Qualcomm's driver
-    // does not (RE Village 0.2.63: on the system driver walls stacked into slabs, furniture and floor missing). Not
-    // enabled before 0.2.65. fullDrawIndexUint32: index values above 2^24 - 1 (Metal has no such limit).
+    // nonzero firstInstance in VkDraw(Indexed)IndirectCommand is invalid. Not enabled before 0.2.65. It is NOT the cause
+    // of RE Village's missing geometry on Qualcomm's driver: 0.2.66 ran with it on and the picture stayed the same.
+    // fullDrawIndexUint32: index values above 2^24 - 1 (Metal has no such limit).
     enable_feat2.features.drawIndirectFirstInstance = feat2.features.drawIndirectFirstInstance;
     enable_feat2.features.fullDrawIndexUint32 = feat2.features.fullDrawIndexUint32;
     MLR_LOGI(kTag, "Draw features: drawIndirectFirstInstance=%u fullDrawIndexUint32=%u multiDrawIndirect=%u",
@@ -677,6 +679,8 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     en12.descriptorBindingSampledImageUpdateAfterBind = vk12.descriptorBindingSampledImageUpdateAfterBind;
     en12.descriptorBindingStorageImageUpdateAfterBind = vk12.descriptorBindingStorageImageUpdateAfterBind;
     en12.descriptorBindingPartiallyBound = vk12.descriptorBindingPartiallyBound;
+    en12.descriptorBindingUpdateUnusedWhilePending = vk12.descriptorBindingUpdateUnusedWhilePending;
+    update_unused_while_pending_ = vk12.descriptorBindingUpdateUnusedWhilePending == VK_TRUE;
     en12.runtimeDescriptorArray = vk12.runtimeDescriptorArray;
     en12.shaderSampledImageArrayNonUniformIndexing = vk12.shaderSampledImageArrayNonUniformIndexing;
     en12.shaderStorageImageArrayNonUniformIndexing = vk12.shaderStorageImageArrayNonUniformIndexing;
@@ -2215,6 +2219,9 @@ std::vector<VkContext::ExecutableIr> VkContext::pipeline_executable_ir(VkPipelin
 std::vector<uint64_t> VkContext::log_device_fault() {
     std::vector<uint64_t> out;
     if (!has_device_fault_ || device_ == VK_NULL_HANDLE) {
+#ifdef __ANDROID__
+        if (custom_driver_hal_loaded()) return log_kgsl_faults();  // Turnip: the kernel's own record
+#endif
         MLR_LOGW(kTag, "Device fault report unavailable (VK_EXT_device_fault not enabled)");
         return out;
     }

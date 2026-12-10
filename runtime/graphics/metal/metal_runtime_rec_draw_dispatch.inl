@@ -10,7 +10,7 @@
 // `ib` null for non-indexed draws.
 void draw_breadcrumb_locked(MlrMTLRenderCommandEncoder* enc, const char* kind, uint64_t count, uint64_t inst,
                             int64_t base_vertex, uint64_t first, const MlrMTLBuffer* ib, uint64_t ib_off,
-                            uint32_t ib_type_bytes) {
+                            uint32_t ib_type_bytes, uint64_t indirect_addr = 0) {
     if (!g_draw_bc_on || !enc->cmd_buf || !bc_wanted(enc->cmd_buf)) return;
     const PFN_vkCmdWriteBufferMarkerAMD mark = g_vk->write_buffer_marker();
     if (!mark && !g_draw_bc_record_only) return;  // Mali: records without the GPU marker (g_draw_bc_record_only)
@@ -28,6 +28,7 @@ void draw_breadcrumb_locked(MlrMTLRenderCommandEncoder* enc, const char* kind, u
         info.desc = d;
     }
     info.frame = g_present_count.load(std::memory_order_relaxed);
+    info.indirect = indirect_addr;
     for (uint8_t i = 0; i < 32; ++i) {
         if (enc->vs_args.buffers[i]) info.bufs.push_back({0, i, enc->vs_buf_base[i], enc->vs_args.buffers[i]});
     }
@@ -304,6 +305,7 @@ void enc_draw_primitives_impl(
     uint64_t inst_count,
     uint64_t base_inst) {
     if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass) return;
+    if (vcount == 0 || inst_count == 0) return;  // draws nothing (up to 0.3.7: one instance)
     VkPipeline pipe = enc->bound_pipeline ? enc->bound_pipeline : draw_fallback_pipeline(enc, enc->active_pso);
     if (pipe == VK_NULL_HANDLE) return;
     bool ready = ensure_bindless_infra();
@@ -320,7 +322,8 @@ void enc_draw_primitives_impl(
         if (ready) {
             bind_graphics_push_and_desc_locked(enc->rec, pc, enc);
         }
-        if (!cmd_set_primitive_type(enc->rec, prim, enc->active_pso && !enc->active_pso->rasterization_enabled)) return;
+        PrimitiveClassScope prim_class(enc, prim, enc->active_pso && !enc->active_pso->rasterization_enabled);
+        if (!prim_class.ok) return;
         apply_raster_state_locked(enc);
         bind_vertex_buffers_locked(enc);
         if (enc->dp_pass) frame_probe::dp_draw_begin(enc, "draw", vcount * std::max<uint64_t>(1, inst_count));
@@ -371,7 +374,7 @@ void enc_draw_primitives(MlrMTLRenderCommandEncoder* enc, objc::SEL, uint64_t pr
 void enc_draw_patches_impl(MlrMTLRenderCommandEncoder* enc, uint64_t ncp, uint64_t start, uint64_t count,
                            MlrMTLBuffer* patch_idx_buf, MlrMTLBuffer* cp_idx_buf, uint64_t cp_idx_off,
                            uint64_t inst_count, uint64_t base_inst) {
-    if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass || count == 0) return;
+    if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass || count == 0 || inst_count == 0) return;
     MlrMTLRenderPipelineState* pso = enc->active_pso;
     static std::atomic<uint32_t> s_warn{0};
     auto drop = [&](const char* why) {
@@ -495,7 +498,7 @@ void enc_draw_indexed_impl(
     int64_t base_vertex,
     uint64_t base_inst) {
     if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass ||
-        !idx_buf || idx_buf->vk_buf.buffer == VK_NULL_HANDLE) return;
+        !idx_buf || idx_buf->vk_buf.buffer == VK_NULL_HANDLE || idx_count == 0 || inst_count == 0) return;
     VkPipeline pipe = enc->bound_pipeline ? enc->bound_pipeline : draw_fallback_pipeline(enc, enc->active_pso);
     if (pipe == VK_NULL_HANDLE) return;
     bool ready = ensure_bindless_infra();
@@ -515,7 +518,8 @@ void enc_draw_indexed_impl(
             bind_graphics_push_and_desc_locked(enc->rec, pc, enc);
         }
         const bool no_raster = enc->active_pso && !enc->active_pso->rasterization_enabled;
-        if (!cmd_set_primitive_type(enc->rec, prim, no_raster)) return;
+        PrimitiveClassScope prim_class(enc, prim, no_raster);
+        if (!prim_class.ok) return;
         apply_raster_state_locked(enc);
         bind_index_buffer_locked(enc, idx_buf->vk_buf.buffer, idx_off, vk_it);
         bind_vertex_buffers_locked(enc);
@@ -1190,7 +1194,7 @@ void cb_host_barrier_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES_SHARED(g_vk_cm
 void upload_run_close_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES_SHARED(g_vk_cmd_mtx) {
     if (!cb || cb->upload_image == VK_NULL_HANDLE) return;
     if (cb->cmd != VK_NULL_HANDLE) {
-        cmd_transition_image(cb->cmd, cb->upload_image, VK_IMAGE_ASPECT_COLOR_BIT, cb->upload_mips, cb->upload_layers,
+        cmd_transition_image(cb->cmd, cb->upload_image, cb->upload_aspect, cb->upload_mips, cb->upload_layers,
                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, cb->upload_home);
         g_stat_layout_site[kLaySiteUpload].fetch_add(1, std::memory_order_relaxed);
     }
@@ -1393,102 +1397,14 @@ void split_cmd_buf_after_heavy_compute_locked(MlrMTLCommandBuffer* cb) MLR_REQUI
     count_barrier(kBarCbStart);
 }
 
-// Inspects cs:53f4e96f7f11's scene-light constant buffer (top_ab slot 0 entry 6, +16 = numLights).
-// Returns false if numLights is corrupted (>= 0x80000000), which would wrap `tid + 64 < numLights`.
-bool check_surfel_gi_dispatch(const MlrMTLComputeCommandEncoder* enc, uint32_t gx, uint32_t gy, uint32_t gz) {
-    if (!enc || !enc->active_pso || !enc->active_pso->fn) return true;
-    static constexpr uint8_t kSurfelGiHash6[6] = {0x53, 0xf4, 0xe9, 0x6f, 0x7f, 0x11};
-    if (std::memcmp(enc->active_pso->fn->meta.hash.data(), kSurfelGiHash6, sizeof(kSurfelGiHash6)) != 0) return true;
-    const uint64_t top = enc->cs_args.buffers[2];
-    uint64_t cb_table = 0, cbuf7 = 0, words12_16 = 0;
-    const bool ok = top && read_gpu_qword(top, cb_table) && cb_table &&
-                    read_gpu_qword(cb_table + 6 * 24, cbuf7) && cbuf7 &&
-                    read_gpu_qword(cbuf7 + 12, words12_16);
-    const uint32_t probe_off = static_cast<uint32_t>(words12_16 & 0xFFFFFFFFu);
-    const uint32_t num_lights = static_cast<uint32_t>(words12_16 >> 32);
-    static std::atomic<uint32_t> s_logs{0};
-    // Unreadable constants (a buffer without a host mapping: Private since M2, or gone) are logged 1, 2, 4, 8 ...
-    // times, not on every dispatch; the guard then lets the dispatch run, as it always did.
-    static std::atomic<uint64_t> s_unreadable{0};
-    bool log_it = num_lights > 16384u ||
-                  (g_debug_opts.perf_diagnostics && s_logs.fetch_add(1, std::memory_order_relaxed) < 8);
-    uint64_t n_unreadable = 0;
-    if (!ok) {
-        n_unreadable = s_unreadable.fetch_add(1, std::memory_order_relaxed) + 1;
-        log_it = log_it || (n_unreadable & (n_unreadable - 1)) == 0;
+// A compute shader whose dispatches a game's profile checks first (set_dispatch_guard); false = this dispatch is skipped.
+bool dispatch_guard_allows(const MlrMTLComputeCommandEncoder* enc) {
+    if (!g_dispatch_guard_fn || !enc || !enc->active_pso || !enc->active_pso->fn) return true;
+    if (std::memcmp(enc->active_pso->fn->meta.hash.data(), g_dispatch_guard_hash, sizeof(g_dispatch_guard_hash)) != 0) {
+        return true;
     }
-    if (log_it) {
-        MLR_LOGI(kTag, "53F4DIAG frame=%llu groups=%ux%ux%u ok=%d cbuf=0x%llx probeOff=%u numLights=%u (0x%x)%s",
-                 static_cast<unsigned long long>(g_present_count.load(std::memory_order_relaxed)),
-                 gx, gy, gz, ok ? 1 : 0, static_cast<unsigned long long>(cbuf7), probe_off, num_lights, num_lights,
-                 ok ? "" : (" unreadable #" + std::to_string(n_unreadable) +
-                            (top ? " (" + describe_gpu_address(top) + ")" : std::string(" (no args)"))).c_str());
-    }
-    if (top) {
-        uint64_t t24 = 0, tex_id = ~0ULL;
-        if (read_gpu_qword(top + 24, t24) && t24 && read_gpu_qword(t24 + 10 * 24 + 8, tex_id)) {
-            g_53f4_last_tex_id.store(tex_id, std::memory_order_relaxed);
-        }
-    }
-    // 53F4SLOT: verbose slot/buffer dump only when diagnostics are enabled.
-    static std::atomic<uint32_t> s_slot_logs{0};
-    if (g_debug_opts.perf_diagnostics && top && s_slot_logs.fetch_add(1, std::memory_order_relaxed) < 24) {
-        auto q = [](uint64_t a) {
-            uint64_t v = 0;
-            return (a && read_gpu_qword(a, v)) ? v : ~0ULL;
-        };
-        const uint64_t t24 = q(top + 24), t56 = q(top + 56), t8 = q(top + 8), t40 = q(top + 40);
-        const uint64_t tex_id = t24 != ~0ULL ? q(t24 + 10 * 24 + 8) : ~0ULL;
-        const uint64_t smp_id = t56 != ~0ULL ? q(t56 + 1 * 24) : ~0ULL;
-        g_53f4_last_tex_id.store(tex_id, std::memory_order_relaxed);
-        SlotDiag sd{};
-        SamplerDiag smd{};
-        bool have_sd = false, have_smd = false;
-        {
-            std::lock_guard lock(g_bindless_mtx);
-            if (tex_id != ~0ULL) {
-                if (const SlotDiag* d = slot_diag_locked(tex_id)) {
-                    sd = *d;
-                    have_sd = true;
-                }
-            }
-            if (smp_id != ~0ULL) {
-                if (const SamplerDiag* d = sampler_diag_locked(smp_id)) {
-                    smd = *d;
-                    have_smd = true;
-                }
-            }
-        }
-        static const char* kState[] = {"never-registered", "live", "RELEASED-by-game", "reset-to-fallback"};
-        MLR_LOGI(kTag,
-                 "53F4SLOT frame=%llu shadow tex id=0x%llx slot=%lld %s gen=%u vk_fmt=%u mtl_fmt=%u type=%u %ux%u "
-                 "layers=%u mips=%u depth_view=%u live@%llu released@%llu | sampler id=0x%llx used=%u cmp_twin=%u "
-                 "compareFn=%u addr=%u/%u/%u border=%u filter=%u/%u/%u aniso=%u",
-                 static_cast<unsigned long long>(g_present_count.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(tex_id),
-                 tex_id != ~0ULL ? static_cast<long long>(tex_id) - 0x10000001LL : -1LL,
-                 have_sd ? kState[sd.state & 3] : "OUT-OF-TABLE", sd.generation, sd.vk_fmt, sd.mtl_fmt, sd.tex_type,
-                 sd.w, sd.h, sd.layers, sd.mips, sd.depth_view, static_cast<unsigned long long>(sd.live_frame),
-                 static_cast<unsigned long long>(sd.released_frame), static_cast<unsigned long long>(smp_id),
-                 have_smd ? smd.used : 0, smd.cmp_twin, smd.compare_fn, smd.s_addr, smd.t_addr, smd.r_addr, smd.border,
-                 smd.min_filter, smd.mag_filter, smd.mip_filter, smd.aniso);
-        auto desc_buf = [&](uint64_t table, uint32_t entry) {
-            const uint64_t a = table != ~0ULL ? q(table + entry * 24) : ~0ULL;
-            char b[48];
-            std::snprintf(b, sizeof(b), "0x%llx=", static_cast<unsigned long long>(a));
-            return std::string(b) + (a == ~0ULL ? std::string("unreadable") : a == 0 ? std::string("null")
-                                                                              : describe_gpu_address(a));
-        };
-        MLR_LOGI(kTag, "53F4SLOT   buffers: t8[1]=%s t8[3]=%s t8[4]=%s t40[0]=%s t40[2]=%s",
-                 desc_buf(t8, 1).c_str(), desc_buf(t8, 3).c_str(), desc_buf(t8, 4).c_str(), desc_buf(t40, 0).c_str(),
-                 desc_buf(t40, 2).c_str());
-    }
-    if (ok && num_lights >= 0x80000000u) {
-        MLR_LOGE(kTag, "cs:53f4e96f7f11 has corrupted numLights=%u (0x%x) at 0x%llx+16; skipping dispatch to avoid GPU hang",
-                 num_lights, num_lights, static_cast<unsigned long long>(cbuf7));
-        return false;
-    }
-    return true;
+    return g_dispatch_guard_fn(enc->cs_args.buffers[2],
+                               [](uint64_t addr, uint64_t* out) { return read_gpu_qword(addr, *out); });
 }
 
 // Group counts of a direct dispatch. Two cases above the device's maxComputeWorkGroupCount (65535 on Adreno):
@@ -1565,11 +1481,12 @@ std::vector<BcRes> cenc_bc_resources(const MlrMTLComputeCommandEncoder* enc) {
 
 // dispatchThreadgroups:threadsPerThreadgroup:
 void cenc_dispatch(MlrMTLComputeCommandEncoder* enc, objc::SEL, MTLSize groups, MTLSize tg) {
+    if (groups.width == 0 || groups.height == 0 || groups.depth == 0) return;  // nothing to run (up to 0.3.7: one group)
     if (!dispatch_groups_plausible(enc, groups.width, groups.height, groups.depth, tg)) return;
     uint32_t gx = static_cast<uint32_t>(std::max<uint64_t>(1, groups.width));
     uint32_t gy = static_cast<uint32_t>(std::max<uint64_t>(1, groups.height));
     uint32_t gz = static_cast<uint32_t>(std::max<uint64_t>(1, groups.depth));
-    if (!check_surfel_gi_dispatch(enc, gx, gy, gz)) return;
+    if (!dispatch_guard_allows(enc)) return;
     static const uint32_t no_grid[3] = {0, 0, 0};
     PushConstantsData pc{};
     const VkPipeline pipe = cenc_prepare_dispatch_args(enc, tg, no_grid, pc);

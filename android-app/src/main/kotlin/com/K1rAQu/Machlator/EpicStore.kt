@@ -87,8 +87,12 @@ object EpicStore {
         }
 
     /** Tokens good for a while yet; renewed from the kept refresh token when needed. */
-    @Synchronized
-    private fun valid(ctx: Context): EpicSession.Tokens {
+    private fun valid(ctx: Context): EpicSession.Tokens = synchronized(renewLock) { validNow(ctx) }
+
+    /** Held during a renewal (network): not the object's own monitor, which [load] takes on the UI thread. */
+    private val renewLock = Any()
+
+    private fun validNow(ctx: Context): EpicSession.Tokens {
         access?.let { if (it.accessExpiresAt - System.currentTimeMillis() > 5 * 60_000) return it }
         return locked(ctx) {
             val kept = readKept(ctx) ?: throw IllegalStateException(tr("Not signed in to Epic", "Нет входа в Epic", "Немає входу в Epic"))
@@ -141,17 +145,22 @@ object EpicStore {
     /** The tab shows Epic's sign-in page. */
     fun beginWeb() { auth = Auth.WEB; error = null; changed() }
 
-    fun cancelSignIn() { if (auth == Auth.WEB || auth == Auth.BUSY) { auth = Auth.SIGNED_OUT; changed() } }
+    /** Counts sign-ins given up: what Epic answers to one of them is not kept. */
+    @Volatile private var generation = 0
+
+    fun cancelSignIn() { if (auth == Auth.WEB || auth == Auth.BUSY) { generation++; auth = Auth.SIGNED_OUT; changed() } }
 
     /** The sign-in page ended with a one-time [code]: it is exchanged for tokens, then the list is read. */
     fun finishSignIn(ctx: Context, code: String) {
         val app = ctx.applicationContext
         if (auth == Auth.BUSY) return
         auth = Auth.BUSY; error = null
+        val gen = ++generation
         changed()
         worker("signin") {
             try {
                 val t = session.exchange(code)
+                if (gen != generation) { log("sign-in: given up meanwhile, not kept"); return@worker }
                 val before = readKept(app)?.accountId
                 if (before != t.accountId) { games = emptyList(); updatedAt = 0; gamesOnAccount = 0 }
                 locked(app) { keep(app, t) }
@@ -162,6 +171,7 @@ object EpicStore {
                 refresh(app)
             } catch (e: Throwable) {
                 log("sign-in: $e")
+                if (gen != generation) return@worker
                 auth = Auth.SIGNED_OUT
                 error = e.message ?: e.toString()
                 changed()
@@ -338,12 +348,12 @@ object EpicStore {
 
     private val prepareLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
 
-    private fun prepareNow(app: Context, game: EpicSession.Game, parent: File, prep: StorePrep?, adopt: Boolean): Prepared =
+    private fun prepareNow(app: Context, game: EpicSession.Game, dest: File, prep: StorePrep?, adopt: Boolean): Prepared =
         synchronized(prepareLocks.getOrPut(game.appName) { Any() }) {
             prep?.check()
             val t = valid(app)
             prep?.stage(StorePrep.Stage.FILE_LISTS)
-            val epic = session.plan(game, StoreJob.folderFor(parent, game.title, "Epic ${game.appName}"),
+            val epic = session.plan(game, dest,
                 StoreJob.journalDir(app, "epic", game.appName), t, prep)
             prep?.stage(StorePrep.Stage.PROCESSOR)
             val down = StoreDownload(epic, ::log)
@@ -367,7 +377,7 @@ object EpicStore {
     fun prepare(ctx: Context, game: EpicSession.Game, parent: File, prep: StorePrep, done: (Prepared?, String?) -> Unit) {
         val app = ctx.applicationContext
         worker("prepare") {
-            val p = try { prepareNow(app, game, parent, prep, adopt = true) } catch (e: StorePrep.Cancelled) {
+            val p = try { prepareNow(app, game, StoreJob.destFor(app, "epic", game.appName, parent, game.title, "Epic ${game.appName}"), prep, adopt = true) } catch (e: StorePrep.Cancelled) {
                 log("prepare: ${game.title}: cancelled by the player")
                 return@worker
             } catch (e: Throwable) {
@@ -391,11 +401,10 @@ object EpicStore {
             "Гри вже немає у списку: оновіть список"))
         else worker("resume") {
             try {
-                val dest = File(job.dest)
-                val p = prepareNow(ctx.applicationContext, game, dest.parentFile ?: dest, job.prep, adopt = false)
-                if (p.remaining > 0 && p.free < p.room) done(null, null, tr("Not enough room to continue", "Не хватает места, чтобы продолжить",
-                    "Не вистачає місця, щоб продовжити"))
-                else { rememberInstall(ctx, p.plan.dest, game); done(p.plan, p.epic, null) }
+                val p = prepareNow(ctx.applicationContext, game, File(job.dest), job.prep, adopt = false)
+                // The room is asked for by StoreDownload.run, after its look at the folder.
+                rememberInstall(ctx, p.plan.dest, game)
+                done(p.plan, p.epic, null)
             } catch (e: StorePrep.Cancelled) {
                 log("resume: stopped by the player")
                 done(null, null, "stopped")

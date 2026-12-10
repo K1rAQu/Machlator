@@ -6,8 +6,14 @@
 // phase 5: split without changing the compiled code).
 
 uint64_t cb_status(MlrMTLCommandBuffer* cb, objc::SEL) { return cb ? cb->status.load(std::memory_order_acquire) : 0; }
-double cb_gpu_start_time(MlrMTLCommandBuffer* cb, objc::SEL) {
+double cb_kernel_start_time(MlrMTLCommandBuffer* cb, objc::SEL) {
     return (cb && cb->submit_ns) ? static_cast<double>(cb->submit_ns) * 1e-9 : 0.0;
+}
+// Metal: 0 until the GPU has finished. Not the commit time (up to 0.3.7): with a busy GPU that added the time spent in
+// the queue, and a game measuring its GPU load (dynamic resolution) saw up to twice the real one.
+double cb_gpu_start_time(MlrMTLCommandBuffer* cb, objc::SEL) {
+    const int64_t t = cb ? cb->gpu_start_ns.load(std::memory_order_relaxed) : 0;
+    return t ? static_cast<double>(t) * 1e-9 : 0.0;
 }
 double cb_gpu_end_time(MlrMTLCommandBuffer* cb, objc::SEL) {
     const int64_t t = cb ? cb->complete_ns.load(std::memory_order_acquire) : 0;

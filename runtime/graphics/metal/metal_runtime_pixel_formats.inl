@@ -28,6 +28,11 @@ constexpr MtlFormatEntry kMtlFormats[] = {
     {32, VK_FORMAT_R8G8_SNORM, "RG8Snorm"},
     {33, VK_FORMAT_R8G8_UINT, "RG8Uint"},
     {34, VK_FORMAT_R8G8_SINT, "RG8Sint"},
+    // The 16-bit packed ones and the mobile block formats below: Apple-silicon Macs have them, Adreno and Mali too.
+    {40, VK_FORMAT_R5G6B5_UNORM_PACK16, "B5G6R5Unorm"},
+    {41, VK_FORMAT_R5G5B5A1_UNORM_PACK16, "A1BGR5Unorm"},
+    {42, VK_FORMAT_R4G4B4A4_UNORM_PACK16, "ABGR4Unorm"},
+    {43, VK_FORMAT_A1R5G5B5_UNORM_PACK16, "BGR5A1Unorm"},
     {53, VK_FORMAT_R32_UINT, "R32Uint"},
     {54, VK_FORMAT_R32_SINT, "R32Sint"},
     {55, VK_FORMAT_R32_SFLOAT, "R32Float"},
@@ -73,6 +78,29 @@ constexpr MtlFormatEntry kMtlFormats[] = {
     {151, VK_FORMAT_BC6H_UFLOAT_BLOCK, "BC6H_RGBUfloat"},
     {152, VK_FORMAT_BC7_UNORM_BLOCK, "BC7_RGBAUnorm"},
     {153, VK_FORMAT_BC7_SRGB_BLOCK, "BC7_RGBAUnorm_sRGB"},
+    {170, VK_FORMAT_EAC_R11_UNORM_BLOCK, "EAC_R11Unorm"},
+    {172, VK_FORMAT_EAC_R11_SNORM_BLOCK, "EAC_R11Snorm"},
+    {174, VK_FORMAT_EAC_R11G11_UNORM_BLOCK, "EAC_RG11Unorm"},
+    {176, VK_FORMAT_EAC_R11G11_SNORM_BLOCK, "EAC_RG11Snorm"},
+    {178, VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK, "EAC_RGBA8"},
+    {179, VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK, "EAC_RGBA8_sRGB"},
+    {180, VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, "ETC2_RGB8"},
+    {181, VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK, "ETC2_RGB8_sRGB"},
+    {182, VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK, "ETC2_RGB8A1"},
+    {183, VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK, "ETC2_RGB8A1_sRGB"},
+    // ASTC: the square blocks (vk_format_block_info has one block size); the others are reported as unmapped.
+    {186, VK_FORMAT_ASTC_4x4_SRGB_BLOCK, "ASTC_4x4_sRGB"},
+    {188, VK_FORMAT_ASTC_5x5_SRGB_BLOCK, "ASTC_5x5_sRGB"},
+    {190, VK_FORMAT_ASTC_6x6_SRGB_BLOCK, "ASTC_6x6_sRGB"},
+    {194, VK_FORMAT_ASTC_8x8_SRGB_BLOCK, "ASTC_8x8_sRGB"},
+    {198, VK_FORMAT_ASTC_10x10_SRGB_BLOCK, "ASTC_10x10_sRGB"},
+    {200, VK_FORMAT_ASTC_12x12_SRGB_BLOCK, "ASTC_12x12_sRGB"},
+    {204, VK_FORMAT_ASTC_4x4_UNORM_BLOCK, "ASTC_4x4_LDR"},
+    {206, VK_FORMAT_ASTC_5x5_UNORM_BLOCK, "ASTC_5x5_LDR"},
+    {208, VK_FORMAT_ASTC_6x6_UNORM_BLOCK, "ASTC_6x6_LDR"},
+    {212, VK_FORMAT_ASTC_8x8_UNORM_BLOCK, "ASTC_8x8_LDR"},
+    {216, VK_FORMAT_ASTC_10x10_UNORM_BLOCK, "ASTC_10x10_LDR"},
+    {218, VK_FORMAT_ASTC_12x12_UNORM_BLOCK, "ASTC_12x12_LDR"},
     {250, VK_FORMAT_D16_UNORM, "Depth16Unorm"},
     {252, VK_FORMAT_D32_SFLOAT, "Depth32Float"},
     {253, VK_FORMAT_S8_UINT, "Stencil8"},
@@ -93,9 +121,39 @@ namespace bcn {
 VkFormat decoded_format(uint64_t mtl_fmt, VkFormat vk);  // metal_runtime_bcn.inl
 }
 
+// `vk`, or the nearest format the device has where it lacks it: D24S8 does not exist on Mali (D32S8 does), and the one-
+// and two-channel sRGB formats are optional in Vulkan (read without the sRGB decode then, which is said in the log).
+VkFormat format_the_device_has(const MtlFormatEntry& e) {
+    static std::atomic<int32_t> s_chosen[std::size(kMtlFormats)]{};  // VkFormat, 0 = not looked up yet
+    std::atomic<int32_t>& chosen = s_chosen[&e - kMtlFormats];
+    if (const int32_t v = chosen.load(std::memory_order_relaxed)) return static_cast<VkFormat>(v);
+    if (!g_vk || g_vk->physical_device() == VK_NULL_HANDLE) return e.vk;
+    const bool depth = vk_format_is_depth(e.vk);
+    const VkFormatFeatureFlags need = depth ? VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+    VkFormat out = e.vk;
+    if (!(vk_format_features(e.vk) & need)) {
+        VkFormat other = VK_FORMAT_UNDEFINED;
+        switch (e.vk) {
+            case VK_FORMAT_D24_UNORM_S8_UINT: other = VK_FORMAT_D32_SFLOAT_S8_UINT; break;
+            case VK_FORMAT_D32_SFLOAT_S8_UINT: other = VK_FORMAT_D24_UNORM_S8_UINT; break;
+            case VK_FORMAT_S8_UINT: other = VK_FORMAT_D32_SFLOAT_S8_UINT; break;
+            case VK_FORMAT_R8_SRGB: other = VK_FORMAT_R8_UNORM; break;
+            case VK_FORMAT_R8G8_SRGB: other = VK_FORMAT_R8G8_UNORM; break;
+            default: break;
+        }
+        // Stencil8 as D32S8 would change which aspect its views and copies address: only reported.
+        if (other != VK_FORMAT_UNDEFINED && e.vk != VK_FORMAT_S8_UINT && (vk_format_features(other) & need)) out = other;
+    }
+    if (chosen.exchange(static_cast<int32_t>(out), std::memory_order_relaxed) == 0 && out != e.vk) {
+        MLR_LOGW(kTag, "%s: the device has no VkFormat %d, VkFormat %d is used instead", e.name, static_cast<int>(e.vk),
+                 static_cast<int>(out));
+    }
+    return out;
+}
+
 VkFormat mtl_pixel_format_to_vk(uint64_t mtl_fmt) {
     // BC formats on a driver without BC: the uncompressed format the GPU decoder writes (metal_runtime_bcn.inl).
-    if (const auto* e = find_mtl_format(mtl_fmt)) return bcn::decoded_format(mtl_fmt, e->vk);
+    if (const auto* e = find_mtl_format(mtl_fmt)) return bcn::decoded_format(mtl_fmt, format_the_device_has(*e));
     static std::atomic<uint32_t> warn{0};
     if (warn.fetch_add(1, std::memory_order_relaxed) < 20) {
         MLR_LOGW(kTag, "Unmapped MTLPixelFormat %llu -> RGBA8Unorm (add it to kMtlFormats)",

@@ -29,9 +29,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -39,6 +41,7 @@
 
 #include "../../core/logger.hpp"
 #include "../../game/game_profile.hpp"
+#include "../../game/runner_markers.hpp"
 #include "../../game/verified_patch.hpp"
 #include "../../graphics/metal/metal_api.hpp"
 #include "../../loader/macho_mapper.hpp"
@@ -436,7 +439,141 @@ std::string fstring_utf8(const void* fs) {
     return out;
 }
 
+// Far range test (0.3.3). The game keeps its HLOD grids loaded to 2-12 km whatever the view distance setting is
+// (ApplyMainWorld5HLODLoadingRange: grids 5-8, 12, 13), so far rock and building proxies are always drawn; the player
+// asked for them to go. <log dir>/machlator_pal_far_range.txt holds one number, the largest loading range in cm: a
+// "wp.Runtime.OverrideRuntimeSpatialHashLoadingRange -grid=N -range=R" with R above it is sent with that number
+// instead (logged). Without the file the game's commands pass unchanged.
+std::atomic<int64_t> g_far_range_cap{0};
+
+struct FakeFString {
+    const char16_t* data;
+    int32_t num;
+    int32_t max;
+};
+
+// True when `cmd` is a loading range command above the cap; `out` gets the command with the capped range.
+bool capped_range_command(const std::string& cmd, int64_t cap, std::u16string* out) {
+    static const char kPrefix[] = "wp.Runtime.OverrideRuntimeSpatialHashLoadingRange ";
+    if (cap <= 0 || cmd.compare(0, sizeof(kPrefix) - 1, kPrefix) != 0) return false;
+    const size_t at = cmd.find("-range=");
+    if (at == std::string::npos) return false;
+    char* end = nullptr;
+    const long long range = std::strtoll(cmd.c_str() + at + 7, &end, 10);
+    if (end == cmd.c_str() + at + 7 || range <= cap) return false;
+    const std::string changed = cmd.substr(0, at + 7) + std::to_string(cap) + std::string(end);
+    out->assign(changed.begin(), changed.end());  // ASCII only
+    return true;
+}
+
+// --- Live settings (0.3.4): the launcher's in-game panel -> the engine's console ----------------------------------------
+// The player asked for view distance and LOD sliders that work while the game runs. The panel calls
+// GameProfile::var_set; the profile queues console commands, and the game thread sends them through the game's own
+// UKismetSystemLibrary::ExecuteConsoleCommand (the trampoline, so they are not logged as the game's) from the sky
+// creator's per-frame LerpWeatherSettings call, whose actor is the world context.
+//   group "ue",  name = a console variable ("r.ViewDistanceScale"): "<name> <value>"
+//   group "pal", name "far_range_cm": the cap of the HLOD loading ranges (0 = the game's own); the grids the game
+//   has set are sent again with min(the game's range, the cap).
+std::mutex g_live_mu;
+std::vector<std::string> g_live_pending;        // commands for the game thread
+std::vector<std::pair<int, int64_t>> g_game_ranges;  // grid -> the loading range the game last asked for
+std::atomic<bool> g_live_ready{false};          // the game thread pump has run at least once
+
+void note_game_range(const std::string& cmd) {
+    static const char kPrefix[] = "wp.Runtime.OverrideRuntimeSpatialHashLoadingRange ";
+    if (cmd.compare(0, sizeof(kPrefix) - 1, kPrefix) != 0) return;
+    const size_t g = cmd.find("-grid="), r = cmd.find("-range=");
+    if (g == std::string::npos || r == std::string::npos) return;
+    const int grid = std::atoi(cmd.c_str() + g + 6);
+    const int64_t range = std::strtoll(cmd.c_str() + r + 7, nullptr, 10);
+    std::lock_guard<std::mutex> lock(g_live_mu);
+    for (auto& e : g_game_ranges) {
+        if (e.first == grid) {
+            e.second = range;
+            return;
+        }
+    }
+    g_game_ranges.emplace_back(grid, range);
+}
+
+// Game thread, once a frame: sends the queued commands with `ctx` (an actor of the world) as the world context.
+void pump_live_commands(const void* ctx) {
+    g_live_ready.store(true, std::memory_order_relaxed);
+    if (!g_exec_cmd_orig) return;
+    std::vector<std::string> run;
+    {
+        std::lock_guard<std::mutex> lock(g_live_mu);
+        run.swap(g_live_pending);
+    }
+    for (const std::string& c : run) {
+        const std::u16string w(c.begin(), c.end());  // ASCII only
+        const FakeFString fs{w.c_str(), static_cast<int32_t>(w.size() + 1), static_cast<int32_t>(w.size() + 1)};
+        MLR_LOGI(kTag, "Live setting: '%s'", c.c_str());
+        g_exec_cmd_orig(ctx, &fs, nullptr);
+    }
+}
+
+bool live_set(const char* group, const char* name, float value) {
+    if (!group || !name) return false;
+    if (std::strcmp(group, "ue") == 0) {
+        for (const char* p = name; *p; ++p) {
+            if (!(std::isalnum(static_cast<unsigned char>(*p)) || *p == '.' || *p == '_')) return false;
+        }
+        char b[160];
+        std::snprintf(b, sizeof b, "%s %g", name, static_cast<double>(value));
+        std::lock_guard<std::mutex> lock(g_live_mu);
+        g_live_pending.emplace_back(b);
+        return true;
+    }
+    if (std::strcmp(group, "pal") == 0 && std::strcmp(name, "far_range_cm") == 0) {
+        const int64_t cap = value >= 10000.f ? static_cast<int64_t>(value) : 0;
+        g_far_range_cap.store(cap, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(g_live_mu);
+        for (const auto& e : g_game_ranges) {
+            const int64_t range = cap > 0 && e.second > cap ? cap : e.second;
+            g_live_pending.push_back("wp.Runtime.OverrideRuntimeSpatialHashLoadingRange -grid=" +
+                                     std::to_string(e.first) + " -range=" + std::to_string(range));
+        }
+        return true;
+    }
+    return false;
+}
+
+// Map object draw distance (0.3.5). With the far world pieces cut, small objects stay drawn in the sky where the far
+// land was (the player's screenshot, red and grey dots): candidates are the imposter chunks, whose instances are culled
+// at UPalOptionSubsystem::GetMapObjectDrawDistanceOptionValue(type) metres
+// (APalStaticMeshImposterChunk::OnChangeGraphicsSettings -> SetCullDistances(v * 100, v * 100); 0 = never culled).
+// The value the game gets is logged (MAPOBJ lines); live setting "pal" / "map_object_distance_m" replaces it (0 = the
+// game's own). It takes effect when the game next applies its graphics settings (start, or a change in its menu).
+constexpr uint64_t kMapObjectDistance = 0x1036f72f0ULL;
+constexpr uint32_t kMapObjectDistanceFirst = 0xD103C3FFu;  // sub sp, sp, #0xf0
+using MapObjectDistanceFn = int (*)(const void* self, uint32_t type);
+MapObjectDistanceFn g_map_object_distance = nullptr;
+std::atomic<int> g_map_object_override{0};
+std::atomic<int> g_map_object_lines{0};
+
+int map_object_distance_hook(const void* self, uint32_t type) {
+    const int game = g_map_object_distance(self, type);
+    const int ours = g_map_object_override.load(std::memory_order_relaxed);
+    if (g_map_object_lines.fetch_add(1, std::memory_order_relaxed) < 40) {
+        MLR_LOGI(kTag, "MAPOBJ draw distance: type %u -> %d m from the game%s", type & 0xFF, game,
+                 ours > 0 ? " (replaced by the live setting)" : "");
+    }
+    return ours > 0 ? ours : game;
+}
+
 void execute_console_command_hook(const void* ctx, const void* cmd, const void* pc) {
+    note_game_range(fstring_utf8(cmd));
+    std::u16string capped;
+    if (const int64_t cap = g_far_range_cap.load(std::memory_order_relaxed);
+        cap > 0 && capped_range_command(fstring_utf8(cmd), cap, &capped)) {
+        MLR_LOGI(kTag, "CONCMD far range cap: '%s' -> range %lld", fstring_utf8(cmd).c_str(),
+                 static_cast<long long>(cap));
+        const FakeFString fs{capped.c_str(), static_cast<int32_t>(capped.size() + 1),
+                             static_cast<int32_t>(capped.size() + 1)};
+        g_exec_cmd_orig(ctx, &fs, pc);
+        return;
+    }
     const uint64_t n = g_concmd_calls.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n <= kMaxConcmdLines) {
         MLR_LOGI(kTag, "CONCMD #%llu '%s' (player controller %s, tid %ld)", static_cast<unsigned long long>(n),
@@ -518,6 +655,12 @@ void install_concmd_trace(loader::LoadedImage* img) {
     void* t = install_entry_hook(img, kExecuteConsoleCommand, kExecuteConsoleCommandFirst,
                                  reinterpret_cast<const void*>(&execute_console_command_hook),
                                  "UKismetSystemLibrary::ExecuteConsoleCommand", "palworld_console_command_trace");
+    if (void* m = install_entry_hook(img, kMapObjectDistance, kMapObjectDistanceFirst,
+                                     reinterpret_cast<const void*>(&map_object_distance_hook),
+                                     "UPalOptionSubsystem::GetMapObjectDrawDistanceOptionValue",
+                                     "palworld_map_object_distance")) {
+        g_map_object_distance = reinterpret_cast<MapObjectDistanceFn>(m);
+    }
     if (!t) return;
     g_exec_cmd_orig = reinterpret_cast<ExecCmdFn>(t);
     MLR_LOGI(kTag, "CONCMD trace: console commands the game sends through UKismetSystemLibrary::ExecuteConsoleCommand "
@@ -678,6 +821,7 @@ void sky_lerp_weather_hook(void* self, const void* a, const void* b, float alpha
         MLR_LOGI(kTag, "FOG LerpWeatherSettings %p A %p B %p alpha %.3f", self, a, b, alpha);
     }
     fog_calls_summary();
+    pump_live_commands(self);
     g_sky_lerp_weather(self, a, b, alpha);
 }
 
@@ -731,6 +875,14 @@ void scene_remove_fog_hook(void* scene, void* comp) {
 
 void install_fog_trace(loader::LoadedImage* img) {
     if (!img) return;
+    // LerpWeatherSettings also runs the live commands of the in-game panel on the game thread: always hooked. The
+    // others only write FOG lines: a debug log.
+    if (void* t = install_entry_hook(img, kSkyLerpWeather, kSkyLerpWeatherFirst,
+                                     reinterpret_cast<const void*>(&sky_lerp_weather_hook),
+                                     "APPSkyCreator::LerpWeatherSettings", "palworld_fog_trace_weather")) {
+        g_sky_lerp_weather = reinterpret_cast<SkyLerpWeatherFn>(t);
+    }
+    if (min_log_level() != LogLevel::Debug) return;
     if (void* t = install_entry_hook(img, kSceneAddFog, kSceneAddFogFirst,
                                      reinterpret_cast<const void*>(&scene_add_fog_hook),
                                      "FScene::AddExponentialHeightFog", "palworld_fog_trace_scene_add")) {
@@ -745,11 +897,6 @@ void install_fog_trace(loader::LoadedImage* img) {
                                      reinterpret_cast<const void*>(&sky_update_hook), "APPSkyCreator::UpdateSettings",
                                      "palworld_fog_trace_update")) {
         g_sky_update = reinterpret_cast<SkyUpdateFn>(t);
-    }
-    if (void* t = install_entry_hook(img, kSkyLerpWeather, kSkyLerpWeatherFirst,
-                                     reinterpret_cast<const void*>(&sky_lerp_weather_hook),
-                                     "APPSkyCreator::LerpWeatherSettings", "palworld_fog_trace_weather")) {
-        g_sky_lerp_weather = reinterpret_cast<SkyLerpWeatherFn>(t);
     }
     g_fog_slide = static_cast<intptr_t>(img->span_start - img->min_vm);  // host = vm + this (vm_to_host)
     if (void* t = install_entry_hook(img, kSkySetFog, kSkyFogFirst, reinterpret_cast<const void*>(&sky_set_fog_hook),
@@ -924,10 +1071,40 @@ public:
     const char* executable_name() const override { return "Palworld"; }
 
     void patch_image(const GameImage& img) override {
-        install_sweep_trace(img.image);
-        install_cull_trace(img.image);
+        // The questions these two answered are closed: only in a debug log (they run in the game's hot paths).
+        if (min_log_level() == LogLevel::Debug) {
+            install_sweep_trace(img.image);
+            install_cull_trace(img.image);
+        }
         install_concmd_trace(img.image);
         install_fog_trace(img.image);
+        if (img.markers) {
+            const std::string& cv = img.markers->cvar_commands;  // <log dir>/machlator_cvars.txt
+            if (const size_t slash = cv.rfind('/'); slash != std::string::npos) {
+                const std::string path = cv.substr(0, slash) + "/machlator_pal_far_range.txt";
+                if (FILE* f = std::fopen(path.c_str(), "r")) {
+                    long long cap = 0;
+                    if (std::fscanf(f, "%lld", &cap) == 1 && cap >= 10000) {
+                        g_far_range_cap.store(cap, std::memory_order_relaxed);
+                        MLR_LOGW(kTag, "Far range cap (test, %s): loading ranges above %lld cm are sent as %lld",
+                                 path.c_str(), cap, cap);
+                    } else {
+                        MLR_LOGW(kTag, "Far range cap: %s has no number of at least 10000 (cm); ignored", path.c_str());
+                    }
+                    std::fclose(f);
+                }
+            }
+        }
+    }
+    // Live settings of the in-game panel (see "Live settings" above). Ready once the game thread pump runs (in the
+    // world); a set before that is queued all the same.
+    bool vars_ready() override { return g_live_ready.load(std::memory_order_relaxed); }
+    bool var_set(const char* group, const char* name, game::GameVarType, game::GameVarMode, float arg) override {
+        if (group && name && std::strcmp(group, "pal") == 0 && std::strcmp(name, "map_object_distance_m") == 0) {
+            g_map_object_override.store(arg >= 1.f ? static_cast<int>(arg) : 0, std::memory_order_relaxed);
+            return true;
+        }
+        return live_set(group, name, arg);
     }
     // 0.2.13: the DIAGWATCH windows (HZB / Nanite culling views, landscape texture dump) are no longer set up by default:
     // log 205514 showed the game asks for no occlusion queries and the player is missing from every attachment of the

@@ -23,6 +23,7 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -65,6 +66,8 @@
 // MTLSharedEvent listeners are kept past the call that hands them over).
 extern "C" void* darwin_Block_copy(void* blk);
 extern "C" void darwin_Block_release(void* blk);
+extern "C" void* darwin_dispatch_queue_create(const char* label, void* attr);
+extern "C" void darwin_dispatch_async_f(void* queue, void* context, void (*fn)(void*));
 // Blocking dispatch_semaphore_wait calls and time (darwin_dispatch.cpp), for the frame pacing log.
 extern "C" void darwin_dispatch_semaphore_stats(uint64_t* blocked_waits, uint64_t* blocked_ns);
 extern "C" bool darwin_dispatch_data_get(void* data, const uint8_t** out_bytes, size_t* out_size);

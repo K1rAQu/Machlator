@@ -13,7 +13,15 @@ void cb_present_drawable(MlrMTLCommandBuffer* cb, objc::SEL, MlrCAMetalDrawable*
     if (!cb || !drw) return;
     objc::autorelease_frame_presented();  // this thread's frame pool (if an engine module switched them on) is renewed
     ExclusiveRec lock(g_vk_cmd_mtx, kExPresentDrawable);  // the drawable's acquire semaphore and swapchain image state
-    if (cb->pending_present && cb->pending_present != drw) g_stat_present_replaced.fetch_add(1, std::memory_order_relaxed);
+    if (MlrCAMetalDrawable* old = cb->pending_present; old && old != drw) {
+        // One present per command buffer: the earlier drawable is not shown, its image returns when it is released. The
+        // semaphore this command buffer took for it is not waited on either (its copy is never recorded).
+        g_stat_present_replaced.fetch_add(1, std::memory_order_relaxed);
+        if (old->composite && old->acquire_taken && cb->acquire_sem == old->acquire_sem) {
+            cb->acquire_sem = VK_NULL_HANDLE;
+            old->acquire_taken = false;
+        }
+    }
     cb->pending_present = drw;
     cb_queue_present(cb, drw);
     MlrMTLTexture* tex = drw->texture;
@@ -255,7 +263,9 @@ void cb_commit(MlrMTLCommandBuffer* cb, objc::SEL) {
 // Submission number and the bookkeeping that must follow submission order (first part of the g_submit_mtx section).
 void cb_number_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES(g_submit_mtx) {
     cb->submit_seq = ++g_next_submit_seq;
-    g_last_submitted_seq.store(cb->submit_seq, std::memory_order_relaxed);
+    g_last_submitted_seq.store(cb->submit_seq, std::memory_order_release);
+    cb_open_unregister(cb->open_serial);
+    enqueue_order::on_commit(cb);
     ev_order::on_commit(cb, cb->submit_seq);
     cb->submit_ns = mono_now_ns();
     host_read_on_commit(cb);  // its copies for the CPU now carry this number (getBytes: waits for it)
@@ -289,7 +299,7 @@ void cb_commit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
         cb_number_locked(cb);
         if (cb->cmd == VK_NULL_HANDLE) {
             cb_drop_unsubmitted(cb);  // a pool whose command buffer could not be allocated, its fence
-            enqueue_completion(cb, VK_NULL_HANDLE);
+            enqueue_completion(cb, VK_NULL_HANDLE, /*failed=*/true);
             return;
         }
         cb_submit_locked(cb, pp, fg_frame);
@@ -301,7 +311,7 @@ void cb_commit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
     if (cb->cmd == VK_NULL_HANDLE) {
         // plan() acquired nothing for a command buffer without cmd; its own acquire semaphore, pool and fence go here.
         cb_drop_unsubmitted(cb);
-        enqueue_completion(cb, VK_NULL_HANDLE);
+        enqueue_completion(cb, VK_NULL_HANDLE, /*failed=*/true);
         return;
     }
     flush_compute_writes_locked(cb);  // later command buffers see the last dispatches
@@ -518,6 +528,7 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
     }
     if (cb->pending_present) {
         pp.active = true;
+        cb->pending_present->shown = true;
         pp.image_index = cb->pending_present->image_index;
         pp.swap_gen = cb->pending_present->swap_gen;
         pp.wait_sem = cb->render_done_sem;
@@ -550,7 +561,7 @@ void cb_submit_locked(MlrMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
         retire_cmd_batch(std::move(sems));
     }
     // A failed submit never signals the fence: complete the command buffer without waiting on it.
-    enqueue_completion(cb, sub_res == VK_SUCCESS ? cb->fence : VK_NULL_HANDLE);
+    enqueue_completion(cb, sub_res == VK_SUCCESS ? cb->fence : VK_NULL_HANDLE, sub_res != VK_SUCCESS);
     RetiredCmdBatch retired;
     retired.cmd = cb->cmd;
     retired.acquire_sem = cb->acquire_sem;
@@ -632,6 +643,10 @@ bool present_image_now(uint32_t image_index, uint64_t swap_gen, VkSemaphore wait
 // quarter of the frame period). A present does not wait when two more queued frames are finished on the GPU too:
 // then the pacer is behind (the measured period is too long), and waiting would only add latency. Since the frame is finished by then, the present
 // waits on no semaphore (present_image_now, gpu_done): with one, Turnip's present itself took 8-11 ms (0.1.155).
+// The runtime's own frame generation at present (FSR 3.1 / LSFG) is paced the same way since 2026-12-10 (own_step_ns):
+// until then its generated frame went out at the commit and the real one half a period after the commit, whenever the
+// GPU finished them. With the GPU as the bottleneck both were ready late and reached the display together (Palworld
+// 0.2.69, log 235401, game frame 47 ms at 120 Hz: of 162 intervals 56 were one refresh, 67 four or more, 13 three).
 namespace game_fg_pacing {
 
 constexpr int64_t kGpuWaitMaxNs = 100'000'000;  // a GPU that takes longer (device lost, loading) is not waited for
@@ -650,6 +665,27 @@ double g_slot_wait_sum_ms MLR_GUARDED_BY(g_mtx) = 0.0, g_slot_wait_max_ms MLR_GU
 double g_call_sum_ms MLR_GUARDED_BY(g_mtx) = 0.0, g_call_max_ms MLR_GUARDED_BY(g_mtx) = 0.0;
 double g_latency_sum_ms MLR_GUARDED_BY(g_mtx) = 0.0, g_latency_max_ms MLR_GUARDED_BY(g_mtx) = 0.0;
 int64_t g_step_ns MLR_GUARDED_BY(g_mtx) = 0;
+std::atomic<int64_t> g_own_period_ns{0};  // the game frame period of the last frame with our own generated frames
+
+// The time between the presents of a game frame of `period_ns` shown as `parts` frames: whole display refreshes, the
+// game frame counted in refreshes first, with hysteresis (why: game_fg::present_step_ns). The rest of the period falls
+// before the next game frame's first present, which goes out when it is ready. Presenting thread only.
+int64_t own_step_ns(double period_ns, uint32_t parts) {
+    static int s_refreshes = 0;
+    static int64_t s_vsync = 0;
+    if (period_ns <= 0.0) {
+        s_refreshes = 0;
+        return 0;  // not measured yet: the frames go out as they are ready
+    }
+    const int64_t vsync = framegen::display_period_ns();
+    if (vsync < 2'000'000 || vsync > 42'000'000) return static_cast<int64_t>(period_ns / static_cast<double>(parts));
+    const double x = period_ns / static_cast<double>(vsync);
+    if (s_refreshes <= 0 || s_vsync != vsync || std::fabs(x - static_cast<double>(s_refreshes)) > 0.75) {
+        s_refreshes = std::max(1, static_cast<int>(std::lround(x)));
+        s_vsync = vsync;
+    }
+    return static_cast<int64_t>(std::max(1, s_refreshes / static_cast<int>(parts))) * vsync;
+}
 
 // Blocks until submission `seq` completed on the GPU or `max_ns` passed. Returns false on the timeout.
 bool wait_gpu(uint64_t seq, int64_t max_ns) {
@@ -680,10 +716,10 @@ int64_t slot(int64_t ready, int64_t step, bool backlog, bool shortened, int64_t 
     return std::max(ready, g_last_present_ns + step);
 }
 
-// One game-fg present: committed at `commit`, GPU done after `gpu_ns` of waiting, slot waited `slot_ns`, the present
-// call made at `at` took `call_ns`.
+// One paced present: committed at `commit`, GPU done after `gpu_ns` of waiting, slot waited `slot_ns`, the present
+// call made at `at` took `call_ns`. own: of the runtime's own frame generation, not the game's.
 void note_present(int64_t commit, int64_t gpu_ns, bool gpu_timeout, int64_t slot_ns, int64_t at, int64_t call_ns,
-                  bool gen) {
+                  bool gen, bool own) {
     std::lock_guard lk(g_mtx);
     if (g_win_start_ns == 0) g_win_start_ns = at;
     ++g_presents;
@@ -721,15 +757,17 @@ void note_present(int64_t commit, int64_t gpu_ns, bool gpu_timeout, int64_t slot
     const int64_t dt_n = game_fg::g_dt_count.exchange(0, std::memory_order_relaxed);
     const int64_t dt_sum = game_fg::g_dt_sum_ns.exchange(0, std::memory_order_relaxed);
     const double dt_avg_ms = dt_n > 0 ? static_cast<double>(dt_sum) / static_cast<double>(dt_n) / 1e6 : 0.0;
-    MLR_LOGI(kTag, "Game frame generation pacing %.1fs: %llu presents (%.1f per s), game frame %.1f ms, step %.1f ms | "
+    const int64_t period = own ? g_own_period_ns.load(std::memory_order_relaxed) : game_fg::period_ns();
+    MLR_LOGI(kTag, "%s pacing %.1fs: %llu presents (%.1f per s), game frame %.1f ms, step %.1f ms | "
              "interval avg %.1f min %.1f max %.1f ms, closer than half a step %llu | wait for the GPU avg %.1f max %.1f "
              "ms (%llu over %.0f ms), for the slot avg %.1f max %.1f ms (%llu waited) | present call avg %.2f max %.1f ms "
              "| commit to present avg %.1f max %.1f ms | step shortened to catch up %llu, sent at once (two game frames "
              "behind) %llu | before the generated frame avg %.1f min %.1f max %.1f ms, before the real one avg %.1f min "
              "%.1f max %.1f ms, outside 0.6-1.4 steps %llu of %llu | game time step avg %.1f ms | presents beyond the pair %llu, "
              "encodes without a present %llu",
-             win_s, static_cast<unsigned long long>(g_presents), static_cast<double>(g_presents) / win_s,
-             static_cast<double>(game_fg::period_ns()) / 1e6, static_cast<double>(g_step_ns) / 1e6,
+             own ? "Frame generation (at present)" : "Game frame generation", win_s,
+             static_cast<unsigned long long>(g_presents), static_cast<double>(g_presents) / win_s,
+             static_cast<double>(period) / 1e6, static_cast<double>(g_step_ns) / 1e6,
              g_intervals ? g_interval_sum_ms / static_cast<double>(g_intervals) : 0.0, g_interval_min_ms,
              g_interval_max_ms, static_cast<unsigned long long>(g_bunched), g_gpu_wait_sum_ms / n, g_gpu_wait_max_ms,
              static_cast<unsigned long long>(g_gpu_timeouts), static_cast<double>(kGpuWaitMaxNs) / 1e6,
@@ -837,9 +875,9 @@ void note(int64_t commit, int64_t gpu_ns, bool gpu_timeout, int64_t at, int64_t 
 // The present thread. Frame generation pacing: the generated frame lies between the previous game frame and this
 // one, so it is shown first and the real frame a fraction of the frame period later; presenting both at once would put
 // them on consecutive refreshes (8 ms apart on a 120 Hz panel) followed by a long hold, which looks worse than no
-// generation. The swapchain is FIFO and the committing thread must not sleep, so the delayed presents are handed to
-// one thread that sleeps until each is due. flush() (before the next frame's presents) keeps presents in order.
-// The game's own frame generation goes through it too (game_fg_pacing).
+// generation. The swapchain is FIFO and the committing thread must not sleep, so every present is handed to one thread,
+// in order: it waits for the frame's GPU work and, with frame generation (the game's or ours), for the present's slot
+// (game_fg_pacing).
 namespace fg_pacer {
 
 struct Item {
@@ -847,24 +885,23 @@ struct Item {
     uint64_t swap_gen = 0;
     VkSemaphore wait_sem = VK_NULL_HANDLE;
     uint64_t submit_seq = 0;
-    int64_t due_ns = 0;  // mono_now_ns() time; for game_fg the commit time
-    bool game_fg = false;   // a present of the game's own frame generation (game_fg_pacing)
-    bool plain = false;     // an ordinary present: as soon as the GPU finished it, without a semaphore
-    bool fg_gen = false;    // game_fg: the generated frame of the pair (the game presents it before the real one)
-    int64_t step_ns = 0;    // game_fg: half the game's time step of the frame at commit
-    uint64_t frame = 0;     // game_fg: the game frame (game_fg::current_frame) whose pair this present belongs to
+    int64_t commit_ns = 0;  // mono_now_ns() at the commit
+    bool plain = false;     // an ordinary present: as soon as the GPU finished it; else paced (game_fg_pacing)
+    bool own = false;       // paced: the runtime's own frame generation (FSR 3.1 / LSFG at present), not the game's
+    bool fg_gen = false;    // paced: a generated frame (it goes out before the real one)
+    uint32_t parts = 2;     // paced: presents per game frame
+    int64_t step_ns = 0;    // paced: the time between the presents of the game frame
+    uint64_t frame = 0;     // the game's frame generation: the game frame (game_fg::current_frame) of the pair
     PresentGate gate;       // plain: event values to wait for after the GPU (present_gate::hold releases the events)
 };
 // Checked by -Wthread-safety (core/thread_annotations.hpp): every access below must hold g_mtx. The predicates of
 // the condition-variable waits run with it held, which a lambda cannot declare.
 std::mutex g_mtx;
-std::condition_variable g_cv, g_idle_cv;
+std::condition_variable g_cv;
 std::deque<Item> g_items MLR_GUARDED_BY(g_mtx);
 bool g_started MLR_GUARDED_BY(g_mtx) = false;
-bool g_flush MLR_GUARDED_BY(g_mtx) = false;
-bool g_busy MLR_GUARDED_BY(g_mtx) = false;
 
-MLR_NO_THREAD_SAFETY_ANALYSIS void present_paced(UniqueLock& lk, const Item& it, int64_t step_ns);
+void present_paced(const Item& it);
 
 void thread_main() {
     pthread_setname_np(pthread_self(), "mlr-fg-pacer");
@@ -872,15 +909,8 @@ void thread_main() {
     UniqueLock lk(g_mtx);
     for (;;) {
         g_cv.wait(lk.std_lock(), []() MLR_NO_THREAD_SAFETY_ANALYSIS { return !g_items.empty(); });
-        const int64_t due = g_items.front().due_ns;
-        const int64_t now = mono_now_ns();
-        if (!g_flush && due > now) {
-            g_cv.wait_for(lk.std_lock(), std::chrono::nanoseconds(due - now),
-                          []() MLR_NO_THREAD_SAFETY_ANALYSIS { return g_flush; });
-        }
         const Item it = g_items.front();
         g_items.pop_front();
-        g_busy = true;
         lk.unlock();
         if (it.plain) {
             const bool gpu_ok = game_fg_pacing::wait_gpu(it.submit_seq, game_fg_pacing::kGpuWaitMaxNs);
@@ -888,32 +918,23 @@ void thread_main() {
             present_gate::hold(it.gate);  // the game's own pacing (FSR 3 frame generation): see PresentGate
             const int64_t at = mono_now_ns();
             present_image_now(it.image_index, it.swap_gen, it.wait_sem, it.submit_seq, /*gpu_done=*/gpu_ok);
-            plain_present_stats::note(it.due_ns, gpu_done - it.due_ns, !gpu_ok, at, mono_now_ns() - at);
-        } else if (!it.game_fg) {
-            present_image_now(it.image_index, it.swap_gen, it.wait_sem, it.submit_seq);
+            plain_present_stats::note(it.commit_ns, gpu_done - it.commit_ns, !gpu_ok, at, mono_now_ns() - at);
         } else {
-            // The game presents the generated frame (between the previous and the current real frame) first and the
-            // real one after it; both go out in that order. (0.1.162-0.1.234 the extrapolation mode reordered the pair
-            // here and showed the real frame at the game's clock; removed in 0.1.235.)
-            present_paced(lk, it, it.step_ns);
+            // The generated frame (between the previous and the current real frame) comes first and the real one after
+            // it; both go out in that order. (0.1.162-0.1.234 the extrapolation mode reordered the pair here and showed
+            // the real frame at the game's clock; removed in 0.1.235.)
+            present_paced(it);
         }
         lk.lock();
-        g_busy = false;
-        if (g_items.empty()) {
-            g_flush = false;
-            g_idle_cv.notify_all();
-        }
     }
 }
 
-// One game-fg present (called unlocked, returns unlocked): the frame must be finished on the GPU first (then
-// vkQueuePresentKHR does not wait for it with the queue lock held), and then go out no sooner than `step_ns` after
-// the previous present.
-MLR_NO_THREAD_SAFETY_ANALYSIS void present_paced(UniqueLock& lk, const Item& it, int64_t step_ns) {
+// One present of frame generation (no lock held): the frame must be finished on the GPU first (then vkQueuePresentKHR
+// does not wait for it with the queue lock held), and then go out no sooner than its step after the previous present.
+void present_paced(const Item& it) {
     const int64_t t0 = mono_now_ns();
     const bool gpu_ok = game_fg_pacing::wait_gpu(it.submit_seq, game_fg_pacing::kGpuWaitMaxNs);
     const int64_t ready = mono_now_ns();
-    lk.lock();
     // Behind = more presents queued and already finished on the GPU. A queued frame still being rendered is the normal
     // state when the GPU is the bottleneck (the CPU commits a frame ahead), and the pair partner of this present
     // finishes right after it (its command buffer only composites): neither is a backlog. 0.1.156 counted any two
@@ -922,19 +943,20 @@ MLR_NO_THREAD_SAFETY_ANALYSIS void present_paced(UniqueLock& lk, const Item& it,
     // frames reached the display together (37 of 298 in log 012555, seen as the picture "tearing" while the camera
     // turned). Two game frames behind still sends at once.
     const uint64_t done_seq = g_completed_seq.load(std::memory_order_acquire);
-    const bool backlog = g_flush || (g_items.size() >= 4 && done_seq >= g_items[3].submit_seq);
-    const bool behind = !backlog && g_items.size() >= 2 && done_seq >= g_items[1].submit_seq;
-    const int64_t step = behind ? step_ns * 3 / 5 : step_ns;
-    const int64_t target = game_fg_pacing::slot(ready, step, backlog, behind, it.step_ns);
-    if (target > ready) {
-        g_cv.wait_for(lk.std_lock(), std::chrono::nanoseconds(target - ready),
-                      []() MLR_NO_THREAD_SAFETY_ANALYSIS { return g_flush; });
+    const size_t parts = it.parts;
+    bool backlog = false, behind = false;
+    {
+        std::lock_guard lk(g_mtx);
+        backlog = g_items.size() >= 2 * parts && done_seq >= g_items[2 * parts - 1].submit_seq;
+        behind = !backlog && g_items.size() >= parts && done_seq >= g_items[parts - 1].submit_seq;
     }
-    lk.unlock();
+    const int64_t step = behind ? it.step_ns * 3 / 5 : it.step_ns;
+    const int64_t target = game_fg_pacing::slot(ready, step, backlog, behind, it.step_ns);
+    if (target > ready) std::this_thread::sleep_for(std::chrono::nanoseconds(target - ready));
     const int64_t at = mono_now_ns();
     present_image_now(it.image_index, it.swap_gen, it.wait_sem, it.submit_seq, /*gpu_done=*/gpu_ok);
     const int64_t done = mono_now_ns();
-    game_fg_pacing::note_present(it.due_ns, ready - t0, !gpu_ok, at - ready, at, done - at, it.fg_gen);
+    game_fg_pacing::note_present(it.commit_ns, ready - t0, !gpu_ok, at - ready, at, done - at, it.fg_gen, it.own);
     if (it.frame) game_fg::note_shown(it.frame, it.fg_gen, at);
 }
 
@@ -946,16 +968,6 @@ void enqueue(const Item& it) {
     }
     g_items.push_back(it);
     g_cv.notify_all();
-}
-
-// Presents everything still waiting, now, and returns when it is out.
-void flush() {
-    UniqueLock lk(g_mtx);
-    if (!g_started || (g_items.empty() && !g_busy)) return;
-    g_flush = true;
-    g_cv.notify_all();
-    g_idle_cv.wait(lk.std_lock(), []() MLR_NO_THREAD_SAFETY_ANALYSIS { return g_items.empty() && !g_busy; });
-    g_flush = false;
 }
 
 }  // namespace fg_pacer
@@ -997,7 +1009,6 @@ void present_after_commit(const PendingPresent& pp) {
         // The game's own frame generation: in order through the pacer, which shows it once the GPU finished it and
         // half the game's time step after the previous present (game_fg_pacing).
         fg_pacer::Item it{pp.image_index, pp.swap_gen, pp.wait_sem, pp.submit_seq, commit_ns};
-        it.game_fg = true;
         // The game's MetalFX frame interpolation goes through the same present loop and event waits; game_fg_pacing
         // already spaces these presents (verified 0.1.168), so the gate is not held on top of it.
         if (pp.gate.n) {
@@ -1039,11 +1050,9 @@ void present_after_commit(const PendingPresent& pp) {
             stage0::note_pace(stage0::kPaceLowLatency, t0, mono_now_ns());
         }
     } else {
-        present_gate::release(pp.gate);  // our own frame generation (LSFG) presents on its own schedule
-        fg_pacer::flush();
-        in_flight::push(pp.submit_seq, 1);
+        present_gate::release(pp.gate);  // our own frame generation (FSR 3.1 / LSFG) presents on its own schedule
         // The game's frame period as measured (smoothed; a gap over 250 ms starts it again): the generated frames
-        // and the real one are spread evenly over it.
+        // and the real one are spread evenly over it, from the moment the GPU finished them (game_fg_pacing).
         static std::mutex s_period_mtx;
         static int64_t s_last_ns = 0;
         static double s_period_ns = 0.0;
@@ -1062,14 +1071,24 @@ void present_after_commit(const PendingPresent& pp) {
             }
             s_last_ns = now;
             period_ns = s_period_ns;
-            step_ns = static_cast<int64_t>(period_ns / static_cast<double>(pp.gen_count + 1));
+            step_ns = game_fg_pacing::own_step_ns(period_ns, pp.gen_count + 1);
         }
-        // `ok` (the "Present #N ok=" log line) is the first generated frame's result: the frame itself goes out later.
-        ok = present_image_now(pp.gen_image[0], pp.swap_gen, pp.gen_sem[0], pp.submit_seq);
-        for (uint32_t g = 1; g < pp.gen_count; ++g) {
-            fg_pacer::enqueue({pp.gen_image[g], pp.swap_gen, pp.gen_sem[g], pp.submit_seq, now + step_ns * g});
+        game_fg_pacing::g_own_period_ns.store(static_cast<int64_t>(period_ns), std::memory_order_relaxed);
+        for (uint32_t g = 0; g <= pp.gen_count; ++g) {  // the generated frames in order, then the frame itself
+            const bool gen = g < pp.gen_count;
+            fg_pacer::Item it{gen ? pp.gen_image[g] : pp.image_index, pp.swap_gen, gen ? pp.gen_sem[g] : pp.wait_sem,
+                              pp.submit_seq, commit_ns};
+            it.own = true;
+            it.fg_gen = gen;
+            it.parts = pp.gen_count + 1;
+            it.step_ns = step_ns;
+            fg_pacer::enqueue(it);
         }
-        fg_pacer::enqueue({pp.image_index, pp.swap_gen, pp.wait_sem, pp.submit_seq, now + step_ns * pp.gen_count});
+        ok = true;  // the result comes later, on the pacer thread
+        // One game frame in flight, as for ordinary presents: this thread waits until the GPU finished the game frame
+        // before (one submission per game frame carries all its presents). Until 2026-12-10 nothing held the game back
+        // here and it ran ahead of the GPU (log 235401: present call to screen 33 ms with FSR, 15 ms without).
+        in_flight::wait(in_flight::push(pp.submit_seq, 1));
         static std::atomic<uint64_t> s_fg_frames{0};
         const uint64_t n = s_fg_frames.fetch_add(1, std::memory_order_relaxed) + 1;
         if (n == 1 || n % 600 == 0) {

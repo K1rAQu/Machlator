@@ -96,6 +96,7 @@ struct ChainedImportEntry {
     std::string name;
     std::string lib_name;
     bool weak = false;
+    bool weak_lookup = false;  // BIND_SPECIAL_DYLIB_WEAK_LOOKUP: coalesced over all images
     int64_t addend = 0;
     void* resolved = nullptr;
 };
@@ -221,6 +222,7 @@ bool apply_chained_fixups(
         }
         entry.name = read_cstr_safe(sym_pool, sym_pool_len, name_off);
         entry.lib_name = lib_name_from_ordinal(img.parsed, ord);
+        entry.weak_lookup = ord == macho::kOrdinalWeakLookup;
         entry.resolved = resolver.resolve(entry.lib_name, entry.name, entry.weak, uses.use_of(entry.name));
         imports.push_back(std::move(entry));
     }
@@ -335,6 +337,10 @@ bool apply_chained_fixups(
                                                                    imp.addend);
                         *reinterpret_cast<uint64_t*>(chain_addr) = val;
                         ++bound;
+                        if (imp.weak_lookup && img.parsed.header.filetype != macho::kMhExecute) {
+                            img.weak_bind_sites.push_back({reinterpret_cast<uintptr_t>(chain_addr), imp.name,
+                                                           static_cast<int64_t>(inline_addend) + imp.addend});
+                        }
                     } else {
                         // As dyld's unpackedTarget(): the top byte (high8) goes back into bits 56..63, then the
                         // slide (vmaddr targets) or the image base (offset targets) is added. Apple's libc++ sets
@@ -934,7 +940,8 @@ std::unique_ptr<LoadedImage> map_macho_image(
 // with FMemory through the host's operator delete -> abort in WebSocketClient, every start. Run once the executable's
 // exports are registered and before any initializer.
 int rebind_weak_imports(LoadedImage& img, SymbolResolver& resolver) {
-    if (!img.parsed.has_dyld_info || img.parsed.dyld_info.weak_bind_size == 0) return 0;
+    const bool from_info = img.parsed.has_dyld_info && img.parsed.dyld_info.weak_bind_size != 0;
+    if (!from_info && img.weak_bind_sites.empty()) return 0;
     // Only the data segments (never code: other threads may run it) are made writable for the rewrite.
     std::vector<const MappedSegment*> opened;
     for (const auto& ms : img.mapped_segments) {
@@ -953,7 +960,17 @@ int rebind_weak_imports(LoadedImage& img, SymbolResolver& resolver) {
     }
     std::string err;
     const auto& di = img.parsed.dyld_info;
-    const bool ok = apply_dyld_info_bind_region(img, resolver, di.weak_bind_off, di.weak_bind_size, false, true, err);
+    const bool ok = !from_info ||
+                    apply_dyld_info_bind_region(img, resolver, di.weak_bind_off, di.weak_bind_size, false, true, err);
+    // An image linked with chained fixups (macOS 12 and later) has no bind opcodes to run again: the places its weak
+    // lookups went to were kept when the chains were walked.
+    for (const WeakBindSite& s : img.weak_bind_sites) {
+        void* now = resolver.resolve(lib_name_from_ordinal(img.parsed, macho::kOrdinalWeakLookup), s.name, true);
+        if (now) {
+            *reinterpret_cast<uint64_t*>(s.at) = static_cast<uint64_t>(reinterpret_cast<intptr_t>(now) + s.addend);
+        }
+    }
+    img.weak_bind_sites = {};
     for (const MappedSegment* ms : opened) mprotect(reinterpret_cast<void*>(ms->start), ms->size, to_posix_prot(ms->initprot));
     if (!ok) {
         MLR_LOGW(kTag, "%s: weak binds not coalesced with the executable: %s", img.parsed.path.c_str(), err.c_str());

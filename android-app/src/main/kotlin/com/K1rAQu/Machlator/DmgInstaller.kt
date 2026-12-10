@@ -368,7 +368,11 @@ class DmgInstaller(private val journalDir: File) {
     fun abandon() {
         val p = readJournal()
         val s = readState()
-        if (p != null) {
+        if (p != null && s.finished) {
+            // The game is complete; only the last step (the image and the journal) was cut off by a kill. A cancel
+            // then ends that step: the finished game is never deleted as "what was unpacked so far".
+            if (!p.keepImage && p.dest.isDirectory) p.image.delete()
+        } else if (p != null) {
             p.dest.deleteRecursively()
             if (s.cutStarted && !p.keepImage) p.image.delete()
         }
@@ -591,7 +595,15 @@ class DmgInstaller(private val journalDir: File) {
             if (plan.dest.exists()) throw InstallException("${plan.dest} already exists")
             writeJournal(plan)
         }
-        val state = readState()
+        var state = readState()
+        if (state.finished) {
+            if (plan.dest.isDirectory) {
+                // Killed after the game was complete and before the journal went: only that is left to do (the image
+                // may be gone already, so nothing below could run).
+                return finish(plan, progress)
+            }
+            state = State()  // the finished game was deleted since: from the beginning, if the image is still there
+        }
         if (!plan.image.isFile) throw InstallException("the image ${plan.image} is gone")
         val layout = Layout(plan.chunks)
         if (!plan.keepImage && state.cutStarted) {
@@ -750,10 +762,16 @@ class DmgInstaller(private val journalDir: File) {
         linksNotMade = BundleLinks.materialize(plan.dest, plan.links)
         state.finished = true
         writeState(state)
+        return finish(plan, progress)
+    }
+
+    /** The last step, after the state says "finished": the rest of the image and the journal go. */
+    private fun finish(plan: Plan, progress: (Long, Long) -> Unit): Outcome {
         if (!plan.keepImage) plan.image.delete()
         journalFile.delete()
         stateFile.delete()
-        progress(layout.storedBytes, layout.storedBytes)
+        val bytes = Layout(plan.chunks).storedBytes
+        progress(bytes, bytes)
         return Outcome.DONE
     }
 

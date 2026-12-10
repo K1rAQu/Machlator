@@ -120,7 +120,9 @@ class SavesUi(
 
     private fun export(uri: Uri) {
         val r = runCatching {
-            activity.contentResolver.openOutputStream(uri)?.use { SaveArchive.export(home, it, archiveInfo()) }
+            // "wt": a file chosen to be replaced is emptied first; "w" alone may leave the old archive's tail after
+            // the new one, and the zip cannot be read then.
+            (runCatching { activity.contentResolver.openOutputStream(uri, "wt") }.getOrNull() ?: activity.contentResolver.openOutputStream(uri))?.use { SaveArchive.export(home, it, archiveInfo()) }
                 ?: error("no output stream")
         }
         r.onSuccess { m -> toast(tr("Saves exported: ", "Сохранения выгружены: ", "Збереження вивантажено: ") + filesText(m.files.size)) }

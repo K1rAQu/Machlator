@@ -7,11 +7,26 @@
 // --- Library & Functions ---
 // make_object: `parsed` (a copy of every function's bitcode) is destroyed when the game releases the library.
 // Until 0.1.95 the object was freed without running its destructor.
+// An NSError with a description, for the calls that fail with one.
+void* make_ns_error(const char* domain, int64_t code, const std::string& text) {
+    using MsgObjKey = void* (*)(void*, objc::SEL, void*, void*);
+    using MsgErr = void* (*)(void*, objc::SEL, void*, int64_t, void*);
+    void* dict_cls = objc::lookup_class("NSDictionary");
+    void* err_cls = objc::lookup_class("NSError");
+    if (!dict_cls || !err_cls) return nullptr;
+    void* info = reinterpret_cast<MsgObjKey>(objc::mlr_objc_msgSend)(
+        dict_cls, objc::register_selector("dictionaryWithObject:forKey:"), frameworks::cf_make_string(text),
+        frameworks::cf_make_string("NSLocalizedDescription"));
+    return reinterpret_cast<MsgErr>(objc::mlr_objc_msgSend)(err_cls,
+                                                            objc::register_selector("errorWithDomain:code:userInfo:"),
+                                                            frameworks::cf_make_string(domain), code, info);
+}
+
 MlrMTLLibrary* alloc_mtl_library() {
     return objc::make_object<MlrMTLLibrary>(g_cls_library);
 }
 
-void* dev_new_library_with_data(MlrMTLDevice*, objc::SEL, void* dispatch_data, void** /*error*/) {
+void* dev_new_library_with_data(MlrMTLDevice*, objc::SEL, void* dispatch_data, void** error) {
     if (!dispatch_data) return nullptr;
     const uint8_t* bytes = nullptr;
     size_t size = 0;
@@ -31,6 +46,7 @@ void* dev_new_library_with_data(MlrMTLDevice*, objc::SEL, void* dispatch_data, v
             lib->parsed.functions.push_back(std::move(fn));
         } else {
             MLR_LOGE(kTag, "newLibraryWithData failed: %s", err.c_str());
+            if (error) *error = make_ns_error("MTLLibraryErrorDomain", 1, "Invalid library data: " + err);
             objc::release_object(lib);
             return nullptr;
         }
@@ -38,11 +54,14 @@ void* dev_new_library_with_data(MlrMTLDevice*, objc::SEL, void* dispatch_data, v
     return lib;
 }
 
-void* dev_new_library_with_file(MlrMTLDevice*, objc::SEL, void* ns_path, void** /*error*/) {
+// A file that is missing or holds no functions gives nil and an error, as on a Mac (up to 0.3.7: a library without
+// functions, so the game went on to a nil function and stopped far from the cause).
+void* dev_new_library_with_file(MlrMTLDevice*, objc::SEL, void* ns_path, void** error) {
     auto* path_str = objc::mlr_objc_msgSend(ns_path, objc::register_selector("UTF8String"));
     const char* path = reinterpret_cast<const char*>(path_str);
     MLR_LOGI(kTag, "newLibraryWithFile: %s", path ? path : "<null>");
     auto* lib = alloc_mtl_library();
+    std::string err = "the file cannot be read";
     if (path && !vfs::ensure_file(path)) MLR_LOGE(kTag, "newLibraryWithFile: the PC did not deliver %s", path);
     if (path) {
         std::ifstream ifs(path, std::ios::binary | std::ios::ate);
@@ -52,13 +71,19 @@ void* dev_new_library_with_file(MlrMTLDevice*, objc::SEL, void* ns_path, void** 
                 std::vector<uint8_t> bytes(static_cast<size_t>(sz));
                 ifs.seekg(0);
                 if (ifs.read(reinterpret_cast<char*>(bytes.data()), sz)) {
-                    std::string err;
+                    err = "no functions in it";
                     if (!parse_metallib(bytes.data(), bytes.size(), lib->parsed, err)) {
                         MLR_LOGW(kTag, "newLibraryWithFile parse warning: %s", err.c_str());
                     }
                 }
             }
         }
+    }
+    if (lib->parsed.functions.empty()) {
+        MLR_LOGE(kTag, "newLibraryWithFile: %s: %s; nil returned", path ? path : "<null>", err.c_str());
+        if (error) *error = make_ns_error("MTLLibraryErrorDomain", 1, std::string("library not found: ") + err);
+        objc::release_object(lib);
+        return nullptr;
     }
     return lib;
 }
@@ -69,13 +94,29 @@ void* dev_new_library_with_url(MlrMTLDevice* self, objc::SEL sel, void* ns_url, 
     return dev_new_library_with_file(self, sel, ns_path, error);
 }
 
-void* dev_new_default_library(MlrMTLDevice*, objc::SEL) {
-    MLR_LOGI(kTag, "newDefaultLibrary called");
-    return alloc_mtl_library();
+// The default library of a bundle is its Resources/default.metallib (Xcode's name for the app's own shaders).
+void* dev_new_default_library_bundle(MlrMTLDevice* self, objc::SEL sel, void* bundle, void** error) {
+    using MsgObjObj = void* (*)(void*, objc::SEL, void*, void*);
+    if (!bundle) {
+        if (void* cls = objc::lookup_class("NSBundle")) {
+            bundle = objc::mlr_objc_msgSend(cls, objc::register_selector("mainBundle"));
+        }
+    }
+    void* path = bundle ? reinterpret_cast<MsgObjObj>(objc::mlr_objc_msgSend)(
+                              bundle, objc::register_selector("pathForResource:ofType:"),
+                              frameworks::cf_make_string("default"), frameworks::cf_make_string("metallib"))
+                        : nullptr;
+    if (!path) {
+        MLR_LOGW(kTag, "newDefaultLibrary: the bundle has no default.metallib; nil returned");
+        if (error) *error = make_ns_error("MTLLibraryErrorDomain", 6, "no default library was found");
+        return nullptr;
+    }
+    MLR_LOGI(kTag, "newDefaultLibrary: the bundle's default.metallib");
+    return dev_new_library_with_file(self, sel, path, error);
 }
 
-void* dev_new_default_library_bundle(MlrMTLDevice* self, objc::SEL sel, void*, void**) {
-    return dev_new_default_library(self, sel);
+void* dev_new_default_library(MlrMTLDevice* self, objc::SEL sel) {
+    return dev_new_default_library_bundle(self, sel, nullptr, nullptr);
 }
 
 std::vector<uint8_t> make_stub_spirv_bytes(ShaderStage stage) {
@@ -494,17 +535,7 @@ void msl_defines_from_options(void* options, msl::MslOptions& out) {
 
 // MTLLibraryErrorDomain / MTLLibraryErrorCompileFailure (3) with the compiler's "line:col: message".
 void* make_msl_compile_error(const std::string& text) {
-    using MsgObjKey = void* (*)(void*, objc::SEL, void*, void*);
-    using MsgErr = void* (*)(void*, objc::SEL, void*, int64_t, void*);
-    void* dict_cls = objc::lookup_class("NSDictionary");
-    void* err_cls = objc::lookup_class("NSError");
-    if (!dict_cls || !err_cls) return nullptr;
-    void* info = reinterpret_cast<MsgObjKey>(objc::mlr_objc_msgSend)(
-        dict_cls, objc::register_selector("dictionaryWithObject:forKey:"), frameworks::cf_make_string(text),
-        frameworks::cf_make_string("NSLocalizedDescription"));
-    return reinterpret_cast<MsgErr>(objc::mlr_objc_msgSend)(err_cls,
-                                                            objc::register_selector("errorWithDomain:code:userInfo:"),
-                                                            frameworks::cf_make_string("MTLLibraryErrorDomain"), 3, info);
+    return make_ns_error("MTLLibraryErrorDomain", 3, text);
 }
 
 // The first lines of a source for a log line (newlines shown as " | ").

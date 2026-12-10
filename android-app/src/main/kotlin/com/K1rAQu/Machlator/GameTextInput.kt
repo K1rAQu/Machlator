@@ -43,7 +43,11 @@ class GameTextInput(ctx: Context) : View(ctx) {
         shown = false
     }
 
-    fun toggle() = if (shown && hasFocus()) hide() else show()
+    /** The system knows whether the keyboard is up; [shown] misses one closed by a gesture or by its own button. */
+    fun toggle() {
+        val up = rootWindowInsets?.isVisible(android.view.WindowInsets.Type.ime()) ?: shown
+        if (up && hasFocus()) hide() else show()
+    }
 
     override fun onCheckIsTextEditor(): Boolean = true
 

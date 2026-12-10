@@ -133,7 +133,7 @@ private:
         int count = 0;
         int max = 1;
     };
-    Conn* acquire(Pool& p, std::string* err);
+    Conn* acquire(Pool& p, std::string* err, bool fresh = false);
     void release(Pool& p, Conn* c, bool broken);
     int handle_for(Conn* c, File* f);
 

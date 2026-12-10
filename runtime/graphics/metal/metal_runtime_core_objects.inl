@@ -451,6 +451,7 @@ struct MlrCAMetalDrawable : objc::ObjcObject {
     // scaled to fit (aspect kept) and centered, with black bars around it. See record_drawable_composite.
     bool composite = false;
     bool acquire_taken = false;  // composite: acquire_sem already waited on by a submitted command buffer
+    bool shown = false;  // a committed command buffer presents it; else drawable_dtor gives its swapchain image back
     bool texture_retained = false;  // composite: holds a reference on `texture` (released by drawable_dtor)
     VkImage swap_image = VK_NULL_HANDLE;
     VkExtent2D swap_extent{};
@@ -514,6 +515,7 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     VkImage upload_image = VK_NULL_HANDLE;
     VkImageLayout upload_home = VK_IMAGE_LAYOUT_UNDEFINED;
     uint32_t upload_mips = 1, upload_layers = 1;
+    VkImageAspectFlags upload_aspect = VK_IMAGE_ASPECT_COLOR_BIT;  // every aspect of upload_image's format
     uint8_t upload_n = 0;
     struct UploadBox {
         uint32_t mip, layer;
@@ -552,6 +554,9 @@ struct MlrMTLCommandBuffer : objc::ObjcObject {
     // each kept alive until completion). Stamped with the submission number at commit (host_read_on_commit).
     std::vector<MlrMTLBuffer*> host_read_writes;
     std::atomic<uint32_t> status{0};
+    uint64_t open_serial = 0;     // cb_open_register, 0 once committed
+    uint64_t enqueue_serial = 0;  // -enqueue (note_enqueue), 0 = not called
+    std::atomic<int64_t> gpu_start_ns{0};  // when the GPU began it, as far as the CPU can tell (completion thread)
     int64_t submit_ns = 0;
     // When the last vkQueueSubmit of this command buffer returned (0 = not submitted): the earliest the GPU can have
     // started on it. submit_ns is taken when commit got its submission number (g_submit_mtx), before the init batch,

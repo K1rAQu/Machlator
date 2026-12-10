@@ -63,6 +63,10 @@ struct ObjcClass {
     IMP own_cxx_construct = nullptr;
     IMP own_cxx_destruct = nullptr;
     IMP own_dealloc = nullptr;
+    // Its own +initialize, sent before the first message (run_initialize). `initializing` is under g_initialize_mtx.
+    IMP own_initialize = nullptr;
+    std::atomic<bool> needs_initialize{false};
+    bool initializing = false;
     bool lifecycle_in_chain = false;
     // A class of the game's images from this one up overrides +alloc / +allocWithZone: (Unreal's FApplePlatformObject
     // classes take their memory from the engine's allocator and free it in their own -dealloc). With the object life
@@ -106,6 +110,10 @@ void retain_object(ObjcObject* obj);
 // under the same lock before the memory goes), then try_retain_object there.
 bool try_retain_object(ObjcObject* obj);
 void release_object(ObjcObject* obj);
+// A __weak variable of the host's own (objc_storeWeak / objc_loadWeakRetained): `slot` starts as nullptr, stays at one
+// address while it holds an object, and is set back to nullptr before its memory goes.
+void* weak_store(void** slot, void* value);
+void* weak_load_retained(void** slot);  // +1, or nullptr once the object's last reference is gone
 int64_t retain_count(const ObjcObject* obj);
 // Host objects only: `dtor` runs when the last reference is released, just before the memory is freed.
 void set_object_dtor(ObjcObject* obj, void (*dtor)(ObjcObject*));
@@ -160,7 +168,7 @@ void autorelease_frame_presented();  // the calling thread presented a frame
 // --- Autorelease checkpoint (workaround for a game bug, docs/workarounds.md) -------------------------------------
 // The game's frame-generation present thread (vm 0x103a96518) sends -nextDrawable, -commandBuffer and
 // -blitCommandEncoder in a loop without ever opening an autorelease pool, so on a pool-less thread every one of those
-// +0 objects stayed alive until the thread exits (never). register_macho_objc_metadata arms a checkpoint at the
+// +0 objects stayed alive until the thread exits (never). The Cyberpunk 2077 profile arms a checkpoint at the
 // loop's end-of-iteration std::mutex::lock call (return address vm 0x103a969c0) after checking the instruction bytes
 // there; the libc++ bridge's mutex lock calls autorelease_checkpoint with its return address. On a hit with no pool
 // open, the objects that thread autoreleased since the previous hit are released, like an @autoreleasepool around
@@ -205,6 +213,9 @@ const ObjcClass* object_class(const void* obj);
 // executable it also records the image range (call sites in log lines are given as game vm addresses) and arms the
 // autorelease checkpoint above.
 void register_macho_objc_metadata(const loader::LoadedImage& img);
+// Sends the +load of the classes and categories registered since the last call. Once the images' import stubs are
+// executable, before their static initializers.
+void run_pending_loads();
 
 // Registers all 32 libobjc.A.dylib symbols (and NSObject class/metaclass) into SymbolResolver.
 void register_objc_runtime(loader::SymbolResolver& resolver);

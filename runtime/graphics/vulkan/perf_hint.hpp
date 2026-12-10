@@ -10,7 +10,7 @@ namespace machlator::gfx::vk::perf_hint {
 // the goal is energy and heat, not fps.
 //
 // Measure (runtime audit V2, docs/runtime-audit.md): the reported actual time is the CPU time the busiest hinted
-// thread (redDispatcher*, GameThread*, the committing thread) used since the previous present, read from its thread
+// thread (named ones, GameThread*, the committing thread) used since the previous present, read from its thread
 // CPU clock; the target is the pacing period (the runtime's frame-rate limit when the caller passes one, else the
 // measured present period). GPU-bound, the CPU threads finish well inside the period, ADPF sees no lateness and stops
 // boosting the CPU. The measure up to 0.1.224 (actual = frame period minus pacing waits, target = 0.9 x GPU time per
@@ -27,8 +27,8 @@ namespace machlator::gfx::vk::perf_hint {
 void configure(bool on, bool power_efficient);
 
 // More frame threads for the hint session, by the start of their names as the kernel shows them (15 characters at
-// most). The core's own list is the committing thread and the names it has matched since 0.1.193 (redDispatcher*,
-// GameThread*); an engine module adds its engine's (Unreal: RenderThread, RHIThread), without which a game of that
+// most). The core's own list is the committing thread, GameThread* and redDispatcher* (REDengine); an engine module or a
+// profile adds its own (Unreal: RenderThread, RHIThread), without which a game of that
 // engine was hinted on one or two of the threads that build its frame. Called at start, before the session exists;
 // at most 8 prefixes, further ones are ignored and logged.
 void add_frame_thread_prefix(const char* prefix);

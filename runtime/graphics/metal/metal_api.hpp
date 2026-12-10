@@ -349,6 +349,18 @@ void set_async_compute(bool on);
 // Every generator interpolates: the frame between the previous and the real frame, shown before it (half a game frame
 // of latency, no guessing). The extrapolation mode (0.1.162-0.1.234) was removed in 0.1.235.
 void set_game_fg(uint32_t engine);
+// For a game's profile, before the game runs (off by default): the game gives its frame interpolator no motion vectors
+// when it runs without the MetalFX upscaler, but renders them into an RG16Float target next to the scene depth; the
+// interpolator then gets that texture.
+void set_velocity_pass_capture(bool on);
+
+// For a game's profile, before the game runs: `fn` is asked before every dispatchThreadgroups of the compute shader
+// whose hash starts with these 6 bytes; false skips that dispatch. `args` is the GPU address bound at buffer index 2 (the
+// top-level argument buffer of a Metal Shader Converter shader), `read` reads 8 bytes at a GPU address (false: not
+// readable by the CPU). One shader.
+using GpuReadFn = bool (*)(uint64_t addr, uint64_t* out);
+using DispatchGuardFn = bool (*)(uint64_t args, GpuReadFn read);
+void set_dispatch_guard(const uint8_t hash[6], DispatchGuardFn fn);
 
 // Frame generation at present (for games without a frame generation of their own): which engine makes the frames
 // while framegen::set_live's multiplier is 2 or 3. Launcher / in-game panel, any thread, before or while the game runs.

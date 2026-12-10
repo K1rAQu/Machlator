@@ -231,8 +231,9 @@ bool ensure_bindless_infra() {
     bindings[9].descriptorCount = kMaxRbufViews;
     bindings[9].stageFlags = VK_SHADER_STAGE_ALL;
 
-    constexpr VkDescriptorBindingFlags kBindlessFlags =
-        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+    const VkDescriptorBindingFlags kBindlessFlags =
+        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+        (g_vk->update_unused_while_pending() ? VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT : 0u);
     VkDescriptorBindingFlags bflags[10] = {kBindlessFlags, kBindlessFlags, kBindlessFlags, kBindlessFlags,
                                            kBindlessFlags, kBindlessFlags, kBindlessFlags, kBindlessFlags,
                                            kBindlessFlags, kBindlessFlags};
@@ -855,11 +856,14 @@ std::pair<uint32_t, uint32_t> texture_buffer_layout(uint64_t mtl_fmt) {
         case 53: case 54: return {4, 1};   // R32Uint / R32Sint (raw 32-bit)
         case 55: return {4, 2};            // R32Float
         case 10: return {1, 3};            // R8Unorm
-        case 13: case 14: return {1, 4};   // R8Uint / R8Sint
+        case 13: return {1, 4};            // R8Uint
+        case 14: return {1, kTexBufKindR8Sint};
         case 70: return {4, 5};            // RGBA8Unorm
-        case 73: case 74: return {4, 6};   // RGBA8Uint / RGBA8Sint
+        case 73: return {4, 6};            // RGBA8Uint
+        case 74: return {4, kTexBufKindRGBA8Sint};
         case 20: return {2, 7};            // R16Unorm (seen in 0.1.13 logs: had no access path)
-        case 23: case 24: return {2, 8};   // R16Uint / R16Sint (raw 16-bit)
+        case 23: return {2, 8};            // R16Uint (raw 16-bit)
+        case 24: return {2, kTexBufKindR16Sint};
         case 25: return {2, 9};            // R16Float
         // UE4 vertex-factory SRVs (Lies of P 0.1.37 log: tangents RGBA8Snorm, UVs RG32Float, RGBA32Float).
         case 72: return {4, 10};           // RGBA8Snorm
@@ -1170,7 +1174,8 @@ void realize_constexpr_samplers() {
         sci.maxAnisotropy = aniso ? std::min(static_cast<float>(cs.max_anisotropy), g_vk->max_sampler_anisotropy()) : 1.0f;
         // mip_filter::none samples level 0 only (as MTLSamplerMipFilterNotMipmapped).
         sci.minLod = cs.mip_filter == 0 ? 0.0f : cs.lod_min;
-        sci.maxLod = cs.mip_filter == 0 ? 0.0f : std::max(cs.lod_min, cs.lod_max);
+        sci.maxLod = cs.mip_filter == 0 ? 0.25f :  // 0 would make every lookup a magnification (VkSamplerCreateInfo)
+                                          std::max(cs.lod_min, cs.lod_max);
         if (cs.pixel_coord) {
             // coord::pixel: Vulkan unnormalizedCoordinates constraints (VUID-01072..01077).
             sci.unnormalizedCoordinates = VK_TRUE;

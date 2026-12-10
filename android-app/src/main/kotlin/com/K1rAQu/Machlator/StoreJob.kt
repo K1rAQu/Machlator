@@ -32,6 +32,8 @@ object StoreJob {
         @Volatile var pauseNote: String? = null; internal set
         /** Paused because a game was started: continued when the player is back in the launcher. */
         @Volatile internal var afterGame = false
+        /** What paused it passed (Wi-Fi is back, the game ended) before its worker had ended: it goes on as soon as that ends. */
+        @Volatile internal var resumeOnEnd = false
         /** Waits for a network that is not mobile or metered ([StoreNet]): continued by itself when one is there. */
         @Volatile var waitWifi = false; internal set
         /** Paused after the servers did not answer for a long time: continued by itself at this time (System.currentTimeMillis). */
@@ -133,6 +135,8 @@ object StoreJob {
         if (list.isNotEmpty()) log("downloads kept from before: ${list.joinToString { "${it.store} ${it.id}" }}")
     }
 
+    /** Under the lock: the screens and the download's thread write the same file. */
+    @Synchronized
     private fun save(ctx: Context) {
         runCatching {
             val f = descriptor(ctx)
@@ -186,7 +190,7 @@ object StoreJob {
     fun resume(ctx: Context, job: Job) {
         synchronized(this) {
             if (job.state != State.PAUSED && job.state != State.FAILED) return
-            job.error = null; job.stop = false; job.pauseNote = null; job.afterGame = false; job.waitWifi = false; job.retryAt = 0L
+            job.error = null; job.stop = false; job.resumeOnEnd = false; job.pauseNote = null; job.afterGame = false; job.waitWifi = false; job.retryAt = 0L
             // What the store prepared before the pause may hold a connection that is gone: it is asked for again.
             job.plan = null; job.source = null
             job.state = State.QUEUED
@@ -194,6 +198,17 @@ object StoreJob {
         onChange?.invoke()
         pump(ctx.applicationContext)
         DownloadService.sync(ctx.applicationContext)
+    }
+
+    /**
+     * What paused the download has passed: it goes on, at once or - its worker has not ended yet (a chunk under way may
+     * take a minute) - when that worker ends. Until 0.3.8 such a download stayed paused for good.
+     */
+    private fun resumeWhenStopped(ctx: Context, job: Job) {
+        synchronized(this) {
+            if (job.stopping && !job.discarding) { job.resumeOnEnd = true; return }
+        }
+        if (job.state == State.PAUSED) resume(ctx, job)
     }
 
     fun phaseOf(s: State) = DownloadControl.Phase.valueOf(s.name)
@@ -220,6 +235,7 @@ object StoreJob {
     fun pause(ctx: Context, job: Job) {
         log("download: ${job.store} ${job.id}: pause asked (${job.state})")
         synchronized(this) {
+            job.resumeOnEnd = false
             if (job.pauseNote == null) { job.waitWifi = false; job.retryAt = 0L }  // the player's own pause
             when (job.state) {
                 State.RUNNING, State.PREPARING -> { job.stop = true; job.prep?.cancel() }  // the worker ends it as PAUSED
@@ -255,7 +271,7 @@ object StoreJob {
 
     /** The player is back in the launcher and no game runs: what [pauseForGame] paused goes on. */
     fun resumeAfterGame(ctx: Context) {
-        for (j in jobs) if (j.afterGame && j.state == State.PAUSED) resume(ctx, j)
+        for (j in jobs) if (j.afterGame) resumeWhenStopped(ctx, j)
     }
 
     private fun installedAppDirs(ctx: Context): List<String> = runCatching { GameLibrary.load(ctx).map { it.appDir } }.getOrDefault(emptyList())
@@ -276,8 +292,16 @@ object StoreJob {
             jobs = jobs.filter { it !== job }
             save(app)
         }
-        val which = if (delete) DownloadControl.filesToDelete(job.plan?.files?.map { it.path }, destCreated(app, job)) else emptyList()
-        val folders = job.plan?.folders.orEmpty()
+        // After a restart of the app the store's list is not loaded: the copy of it in the journal's folder is read.
+        val kept = if (delete && job.plan == null) readPlanList(app, job) else null
+        val which = if (delete) DownloadControl.filesToDelete(job.plan?.files?.map { it.path } ?: kept?.first, destCreated(app, job)) else emptyList()
+        val folders = job.plan?.folders ?: kept?.second.orEmpty()
+        if (delete && which != null && which.isEmpty() && job.done > 0 && File(job.dest).exists()) {
+            log("download: ${job.dest} was there before the download and what the download put there is not known: nothing deleted")
+            notice = tr("${job.name}: the folder ${job.dest} was there before the download, so its files were not deleted.",
+                "${job.name}: папка ${job.dest} была до загрузки, поэтому её файлы не удалены.",
+                "${job.name}: папка ${job.dest} була до завантаження, тому її файли не видалено.")
+        }
         journalDir(app, job.store, job.id).deleteRecursively()
         job.discarding = false
         val cleanup = if (delete) Cleanup("${job.store}_${job.id}", job.name, job.dest) else null
@@ -313,6 +337,8 @@ object StoreJob {
             } finally {
                 synchronized(this) { cleanups = cleanups.filter { it !== cleanup } }
                 onChange?.invoke()
+                pump(app)  // a download of the same folder waited for this
+                DownloadService.sync(app)
             }
         }, "mlr-store-discard").start()
         pump(app)
@@ -339,9 +365,9 @@ object StoreJob {
                 pause(app, j)
             }
         } else if (online) {
-            for (j in jobs) if (j.waitWifi && j.state == State.PAUSED) {
+            for (j in jobs) if (j.waitWifi && (j.state == State.PAUSED || j.stopping)) {
                 log("network: ${j.store} ${j.id} continues (a network that may be used is there)")
-                resume(app, j)
+                resumeWhenStopped(app, j)
             }
         }
         onChange?.invoke()
@@ -384,6 +410,11 @@ object StoreJob {
         }
     }
 
+    private fun beingDeleted(dest: String): Boolean {
+        val d = File(dest).absolutePath + File.separator
+        return cleanups.any { val c = File(it.dest).absolutePath + File.separator; d.startsWith(c, true) || c.startsWith(d, true) }
+    }
+
     /** Starts the next download in the line when none is at work. */
     private fun pump(app: Context) {
         val job: Job
@@ -398,7 +429,9 @@ object StoreJob {
                 }
                 job = jobs.first()
             } else {
-                job = jobs.firstOrNull { it.state == State.QUEUED } ?: return
+                // A folder still being emptied (a cancelled download) is not written to: the deleting thread goes by
+                // paths and would take the new download's files with it. Its end calls pump again.
+                job = jobs.firstOrNull { it.state == State.QUEUED && !beingDeleted(it.dest) } ?: return
                 job.state = State.PREPARING
             }
         }
@@ -425,7 +458,10 @@ object StoreJob {
 
     private fun end(app: Context, job: Job, state: State, error: String?) {
         val after: DownloadControl.After
+        val goOn: Boolean
         synchronized(this) {
+            goOn = job.resumeOnEnd && state == State.PAUSED
+            job.resumeOnEnd = false
             job.error = error
             job.speed = 0
             job.note = null
@@ -438,6 +474,7 @@ object StoreJob {
             return
         }
         save(app)
+        if (goOn && jobs.any { it === job }) { resume(app, job); return }
         onChange?.invoke()
         pump(app)
     }
@@ -455,11 +492,34 @@ object StoreJob {
         return when { File(jd, DEST_CREATED).exists() -> true; File(jd, DEST_EXISTED).exists() -> false; else -> null }
     }
 
+    /** The files and folders of the store's list ("f" / "d" lines), for a removal after a restart ([discard]). */
+    private fun writePlanList(app: Context, job: Job, plan: StoreDownload.Plan) {
+        runCatching {
+            val f = File(journalDir(app, job.store, job.id).apply { mkdirs() }, PLAN_LIST)
+            val tmp = File(f.path + ".tmp")
+            tmp.bufferedWriter().use { w ->
+                for (x in plan.files) if ('\n' !in x.path) { w.write("f\t"); w.write(x.path); w.write("\n") }
+                for (d in plan.folders) if ('\n' !in d) { w.write("d\t"); w.write(d); w.write("\n") }
+            }
+            tmp.renameTo(f)
+        }.onFailure { log("download: ${job.store} ${job.id}: the list of files not kept: $it") }
+    }
+
+    private fun readPlanList(app: Context, job: Job): Pair<List<String>, List<String>>? = runCatching {
+        val f = File(journalDir(app, job.store, job.id), PLAN_LIST)
+        if (!f.isFile) return null
+        val files = ArrayList<String>(); val folders = ArrayList<String>()
+        f.forEachLine { l -> if (l.startsWith("f\t")) files += l.substring(2) else if (l.startsWith("d\t")) folders += l.substring(2) }
+        files to folders
+    }.getOrNull()
+
+    private const val PLAN_LIST = "files.txt"
     private const val DEST_CREATED = "dest_created"
     private const val DEST_EXISTED = "dest_existed"
 
     private fun run(app: Context, job: Job, plan: StoreDownload.Plan, source: StoreDownload.Source) {
         markDest(app, job)
+        writePlanList(app, job, plan)
         job.state = State.RUNNING
         job.total = plan.bytes
         onChange?.invoke()
@@ -532,6 +592,19 @@ object StoreJob {
             end(app, job, state, error)
         }, "mlr-store-download").start()
     }
+
+    /** The folder a store's installed game really is in; null when it is not installed from that store. */
+    private fun installedDir(ctx: Context, store: String, id: String): File? = runCatching { GameLibrary.load(ctx) }.getOrDefault(emptyList())
+        .firstOrNull { it.installedBy == store && it.storeAppId == id && it.installDir.isNotEmpty() }
+        ?.let { File(it.installDir) }?.takeIf { it.isDirectory }
+
+    /** Where an installed game's folder stands: add-ons and repairs go there, not into the folder for new games. */
+    fun installedParent(ctx: Context, store: String, id: String): File? = installedDir(ctx, store, id)?.parentFile
+
+    /** The folder of a download inside [parent]: the installed game's own one when it is there (the store may name the
+     *  game differently by now), else the one named after the game. */
+    fun destFor(ctx: Context, store: String, id: String, parent: File, gameName: String, fallback: String): File =
+        installedDir(ctx, store, id)?.takeIf { it.parentFile?.absolutePath == parent.absolutePath } ?: folderFor(parent, gameName, fallback)
 
     /** The folder a game is downloaded into, inside the folder for installed games. */
     fun folderFor(parent: File, gameName: String, fallback: String): File =

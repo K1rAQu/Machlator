@@ -679,7 +679,7 @@ class StoreTab(
 
     /** Reads the game's file lists, looks at its executable, then asks before anything is downloaded. */
     private fun askInstall(game: SteamSession.Game, into: File?) {
-        val parent = into ?: DmgInstallUi.defaultInstallDir(activity)
+        val parent = into ?: StoreJob.installedParent(activity, "steam", game.appId.toString()) ?: DmgInstallUi.defaultInstallDir(activity)
         if (preparing.isNotEmpty() || !folderUsable(parent)) return
         // The network first (its question, if any), then the preparation window: never two windows at once.
         StoreNet.gate(activity, game.name, go = {
@@ -695,13 +695,13 @@ class StoreTab(
                 }
             }
         }, waitForWifi = {
-            StoreJob.enqueueWaiting(activity, "steam", game.appId.toString(), game.name, StoreJob.folderFor(parent, game.name, "Steam ${game.appId}"))
+            StoreJob.enqueueWaiting(activity, "steam", game.appId.toString(), game.name, StoreJob.destFor(activity, "steam", game.appId.toString(), parent, game.name, "Steam ${game.appId}"))
             renderRows()
         })
     }
 
     private fun askInstallGog(game: GogSession.Game, into: File?) {
-        val parent = into ?: DmgInstallUi.defaultInstallDir(activity)
+        val parent = into ?: StoreJob.installedParent(activity, "gog", game.id) ?: DmgInstallUi.defaultInstallDir(activity)
         if (preparing.isNotEmpty() || !folderUsable(parent)) return
         StoreNet.gate(activity, game.title, go = {
             withPrepWindow("gog_${game.id}", game.title, "MLR_GOG") { prep, done ->
@@ -713,7 +713,7 @@ class StoreTab(
                 }
             }
         }, waitForWifi = {
-            StoreJob.enqueueWaiting(activity, "gog", game.id, game.title, StoreJob.folderFor(parent, game.title, "GOG ${game.id}"))
+            StoreJob.enqueueWaiting(activity, "gog", game.id, game.title, StoreJob.destFor(activity, "gog", game.id, parent, game.title, "GOG ${game.id}"))
             renderGogRows()
         })
     }
@@ -1175,7 +1175,7 @@ class StoreTab(
     }
 
     private fun askInstallEpic(game: EpicSession.Game, into: File?) {
-        val parent = into ?: DmgInstallUi.defaultInstallDir(activity)
+        val parent = into ?: StoreJob.installedParent(activity, "epic", game.appName) ?: DmgInstallUi.defaultInstallDir(activity)
         if (preparing.isNotEmpty() || !folderUsable(parent)) return
         StoreNet.gate(activity, game.title, go = {
             withPrepWindow("epic_${game.appName}", game.title, "MLR_EPIC") { prep, done ->
@@ -1190,7 +1190,7 @@ class StoreTab(
                 }
             }
         }, waitForWifi = {
-            StoreJob.enqueueWaiting(activity, "epic", game.appName, game.title, StoreJob.folderFor(parent, game.title, "Epic ${game.appName}"))
+            StoreJob.enqueueWaiting(activity, "epic", game.appName, game.title, StoreJob.destFor(activity, "epic", game.appName, parent, game.title, "Epic ${game.appName}"))
             renderEpicRows()
         })
     }

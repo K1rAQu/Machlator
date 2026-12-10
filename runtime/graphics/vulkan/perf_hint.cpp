@@ -149,6 +149,9 @@ constexpr uint32_t kMaxExtraPrefixes = 8;
 char g_extra_prefix[kMaxExtraPrefixes][16] = {};
 std::atomic<uint32_t> g_extra_prefix_n{0};
 
+// REDengine's job workers (redDispatcher1-7): an engine's name, not one game's, so every REDengine game gets it.
+constexpr const char* kRedEngineWorker = "redDispatcher";
+
 bool has_extra_prefix(const std::string& name) {
     const uint32_t n = std::min(g_extra_prefix_n.load(std::memory_order_acquire), kMaxExtraPrefixes);
     for (uint32_t i = 0; i < n; ++i) {
@@ -209,8 +212,8 @@ bool auto_skipped(const std::string& name) {
     return false;
 }
 
-// The game's frame threads: its job workers (redDispatcher*), its GameThread*s, the threads an engine module named
-// (counted with the GameThreads), the committing thread and, when `auto_state` is given (the scanner), the busiest of
+// The game's frame threads: redDispatcher* (REDengine) and those an engine module or profile named (counted in `workers`), its
+// GameThread*s, the committing thread and, when `auto_state` is given (the scanner), the busiest of
 // the other threads (counted in `busy`).
 std::vector<int32_t> scan_threads(int32_t self, uint32_t* workers, uint32_t* game_threads, AutoState* auto_state = nullptr,
                                   uint32_t* busy = nullptr) {
@@ -230,10 +233,10 @@ std::vector<int32_t> scan_threads(int32_t self, uint32_t* workers, uint32_t* gam
             if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
             const int tid = std::atoi(e->d_name);
             const std::string n = thread_comm(tid);
-            if (n.rfind("redDispatcher", 0) == 0) {
+            if (n.rfind(kRedEngineWorker, 0) == 0 || has_extra_prefix(n)) {
                 ++*workers;
                 out.push_back(tid);
-            } else if (n.rfind("GameThread", 0) == 0 || has_extra_prefix(n)) {
+            } else if (n.rfind("GameThread", 0) == 0) {
                 ++*game_threads;
                 out.push_back(tid);
             } else if (auto_state && tid != self && tid != getpid() && !n.empty() && !auto_skipped(n)) {
@@ -493,7 +496,7 @@ bool create_session(int64_t now, int64_t target) {
     const bool efficient = g_efficient.load(std::memory_order_relaxed);
     if (g_api.prefer_efficiency) eff = g_api.prefer_efficiency(g_session, efficient);
     const int64_t rate = g_api.rate ? g_api.rate(g_mgr) : -1;
-    MLR_LOGI(kTag, "ADPF (P1): hint session on %zu threads (%u redDispatcher, %u GameThread, committing thread %d), "
+    MLR_LOGI(kTag, "ADPF (P1): hint session on %zu threads (%u engine workers, %u GameThread, committing thread %d), "
              "target %.1f ms, preferred update rate %.1f ms, prefer power efficiency %s (%s)", g_tids.size(), workers,
              game_threads, static_cast<int>(gettid()), static_cast<double>(target) / 1e6,
              static_cast<double>(rate) / 1e6, efficient ? "on" : "off",
@@ -533,7 +536,7 @@ void apply_scan(int64_t now) {
             return;
         }
     }
-    MLR_LOGI(kTag, "ADPF (P1): session threads %zu -> %zu (%u redDispatcher, %u GameThread / engine-named, %u busy by "
+    MLR_LOGI(kTag, "ADPF (P1): session threads %zu -> %zu (%u engine workers, %u GameThread, %u busy by "
              "CPU time)", g_tids.size(), tids.size(), workers, game_threads, busy);
     g_tids.swap(tids);
     rebuild_probes();

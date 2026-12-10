@@ -662,8 +662,29 @@ void* lib_new_function_with_constants(MlrMTLLibrary* lib, objc::SEL sel, void* n
 // --- RenderPipelineDescriptor & RenderPipelineState ---
 // The descriptor owns its attachment array and the ten attachment objects created in -init. Until 0.1.95 they were
 // never released: a game that builds a descriptor per pass left eleven objects behind each time.
+// An attachment holds its textures, as in Metal. Until 0.3.8 they were raw pointers: a game that released a texture between
+// filling the descriptor and making the encoder handed the pass a freed object.
+void rpatt_dtor(objc::ObjcObject* o) {
+    auto* a = static_cast<MlrMTLRenderPassColorAttachment*>(o);
+    if (a->texture) objc::release_object(a->texture);
+    if (a->resolve_texture) objc::release_object(a->resolve_texture);
+    a->texture = nullptr;
+    a->resolve_texture = nullptr;
+}
+void rpatt_hold(MlrMTLRenderPassColorAttachment* a, MlrMTLTexture*& slot, MlrMTLTexture* t) {
+    if (slot == t) return;
+    if (t) {
+        objc::retain_object(t);
+        objc::set_object_dtor(a, &rpatt_dtor);
+    }
+    if (slot) objc::release_object(slot);
+    slot = t;
+}
+
 void rpdesc_dtor(objc::ObjcObject* o) {
     auto* d = static_cast<MlrMTLRenderPassDescriptor*>(o);
+    if (d->visibility_buffer) objc::release_object(static_cast<objc::ObjcObject*>(d->visibility_buffer));
+    d->visibility_buffer = nullptr;
     if (d->color_attachments) {
         for (auto* a : d->color_attachments->atts) objc::release_object(a);
         objc::release_object(d->color_attachments);
@@ -713,13 +734,13 @@ void* rpcolor_arr_at(MlrMTLRenderPassColorAttachmentArray* self, objc::SEL, uint
     }
     return self->atts[idx];
 }
-void rpcolor_set_tex(MlrMTLRenderPassColorAttachment* self, objc::SEL, MlrMTLTexture* t) { if (self) self->texture = t; }
+void rpcolor_set_tex(MlrMTLRenderPassColorAttachment* self, objc::SEL, MlrMTLTexture* t) { if (self) rpatt_hold(self, self->texture, t); }
 void rpcolor_set_load(MlrMTLRenderPassColorAttachment* self, objc::SEL, uint64_t la) { if (self) self->load_action = la; }
 void rpcolor_set_store(MlrMTLRenderPassColorAttachment* self, objc::SEL, uint64_t sa) { if (self) self->store_action = sa; }
 void rpcolor_set_clear(MlrMTLRenderPassColorAttachment* self, objc::SEL, MTLClearColor cc) { if (self) self->clear_color = cc; }
 void rpatt_copy_values(MlrMTLRenderPassColorAttachment* dst, const MlrMTLRenderPassColorAttachment* src) {
-    dst->texture = src->texture;
-    dst->resolve_texture = src->resolve_texture;
+    rpatt_hold(dst, dst->texture, src->texture);
+    rpatt_hold(dst, dst->resolve_texture, src->resolve_texture);
     dst->load_action = src->load_action;
     dst->store_action = src->store_action;
     dst->level = src->level;

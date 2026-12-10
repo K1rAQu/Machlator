@@ -207,6 +207,7 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
                 p.size == 3 && p[0] == "c" -> { val a = p[1].toIntOrNull(); val b = p[2].toIntOrNull(); if (a != null && b != null) j.chunks += key(a, b) }
                 p.size == 2 && p[0] == "v" -> p[1].toIntOrNull()?.let { j.verified += it }
                 p.size == 3 && p[0] == "x" -> { val a = p[1].toIntOrNull(); val b = p[2].toIntOrNull(); if (a != null && b != null) j.chunks -= key(a, b) }
+                p.size == 2 && p[0] == "u" -> p[1].toIntOrNull()?.let { j.verified -= it }
                 p.size == 1 && p[0] == "a" -> j.adopted = true
             }
         }
@@ -242,6 +243,32 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
     }
 
     /**
+     * Takes back what the journal says of files that are no longer there, or not of their full length (the player
+     * deleted the folder or a file of it while the download was paused). Without this [downloadMissing] would make
+     * such a file anew as an empty one of full length, skip its recorded chunks and, where it was also recorded as
+     * checked, never look at it again: the game would be installed with files full of zeros. Written to the journal
+     * before anything is created in the folder, so that a kill in between cannot bring the old records back.
+     */
+    private fun dropVanished(plan: Plan, journal: Journal, jf: File) {
+        if (journal.chunks.isEmpty() && journal.verified.isEmpty()) return
+        val lines = StringBuilder()
+        var files = 0
+        for ((fi, f) in plan.files.withIndex()) {
+            val recorded = f.chunks.indices.filter { key(fi, it) in journal.chunks }
+            val checked = fi in journal.verified
+            if (recorded.isEmpty() && !checked) continue
+            val file = File(plan.dest, f.path)
+            if (file.isFile && file.length() == f.size) continue
+            files++
+            for (ci in recorded) { lines.append("x\t$fi\t$ci\n"); journal.chunks -= key(fi, ci) }
+            if (checked) { lines.append("u\t$fi\n"); journal.verified -= fi }
+        }
+        if (files == 0) return
+        log("download: $files files the journal knew are gone from ${plan.dest} or of another length: downloaded again")
+        java.io.FileOutputStream(jf, true).use { it.write(lines.toString().toByteArray()); it.fd.sync() }
+    }
+
+    /**
      * Before a download, in its preparation: what the destination already holds of these files is looked at once
      * (every chunk of a file of the right length whose data matches its checksum is recorded as downloaded), so the
      * download does not fetch it again and the room asked for is what is really missing. Nothing is looked at, and
@@ -251,7 +278,10 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
      */
     fun adoptExisting(plan: Plan, progress: (Long, Long) -> Unit = { _, _ -> }, stop: () -> Boolean = { false }): Pair<Boolean, Journal> {
         val journal = readJournal(plan)
-        if (journal.adopted) return true to journal
+        if (journal.adopted && plan.dest.isDirectory) {
+            dropVanished(plan, journal, openJournal(plan, journal))
+            return true to journal
+        }
         if (!plan.dest.isDirectory) {
             // A journal of a folder that is gone says nothing true any more.
             if (journal.valid) { journalFile(plan).delete(); return true to Journal(ConcurrentHashMap.newKeySet(), ConcurrentHashMap.newKeySet()) }
@@ -277,6 +307,7 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         if (source.servers < 1) throw IllegalStateException("no content server")
         val journal = readJournal(plan)
         val jf = openJournal(plan, journal)
+        dropVanished(plan, journal, jf)
         if (!journal.adopted) {
             // No look at the folder yet (a first run, or the journal was lost or is of an older version of this app):
             // what the folder already holds of these files is looked at, so that it is not downloaded a second time.
@@ -589,6 +620,13 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
                     Status(((queue.peek()?.getDelay(TimeUnit.SECONDS) ?: 0L).coerceAtLeast(0L)).toInt(), reason) else null)
             }
             for (w in futures) w.get()
+        } catch (e: Throwable) {
+            // The journal could not be written, or a file not be forced to disk: the workers are ended before this
+            // returns, or they would go on writing into a folder a later run (or a removal) already works with.
+            failure.compareAndSet(null, e)
+            pool.shutdownNow()
+            runCatching { pool.awaitTermination(30, TimeUnit.SECONDS) }
+            throw e
         } finally {
             runCatching { commit() }.onFailure { failure.compareAndSet(null, it) }
             for (ch in channels.values) runCatching { ch.close() }

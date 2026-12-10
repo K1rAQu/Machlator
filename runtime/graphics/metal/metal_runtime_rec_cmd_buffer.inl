@@ -11,6 +11,7 @@ void* queue_command_buffer(MlrMTLCommandQueue*, objc::SEL) {
     // +0 like -[MTLCommandQueue commandBuffer]: the caller's pool owns the creation reference; from commit to
     // completion the completion queue holds one of its own (enqueue_completion).
     objc::set_object_dtor(cb, &cmd_buffer_dtor);
+    cb->open_serial = cb_open_register();
     objc::autorelease_object(cb);
     if (g_cb_trace_used.load(std::memory_order_relaxed) || g_breadcrumb_buf.buffer != VK_NULL_HANDLE) {
         // The allocation may reuse a never-committed command buffer's address: drop its stale traces. Since 2026-11-30
@@ -109,6 +110,7 @@ struct PsoVariantKey {
     VkPipeline pipe = VK_NULL_HANDLE;
     bool debug_vs = false;  // built with the fullscreen debug vertex stub
     bool clamp = false;     // static depthClampEnable (g_static_depth_clamp)
+    VkPrimitiveTopology topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;  // points / lines: PrimitiveClassScope
 };
 std::vector<PsoVariantKey> g_pso_variant_list;
 
@@ -138,12 +140,12 @@ void render_pso_dtor(objc::ObjcObject* o) {
 // mismatch (e.g. an sRGB PSO on a UNORM drawable) gets a variant built for the pass. Pass slots the PSO leaves
 // unused get no writes (writeMask 0), like Metal. `clamp`: the static depth-clamp variant (g_static_depth_clamp).
 VkPipeline resolve_pso_variant(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipelineState* pso, bool debug_vs,
-                               bool clamp) {
+                               bool clamp, VkPrimitiveTopology topo = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST) {
     const RtSignature sig = (enc->active_render_pass != VK_NULL_HANDLE) ? enc->active_sig : pso->sig;
     {
         std::lock_guard lock(g_pso_variant_mtx);
         for (const auto& v : g_pso_variant_list) {
-            if (v.pso == pso && v.sig == sig && v.debug_vs == debug_vs && v.clamp == clamp) return v.pipe;
+            if (v.pso == pso && v.sig == sig && v.debug_vs == debug_vs && v.clamp == clamp && v.topo == topo) return v.pipe;
         }
     }
     BlendStates blend = pso->blend;
@@ -151,7 +153,15 @@ VkPipeline resolve_pso_variant(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipe
         if (pso->sig.color[i] == VK_FORMAT_UNDEFINED) blend[i] = VkPipelineColorBlendAttachmentState{};
     }
     static std::atomic<uint32_t> s_log{0};
-    if (clamp) {
+    if (topo != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST) {
+        static std::atomic<uint64_t> s_topo{0};
+        const uint64_t n = s_topo.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 8 || (n & (n - 1)) == 0) {
+            MLR_LOGI(kTag, "PSO variant #%llu for %s: vs=%s fs=%s", static_cast<unsigned long long>(n),
+                     topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ? "points" : "lines", fn_tag(pso->vertex_fn),
+                     fn_tag(pso->fragment_fn));
+        }
+    } else if (clamp) {
         const uint64_t n = g_clamp_variants_built.fetch_add(1, std::memory_order_relaxed) + 1;
         if (n <= 8 || (n & (n - 1)) == 0) {
             MLR_LOGI(kTag, "PSO variant #%llu with static depth clamp (setDepthClipMode:Clamp, no dynamic depth clamp "
@@ -169,7 +179,7 @@ VkPipeline resolve_pso_variant(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipe
     if (pso->tess) {
         built = compile_tess_pipeline(pso->vertex_fn, pso->fragment_fn, sig, blend, pso->pipeline_layout,
                                       compat_render_pass(sig), pso->vertex_input, clamp, pso->tess_cfg);
-    } else if (!debug_vs) {
+    } else if (!debug_vs && topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST) {
         bool linked = false;
         built = gpl_fast_pipeline(pso->vertex_fn, pso->fragment_fn, pso->rasterization_enabled, sig, blend,
                                   pso->pipeline_layout, compat_render_pass(sig), pso->vertex_input, clamp, &linked);
@@ -179,20 +189,22 @@ VkPipeline resolve_pso_variant(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderPipe
         }
     }
     if (built == VK_NULL_HANDLE && !pso->tess) {
+        t_variant_topology = topo;
         built = compile_graphics_pipeline_for_rp(pso->vertex_fn, pso->fragment_fn, pso->rasterization_enabled, sig,
                                                  blend, pso->pipeline_layout, compat_render_pass(sig),
                                                  pso->vertex_input, debug_vs, clamp);
+        t_variant_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     }
     std::lock_guard lock(g_pso_variant_mtx);
     for (const auto& v : g_pso_variant_list) {
-        if (v.pso == pso && v.sig == sig && v.debug_vs == debug_vs && v.clamp == clamp) {
+        if (v.pso == pso && v.sig == sig && v.debug_vs == debug_vs && v.clamp == clamp && v.topo == topo) {
             if (built != VK_NULL_HANDLE && g_vk && g_vk->device() != VK_NULL_HANDLE) {
                 vkDestroyPipeline(g_vk->device(), built, nullptr);
             }
             return v.pipe;
         }
     }
-    g_pso_variant_list.push_back({pso, sig, built, debug_vs, clamp});
+    g_pso_variant_list.push_back({pso, sig, built, debug_vs, clamp, topo});
     return built;
 }
 
@@ -265,6 +277,42 @@ VkPipeline draw_fallback_pipeline(MlrMTLRenderCommandEncoder* enc, MlrMTLRenderP
     }
     return render_pso_main_pipeline(pso);
 }
+
+// Sets the primitive type of one draw (cmd_set_primitive_type) and, for points and lines, binds the pipeline's variant of
+// that topology class; the encoder's own pipeline is bound again when the scope ends. Until 0.3.8 point and line draws
+// were dropped. Held under the recording lock, around the draw. A vertex shader that writes no [[point_size]] leaves
+// the size of its points to the driver.
+struct PrimitiveClassScope {
+    MlrMTLRenderCommandEncoder* enc;
+    bool ok = true, swapped = false;
+    PrimitiveClassScope(MlrMTLRenderCommandEncoder* e, uint64_t prim, bool no_raster) : enc(e) {
+        ok = cmd_set_primitive_type(enc->rec, prim, no_raster);
+        MlrMTLRenderPipelineState* pso = enc->active_pso;
+        if (!ok || no_raster || prim > 2 || !pso) return;
+        const bool clamp = g_static_depth_clamp && enc->raster.depth_clip_mode == 1 &&
+                           g_depth_clamp_allowed.load(std::memory_order_relaxed);
+        const VkPipeline p = pso->tess ? VK_NULL_HANDLE : resolve_pso_variant(enc, pso, false, clamp, primitive_topology(prim));
+        if (p == VK_NULL_HANDLE) {
+            static std::atomic<uint64_t> s_failed{0};
+            const uint64_t n = s_failed.fetch_add(1, std::memory_order_relaxed) + 1;
+            if ((n & (n - 1)) == 0) {
+                MLR_LOGW(kTag, "draw with MTLPrimitiveType %llu skipped: its pipeline could not be made (%llu so far, vs=%s)",
+                         static_cast<unsigned long long>(prim), static_cast<unsigned long long>(n), fn_tag(pso->vertex_fn));
+            }
+            ok = false;
+            return;
+        }
+        vkCmdBindPipeline(enc->rec->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+        swapped = true;
+    }
+    ~PrimitiveClassScope() {
+        if (!swapped) return;
+        const VkPipeline p = enc->bound_pipeline ? enc->bound_pipeline : draw_fallback_pipeline(enc, enc->active_pso);
+        if (p != VK_NULL_HANDLE) vkCmdBindPipeline(enc->rec->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    }
+    PrimitiveClassScope(const PrimitiveClassScope&) = delete;
+    PrimitiveClassScope& operator=(const PrimitiveClassScope&) = delete;
+};
 
 // MTLLoadAction (0 DontCare, 1 Load, 2 Clear) / MTLStoreAction (0 DontCare, else stored) for depth/stencil.
 VkAttachmentLoadOp ds_load_op(uint64_t la) {

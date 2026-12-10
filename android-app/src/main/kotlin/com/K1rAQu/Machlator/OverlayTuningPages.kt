@@ -493,7 +493,7 @@ internal object GameGraphicsPage {
     @Suppress("UNUSED_PARAMETER")
     private fun groups(h: OverlayHost, item: OverlayItem) {
         val live = h.live
-        for (g in GameGraphics.groups) {
+        for (g in GameGraphics.groupsFor(h.facts.profileId)) {
             lateinit var row: OverlayRow
             row = h.selectRow(g.title, g.levels[live.gfxLevel(g)].hint,
                 // The presets are stored by their names in capitals ("OFF", "ULTRA"); on screen they read like every other label.

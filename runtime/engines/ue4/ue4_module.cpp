@@ -10,6 +10,8 @@
 #include <unistd.h>
 
 #include <cctype>
+#include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -42,6 +44,19 @@ bool has_dir_any_case(const std::string& dir, const char* name) {
 }
 
 constexpr const char* kTag = "MLR_UE4";
+
+// Replaces a settings file of the game as a whole: written next to it, flushed, renamed over it. A process killed in
+// between (the player swipes the app away) leaves the old file, never half of one.
+bool write_text_whole(const std::string& path, const std::string& text) {
+    const std::string tmp = path + ".mlr_tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    bool ok = f && std::fwrite(text.data(), 1, text.size(), f) == text.size() && std::fflush(f) == 0 && ::fsync(fileno(f)) == 0;
+    if (f && std::fclose(f) != 0) ok = false;
+    if (ok && std::rename(tmp.c_str(), path.c_str()) == 0) return true;
+    MLR_LOGW(kTag, "%s could not be written (%s); the old one stays", path.c_str(), std::strerror(errno));
+    ::unlink(tmp.c_str());
+    return false;
+}
 
 // The window / resolution keys of UGameUserSettings (UE 4 and 5) in <HOME>/Library/Application Support/Epic/<project>/
 // Saved/Config/Mac/GameUserSettings.ini. Logged at every start; a size below kMinSize is repaired to the screen the
@@ -165,9 +180,9 @@ void check_user_resolution() {
             std::ofstream bak(path + ".mlr_bak", std::ios::binary | std::ios::trunc);
             bak << src.rdbuf();
         }
-        std::ofstream out(path, std::ios::trunc);
-        for (const auto& l : lines) out << l << "\n";
-        out.close();
+        std::string text;
+        for (const auto& l : lines) text += l + "\n";
+        if (!write_text_whole(path, text)) continue;
         MLR_LOGW(kTag, "GameUserSettings (%s): window size below %d px repaired to the screen %dx%d: %s (original kept "
                  "as GameUserSettings.ini.mlr_bak)", p.c_str(), kMinSize, px_w, px_h, repaired.c_str());
     }
@@ -338,8 +353,9 @@ void apply_user_cvars() {
             out.insert(out.begin() + static_cast<std::ptrdiff_t>(at), wanted.begin(), wanted.end());
         }
         {
-            std::ofstream o(ini, std::ios::trunc);
-            for (const auto& l : out) o << l << "\n";
+            std::string text;
+            for (const auto& l : out) text += l + "\n";
+            write_text_whole(ini, text);
         }
         if (wanted.empty()) {
             ::unlink(list.c_str());

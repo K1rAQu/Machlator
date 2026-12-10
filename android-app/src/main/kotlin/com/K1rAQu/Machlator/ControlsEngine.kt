@@ -906,6 +906,13 @@ class ControlsEngine(private val sink: ControlSink) {
     fun tick(now: Long) {
         val dtMs = if (lastTick == 0L) 8L else (now - lastTick).coerceIn(1L, 100L)
         lastTick = now
+        tickNow(now, dtMs)
+        // The next movement starts a new clock: until 0.3.8 its first step counted the whole rest before it (up to
+        // 100 ms), and a mouse stick jumped at the first touch.
+        if (!busy) lastTick = 0L
+    }
+
+    private fun tickNow(now: Long, dtMs: Long) {
         val dt = dtMs / 1000f
         if (cursorPending && now >= cursorPressAt) pressCursorButton()
         for (it in items) {

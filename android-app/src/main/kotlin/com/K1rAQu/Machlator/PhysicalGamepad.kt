@@ -160,9 +160,16 @@ class PhysicalGamepad(
 
     /** True when the event came from a controller's sticks / triggers / hat and was consumed. */
     fun onMotion(ev: MotionEvent): Boolean {
-        if ((ev.source and InputDevice.SOURCE_JOYSTICK) != InputDevice.SOURCE_JOYSTICK ||
-            ev.actionMasked != MotionEvent.ACTION_MOVE || !isController(ev.device)
-        ) return false
+        if ((ev.source and InputDevice.SOURCE_JOYSTICK) != InputDevice.SOURCE_JOYSTICK || !isController(ev.device)) return false
+        if (ev.actionMasked == MotionEvent.ACTION_CANCEL) {
+            // The system took the stream away (a window over the game, a lost focus): no further event says the sticks
+            // are back at rest, so they are let go here. The buttons come as key events and keep their own state.
+            hatMask = 0
+            lx = 0f; ly = 0f; rx = 0f; ry = 0f; lt = 0f; rt = 0f
+            send()
+            return true
+        }
+        if (ev.actionMasked != MotionEvent.ACTION_MOVE) return false
         // Android: +y is down; the runtime's sticks are +y up.
         stick(axis(ev, MotionEvent.AXIS_X), axis(ev, MotionEvent.AXIS_Y)).let { (x, y) -> lx = x; ly = -y }
         // Right stick: Z / RZ on Xbox, DualShock / DualSense and most HID pads; RX / RY on the rest.

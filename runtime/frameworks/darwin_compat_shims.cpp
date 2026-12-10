@@ -53,6 +53,7 @@
 #include "frameworks_core.hpp"
 #include "steam_bridge.hpp"
 #include "av_media.hpp"
+#include "av_objects.hpp"
 #include "../vfs/net_vfs.hpp"
 
 extern "C" void* darwin_Block_copy(void* blk);
@@ -1672,12 +1673,12 @@ double cf_absolute_now() {
     clock_gettime(CLOCK_REALTIME, &ts);
     return static_cast<double>(ts.tv_sec) + ts.tv_nsec / 1e9 - kCfAbsoluteEpochOffset;
 }
+struct NSDateObj : objc::ObjcObject {
+    double abs_time;  // seconds since 2001-01-01 UTC
+};
 bool nsrl_run_mode_before_date(objc::ObjcObject* self, objc::SEL, void* mode, void* date) {
     double secs = 0.0;
     if (date) {
-        struct NSDateObj : objc::ObjcObject {
-            double abs_time;
-        };
         secs = static_cast<NSDateObj*>(date)->abs_time - cf_absolute_now();
     }
     if (self != current_run_loop()) UE4_ONCE("-[NSRunLoop runMode:beforeDate:]", "run loop of another thread");
@@ -1710,7 +1711,25 @@ thread_local objc::ObjcObject* t_current_nsthread = nullptr;
 ThreadInfo* thread_info(const void* self) {
     std::lock_guard lock(g_thread_mtx);
     ThreadInfo*& info = g_thread_infos[self];
-    if (!info) info = new ThreadInfo();
+    if (!info) {
+        info = new ThreadInfo();
+        // Goes with the object: until 0.3.8 it stayed, and a new NSThread at the same address was "already started" and
+        // its -start did nothing.
+        objc::set_object_dtor(static_cast<objc::ObjcObject*>(const_cast<void*>(self)), +[](objc::ObjcObject* o) {
+            ThreadInfo* gone = nullptr;
+            {
+                std::lock_guard l(g_thread_mtx);
+                auto it = g_thread_infos.find(o);
+                if (it == g_thread_infos.end()) return;
+                gone = it->second;
+                g_thread_infos.erase(it);
+            }
+            for (void* v : {gone->target, gone->argument, gone->dictionary.load()}) {
+                if (v) objc::release_object(static_cast<objc::ObjcObject*>(v));
+            }
+            delete gone;
+        });
+    }
     return info;
 }
 objc::ObjcObject* current_nsthread() {
@@ -1819,6 +1838,7 @@ void* nsthread_entry(void* arg) {
         msg<void>(self, "main");
     }
     i->finished = true;
+    t_current_nsthread = nullptr;
     MLR_LOGI(kTag, "NSThread %p finished -main", static_cast<void*>(self));
     objc::release_object(self);
     return nullptr;
@@ -1849,6 +1869,7 @@ void nsthread_detach_new(objc::ObjcClass*, objc::SEL, objc::SEL sel, void* targe
     objc::ObjcObject* t = objc::alloc_object(g_cls_nsthread, sizeof(objc::ObjcObject));
     nsthread_init_target(t, nullptr, target, sel, arg);
     nsthread_start(t, nullptr);
+    objc::release_object(t);  // the running thread holds it
 }
 void nsthread_sleep(objc::ObjcClass*, objc::SEL, double secs) {
     if (secs > 0) std::this_thread::sleep_for(std::chrono::microseconds(static_cast<int64_t>(secs * 1e6)));
@@ -2262,7 +2283,7 @@ void* ue4_cg_null2(void*, uint32_t) { return nullptr; }
 void* ue4_cg_session_dict() { return make_empty_dict(); }
 
 // =====================================================================================================================
-// CoreVideo: CVDisplayLink (UE4's frame pacer), CVMetalTextureCache / CVPixelBuffer (movie paths: not supported)
+// CoreVideo: CVDisplayLink (UE4's frame pacer), CVMetalTextureCache / CVPixelBuffer (movies: av_media, av_objects)
 // =====================================================================================================================
 struct CVTimeStampD {
     uint32_t version;
@@ -2281,6 +2302,7 @@ struct DisplayLinkObj : objc::ObjcObject {
     std::atomic<CVOutputCallback> callback{nullptr};
     std::atomic<void*> context{nullptr};
     std::atomic<bool> running{false};
+    std::atomic<uint32_t> run{0};  // which start the pacing thread belongs to
     uint32_t display = 1;
 };
 objc::ObjcClass* g_cls_display_link = nullptr;
@@ -2307,18 +2329,22 @@ int32_t ue4_cv_display_link_start(void* link) {
     objc::retain_object(l);
     MLR_LOGI(kTag, "CVDisplayLinkStart(%p): callback %p at %.1f Hz", link, reinterpret_cast<void*>(l->callback.load()),
              refresh_hz());
-    std::thread([l] {
+    // A start right after a stop: the old thread may still sleep in its period and would go on next to the new one
+    // (callbacks at twice the rate until 0.3.8).
+    const uint32_t mine = l->run.fetch_add(1) + 1;
+    std::thread([l, mine] {
         pthread_setname_np(pthread_self(), "CVDisplayLink");
         using clock = std::chrono::steady_clock;
         auto next = clock::now();
         int64_t frame = 0;
-        while (l->running.load(std::memory_order_relaxed)) {
+        while (l->running.load() && l->run.load() == mine) {
             const double hz = refresh_hz();
             const auto period = std::chrono::nanoseconds(static_cast<int64_t>(1e9 / hz));
             next += period;
             const auto now = clock::now();
             if (next < now) next = now + period;
             std::this_thread::sleep_until(next);
+            if (!l->running.load() || l->run.load() != mine) break;
             CVOutputCallback cb = l->callback.load();
             if (!cb) continue;
             ++frame;
@@ -2368,16 +2394,6 @@ int32_t ue4_cv_display_link_set_display(void* link, uint32_t d) {
     if (link) static_cast<DisplayLinkObj*>(link)->display = d;
     return 0;
 }
-int32_t ue4_cv_texture_cache_create(void*, void*, void*, void*, void** out) {
-    if (out) *out = nullptr;
-    UE4_ONCE("CVMetalTextureCacheCreate", "not supported (kCVReturnUnsupported)");
-    return -6668;
-}
-int32_t ue4_cv_texture_from_image(void*, void*, void*, void*, int, size_t, size_t, size_t, void** out) {
-    if (out) *out = nullptr;
-    return -6668;
-}
-void* ue4_cv_null1(void*) { return nullptr; }
 void ue4_cv_release(void* obj) { objc::release_object(static_cast<objc::ObjcObject*>(obj)); }
 
 // =====================================================================================================================
@@ -2617,14 +2633,6 @@ double ue4_cm_time_get_seconds(CMTimeD t) {
     return t.timescale ? static_cast<double>(t.value) / t.timescale : 0.0;
 }
 void* ue4_cm_null1(void*) { return nullptr; }
-int32_t ue4_mt_tap_create(void*, void*, uint32_t, void** out) {
-    if (out) *out = nullptr;
-    UE4_ONCE("MTAudioProcessingTapCreate", "not supported (error)");
-    return -50;
-}
-int32_t ue4_mt_tap_get_source_audio(void*, long, void*, void*, void*, void*) { return -50; }
-void* ue4_mt_tap_get_storage(void*) { return nullptr; }
-
 constexpr int32_t kErrSecCSUnimplemented = -67072;
 int32_t ue4_sec_code_create(void*, uint32_t, void** out) {
     if (out) *out = nullptr;
@@ -2966,7 +2974,17 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg_str("AVFoundation", "_AVMediaTypeSubtitle", "sbtl");
     reg_str("AVFoundation", "_AVMediaTypeText", "text");
     reg_str("AVFoundation", "_AVMediaTypeTimecode", "tmcd");
-    reg_str_named("AVFoundation", "_AVPlayerItemDidPlayToEndTimeNotification");
+    for (const char* s : {"_AVPlayerItemDidPlayToEndTimeNotification", "_AVPlayerItemFailedToPlayToEndTimeNotification",
+                          "_AVPlayerItemFailedToPlayToEndTimeErrorKey", "_AVPlayerItemPlaybackStalledNotification",
+                          "_AVURLAssetPreferPreciseDurationAndTimingKey", "_AVAudioTimePitchAlgorithmSpectral",
+                          "_AVAudioTimePitchAlgorithmTimeDomain", "_AVAudioTimePitchAlgorithmVarispeed"}) {
+        reg_str_named("AVFoundation", s);
+    }
+    reg_str("CoreVideo", "_kCVPixelBufferOpenGLCompatibilityKey", "OpenGLCompatibility");
+    reg_str("CoreVideo", "_kCVImageBufferPixelAspectRatioKey", "CVPixelAspectRatio");
+    reg_str("CoreVideo", "_kCVImageBufferPixelAspectRatioHorizontalSpacingKey", "HorizontalSpacing");
+    reg_str("CoreVideo", "_kCVImageBufferPixelAspectRatioVerticalSpacingKey", "VerticalSpacing");
+    reg_str("CoreMedia", "_kCMFormatDescriptionExtension_Depth", "Depth");
     reg_str("CoreVideo", "_kCVPixelBufferPixelFormatTypeKey", "PixelFormatType");
     reg_str("CoreVideo", "_kCVPixelBufferMetalCompatibilityKey", "MetalCompatibility");
     reg_str("CoreVideo", "_kCVPixelBufferBytesPerRowAlignmentKey", "BytesPerRowAlignment");
@@ -3038,14 +3056,15 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));  // a "Copy" function: the caller releases
         return url;
     });
-    reg("CoreFoundation", "_CFPreferencesGetAppBooleanValue", +[](void*, void*, uint8_t* exists) -> uint8_t {
-        UE4_ONCE("CFPreferencesGetAppBooleanValue", "no stored preferences: every key is absent");
-        if (exists) *exists = 0;
-        return 0;
+    reg("CoreFoundation", "_CFPreferencesGetAppBooleanValue", +[](void* key, void*, uint8_t* exists) -> uint8_t {
+        void* ud = msg(objc::lookup_class("NSUserDefaults"), "standardUserDefaults");
+        void* v = (ud && key) ? msg(ud, "objectForKey:", key) : nullptr;
+        if (exists) *exists = v ? 1 : 0;
+        return v && msg<bool>(ud, "boolForKey:", key) ? 1 : 0;
     });
     // --- What Unity's player imports beyond the above (UnityPlayer.dylib 2020.3.12f1, Disco Elysium, 0.1.80 log
     // 224030; call sites from the binary) ----------------------------------------------------------------------------
-    // The app's preferences are NSUserDefaults' store (one per run, as there): what the game sets with
+    // The app's preferences are NSUserDefaults' store: what the game sets with
     // CFPreferencesSetAppValue it reads back (Civilization VI 1.4.6 sets and lists keys: unresolved until 0.2.89).
     reg("CoreFoundation", "_CFPreferencesCopyAppValue", +[](void* key, void*) -> void* {
         void* ud = msg(objc::lookup_class("NSUserDefaults"), "standardUserDefaults");
@@ -3061,19 +3080,22 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg("CoreFoundation", "_CFPreferencesSetAppValue", +[](void* key, void* value, void*) {
         void* ud = msg(objc::lookup_class("NSUserDefaults"), "standardUserDefaults");
         if (!ud || !key) return;
-        if (value) objc::retain_object(static_cast<objc::ObjcObject*>(value));  // the store keeps it
         msg<void>(ud, "setObject:forKey:", value, key);
     });
-    reg("CoreFoundation", "_CFPreferencesAppSynchronize", +[](void*) -> uint8_t { return 1; });
+    reg("CoreFoundation", "_CFPreferencesAppSynchronize", +[](void*) -> uint8_t {
+        void* ud = msg(objc::lookup_class("NSUserDefaults"), "standardUserDefaults");
+        return ud && msg<bool>(ud, "synchronize") ? 1 : 0;
+    });
     reg("CoreFoundation", "_CFPreferencesCopyKeyList", +[](void*, void*, void*) -> void* {
         void* ud = msg(objc::lookup_class("NSUserDefaults"), "standardUserDefaults");
         void* dict = ud ? msg(ud, "dictionaryRepresentation") : nullptr;
         return dict ? msg(dict, "allKeys") : nullptr;  // a new array: the caller's "Copy" reference
     });
-    reg("CoreFoundation", "_CFPreferencesGetAppIntegerValue", +[](void*, void*, uint8_t* exists) -> long {
-        UE4_ONCE("CFPreferencesGetAppIntegerValue", "no stored preferences: every key is absent");
-        if (exists) *exists = 0;
-        return 0;
+    reg("CoreFoundation", "_CFPreferencesGetAppIntegerValue", +[](void* key, void*, uint8_t* exists) -> long {
+        void* ud = msg(objc::lookup_class("NSUserDefaults"), "standardUserDefaults");
+        void* v = (ud && key) ? msg(ud, "objectForKey:", key) : nullptr;
+        if (exists) *exists = v ? 1 : 0;
+        return v ? static_cast<long>(msg<int64_t>(ud, "integerForKey:", key)) : 0;
     });
     reg("CoreFoundation", "_CFStringHasPrefix", +[](void* s, void* prefix) -> uint8_t {
         if (!s || !prefix) return 0;
@@ -3402,6 +3424,9 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         static CMTime s_positive_infinity{0, 0, 5, 0};
         reg("CoreMedia", "_kCMTimeZero", &s_zero);
         reg("CoreMedia", "_kCMTimePositiveInfinity", &s_positive_infinity);
+        static CMTime s_negative_infinity{0, 0, 9, 0}, s_invalid{0, 0, 0, 0};
+        reg("CoreMedia", "_kCMTimeNegativeInfinity", &s_negative_infinity);
+        reg("CoreMedia", "_kCMTimeInvalid", &s_invalid);
         reg("CoreMedia", "_CMTimeMake", +[](int64_t value, int32_t timescale) -> CMTime { return CMTime{value, timescale, 1, 0}; });
         // Arithmetic and comparison (0.2.47: Resident Evil Village's movie player compares a frame duration with
         // CMTimeMake(1, 1); unresolved, the comparison read "equal" and the movie was never ready). Exact for valid
@@ -3431,6 +3456,10 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         reg("CoreMedia", "_CMTimeMultiplyByFloat64", +[](CMTime t, double m) -> CMTime {
             if (rank(t) != 2) return t;
             return CMTime{static_cast<int64_t>(std::llround(static_cast<double>(t.value) * m)), t.timescale, 1, 0};
+        });
+        reg("CoreMedia", "_CMTimeMultiply", +[](CMTime t, int32_t m) -> CMTime {
+            if (rank(t) != 2) return t;
+            return CMTime{t.value * m, t.timescale, 1, 0};
         });
         reg("CoreMedia", "_CMTimeRangeMake", +[](CMTime start, CMTime duration) -> CMTimeRange { return CMTimeRange{start, duration}; });
         reg("CoreMedia", "_CMSampleBufferGetImageBuffer", +[](void*) -> void* {
@@ -3940,41 +3969,45 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(cv, "_CVDisplayLinkGetNominalOutputVideoRefreshPeriod", &cv_display_link_nominal_period);
     reg(cv, "_CVDisplayLinkGetCurrentCGDisplay", &ue4_cv_display_link_get_display);
     reg(cv, "_CVDisplayLinkSetCurrentCGDisplay", &ue4_cv_display_link_set_display);
-    reg(cv, "_CVMetalTextureCacheCreate", &ue4_cv_texture_cache_create);
-    reg(cv, "_CVMetalTextureCacheCreateTextureFromImage", &ue4_cv_texture_from_image);
-    reg(cv, "_CVMetalTextureGetTexture", &ue4_cv_null1);
-    // Pixel buffers of AVPlayerItemVideoOutput (frameworks/av_media): NV12, plane 0 luma, plane 1 CbCr. Anything else
-    // (no other source of pixel buffers here) reads as an empty one.
-    reg(cv, "_CVPixelBufferGetBytesPerRow", +[](const void* pb) -> size_t { auto* f = av::pixel_buffer_frame(pb); return f ? f->y_stride : 0; });
-    reg(cv, "_CVPixelBufferGetHeight", +[](const void* pb) -> size_t { auto* f = av::pixel_buffer_frame(pb); return f ? size_t(f->height) : 0; });
-    reg(cv, "_CVPixelBufferGetWidth", +[](const void* pb) -> size_t { auto* f = av::pixel_buffer_frame(pb); return f ? size_t(f->width) : 0; });
+    reg(cv, "_CVMetalTextureCacheCreate", &av::metal_texture_cache_create);
+    reg(cv, "_CVMetalTextureCacheCreateTextureFromImage", &av::metal_texture_from_image);
+    reg(cv, "_CVMetalTextureCacheFlush", &av::metal_texture_cache_flush);
+    reg(cv, "_CVMetalTextureGetTexture", &av::metal_texture_of);
+    // Pixel buffers of AVPlayerItemVideoOutput (frameworks/av_media): NV12 (plane 0 luma, plane 1 CbCr) or BGRA (not
+    // planar), as the output was asked for. Anything else (no other source of pixel buffers here) reads as an empty one.
+    static auto view = +[](const void* pb) -> av::PixelBufferView {
+        av::PixelBufferView v;
+        av::pixel_buffer_view(pb, &v);
+        return v;
+    };
+    reg(cv, "_CVPixelBufferGetBytesPerRow", +[](const void* pb) -> size_t { return view(pb).stride[0]; });
+    reg(cv, "_CVPixelBufferGetHeight", +[](const void* pb) -> size_t { return size_t(view(pb).height); });
+    reg(cv, "_CVPixelBufferGetWidth", +[](const void* pb) -> size_t { return size_t(view(pb).width); });
     reg(cv, "_CVPixelBufferGetHeightOfPlane", +[](const void* pb, size_t i) -> size_t {
-        auto* f = av::pixel_buffer_frame(pb);
-        return !f || i > 1 ? 0 : size_t(i == 0 ? f->height : f->height / 2);
+        const av::PixelBufferView v = view(pb);
+        return i < size_t(v.planes) ? size_t(v.plane_height[i]) : 0;
     });
     reg(cv, "_CVPixelBufferGetWidthOfPlane", +[](const void* pb, size_t i) -> size_t {
-        auto* f = av::pixel_buffer_frame(pb);
-        return !f || i > 1 ? 0 : size_t(i == 0 ? f->width : f->width / 2);
+        const av::PixelBufferView v = view(pb);
+        return i < size_t(v.planes) ? size_t(v.plane_width[i]) : 0;
     });
     reg(cv, "_CVPixelBufferGetBytesPerRowOfPlane", +[](const void* pb, size_t i) -> size_t {
-        auto* f = av::pixel_buffer_frame(pb);
-        return !f || i > 1 ? 0 : (i == 0 ? f->y_stride : f->uv_stride);
+        const av::PixelBufferView v = view(pb);
+        return i < size_t(v.planes) ? v.stride[i] : 0;
     });
     reg(cv, "_CVPixelBufferGetBaseAddressOfPlane", +[](const void* pb, size_t i) -> void* {
-        auto* f = av::pixel_buffer_frame(pb);
-        return !f || i > 1 ? nullptr : f->plane(static_cast<int>(i));
+        const av::PixelBufferView v = view(pb);
+        return i < size_t(v.planes) ? v.base[i] : nullptr;
     });
-    reg(cv, "_CVPixelBufferGetBaseAddress", +[](const void* pb) -> void* { auto* f = av::pixel_buffer_frame(pb); return f ? f->plane(0) : nullptr; });
-    reg(cv, "_CVPixelBufferGetPlaneCount", +[](const void* pb) -> size_t { return av::pixel_buffer_frame(pb) ? 2 : 0; });
-    reg(cv, "_CVPixelBufferIsPlanar", +[](const void* pb) -> bool { return av::pixel_buffer_frame(pb) != nullptr; });
-    reg(cv, "_CVPixelBufferGetPixelFormatType", +[](const void* pb) -> uint32_t {
-        return av::pixel_buffer_frame(pb) ? 0x34323076u /* '420v' */ : 0u;
-    });
-    reg(cv, "_CVPixelBufferGetDataSize", +[](const void* pb) -> size_t { auto* f = av::pixel_buffer_frame(pb); return f ? f->data.size() : 0; });
+    reg(cv, "_CVPixelBufferGetBaseAddress", +[](const void* pb) -> void* { return view(pb).base[0]; });
+    reg(cv, "_CVPixelBufferGetPlaneCount", +[](const void* pb) -> size_t { return size_t(view(pb).planes); });
+    reg(cv, "_CVPixelBufferIsPlanar", +[](const void* pb) -> bool { return view(pb).planes != 0; });
+    reg(cv, "_CVPixelBufferGetPixelFormatType", +[](const void* pb) -> uint32_t { return view(pb).format; });
+    reg(cv, "_CVPixelBufferGetDataSize", +[](const void* pb) -> size_t { return view(pb).bytes; });
     // The pictures are in memory the CPU reads: locking has nothing to do (kCVReturnSuccess; kCVReturnInvalidArgument
     // for a buffer that is not one).
-    reg(cv, "_CVPixelBufferLockBaseAddress", +[](const void* pb, uint64_t) -> int32_t { return av::pixel_buffer_frame(pb) ? 0 : -6661; });
-    reg(cv, "_CVPixelBufferUnlockBaseAddress", +[](const void* pb, uint64_t) -> int32_t { return av::pixel_buffer_frame(pb) ? 0 : -6661; });
+    reg(cv, "_CVPixelBufferLockBaseAddress", +[](const void* pb, uint64_t) -> int32_t { return view(pb).base[0] ? 0 : -6661; });
+    reg(cv, "_CVPixelBufferUnlockBaseAddress", +[](const void* pb, uint64_t) -> int32_t { return view(pb).base[0] ? 0 : -6661; });
     reg(cv, "_CVPixelBufferRelease", &ue4_cv_release);
     reg(cv, "_CVBufferRelease", &ue4_cv_release);
     reg(cv, "_CVPixelBufferRetain", +[](void* pb) -> void* { if (pb) objc::retain_object(static_cast<objc::ObjcObject*>(pb)); return pb; });
@@ -4046,15 +4079,41 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg("CoreMedia", "_CMTimeMakeWithSeconds", &ue4_cm_time_make_with_seconds);
     reg("CoreMedia", "_CMTimeGetSeconds", &ue4_cm_time_get_seconds);
     reg("CoreMedia", "_CMFormatDescriptionGetExtensions", &ue4_cm_null1);
-    // The video track's format description from the AVFoundation shim (frameworks/av_media): its codec.
-    reg("CoreMedia", "_CMFormatDescriptionGetMediaSubType", +[](const void* fd) -> uint32_t { return av::format_description_subtype(fd); });
-    reg("CoreMedia", "_CMFormatDescriptionGetMediaType", +[](const void* fd) -> uint32_t {
-        return av::format_description_subtype(fd) ? 0x76696465u /* 'vide' */ : 0u;
+    // Format descriptions of a movie's tracks from the AVFoundation shim (frameworks/av_media).
+    reg("CoreMedia", "_CMFormatDescriptionGetMediaSubType", +[](const void* fd) -> uint32_t {
+        const auto* d = av::format_description(fd);
+        return d ? d->fourcc : 0u;
     });
-    reg("CoreMedia", "_CMAudioFormatDescriptionGetStreamBasicDescription", &ue4_cm_null1);
-    reg("MediaToolbox", "_MTAudioProcessingTapCreate", &ue4_mt_tap_create);
-    reg("MediaToolbox", "_MTAudioProcessingTapGetSourceAudio", &ue4_mt_tap_get_source_audio);
-    reg("MediaToolbox", "_MTAudioProcessingTapGetStorage", &ue4_mt_tap_get_storage);
+    reg("CoreMedia", "_CMFormatDescriptionGetMediaType", +[](const void* fd) -> uint32_t {
+        const auto* d = av::format_description(fd);
+        return !d ? 0u : d->video ? 0x76696465u /* 'vide' */ : 0x736f756eu /* 'soun' */;
+    });
+    // No extension is known (a pixel aspect ratio other than 1:1 would be one): NULL, CoreMedia's answer for "not there".
+    reg("CoreMedia", "_CMFormatDescriptionGetExtension", +[](const void*, const void*) -> const void* { return nullptr; });
+    struct VideoDimensions {
+        int32_t width, height;
+    };
+    reg("CoreMedia", "_CMVideoFormatDescriptionGetDimensions", +[](const void* fd) -> VideoDimensions {
+        const auto* d = av::format_description(fd);
+        return d && d->video ? VideoDimensions{d->width, d->height} : VideoDimensions{0, 0};
+    });
+    reg("CoreMedia", "_CMVideoFormatDescriptionGetPresentationDimensions", +[](const void* fd, bool, bool) -> CGSizeD {
+        const auto* d = av::format_description(fd);
+        CGSizeD s{};
+        if (d && d->video) s = CGSizeD{static_cast<double>(d->width), static_cast<double>(d->height)};
+        return s;
+    });
+    reg("CoreMedia", "_CMAudioFormatDescriptionGetStreamBasicDescription", +[](const void* fd) -> const void* {
+        const auto* d = av::format_description(fd);
+        return d && !d->video ? &d->audio.asbd : nullptr;
+    });
+    reg("CoreMedia", "_CMAudioFormatDescriptionGetRichestDecodableFormat", +[](const void* fd) -> const void* {
+        const auto* d = av::format_description(fd);
+        return d && !d->video ? &d->audio : nullptr;
+    });
+    reg("MediaToolbox", "_MTAudioProcessingTapCreate", &av::audio_tap_create);
+    reg("MediaToolbox", "_MTAudioProcessingTapGetSourceAudio", &av::audio_tap_source_audio);
+    reg("MediaToolbox", "_MTAudioProcessingTapGetStorage", &av::audio_tap_storage);
     const char* sec = "Security";
     reg(sec, "_SecStaticCodeCreateWithPath", &ue4_sec_code_create);
     reg(sec, "_SecRequirementCreateWithString", &ue4_sec_code_create);

@@ -493,7 +493,7 @@ void AirLowering::emit_rbuf_fn(uint32_t words) {
 // address mean element 0): descends with index-0 access chains. Returns {ptr, elem spv type}.
 // With want_bits, also descends into vector component 0 when the vector is wider than the access
 // (a scalar store to the address of a float4 writes its .x).
-std::pair<uint32_t, uint32_t> AirLowering::first_leaf_ptr(const LocalPtrRef& lp, uint32_t want_bits) {
+std::pair<uint32_t, uint32_t> AirLowering::first_leaf_ptr(const LocalPtrRef& lp, uint32_t want_bits, uint32_t* steps) {
     uint32_t ptr = lp.spv_ptr, ty = lp.elem_spv_type, at = lp.elem_air_type;
     for (int depth = 0; depth < 8 && at < mod.types.size(); ++depth) {
         const auto& t = mod.types[at];
@@ -504,6 +504,7 @@ std::pair<uint32_t, uint32_t> AirLowering::first_leaf_ptr(const LocalPtrRef& lp,
         uint32_t ac = spv.alloc_id();
         spv.emit_op(65 /* OpAccessChain */, {spv.type_pointer(lp.storage, ty), ac, ptr, spv.const_u32(0)});
         ptr = ac;
+        if (steps) ++*steps;
     }
     return {ptr, ty};
 }
@@ -947,6 +948,124 @@ uint32_t AirLowering::ensure_u64(uint32_t spv_id, uint32_t air_tid) {
     return spv_id;
 }
 
+// A GEP index as a 64-bit offset factor. LLVM indices are signed: a[i - 1] with i = 0 is -1, not 4294967295 (until cache
+// v66 every narrow index was zero-extended here).
+uint32_t AirLowering::gep_index_u64(uint32_t idx_vid) {
+    const uint32_t t = mod.values[idx_vid].type_id;
+    const uint32_t v = get_val(idx_vid);
+    if (t >= mod.types.size() || mod.types[t].kind != AirType::Int || mod.types[t].bits >= 64 || is_nonneg(idx_vid)) {
+        return ensure_u64(v, t);
+    }
+    const uint32_t r = spv.alloc_id();
+    if (zext_by_join && mod.types[t].bits == 32) {  // the driver's 64-bit converts are not trusted (zext_u64)
+        const uint32_t hi = spv.alloc_id(), v2 = spv.alloc_id();
+        spv.emit_op(195 /* OpShiftRightArithmetic */, {t_u32, hi, v, spv.const_u32(31)});
+        spv.emit_op(80 /* OpCompositeConstruct */, {t_v2u32, v2, v, hi});
+        spv.emit_op(124 /* OpBitcast */, {t_u64, r, v2});
+        return r;
+    }
+    spv.emit_op(114 /* OpSConvert */, {t_u64, r, v});
+    return r;
+}
+
+bool AirLowering::guarded_wg_store(uint32_t pvi, const std::vector<uint32_t>& sub_path, uint32_t elem_t, uint32_t val) {
+    if (thread_inactive == 0 || elem_t == 0) return false;
+    auto lp = local_ptrs.find(pvi);
+    auto pit = local_paths.find(pvi);
+    if (lp == local_ptrs.end() || lp->second.storage != kSpvStorageWorkgroup || pit == local_paths.end() ||
+        pit->second.root == 0 || pit->second.idxs.size() != pit->second.idx_types.size()) {
+        return false;
+    }
+    std::vector<uint32_t> args, path, ptypes;
+    std::string key = std::to_string(pit->second.root) + ":" + std::to_string(elem_t);
+    for (size_t i = 0; i < pit->second.idxs.size(); ++i) {
+        const uint32_t id = pit->second.idxs[i], t = pit->second.idx_types[i];
+        const bool is_const = spv.result_type_of(id) == 0;  // module-level: usable inside the function
+        path.push_back(is_const ? id : 0);
+        key += is_const ? ",c" + std::to_string(id) : ",p" + std::to_string(t);
+        if (!is_const) {
+            args.push_back(id);
+            ptypes.push_back(t);
+        }
+    }
+    for (uint32_t i : sub_path) {
+        path.push_back(spv.const_u32(i));
+        key += ",c" + std::to_string(path.back());
+    }
+    WgStoreFn& f = wg_store_fns[key];
+    if (f.id == 0) {
+        f.id = spv.alloc_id();
+        f.root = pit->second.root;
+        f.elem_t = elem_t;
+        f.path = std::move(path);
+        f.param_types = std::move(ptypes);
+        std::vector<uint32_t> params = f.param_types;
+        params.push_back(elem_t);
+        params.push_back(t_bool);
+        f.fn_t = spv.type_function(t_void, params);
+    }
+    std::vector<uint32_t> ops{t_void, spv.alloc_id(), f.id};
+    ops.insert(ops.end(), args.begin(), args.end());
+    ops.push_back(val);
+    ops.push_back(thread_inactive);
+    spv.emit_op(57 /* OpFunctionCall */, ops);
+    return true;
+}
+
+void AirLowering::emit_wg_store_fns() {
+    for (const auto& [key, f] : wg_store_fns) {
+        spv.begin_function(t_void, f.id, f.fn_t);
+        std::vector<uint32_t> params;
+        for (uint32_t t : f.param_types) {
+            params.push_back(spv.alloc_id());
+            spv.emit_op(55 /* OpFunctionParameter */, {t, params.back()});
+        }
+        const uint32_t val = spv.alloc_id(), inactive = spv.alloc_id();
+        spv.emit_op(55, {f.elem_t, val});
+        spv.emit_op(55, {t_bool, inactive});
+        const uint32_t l_store = spv.alloc_id(), l_merge = spv.alloc_id();
+        spv.add_label_id(spv.alloc_id());
+        uint32_t ptr = f.root;
+        if (!f.path.empty()) {
+            ptr = spv.alloc_id();
+            std::vector<uint32_t> ops{spv.type_pointer(kSpvStorageWorkgroup, f.elem_t), ptr, f.root};
+            size_t next = 0;
+            for (uint32_t id : f.path) ops.push_back(id != 0 ? id : params[next++]);
+            spv.emit_op(65 /* OpAccessChain */, ops);
+        }
+        spv.emit_op(247 /* OpSelectionMerge */, {l_merge, 0});
+        spv.emit_op(250 /* OpBranchConditional */, {inactive, l_merge, l_store});
+        spv.add_label_id(l_store);
+        spv.emit_op(62 /* OpStore */, {ptr, val});
+        spv.emit_op(249 /* OpBranch */, {l_merge});
+        spv.add_label_id(l_merge);
+        spv.emit_op(253 /* OpReturn */, {});
+        spv.end_function();
+    }
+}
+
+// Operand of an atomic on threadgroup memory: neutral for a thread outside the grid. An exchange has no neutral operand
+// and keeps its value.
+uint32_t AirLowering::wg_atomic_operand(uint16_t spv_op, uint32_t rt, uint32_t val) {
+    if (thread_inactive == 0 || (rt != t_u32 && rt != t_u64)) return val;
+    const bool w = rt == t_u64;
+    uint32_t neutral = 0;
+    switch (spv_op) {
+        case 234: case 235: case 239: case 241: case 242:  // add, sub, umax, or, xor
+            neutral = w ? spv.const_u64(0) : spv.const_u32(0);
+            break;
+        case 237: case 240:  // umin, and
+            neutral = w ? spv.const_u64(~0ull) : spv.const_u32(~0u);
+            break;
+        case 236: neutral = w ? spv.const_u64(0x7FFFFFFFFFFFFFFFull) : spv.const_u32(0x7FFFFFFFu); break;  // smin
+        case 238: neutral = w ? spv.const_u64(0x8000000000000000ull) : spv.const_u32(0x80000000u); break;  // smax
+        default: return val;
+    }
+    const uint32_t r = spv.alloc_id();
+    spv.emit_op(169 /* OpSelect */, {rt, r, thread_inactive, neutral, val});
+    return r;
+}
+
 void AirLowering::resolve_ce(uint32_t vid) {
     if (vid >= mod.values.size() || ce_state[vid] != 0) return;
     AirValue& v = mod.values[vid];
@@ -998,6 +1117,14 @@ void AirLowering::resolve_ce(uint32_t vid) {
                         spv.emit_op(spv_op, {rt, v.spv_id, a});
                     }
                     v.spv_type = rt;
+                } else {  // fptoui .. fpext: as the instruction
+                    AirInst ci;
+                    ci.val_idx = vid;
+                    ci.rec_code = 3 /* CAST */;
+                    ci.explicit_type = v.type_id;
+                    ci.op_kind = op;
+                    ci.args = {src_vi};
+                    lower_cast(ci);
                 }
             }
         }
@@ -1056,31 +1183,17 @@ void AirLowering::resolve_ce(uint32_t vid) {
             v.is_physical_ptr = true;
         }
     } else if (v.ce_rec_code == 10 /* CE_BINOP */ && v.elems.size() >= 2) {
-        const uint32_t rt = map_type(v.type_id);
-        const uint32_t a = get_val(v.elems[0]);
-        const uint32_t b = get_val(v.elems[1]);
-        uint16_t op = 0;
-        switch (v.ce_opcode) {
-            case 0: op = 128; break;   // add
-            case 1: op = 129; break;   // fadd
-            case 2: op = 130; break;   // sub
-            case 3: op = 131; break;   // fsub
-            case 4: op = 132; break;   // mul
-            case 5: op = 133; break;   // fmul
-            case 12: op = 196; break;  // shl
-            case 13: op = 194; break;  // lshr
-            case 14: op = 195; break;  // ashr
-            case 15: op = 199; break;  // and
-            case 16: op = 197; break;  // or
-            case 17: op = 198; break;  // xor
-            default: break;
-        }
-        if (op != 0) {
-            const uint32_t res = spv.alloc_id();
-            spv.emit_op(op, {rt, res, a, b});
-            v.spv_id = res;
-            v.spv_type = rt;
-        }
+        // The operator codes of the instruction (bitc::BinaryOpcodes). Until cache v66 a table of its own here read
+        // sub as fadd, shl as nothing at all, and / or / xor as nothing or a shift.
+        AirInst bi;
+        bi.val_idx = vid;
+        bi.rec_code = 2 /* BINOP */;
+        bi.explicit_type = v.type_id;
+        bi.op_kind = v.ce_opcode;
+        bi.args = {v.elems[0], v.elems[1]};
+        lower_binop(bi);
+    } else if (fail_reason.empty()) {
+        fail_reason = "Unsupported constant expression (record " + std::to_string(v.ce_rec_code) + ")";
     }
     ce_state[vid] = 2;
 }
@@ -1297,7 +1410,7 @@ void AirLowering::lower_gep(const AirInst& inst) {
         }
         // Generic path: the index values as written (peeled constant addends are not used here).
         for (const auto& [idx_vid, stride] : dyn_terms) {
-            uint32_t iv64 = ensure_u64(get_val(idx_vid), mod.values[idx_vid].type_id);
+            uint32_t iv64 = gep_index_u64(idx_vid);
             uint32_t mul_id = spv.alloc_id();
             spv.emit_op(132 /* OpIMul */, {t_u64, mul_id, iv64, spv.const_u64(stride)});
             uint32_t nxt = spv.alloc_id();
@@ -1626,10 +1739,11 @@ void AirLowering::lower_store(const AirInst& inst) {
             // Type-punned store into a local (e.g. uint4 into a float4 array element, half2 into
             // a uint): bitcast between scalar/vector types of the same total width.
             uint32_t dst_ptr = local_ptrs[pvi].spv_ptr;
+            uint32_t leaf_depth = 0;  // index-0 steps from the pointer to dst_ptr
             const uint32_t val_bits = spv.numeric_type_bits(val_spv_t);
             const bool vec3_from_vec4 = spv.numeric_type_bits(dst_et) == 96 && val_bits == 128;
             if (spv.numeric_type_bits(dst_et) != val_bits && val_bits != 0 && !vec3_from_vec4) {
-                auto [leaf_ptr, leaf_t] = first_leaf_ptr(local_ptrs[pvi], val_bits);
+                auto [leaf_ptr, leaf_t] = first_leaf_ptr(local_ptrs[pvi], val_bits, &leaf_depth);
                 dst_ptr = leaf_ptr;
                 dst_et = leaf_t;
             }
@@ -1648,7 +1762,7 @@ void AirLowering::lower_store(const AirInst& inst) {
                     spv.emit_op(124 /* OpBitcast */, {dst_et, bc, narrow});
                     narrow = bc;
                 }
-                spv.emit_op(62 /* OpStore */, {dst_ptr, narrow});
+                if (!guarded_wg_store(pvi, {}, dst_et, narrow)) spv.emit_op(62 /* OpStore */, {dst_ptr, narrow});
                 return;
             }
             std::vector<std::pair<std::vector<uint32_t>, uint32_t>> lanes64;
@@ -1675,6 +1789,7 @@ void AirLowering::lower_store(const AirInst& inst) {
                         spv.emit_op(124 /* OpBitcast */, {st, bc, lane});
                         lane = bc;
                     }
+                    if (guarded_wg_store(pvi, lp, st, lane)) continue;
                     uint32_t sp = local_ptrs[pvi].spv_ptr;
                     if (!lp.empty()) {
                         sp = spv.alloc_id();
@@ -1685,11 +1800,15 @@ void AirLowering::lower_store(const AirInst& inst) {
                     spv.emit_op(62 /* OpStore */, {sp, lane});
                 }
             } else if (dst_et == val_spv_t) {
-                spv.emit_op(62 /* OpStore */, {dst_ptr, val_id});
+                if (!guarded_wg_store(pvi, std::vector<uint32_t>(leaf_depth, 0u), dst_et, val_id)) {
+                    spv.emit_op(62 /* OpStore */, {dst_ptr, val_id});
+                }
             } else if (db != 0 && db == vb) {
                 uint32_t bc = spv.alloc_id();
                 spv.emit_op(124 /* OpBitcast */, {dst_et, bc, val_id});
-                spv.emit_op(62 /* OpStore */, {dst_ptr, bc});
+                if (!guarded_wg_store(pvi, std::vector<uint32_t>(leaf_depth, 0u), dst_et, bc)) {
+                    spv.emit_op(62 /* OpStore */, {dst_ptr, bc});
+                }
             } else if (std::vector<std::pair<std::vector<uint32_t>, uint32_t>> lanes;
                        v_air < mod.types.size() && mod.types[v_air].kind == AirType::Vector &&
                        !mod.types[v_air].elems.empty() && mod.types[v_air].count >= 2 && mod.types[v_air].count <= 4 &&
@@ -1714,6 +1833,7 @@ void AirLowering::lower_store(const AirInst& inst) {
                         spv.emit_op(124 /* OpBitcast */, {st, bc, lane});
                         lane = bc;
                     }
+                    if (guarded_wg_store(pvi, lp, st, lane)) continue;
                     uint32_t sp = local_ptrs[pvi].spv_ptr;
                     if (!lp.empty()) {
                         sp = spv.alloc_id();
@@ -1727,7 +1847,7 @@ void AirLowering::lower_store(const AirInst& inst) {
                 fail_reason = "Mismatched local alloca OpStore type (dst " + std::to_string(db) + " bits, value " +
                               std::to_string(vb) + " bits)";
             }
-        } else {
+        } else if (!guarded_wg_store(pvi, {}, dst_et, val_id)) {
             spv.emit_op(62 /* OpStore */, {local_ptrs[pvi].spv_ptr, val_id});
         }
     } else {
@@ -1810,7 +1930,7 @@ void AirLowering::lower_atomicrmw(const AirInst& inst) {
         }
         if (wg_ptr) {
             spv.emit_op(op, {rt, res, local_ptrs[pvi].spv_ptr, spv.const_u32(2 /* Workgroup */),
-                             spv.const_u32(0 /* Relaxed */), val});
+                             spv.const_u32(0 /* Relaxed */), wg_atomic_operand(op, rt, val)});
         } else {
             uint32_t ptr_ty = spv.type_pointer(kSpvStoragePhysicalStorageBuffer, rt);
             uint32_t ptr_id = spv.alloc_id();

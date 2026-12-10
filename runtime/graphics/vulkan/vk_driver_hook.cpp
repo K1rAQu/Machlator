@@ -11,9 +11,16 @@
 
 #include <android/dlext.h>
 #include <android/log.h>
+#include <dlfcn.h>
+#include <elf.h>
+#include <errno.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include "vk_driver_hook_abi.hpp"
 #include "vk_unique_dlopen.hpp"
@@ -58,6 +65,113 @@ bool is_vulkan_hal_name(const char* filename) {
     return strncmp(base, "vulkan.", 7) == 0;
 }
 
+// ---- KGSL fault report for drivers without VK_EXT_device_fault (Turnip) ----------------------------------------------
+// The kernel keeps the page faults of a context (address, read / write) and returns them once the context is lost
+// (IOCTL_KGSL_GET_FAULT_REPORT), but only when the context was created with KGSL_CONTEXT_FAULT_INFO. Turnip does not set
+// it, so a DEVICE_LOST named the draw and never the address (Resident Evil Village, 2026-12-10: twice the same draw).
+// The driver's own `ioctl` import is redirected here: the flag is added at context creation and the context id is kept
+// for mlr_vkhook_kgsl_contexts. Every other ioctl passes through. UAPI: msm_kgsl.h.
+
+struct KgslDrawctxtCreate {
+    unsigned int flags;
+    unsigned int drawctxt_id;
+};
+constexpr unsigned int kIoctlDrawctxtCreate = _IOWR(0x09, 0x13, KgslDrawctxtCreate);
+constexpr unsigned int kKgslContextFaultInfo = 0x40000000u;
+
+using IoctlFn = int (*)(int, int, ...);
+IoctlFn g_real_ioctl = nullptr;
+VkHookKgslContext g_kgsl_ctx[kVkHookMaxKgslContexts];
+int g_kgsl_ctx_count = 0;
+
+int driver_ioctl(int fd, int request, void* arg) {
+    if (static_cast<unsigned int>(request) != kIoctlDrawctxtCreate || !arg) return g_real_ioctl(fd, request, arg);
+    auto* c = static_cast<KgslDrawctxtCreate*>(arg);
+    const unsigned int want = c->flags;
+    c->flags = want | kKgslContextFaultInfo;
+    int r = g_real_ioctl(fd, request, arg);
+    const bool with_info = r == 0;
+    if (r != 0 && errno != EINTR && errno != EAGAIN) {  // an older kernel without the flag: the driver's own request
+        c->flags = want;
+        r = g_real_ioctl(fd, request, arg);
+    } else if (r != 0) {
+        c->flags = want;  // the driver repeats the call itself
+    }
+    if (with_info) {
+        const int i = __atomic_fetch_add(&g_kgsl_ctx_count, 1, __ATOMIC_ACQ_REL);
+        if (i < kVkHookMaxKgslContexts) {
+            g_kgsl_ctx[i].fd = fd;
+            __atomic_store_n(&g_kgsl_ctx[i].id, c->drawctxt_id, __ATOMIC_RELEASE);
+        }
+    }
+    return r;
+}
+
+// Points the driver's GOT slot of `ioctl` at driver_ioctl. `anchor`: any address inside the driver.
+void redirect_driver_ioctl(const void* anchor) {
+    Dl_info info{};
+    if (!anchor || !dladdr(anchor, &info) || !info.dli_fbase) {
+        note(ANDROID_LOG_WARN, "KGSL fault report: driver image not found");
+        return;
+    }
+    const auto base = reinterpret_cast<uintptr_t>(info.dli_fbase);
+    const auto* eh = reinterpret_cast<const Elf64_Ehdr*>(base);
+    if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 || eh->e_ident[EI_CLASS] != ELFCLASS64) return;
+    const auto* ph = reinterpret_cast<const Elf64_Phdr*>(base + eh->e_phoff);
+    uintptr_t bias = base;
+    const Elf64_Phdr* dynamic = nullptr;
+    const Elf64_Phdr* relro = nullptr;
+    bool first_load = true;
+    for (int i = 0; i < eh->e_phnum; ++i) {
+        if (ph[i].p_type == PT_LOAD && first_load) {
+            bias = base - (ph[i].p_vaddr & ~uintptr_t{0xFFF});
+            first_load = false;
+        }
+        if (ph[i].p_type == PT_DYNAMIC) dynamic = &ph[i];
+        if (ph[i].p_type == PT_GNU_RELRO) relro = &ph[i];
+    }
+    if (!dynamic) return;
+    const Elf64_Sym* symtab = nullptr;
+    const char* strtab = nullptr;
+    const Elf64_Rela* rel[2] = {};
+    size_t rel_bytes[2] = {};
+    for (const auto* d = reinterpret_cast<const Elf64_Dyn*>(bias + dynamic->p_vaddr); d->d_tag != DT_NULL; ++d) {
+        if (d->d_tag == DT_SYMTAB) symtab = reinterpret_cast<const Elf64_Sym*>(bias + d->d_un.d_ptr);
+        if (d->d_tag == DT_STRTAB) strtab = reinterpret_cast<const char*>(bias + d->d_un.d_ptr);
+        if (d->d_tag == DT_JMPREL) rel[0] = reinterpret_cast<const Elf64_Rela*>(bias + d->d_un.d_ptr);
+        if (d->d_tag == DT_PLTRELSZ) rel_bytes[0] = d->d_un.d_val;
+        if (d->d_tag == DT_RELA) rel[1] = reinterpret_cast<const Elf64_Rela*>(bias + d->d_un.d_ptr);
+        if (d->d_tag == DT_RELASZ) rel_bytes[1] = d->d_un.d_val;
+    }
+    if (!symtab || !strtab) return;
+    const uintptr_t page = static_cast<uintptr_t>(getpagesize());
+    int patched = 0;
+    for (int t = 0; t < 2; ++t) {
+        if (!rel[t]) continue;
+        for (size_t i = 0; i < rel_bytes[t] / sizeof(Elf64_Rela); ++i) {
+            const Elf64_Rela& r = rel[t][i];
+            const uint32_t type = static_cast<uint32_t>(ELF64_R_TYPE(r.r_info));
+            if (type != R_AARCH64_JUMP_SLOT && type != R_AARCH64_GLOB_DAT) continue;
+            if (strcmp(strtab + symtab[ELF64_R_SYM(r.r_info)].st_name, "ioctl") != 0) continue;
+            auto* slot = reinterpret_cast<void**>(bias + r.r_offset);
+            const uintptr_t at = reinterpret_cast<uintptr_t>(slot);
+            const uintptr_t pg = at & ~(page - 1);
+            void* cur = *slot;
+            if (!cur || cur == reinterpret_cast<void*>(&driver_ioctl)) continue;
+            if (mprotect(reinterpret_cast<void*>(pg), page, PROT_READ | PROT_WRITE) != 0) continue;
+            g_real_ioctl = reinterpret_cast<IoctlFn>(cur);
+            __atomic_store_n(slot, reinterpret_cast<void*>(&driver_ioctl), __ATOMIC_RELEASE);
+            // Back to read-only where the linker had made it so (the RELRO segment).
+            if (relro && at >= bias + relro->p_vaddr && at < bias + relro->p_vaddr + relro->p_memsz) {
+                mprotect(reinterpret_cast<void*>(pg), page, PROT_READ);
+            }
+            ++patched;
+        }
+    }
+    note(patched ? ANDROID_LOG_INFO : ANDROID_LOG_WARN, "KGSL fault report: %s",
+         patched ? "on (contexts are created with fault info)" : "off (the driver's ioctl import was not found)");
+}
+
 void* load_custom_driver(const char* requested, int flags, android_namespace_t* parent) {
     android_namespace_t* driver_ns =
         g_params.create_namespace("mlr-vk-driver", g_driver_dir, g_hook_lib_dir, kNamespaceTypeShared,
@@ -86,6 +200,7 @@ void* load_custom_driver(const char* requested, int flags, android_namespace_t* 
     }
     note(ANDROID_LOG_INFO, "custom HAL for '%s': %s", requested, err);
     g_hal_loaded = 1;
+    redirect_driver_ioctl(dlsym(h, "HMI"));  // HMI: the HAL module record every Android Vulkan driver exports
     return h;
 }
 
@@ -141,6 +256,17 @@ __attribute__((visibility("default"))) int mlr_vkhook_init(const VkHookParams* p
 __attribute__((visibility("default"))) const char* mlr_vkhook_status(int* hal_loaded) {
     if (hal_loaded) *hal_loaded = g_hal_loaded;
     return g_status;
+}
+
+__attribute__((visibility("default"))) int mlr_vkhook_kgsl_contexts(VkHookKgslContext* out, int max) {
+    int n = __atomic_load_n(&g_kgsl_ctx_count, __ATOMIC_ACQUIRE);
+    if (n > kVkHookMaxKgslContexts) n = kVkHookMaxKgslContexts;
+    if (n > max) n = max;
+    for (int i = 0; i < n; ++i) {
+        out[i].id = __atomic_load_n(&g_kgsl_ctx[i].id, __ATOMIC_ACQUIRE);
+        out[i].fd = g_kgsl_ctx[i].fd;
+    }
+    return n;
 }
 
 // libvndksupport: void* android_load_sphal_library(const char* name, int flag)

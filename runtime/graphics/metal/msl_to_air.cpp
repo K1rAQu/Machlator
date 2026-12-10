@@ -3611,6 +3611,8 @@ void Compiler::compile(const FunctionDecl& f, ShaderStage stage) {
                             a.name == "centroid_perspective" || a.name == "sample_perspective") &&
                            stage == ShaderStage::Vertex) {
                     // Interpolation is the fragment input's (the lowering reads it there).
+                } else if (a.name == "point_size" && stage == ShaderStage::Vertex) {
+                    om.semantic = "air.point_size";
                 } else if (a.name == "clip_distance" && stage == ShaderStage::Vertex) {
                     om.semantic = "air.clip_distance";
                     om.clip_array_size = ty(si.members[i].type).k == MType::Array ? ty(si.members[i].type).n : 1;

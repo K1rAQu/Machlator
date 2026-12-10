@@ -244,6 +244,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
   2D-array views with clamped coordinates, standard depth is flipped by a specialization constant, non-finite motion is
   cleaned, the sampler moved to binding 20, the output image has a fixed format (rgba8 or rgba16f, two permutations)
   and can hold its colour in BGRA byte order (the constant buffer's spare word says so);
+  `gpu/frameinterpolation/ffx_frameinterpolation.h`: an optional guard for a UI drawn into the frame;
+  `gpu/frameinterpolation/ffx_frameinterpolation_inpainting.h`: a translucent UI is put over the generated scene by the
+  share of the scene seen through it;
   `gpu/opticalflow/ffx_opticalflow_compute_optical_flow_v5.h` and
   `passes/ffx_opticalflow_compute_optical_flow_advanced_pass_v5.glsl`: the two reductions over the work group use
   shared memory and atomics instead of subgroup (wave) operations, so the pass does not depend on the GPU's subgroup

@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #include <vector>
 
@@ -32,8 +33,23 @@ void ensure_dir(const std::string& path) {
 // page the group touches is made writable before the first word changes, so a refused mprotect leaves the code as
 // it was instead of half-patched (the FSR 3 group spans four pages). Every mprotect failure is logged.
 bool apply_patch_group(uintptr_t base, const VerifiedInsnPatch* patches, size_t count, const char* group) {
+    uintptr_t readable_page = 1;  // the last page found readable
     for (size_t i = 0; i < count; ++i) {
-        const uint32_t found = *reinterpret_cast<const uint32_t*>(base + patches[i].vm_off);
+        const uintptr_t at = base + patches[i].vm_off;
+        // Another (shorter) build of the game may have nothing at this address: refused like any other mismatch. The
+        // kernel does the read, so an unmapped address is an error and not a crash.
+        if (const uintptr_t page = at & ~static_cast<uintptr_t>(getpagesize() - 1); page != readable_page) {
+            uint32_t word = 0;
+            iovec to{&word, sizeof(word)}, from{reinterpret_cast<void*>(at), sizeof(word)};
+            if ((at & 3) != 0 || (process_vm_readv(getpid(), &to, 1, &from, 1, 0) < 0 && errno == EFAULT)) {
+                MLR_LOGW(kTag, "Skipped patch %s: 0x%llx is not inside the game's image%s%s", patches[i].name,
+                         static_cast<unsigned long long>(patches[i].vm_off), count > 1 ? "; nothing of group " : "",
+                         count > 1 ? group : "");
+                return false;
+            }
+            readable_page = page;
+        }
+        const uint32_t found = *reinterpret_cast<const uint32_t*>(at);
         if (found != patches[i].expected) {
             MLR_LOGW(kTag, "Skipped patch %s (found 0x%08x != expected 0x%08x)%s%s", patches[i].name, found,
                      patches[i].expected, count > 1 ? "; nothing of group " : "", count > 1 ? group : "");

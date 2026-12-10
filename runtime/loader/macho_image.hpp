@@ -99,6 +99,7 @@ struct ParsedImage {
     macho::DyldInfoCommand dyld_info{};
     bool has_chained_fixups = false;
     macho::LinkeditDataCommand chained_fixups{};
+    macho::LinkeditDataCommand data_in_code{};  // LC_DATA_IN_CODE; datasize 0: none
     bool has_exports_trie = false;
     macho::LinkeditDataCommand exports_trie{};
 

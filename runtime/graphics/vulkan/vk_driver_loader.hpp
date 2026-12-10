@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
+#include <vector>
 
 namespace machlator::gfx::vk {
 
@@ -17,5 +19,9 @@ void* open_custom_vulkan_loader(const VkDriverConfig& cfg);
 std::string custom_driver_status();
 // True once the hook has loaded the custom HAL for the loader copy.
 bool custom_driver_hal_loaded();
+
+// After a DEVICE_LOST on a custom driver (Turnip has no VK_EXT_device_fault): logs the page faults the kernel kept for
+// the driver's contexts and returns their addresses. Empty result with a log line when there is nothing to report.
+std::vector<uint64_t> log_kgsl_faults();
 
 }  // namespace machlator::gfx::vk

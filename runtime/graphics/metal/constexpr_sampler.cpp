@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -63,7 +64,31 @@ struct Registry {
     std::vector<std::pair<uint64_t, uint32_t>> entries;
     std::unordered_map<uint64_t, uint32_t> slots;
     bool full_logged = false;
+    bool saved = true;  // the file holds every entry
 };
+
+// Writes the whole registry (63 lines at most) beside the file and renames it over: a write cut short must not leave a
+// torn line behind, which would hand the same slot to another state on the next run.
+bool save_registry(const Registry& r) {
+    if (r.file.empty()) return true;
+    const std::string tmp = r.file + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "w");
+    bool ok = f != nullptr;
+    if (f) {
+        for (const auto& [bits, slot] : r.entries) ok = std::fprintf(f, "%016" PRIx64 " %u\n", bits, slot) > 0 && ok;
+        ok = (std::fclose(f) == 0) && ok;
+    }
+    if (ok) {
+        std::error_code ec;
+        std::filesystem::rename(tmp, r.file, ec);
+        ok = !ec;
+    }
+    if (!ok) {
+        MLR_LOGW(kTag, "Constexpr samplers: cannot write %s; shaders that use one are not cached until it works",
+                 r.file.c_str());
+    }
+    return ok;
+}
 
 Registry& registry() {
     static Registry r;
@@ -134,6 +159,7 @@ void constexpr_sampler_registry_open(const std::string& cache_dir) {
     r.entries.clear();
     r.slots.clear();
     r.full_logged = false;
+    r.saved = true;
     r.file = cache_dir.empty() ? std::string() : cache_dir + kRegistryFile;
     if (r.file.empty()) return;
     if (FILE* f = std::fopen(r.file.c_str(), "r")) {
@@ -167,18 +193,24 @@ uint32_t constexpr_sampler_slot(uint64_t bits) {
         }
         return 0;
     }
-    const uint32_t slot = kConstexprSamplerFirstSlot + static_cast<uint32_t>(r.entries.size());
+    // The first slot no entry uses (a damaged file can leave a gap, so the count alone is not enough).
+    uint32_t slot = kConstexprSamplerFirstSlot;
+    for (bool taken = true; taken;) {
+        taken = false;
+        for (const auto& e : r.entries) taken |= e.second == slot;
+        if (taken) ++slot;
+    }
     r.entries.emplace_back(bits, slot);
     r.slots[bits] = slot;
-    if (!r.file.empty()) {
-        if (FILE* f = std::fopen(r.file.c_str(), "a")) {
-            std::fprintf(f, "%016" PRIx64 " %u\n", bits, slot);
-            std::fclose(f);
-        } else {
-            MLR_LOGW(kTag, "Constexpr samplers: cannot append to %s", r.file.c_str());
-        }
-    }
+    r.saved = save_registry(r);
     return slot;
+}
+
+bool constexpr_sampler_registry_saved() {
+    Registry& r = registry();
+    std::lock_guard lock(r.mtx);
+    if (!r.saved) r.saved = save_registry(r);
+    return r.saved;
 }
 
 size_t constexpr_sampler_count() {

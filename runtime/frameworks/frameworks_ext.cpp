@@ -1,11 +1,15 @@
 #include "frameworks_ext.hpp"
 
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -349,12 +353,21 @@ long cf_string_compare(void* a, void* b, uint64_t flags) {
 void* cf_string_create_with_characters(void*, const char16_t* chars, long num_chars) {
     return cf_make_string(utf16_to_utf8(chars, num_chars > 0 ? static_cast<size_t>(num_chars) : 0));
 }
-void* cf_array_create_mutable(void*, long, void*) {
+void* cf_array_create_mutable(void*, long, void* callbacks) {
     auto* cls = objc::lookup_class("NSMutableArray");
     auto* a = static_cast<CFMutableArr*>(objc::alloc_object(cls, sizeof(CFMutableArr)));
     new (&a->items) std::vector<void*>();
-    // Not owning (callbacks are ignored here): only its own vector goes with it (leaked until 2026-12-09).
-    objc::set_object_dtor(a, +[](objc::ObjcObject* o) { static_cast<CFMutableArr*>(o)->items.~vector(); });
+    // With callbacks (kCFTypeArrayCallBacks) the array holds its values; NULL: pointers only, as CF says. Until 0.3.8
+    // it never did, and a value the game released after adding it was freed under the array.
+    a->owns_values = callbacks != nullptr;
+    objc::set_object_dtor(a, +[](objc::ObjcObject* o) {
+        auto* arr = static_cast<CFMutableArr*>(o);
+        std::vector<void*> items;
+        items.swap(arr->items);
+        arr->items.~vector();
+        if (!arr->owns_values) return;
+        for (void* v : items) if (v) objc::release_object(static_cast<objc::ObjcObject*>(v));
+    });
     return a;
 }
 void cf_array_append(CFMutableArr* a, const void* val) {
@@ -362,6 +375,41 @@ void cf_array_append(CFMutableArr* a, const void* val) {
     if (a->owns_values && val) objc::retain_object(static_cast<objc::ObjcObject*>(const_cast<void*>(val)));
     a->items.push_back(const_cast<void*>(val));
 }
+// SCNetworkReachability: "reachable" (kSCNetworkReachabilityFlagsReachable) while the phone has a route to the
+// internet. Connecting a UDP socket only asks the kernel for the route, nothing is sent. Until 0.3.8 the answer was
+// always "no network", though the game's own connections work since 0.2.20.
+bool has_route() {
+    static std::atomic<int64_t> s_until{0};
+    static std::atomic<bool> s_last{false};
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (now < s_until.load(std::memory_order_relaxed)) return s_last.load(std::memory_order_relaxed);
+    bool ok = false;
+    sockaddr_in v4{};
+    v4.sin_family = AF_INET;
+    v4.sin_port = htons(53);
+    v4.sin_addr.s_addr = htonl(0x08080808u);
+    if (const int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0); fd >= 0) {
+        ok = ::connect(fd, reinterpret_cast<const sockaddr*>(&v4), sizeof(v4)) == 0;
+        ::close(fd);
+    }
+    if (!ok) {
+        sockaddr_in6 v6{};
+        v6.sin6_family = AF_INET6;
+        v6.sin6_port = htons(53);
+        const uint8_t dns[16] = {0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0x88};
+        std::memcpy(&v6.sin6_addr, dns, sizeof(dns));
+        if (const int fd = ::socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0); fd >= 0) {
+            ok = ::connect(fd, reinterpret_cast<const sockaddr*>(&v6), sizeof(v6)) == 0;
+            ::close(fd);
+        }
+    }
+    s_last.store(ok, std::memory_order_relaxed);
+    s_until.store(now + 2000, std::memory_order_relaxed);
+    return ok;
+}
+void* reachability_object() { return objc::alloc_object(objc::lookup_class("NSObject"), sizeof(objc::ObjcObject)); }
+
 void* cf_locale_preferred_langs() {
     auto* a = static_cast<CFMutableArr*>(cf_array_create_mutable(nullptr, 1, nullptr));
     static const std::string s_tag = darwin::system_locale().tag;  // the phone's language (MACHLATOR_LOCALE)
@@ -772,11 +820,11 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
                                               return cf_make_string("Machlator");
                                           }));
     resolver.register_host_library_symbol("SystemConfiguration", "_SCNetworkReachabilityCreateWithAddress",
-                                          reinterpret_cast<void*>(+[](void*, const void*) -> void* { return reinterpret_cast<void*>(1); }));
+                                          reinterpret_cast<void*>(+[](void*, const void*) -> void* { return reachability_object(); }));
     resolver.register_host_library_symbol("SystemConfiguration", "_SCNetworkReachabilityCreateWithName",
-                                          reinterpret_cast<void*>(+[](void*, const char*) -> void* { return reinterpret_cast<void*>(1); }));
+                                          reinterpret_cast<void*>(+[](void*, const char*) -> void* { return reachability_object(); }));
     resolver.register_host_library_symbol("SystemConfiguration", "_SCNetworkReachabilityGetFlags",
-                                          reinterpret_cast<void*>(+[](void*, uint32_t* flags) -> bool { if (flags) *flags = 0; return true; }));
+                                          reinterpret_cast<void*>(+[](void*, uint32_t* flags) -> bool { if (flags) *flags = has_route() ? 2u : 0u; return true; }));
     resolver.register_host_library_symbol("SystemConfiguration", "_SCNetworkReachabilitySetCallback",
                                           reinterpret_cast<void*>(+[](void*, void*, void*) -> bool { return false; }));
     resolver.register_host_library_symbol("SystemConfiguration", "_SCNetworkReachabilityScheduleWithRunLoop",

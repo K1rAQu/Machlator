@@ -76,6 +76,7 @@ constexpr uint64_t kImpCacheMinCapacity = 1024;
 struct HostObjHeader {
     uint64_t magic;
     std::atomic<int32_t> refcount;
+    std::atomic<uint32_t> has_assoc;  // objc_setAssociatedObject was used on it (zero from calloc)
     void (*dtor)(ObjcObject*);
     ObjcClass* cls;  // class at allocation time (object accounting, autorelease policy)
 };
@@ -84,7 +85,11 @@ static_assert(sizeof(HostObjHeader) == 32, "host objects must stay 16-byte align
 std::mutex g_objc_mtx;  // classes, selectors, method tables, associated objects
 std::unordered_map<std::string, ObjcClass*, SelNameHash, std::equal_to<>> g_classes;
 std::unordered_map<std::string, SEL, SelNameHash, std::equal_to<>> g_selectors;
-std::unordered_map<void*, std::unordered_map<const void*, void*>> g_assoc_objects;
+struct Association {
+    void* value = nullptr;
+    bool owned = false;  // retained or copied: released when replaced or when the object goes
+};
+std::unordered_map<void*, std::unordered_map<const void*, Association>> g_assoc_objects;
 // Raw guest class / metaclass pointer -> host class. Written only while an image's ObjC metadata is registered.
 std::shared_mutex g_raw_mtx;
 std::unordered_map<const void*, ObjcClass*> g_raw_class_map;
@@ -758,11 +763,35 @@ const ObjcClass* object_class(const void* obj) {
     return isa ? normalize_class(isa) : nullptr;
 }
 
+namespace {
+// Blocks are not host objects (no header in front): a heap block keeps its count in its flags. Until 0.3.8 objc_retain and
+// objc_release did nothing on one, so every block ARC code copied (objc_retainBlock ... objc_release) stayed for ever.
+bool is_malloc_block(const ObjcObject* obj) {
+    return static_cast<const void*>(obj->isa) == static_cast<const void*>(darwin_NSConcreteMallocBlock);
+}
+// The references objc_setAssociatedObject took for an object that is being freed.
+void drop_associations(ObjcObject* obj) {
+    std::unordered_map<const void*, Association> gone;
+    {
+        std::lock_guard lock(g_objc_mtx);
+        auto it = g_assoc_objects.find(obj);
+        if (it == g_assoc_objects.end()) return;
+        gone.swap(it->second);
+        g_assoc_objects.erase(it);
+    }
+    for (auto& [key, a] : gone) {
+        if (a.owned) release_object(static_cast<ObjcObject*>(a.value));
+    }
+}
+}  // namespace
+
 void retain_object(ObjcObject* obj) {
     if (!is_valid_heap_objc_ptr(obj)) return;
     auto* hdr = reinterpret_cast<HostObjHeader*>(reinterpret_cast<uint8_t*>(obj) - sizeof(HostObjHeader));
     if (hdr->magic == kHostObjMagic) {
         hdr->refcount.fetch_add(1, std::memory_order_relaxed);
+    } else if (is_malloc_block(obj)) {
+        darwin_Block_copy(obj);  // counts up, as on macOS: one count whichever API is used (objc_release, Block_release)
     }
 }
 
@@ -877,11 +906,14 @@ void release_object(ObjcObject* obj) {
                 // The class's own -dealloc took the object over (no [super dealloc]): its memory is not ours to free.
                 if (!run_dealloc(obj, hdr)) return;
             }
+            if (hdr->has_assoc.load(std::memory_order_acquire)) drop_associations(obj);
             if (hdr->dtor) hdr->dtor(obj);
             if (hdr->cls) count_object_freed(hdr->cls);
             hdr->magic = 0;  // a stale extra release of freed memory must not run the dtor twice
             std::free(hdr);
         }
+    } else if (is_malloc_block(obj)) {
+        darwin_Block_release(obj);
     }
 }
 
@@ -974,6 +1006,7 @@ ObjcObject* pool_object_alloc(ObjcClass* cls) {
     std::memset(static_cast<void*>(obj), 0, cls->instance_size);  // the body alloc_object made for this class
     hdr->refcount.store(1, std::memory_order_relaxed);
     hdr->dtor = nullptr;
+    hdr->has_assoc.store(0, std::memory_order_relaxed);
     hdr->cls = cls;
     hdr->magic = kHostObjMagic;
     obj->isa = cls;
@@ -1124,7 +1157,10 @@ void autorelease_checkpoint_hit() {
 ObjcObject* autorelease_object(ObjcObject* obj) {
     if (!is_valid_heap_objc_ptr(obj)) return obj;
     auto* hdr = reinterpret_cast<HostObjHeader*>(reinterpret_cast<uint8_t*>(obj) - sizeof(HostObjHeader));
-    if (hdr->magic != kHostObjMagic) return obj;  // constant / static object: nothing to release
+    if (hdr->magic != kHostObjMagic) {
+        if (is_malloc_block(obj) && autorelease_enabled()) pool_tls().objs.push_back(obj);
+        return obj;  // else a constant / static object: nothing to release
+    }
     ObjcClass* cls = hdr->cls;
     if (!cls || !cls->pool_managed.load(std::memory_order_relaxed) || !autorelease_enabled()) {
         if (cls) count_autorelease_ignored(cls);
@@ -1345,6 +1381,33 @@ void log_object_stats(double secs, uint64_t frames) {
              static_cast<unsigned long long>(d[kStRvStale]));
 }
 
+// +initialize: before the first message to a class or to an instance of it, superclasses first, once. The first message
+// always misses the method cache, so the slow path is the place. Never sent before 0.3.8.
+namespace {
+std::recursive_mutex g_initialize_mtx;  // another thread's first message waits for the method to return, as in objc4
+void run_initialize(ObjcClass* cls) {
+    ObjcClass* chain[64];
+    int n = 0;
+    for (ObjcClass* c = cls; c && n < 64; c = normalize_class(c->superclass)) {
+        if (c->needs_initialize.load(std::memory_order_acquire)) chain[n++] = c;
+    }
+    if (n == 0) return;
+    std::lock_guard lock(g_initialize_mtx);
+    while (n-- > 0) {
+        ObjcClass* c = chain[n];
+        if (c->initializing || !c->needs_initialize.load(std::memory_order_acquire)) continue;
+        c->initializing = true;  // messages +initialize itself sends to the class go through
+        MLR_LOGI(kTag, "+[%s initialize]", c->name ? c->name : "?");
+        {
+            AutoreleasePoolScope pool;
+            reinterpret_cast<void (*)(ObjcClass*, SEL)>(c->own_initialize)(c, register_selector("initialize"));
+        }
+        c->needs_initialize.store(false, std::memory_order_release);
+    }
+}
+std::atomic<bool> g_any_initialize{false};
+}  // namespace
+
 // Slow path of mlr_objc_msgSend (cache miss, or a receiver the assembly probe does not handle).
 extern "C" IMP mlr_objc_lookup_imp(ObjcObject* self, SEL op) {
     if (!is_valid_heap_objc_ptr(self) || !op) return unimplemented_imp();
@@ -1365,6 +1428,13 @@ extern "C" IMP mlr_objc_lookup_imp(ObjcObject* self, SEL op) {
     const ObjcClass* isa_cls = self->isa ? normalize_class(self->isa) : nullptr;
     const bool cacheable = self->isa != nullptr && (!cls || cls == isa_cls);
     if (!cls) cls = const_cast<ObjcClass*>(isa_cls);
+    if (g_any_initialize.load(std::memory_order_acquire)) {
+        if (cls && cls->is_metaclass) {  // a class method: the class is the receiver itself
+            run_initialize(normalize_class(self));
+        } else if (cls) {
+            run_initialize(cls);
+        }
+    }
     IMP found = unimplemented_imp();
     {
         std::lock_guard lock(g_objc_mtx);
@@ -1943,17 +2013,41 @@ bool rt_objc_opt_isKindOfClass(void* obj, ObjcClass* cls) {
 bool rt_objc_opt_respondsToSelector(void* obj, SEL sel) {
     return ns_responds_to(static_cast<ObjcObject*>(obj), nullptr, sel);
 }
+void* copy_for_property(void* value);  // below
 void* rt_objc_getAssociatedObject(void* obj, const void* key) {
     std::lock_guard lock(g_objc_mtx);
     auto oit = g_assoc_objects.find(obj);
     if (oit == g_assoc_objects.end()) return nullptr;
     auto kit = oit->second.find(key);
-    return (kit != oit->second.end()) ? kit->second : nullptr;
+    return (kit != oit->second.end()) ? kit->second.value : nullptr;
 }
-void rt_objc_setAssociatedObject(void* obj, const void* key, void* value, uintptr_t /*policy*/) {
-    std::lock_guard lock(g_objc_mtx);
-    if (value) g_assoc_objects[obj][key] = value;
-    else g_assoc_objects[obj].erase(key);
+// policy: 0 assign, 1 / 01401 retain, 3 / 01403 copy (objc/runtime.h). The kept references go with the object
+// (drop_associations, release_object). Until 0.3.8 nothing was kept or cleaned: the value could be freed while the object
+// still pointed at it, and a new object at a freed one's address inherited its associations.
+void rt_objc_setAssociatedObject(void* obj, const void* key, void* value, uintptr_t policy) {
+    if (!obj) return;
+    const bool owned = value && (policy & 1) != 0;
+    if (owned) value = (policy & 2) ? copy_for_property(value) : rt_objc_retain(value);
+    Association old{};
+    {
+        std::lock_guard lock(g_objc_mtx);
+        if (value) {
+            Association& slot = g_assoc_objects[obj][key];
+            old = slot;
+            slot = {value, owned};
+            auto* o = static_cast<ObjcObject*>(obj);
+            if (is_valid_heap_objc_ptr(o) && header_of(o)->magic == kHostObjMagic) {
+                header_of(o)->has_assoc.store(1, std::memory_order_release);
+            }
+        } else if (auto it = g_assoc_objects.find(obj); it != g_assoc_objects.end()) {
+            if (auto k = it->second.find(key); k != it->second.end()) {
+                old = k->second;
+                it->second.erase(k);
+            }
+            if (it->second.empty()) g_assoc_objects.erase(it);
+        }
+    }
+    if (old.owned) rt_objc_release(old.value);
 }
 void rt_objc_copyStruct(void* dest, const void* src, ptrdiff_t size, bool /*atomic*/, bool /*hasStrong*/) {
     if (dest && src && size > 0) std::memcpy(dest, src, static_cast<size_t>(size));
@@ -1973,10 +2067,13 @@ void* rt_objc_getProperty(void* self, SEL /*cmd*/, ptrdiff_t offset, bool atomic
     std::lock_guard lock(property_lock(slot));
     return *slot;  // +0 (no autorelease pools here; objc4 returns retain+autorelease, net +0)
 }
-void set_property_impl(void* self, ptrdiff_t offset, void* new_value, bool atomic) {
-    if (!self) return;
+// new_value comes with the reference the slot keeps.
+void set_property_owned(void* self, ptrdiff_t offset, void* new_value, bool atomic) {
+    if (!self) {
+        rt_objc_release(new_value);
+        return;
+    }
     void** slot = reinterpret_cast<void**>(static_cast<uint8_t*>(self) + offset);
-    rt_objc_retain(new_value);
     void* old = nullptr;
     if (atomic) {
         std::lock_guard lock(property_lock(slot));
@@ -1988,11 +2085,39 @@ void set_property_impl(void* self, ptrdiff_t offset, void* new_value, bool atomi
     }
     rt_objc_release(old);
 }
+void set_property_impl(void* self, ptrdiff_t offset, void* new_value, bool atomic) {
+    set_property_owned(self, offset, rt_objc_retain(new_value), atomic);
+}
 void rt_objc_setProperty_atomic(void* self, SEL /*cmd*/, void* new_value, ptrdiff_t offset) {
     set_property_impl(self, offset, new_value, true);
 }
 void rt_objc_setProperty_nonatomic(void* self, SEL /*cmd*/, void* new_value, ptrdiff_t offset) {
     set_property_impl(self, offset, new_value, false);
+}
+// `copy` properties: the slot takes the result of -copyWithZone: (+1). Until 0.3.8 the object itself was kept: a block on
+// the caller's stack was read after its function had returned, and a mutable string changed under the property.
+void* copy_for_property(void* value) {
+    auto* obj = static_cast<ObjcObject*>(value);
+    if (!is_valid_heap_objc_ptr(obj)) return value;
+    if (obj->isa == reinterpret_cast<void*>(darwin_NSConcreteStackBlock) ||
+        obj->isa == reinterpret_cast<void*>(darwin_NSConcreteMallocBlock)) return darwin_Block_copy(obj);
+    static const SEL s_copy = register_selector("copyWithZone:");
+    if (!ns_responds_to(obj, nullptr, s_copy)) {
+        static std::atomic<uint32_t> s_logs{0};
+        if (s_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+            const ObjcClass* c = class_of(obj);
+            MLR_LOGW(kTag, "A `copy` property is given a %s, which has no -copyWithZone:: the object itself is kept "
+                     "(first 8 logged)", c && c->name ? c->name : "?");
+        }
+        return rt_objc_retain(obj);
+    }
+    return reinterpret_cast<void* (*)(void*, SEL, void*)>(&mlr_objc_msgSend)(obj, s_copy, nullptr);
+}
+void rt_objc_setProperty_atomic_copy(void* self, SEL /*cmd*/, void* new_value, ptrdiff_t offset) {
+    set_property_owned(self, offset, copy_for_property(new_value), true);
+}
+void rt_objc_setProperty_nonatomic_copy(void* self, SEL /*cmd*/, void* new_value, ptrdiff_t offset) {
+    set_property_owned(self, offset, copy_for_property(new_value), false);
 }
 void* rt_objc_getProtocol(const char* /*name*/) { return nullptr; }
 // Called by fast enumeration when the collection's mutation counter changed under it. Foundation raises
@@ -2044,52 +2169,51 @@ void load_raw_method_list(ObjcClass* target, uint64_t base_methods_addr) {
 }
 
 namespace {
-// Arms the autorelease checkpoint (objc_runtime.hpp) in the game's frame-generation present thread, vm 0x103a96518.
-// Its loop (0x103a965d8..0x103a969dc) runs twice per queued frame: -nextDrawable, -commandBuffer, encodeWaitForEvent,
-// -blitCommandEncoder + copy + endEncoding, encodeSignalEvent, presentDrawable[:afterMinimumDuration:], commit. All of
-// it is plain objc_msgSend (metal-cpp style, no ARC) and no pool is ever pushed, so each presented frame left a
-// drawable, a command buffer and a blit encoder in the thread's pool-less autorelease list for good (~5000 of each
-// after a few minutes of frame generation, audit 2026-11-30). At 0x103a969bc the iteration has committed both
-// command buffers and calls std::mutex::lock (the frames-in-flight counter): the checkpoint fires there. The words
-// around the call are compared first; a different game build leaves it disarmed.
-void arm_fg_present_checkpoint(const loader::LoadedImage& img) {
-    constexpr uint64_t kWindowVm = 0x103a969a8;
-    constexpr uint64_t kReturnVm = 0x103a969c0;  // after `bl std::mutex::lock` at 0x103a969bc
-    static constexpr uint32_t kExpected[] = {
-        0xf9401be0,  // ldr  x0, [sp, #0x30]
-        0xb4000400,  // cbz  x0, 0x103a96a2c
-        0x3940e3e8,  // ldrb w8, [sp, #0x38]
-        0x7100051f,  // cmp  w8, #0x1
-        0x540002a0,  // b.eq 0x103a96a0c
-        0x94604762,  // bl   0x1052a8744 (stub: std::__1::mutex::lock)
-        0x3900e3f9,  // strb w25, [sp, #0x38]
-        0xb9411668,  // ldr  w8, [x19, #0x114]
-        0x71000508,  // subs w8, w8, #0x1
-        0xb9011668,  // str  w8, [x19, #0x114]
-    };
-    const auto* first = static_cast<const uint8_t*>(img.vm_to_host(kWindowVm));
-    const auto* last = static_cast<const uint8_t*>(img.vm_to_host(kWindowVm + sizeof(kExpected) - 1));
-    if (!first || !last || std::memcmp(first, kExpected, sizeof(kExpected)) != 0) {
-        MLR_LOGW(kTag, "Autorelease checkpoint NOT armed: the code at vm 0x%llx is not the frame-generation present "
-                 "loop this runtime knows (different game build?). Its drawables / command buffers / blit encoders "
-                 "will stay alive (the pool-less autorelease warning names that thread).",
-                 static_cast<unsigned long long>(kWindowVm));
-        return;
+struct PendingLoad {
+    ObjcClass* cls;
+    IMP imp;
+    const char* category;  // nullptr: the class's own
+};
+std::vector<PendingLoad> g_pending_loads;  // the loading thread only
+// The implementation `name` has in this very method list (nullptr: not there).
+IMP find_raw_method(uint64_t list_addr, std::string_view name) {
+    if (!list_addr) return nullptr;
+    const auto* mlist = reinterpret_cast<const RawObjcMethodList*>(list_addr);
+    const bool is_small = (mlist->entsize_and_flags & 0x80000000u) != 0;
+    const uint32_t entsize = mlist->entsize_and_flags & 0xFFFFu;
+    const auto* ptr = reinterpret_cast<const uint8_t*>(mlist) + sizeof(RawObjcMethodList);
+    for (uint32_t m = 0; m < mlist->count; ++m) {
+        if (!is_small && entsize >= sizeof(RawObjcMethod)) {
+            const auto* meth = reinterpret_cast<const RawObjcMethod*>(ptr + m * entsize);
+            if (meth->name && name == reinterpret_cast<const char*>(meth->name)) return reinterpret_cast<IMP>(meth->imp);
+        } else if (is_small && entsize == 12) {
+            const auto* offs = reinterpret_cast<const int32_t*>(ptr + m * 12);
+            const auto* base = reinterpret_cast<const int8_t*>(offs);
+            const char* const* sel = reinterpret_cast<const char* const*>(base + offs[0]);
+            if (*sel && name == *sel) return reinterpret_cast<IMP>(const_cast<int8_t*>(base + 8 + offs[2]));
+        }
     }
-    const auto ra = reinterpret_cast<uintptr_t>(img.vm_to_host(kReturnVm));
-    g_autorelease_checkpoint_ra.store(ra, std::memory_order_release);
-    MLR_LOGI(kTag, "Autorelease checkpoint armed: frame-generation present thread, std::mutex::lock returning to vm "
-             "0x%llx (host %p); its pool-less autoreleases are released once per loop iteration",
-             static_cast<unsigned long long>(kReturnVm), reinterpret_cast<void*>(ra));
+    return nullptr;
 }
+
 }  // namespace
+
+void run_pending_loads() {
+    std::vector<PendingLoad> loads;
+    loads.swap(g_pending_loads);
+    for (const PendingLoad& l : loads) {
+        MLR_LOGI(kTag, "+[%s%s%s load]", l.cls->name ? l.cls->name : "?", l.category ? " / " : "",
+                 l.category ? l.category : "");
+        AutoreleasePoolScope pool;
+        reinterpret_cast<void (*)(ObjcClass*, SEL)>(l.imp)(l.cls, register_selector("load"));
+    }
+}
 
 void register_macho_objc_metadata(const loader::LoadedImage& img) {
     if (img.parsed.header.filetype == macho::kMhExecute) {
         g_main_slide.store(img.slide, std::memory_order_relaxed);
         g_main_span_end.store(img.span_start + img.span_size, std::memory_order_relaxed);
         g_main_span_start.store(img.span_start, std::memory_order_relaxed);
-        arm_fg_present_checkpoint(img);
     }
 
     // Intern all __objc_selrefs pointers so selector comparisons work
@@ -2168,7 +2292,15 @@ void register_macho_objc_metadata(const loader::LoadedImage& img) {
             pc.host->own_cxx_destruct = own(".cxx_destruct");
             pc.host->own_dealloc = own("dealloc");
             pc.host->from_game = true;
-            if (pc.host->isa) pc.host->isa->from_game = true;
+            if (pc.host->isa) {
+                pc.host->isa->from_game = true;
+                if (auto it = pc.host->isa->methods.find(std::string_view("initialize"));
+                    it != pc.host->isa->methods.end() && it->second) {
+                    pc.host->own_initialize = it->second;
+                    pc.host->needs_initialize.store(true, std::memory_order_release);
+                    g_any_initialize.store(true, std::memory_order_release);
+                }
+            }
         }
         MLR_LOGI(kTag, "Registered guest ObjC class: %s (inst=%u)", pc.host->name, pc.ro->instance_size);
     }
@@ -2253,6 +2385,34 @@ void register_macho_objc_metadata(const loader::LoadedImage& img) {
                         refs[i] = normalize_class(refs[i]);
                     }
                 }
+            }
+        }
+    }
+
+    // Pass 4: queued for run_pending_loads (the image's import stubs are not executable yet): +load of the classes, then of the categories that have one (__objc_nlclslist / __objc_nlcatlist), before
+    // the image's static initializers, as dyld does. Each is called directly: +load is not inherited or overridden.
+    auto call_load = [](ObjcClass* cls, uint64_t class_methods, const char* category) {
+        const IMP imp = find_raw_method(class_methods, "load");
+        if (cls && imp) g_pending_loads.push_back({cls, imp, category});
+    };
+    for (const char* seg_name : {"__DATA_CONST", "__DATA"}) {
+        if (const auto* sec = img.parsed.find_section(seg_name, "__objc_nlclslist")) {
+            auto** raw = reinterpret_cast<RawObjcClass**>(img.vm_to_host(sec->addr));
+            for (size_t i = 0; raw && i < sec->size / sizeof(void*); ++i) {
+                if (!raw[i] || !raw[i]->isa) continue;
+                const auto* meta = reinterpret_cast<const RawObjcClass*>(raw[i]->isa);
+                const auto* ro = reinterpret_cast<const RawObjcClassRo*>(meta->data & ~0x7ULL);
+                if (ro) call_load(normalize_class(raw[i]), ro->base_methods, nullptr);
+            }
+        }
+    }
+    for (const char* seg_name : {"__DATA_CONST", "__DATA"}) {
+        if (const auto* sec = img.parsed.find_section(seg_name, "__objc_nlcatlist")) {
+            auto** cats = reinterpret_cast<RawObjcCategory**>(img.vm_to_host(sec->addr));
+            for (size_t i = 0; cats && i < sec->size / sizeof(void*); ++i) {
+                if (!cats[i] || !cats[i]->cls) continue;
+                call_load(normalize_class(reinterpret_cast<void*>(cats[i]->cls)), cats[i]->class_methods,
+                          cats[i]->name ? reinterpret_cast<const char*>(cats[i]->name) : "?");
             }
         }
     }
@@ -2416,10 +2576,8 @@ void register_objc_runtime(loader::SymbolResolver& resolver) {
     reg("_objc_getProperty", &rt_objc_getProperty);
     reg("_objc_setProperty_atomic", &rt_objc_setProperty_atomic);
     reg("_objc_setProperty_nonatomic", &rt_objc_setProperty_nonatomic);
-    // The "copy" forms keep the given object itself (retained) instead of a copy of it: right for the immutable
-    // strings and blocks such properties are given, an alias where a mutable object is passed.
-    reg("_objc_setProperty_atomic_copy", &rt_objc_setProperty_atomic);
-    reg("_objc_setProperty_nonatomic_copy", &rt_objc_setProperty_nonatomic);
+    reg("_objc_setProperty_atomic_copy", &rt_objc_setProperty_atomic_copy);
+    reg("_objc_setProperty_nonatomic_copy", &rt_objc_setProperty_nonatomic_copy);
     // @synchronized(obj): a recursive lock kept for the object's address (Palworld, UE 5, imports both). The locks
     // are never freed: a game synchronizes on a handful of long-lived objects.
     struct SyncLocks {
@@ -2480,6 +2638,9 @@ void register_block_classes() {
     const IMP noop_imp = reinterpret_cast<IMP>(+[](void*, SEL) {});
     const IMP copy_imp = reinterpret_cast<IMP>(+[](void* self, SEL) -> void* { return darwin_Block_copy(self); });
     const IMP release_imp = reinterpret_cast<IMP>(+[](void* self, SEL) { darwin_Block_release(self); });
+    const IMP autorelease_imp = reinterpret_cast<IMP>(+[](void* self, SEL) -> void* {
+        return autorelease_object(static_cast<ObjcObject*>(self));
+    });
     const BlockClass block_classes[] = {
         {darwin_NSConcreteStackBlock, "__NSStackBlock__", self_imp, noop_imp},
         {darwin_NSConcreteMallocBlock, "__NSMallocBlock__", copy_imp, release_imp},
@@ -2491,7 +2652,7 @@ void register_block_classes() {
         register_method(c, "release", b.release);
         register_method(c, "copy", b.raw == darwin_NSConcreteGlobalBlock ? self_imp : copy_imp);
         register_method(c, "copyWithZone:", b.raw == darwin_NSConcreteGlobalBlock ? self_imp : copy_imp);
-        register_method(c, "autorelease", self_imp);
+        register_method(c, "autorelease", b.raw == darwin_NSConcreteMallocBlock ? autorelease_imp : self_imp);
         register_method(c, "dealloc", noop_imp);
         std::unique_lock lock(g_raw_mtx);
         g_raw_class_map[b.raw] = c;

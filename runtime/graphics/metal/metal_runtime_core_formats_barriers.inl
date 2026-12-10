@@ -21,6 +21,38 @@ VkImageAspectFlags vk_attachment_aspect(VkFormat f) {
     if (vk_format_has_stencil(f)) a |= VK_IMAGE_ASPECT_STENCIL_BIT;
     return a;
 }
+// The one aspect a copy between a buffer and a texture of format `f` addresses. `options`: MTLBlitOption, 1 =
+// DepthFromDepthStencil, 2 = StencilFromDepthStencil (needed for combined formats; depth without it).
+VkImageAspectFlags buffer_copy_aspect(VkFormat f, uint64_t options) {
+    if (!vk_format_is_depth(f)) return VK_IMAGE_ASPECT_COLOR_BIT;
+    if (!vk_format_has_depth(f) || ((options & 2) && vk_format_has_stencil(f))) return VK_IMAGE_ASPECT_STENCIL_BIT;
+    return VK_IMAGE_ASPECT_DEPTH_BIT;
+}
+// A clear colour as the attachment's format takes it: integer formats are cleared with integers (until 0.3.8 with the
+// bits of a float, so a "0xFFFFFFFF = nothing here" id buffer was cleared to 0x4F800000).
+VkClearValue clear_value_for(VkFormat f, double r, double g, double b, double a) {
+    VkClearValue cv{};
+    const double in[4] = {r, g, b, a};
+    switch (f) {
+        case VK_FORMAT_R8_UINT: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_R16_UINT:
+        case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16B16A16_UINT: case VK_FORMAT_R32_UINT: case VK_FORMAT_R32G32_UINT:
+        case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+            for (int i = 0; i < 4; ++i) {
+                cv.color.uint32[i] = !(in[i] > 0.0) ? 0u : in[i] >= 4294967295.0 ? UINT32_MAX : static_cast<uint32_t>(in[i]);
+            }
+            return cv;
+        case VK_FORMAT_R8_SINT: case VK_FORMAT_R8G8_SINT: case VK_FORMAT_R8G8B8A8_SINT: case VK_FORMAT_R16_SINT:
+        case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R16G16B16A16_SINT: case VK_FORMAT_R32_SINT: case VK_FORMAT_R32G32_SINT:
+        case VK_FORMAT_R32G32B32A32_SINT:
+            for (int i = 0; i < 4; ++i) {
+                cv.color.int32[i] = in[i] != in[i] ? 0 : static_cast<int32_t>(std::clamp(in[i], -2147483648.0, 2147483647.0));
+            }
+            return cv;
+        default:
+            for (int i = 0; i < 4; ++i) cv.color.float32[i] = static_cast<float>(in[i]);
+            return cv;
+    }
+}
 
 // True when `fmt` can back a storage image with optimal tiling (cached per format).
 // Optimal-tiling format features of the device (cached per format).

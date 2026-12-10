@@ -197,21 +197,54 @@ object GameLibrary {
     /** Folder of the current game's settings files; the app's files folder when no game is selected (never in use). */
     fun currentDir(ctx: Context): File = current?.let { gameDir(ctx, it.id) } ?: ctx.filesDir
 
-    fun load(ctx: Context): List<GameEntry> {
-        val f = listFile(ctx)
-        if (!f.isFile) return emptyList()
-        return try {
-            val arr = JSONArray(f.readText())
-            (0 until arr.length()).map { GameEntry.fromJson(arr.getJSONObject(it)) }
-        } catch (_: Exception) {
-            emptyList()
+    /** The list before the last change; read when games.json is damaged. */
+    private fun backupFile(ctx: Context): File = File(libraryDir(ctx), "games.json.bak")
+
+    /** The entries of a list file; null when it is not a list at all. One entry that cannot be read costs only itself. */
+    private fun parse(f: File): List<GameEntry>? {
+        val arr = try { JSONArray(f.readText()) } catch (_: Exception) { return null }
+        return (0 until arr.length()).mapNotNull { i ->
+            runCatching { GameEntry.fromJson(arr.getJSONObject(i)) }
+                .onFailure { StoreLog.i("MLR_STORE", "library: entry $i of ${f.name} cannot be read: $it") }.getOrNull()
         }
     }
 
+    /**
+     * The games of the library. A damaged list is not an empty one: the list before the last change is used instead,
+     * and the damaged file is kept beside it (games.json.damaged) before anything writes over it.
+     */
+    fun load(ctx: Context): List<GameEntry> {
+        val f = listFile(ctx)
+        val bak = backupFile(ctx)
+        if (!f.isFile) return emptyList()
+        parse(f)?.let { return it }
+        val kept = File(libraryDir(ctx), "games.json.damaged")
+        if (!kept.exists() || kept.lastModified() < f.lastModified()) runCatching { f.copyTo(kept, overwrite = true) }
+        val old = if (bak.isFile) parse(bak) else null
+        StoreLog.i("MLR_STORE", "library: games.json (${f.length()} bytes) is damaged; " +
+            if (old != null) "the list before the last change is used: ${old.size} games" else "there is no earlier list")
+        return old ?: emptyList()
+    }
+
+    /** Writes the list. Only from inside [edit]: two changes at once would lose one of them. */
     private fun save(ctx: Context, games: List<GameEntry>) {
+        val f = listFile(ctx)
+        // The backup is made of a list that can be read, never of a damaged one.
+        if (f.isFile && parse(f) != null) {
+            val b = File(libraryDir(ctx), "games.json.bak.tmp")
+            runCatching { f.copyTo(b, overwrite = true); b.renameTo(backupFile(ctx)) }
+        }
         val tmp = File(libraryDir(ctx), "games.json.tmp")
-        tmp.writeText(JSONArray(games.map { it.toJson() }).toString(1))
-        tmp.renameTo(listFile(ctx))
+        java.io.FileOutputStream(tmp).use { it.write(JSONArray(games.map { e -> e.toJson() }).toString(1).toByteArray()); it.fd.sync() }
+        if (!tmp.renameTo(f)) throw java.io.IOException("games.json could not be replaced")
+    }
+
+    /** One change of the list at a time: read, change, written. [change] is quick (it also runs on the UI thread). */
+    private fun edit(ctx: Context, change: (List<GameEntry>) -> List<GameEntry>): List<GameEntry> = synchronized(this) {
+        val games = load(ctx)
+        val out = change(games)
+        if (out !== games) save(ctx, out)
+        out
     }
 
     fun find(ctx: Context, id: String?): GameEntry? = if (id.isNullOrEmpty()) null else load(ctx).firstOrNull { it.id == id }
@@ -253,7 +286,6 @@ object GameLibrary {
      * [installedBy] / [installDir]: set when Machlator itself installed the game (Store tab, disk image) into a folder of
      * its own; when not given, what the entry of the same .app said is kept.
      */
-    @Synchronized
     fun add(ctx: Context, bundle: MacBundle, installedBy: String = "", installDir: String = "", storeTitle: String = "",
             storeAppId: String = ""): GameEntry {
         val old = load(ctx).firstOrNull { it.id == bundle.bundleId && it.appDir == bundle.appDir.absolutePath }
@@ -262,7 +294,7 @@ object GameLibrary {
                     else GameEntry.fromBundle(bundle, installedBy = old?.installedBy ?: "", installDir = old?.installDir ?: "",
                         storeTitle = old?.storeTitle ?: "", storeAppId = old?.storeAppId ?: "")
         bundle.wrapper?.let { StoreLog.i("MLR_STORE", "library: ${bundle.name} is a Windows game in a wrapper: ${it.describe()}") }
-        save(ctx, load(ctx).filter { it.id != entry.id } + entry)
+        edit(ctx) { games -> games.filter { it.id != entry.id } + entry }
         extractIcon(ctx, bundle)
         return entry
     }
@@ -273,7 +305,7 @@ object GameLibrary {
      */
     fun addNet(ctx: Context, bundle: MacBundle, hostId: String, root: String, base: String): GameEntry {
         val entry = GameEntry.fromBundle(bundle, netHost = hostId, netRoot = root, netBase = base)
-        save(ctx, load(ctx).filter { it.id != entry.id } + entry)
+        edit(ctx) { games -> games.filter { it.id != entry.id } + entry }
         extractIcon(ctx, bundle)
         return entry
     }
@@ -305,7 +337,7 @@ object GameLibrary {
      */
     fun remove(ctx: Context, id: String, deleteData: Boolean, deleteSaves: Boolean = false) {
         val wasNet = load(ctx).any { it.id == id && it.isNet }
-        save(ctx, load(ctx).filter { it.id != id })
+        edit(ctx) { games -> games.filter { it.id != id } }
         iconFile(ctx, id).delete()
         // A game from a PC: its mirror, block cache and overlay go with the entry (the PC's files are never touched).
         // Off the calling (UI) thread: the mirror holds every file name of the game.
@@ -340,8 +372,10 @@ object GameLibrary {
     }
 
     fun clearUpdated(ctx: Context, id: String) {
-        val games = load(ctx)
-        if (games.any { it.id == id && it.updated }) save(ctx, games.map { if (it.id == id) it.copy(updated = false) else it })
+        edit(ctx) { games ->
+            if (games.none { it.id == id && it.updated }) games
+            else games.map { if (it.id == id) it.copy(updated = false) else it }
+        }
     }
 
     /**
@@ -349,35 +383,41 @@ object GameLibrary {
      * again and marked as updated when its version or executable differs. A missing folder is left in the list (the
      * tile says so): the storage may only be unmounted. Returns the list as it is now.
      */
-    @Synchronized
     fun refresh(ctx: Context): List<GameEntry> {
         applyStoreTitles(ctx)
         val games = load(ctx)
         if (!Environment.isExternalStorageManager()) return games
-        var changed = false
-        val out = games.map { e ->
+        // The bundles are read without the lock (seconds); what was found goes into the list as it is by then, so a
+        // game added, removed or opened meanwhile is not undone.
+        class Read(val of: GameEntry, val bundle: MacBundle, val differs: Boolean)
+        val read = games.mapNotNull { e ->
             // A game from a PC: its mirror is brought up to date when it starts (runtime/vfs), not here — an
             // executable that changed on the PC is an empty sparse file in the mirror until then.
-            if (e.isNet) return@map e
+            if (e.isNet) return@mapNotNull null
             val app = File(e.appDir)
-            if (!app.isDirectory) return@map e
+            if (!app.isDirectory) return@mapNotNull null
             val plist = MacBundles.child(MacBundles.child(app, "Contents"), "Info.plist")
             val exe = File(e.exePath)
             val same = plist != null && plist.lastModified() == e.plistMtime &&
                 (e.exePath.isEmpty() || (exe.length() == e.exeSize && exe.lastModified() == e.exeMtime)) &&
                 e.profileId == profileFor(e.id) && e.checks == CHECKS
-            if (same) return@map e
-            val b = MacBundles.inspect(app) ?: return@map e
-            changed = true
+            if (same) return@mapNotNull null
+            val b = MacBundles.inspect(app) ?: return@mapNotNull null
             b.wrapper?.let { StoreLog.i("MLR_STORE", "library: ${b.name} is a Windows game in a wrapper: ${it.describe()}") }
             // An entry read with older checks may now name another executable (CHECKS 3): not an update of the game.
             val differs = b.version != e.version || (e.checks == CHECKS && (b.executable?.length() ?: 0L) != e.exeSize)
             if (differs) extractIcon(ctx, b)
-            GameEntry.fromBundle(b, updated = e.updated || differs, installedBy = e.installedBy, installDir = e.installDir,
-                storeTitle = e.storeTitle, storeAppId = e.storeAppId)
+            Read(e, b, differs)
         }
-        if (changed) save(ctx, out)
-        return out
+        if (read.isEmpty()) return load(ctx)
+        return edit(ctx) { now ->
+            now.map { e ->
+                val r = read.firstOrNull { it.of.id == e.id && it.of.appDir == e.appDir && it.of.exeMtime == e.exeMtime &&
+                    it.of.plistMtime == e.plistMtime && it.of.checks == e.checks } ?: return@map e
+                GameEntry.fromBundle(r.bundle, updated = e.updated || r.differs, installedBy = e.installedBy, installDir = e.installDir,
+                    storeTitle = e.storeTitle, storeAppId = e.storeAppId)
+            }
+        }
     }
 
     fun storeRecs(games: List<GameEntry>): List<StoreInstalls.Rec> =

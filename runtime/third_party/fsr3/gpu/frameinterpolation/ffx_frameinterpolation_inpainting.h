@@ -101,6 +101,42 @@ void drawDebugResetIndicators(FfxInt32x2 iPxPos, inout FfxFloat32x3 fColor, inou
     }
 }
 
+// Machlator: how much of the scene shows through the UI at a pixel, 0 (opaque UI) .. 1 (no UI), from the frame without the
+// UI and the one with it: the slope of the second over the first in five taps around the pixel (a translucent UI scales
+// the scene's contrast by it). Where the scene is flat the slope says nothing and a guess from the pixel itself takes over:
+// the least coverage that explains the change, times two.
+FfxFloat32 MlrSceneShareUnderUi(FfxInt32x2 iPxPos, FfxFloat32x3 fScene, FfxFloat32x3 fPresent)
+{
+    const FfxInt32x2 iMax = DisplaySize() - FfxInt32x2(1, 1);
+    FfxFloat32x3 fSumS  = fScene;
+    FfxFloat32x3 fSumP  = fPresent;
+    FfxFloat32x3 fSumSS = fScene * fScene;
+    FfxFloat32x3 fSumSP = fScene * fPresent;
+    for (FfxInt32 i = 0; i < 4; i++)
+    {
+        const FfxInt32x2   iOffset = FfxInt32x2((i & 1) * 4 - 2, (i >> 1) * 4 - 2);
+        const FfxInt32x2   iPos    = clamp(iPxPos + iOffset, FfxInt32x2(0, 0), iMax);
+        const FfxFloat32x3 fS      = LoadCurrentBackbuffer(iPos).rgb;
+        const FfxFloat32x3 fP      = LoadPresentBackbuffer(iPos).rgb;
+        fSumS += fS;
+        fSumP += fP;
+        fSumSS += fS * fS;
+        fSumSP += fS * fP;
+    }
+    const FfxFloat32x3 fOnes = FfxFloat32x3(1.0f, 1.0f, 1.0f);
+    const FfxFloat32   fCov  = dot(fSumSP * 0.2f - fSumS * fSumP * 0.04f, fOnes);
+    const FfxFloat32   fVar  = dot(fSumSS * 0.2f - fSumS * fSumS * 0.04f, fOnes);
+
+    const FfxFloat32x3 fUp     = (fPresent - fScene) / ffxMax(fOnes - fScene, FfxFloat32x3(0.001f, 0.001f, 0.001f));
+    const FfxFloat32x3 fDown   = (fScene - fPresent) / ffxMax(fScene, FfxFloat32x3(0.001f, 0.001f, 0.001f));
+    const FfxFloat32x3 fChange = ffxMax(fUp, fDown);  // the other one is negative
+    const FfxFloat32   fLeastCoverage = ffxSaturate(ffxMax(fChange.r, ffxMax(fChange.g, fChange.b)));
+
+    const FfxFloat32 fGuess = ffxSaturate(1.0f - 2.0f * fLeastCoverage);
+    const FfxFloat32 kNoise = 0.001f;  // contrast under which the guess counts more than the slope
+    return ffxMin(ffxSaturate((fCov + kNoise * fGuess) / (fVar + kNoise)), 1.0f - fLeastCoverage);
+}
+
 void computeInpainting(FfxInt32x2 iPxPos)
 {
     FfxBoolean bWriteColor = false;
@@ -121,33 +157,25 @@ void computeInpainting(FfxInt32x2 iPxPos)
 
         if (any(FFX_GREATER_THAN(fDiff, FfxFloat32x3(0.0, 0.0, 0.0))))
         {
-            FfxFloat32 fStaticFactor = CalculateStaticContentFactor(RawRGBToLinear(fCurrentInterpolationSource), RawRGBToLinear(fPresentColor));
-
-            // Machlator: when the shader UI guard is also enabled alongside HUDLess, tighten anti-aliased glyph edges
-            // and subtle translucent HUD panels so sub-10% edge differences do not shimmer over a moving background.
-            if ((GetDispatchFlags() & FFX_FRAMEINTERPOLATION_DISPATCH_MLR_UI_GUARD) != 0u)
+            // Machlator: AMD's factor takes the current frame's pixel as soon as the UI changes it by 10 %, so under a
+            // translucent UI (a vignette, dimmed panels) the moving scene of the current frame stays in the generated
+            // one: a ghost. In an SDR frame the UI is taken as `present = scene * share + ui` and only the scene in it
+            // is replaced.
+            if (BackBufferTransferFunction() == 0)
             {
-                const FfxFloat32 fRawDelta = ffxMax(fDiff.r, ffxMax(fDiff.g, fDiff.b));
-                FfxFloat32 fNbrMax = fRawDelta;
-                const FfxInt32x2 rMax = DisplaySize() - FfxInt32x2(1, 1);
-                const FfxInt32x2 n0 = clamp(iPxPos + FfxInt32x2(-1,  0), FfxInt32x2(0, 0), rMax);
-                const FfxInt32x2 n1 = clamp(iPxPos + FfxInt32x2( 1,  0), FfxInt32x2(0, 0), rMax);
-                const FfxInt32x2 n2 = clamp(iPxPos + FfxInt32x2( 0, -1), FfxInt32x2(0, 0), rMax);
-                const FfxInt32x2 n3 = clamp(iPxPos + FfxInt32x2( 0,  1), FfxInt32x2(0, 0), rMax);
-                const FfxFloat32x3 d0 = abs(LoadCurrentBackbuffer(n0).rgb - LoadPresentBackbuffer(n0).rgb);
-                const FfxFloat32x3 d1 = abs(LoadCurrentBackbuffer(n1).rgb - LoadPresentBackbuffer(n1).rgb);
-                const FfxFloat32x3 d2 = abs(LoadCurrentBackbuffer(n2).rgb - LoadPresentBackbuffer(n2).rgb);
-                const FfxFloat32x3 d3 = abs(LoadCurrentBackbuffer(n3).rgb - LoadPresentBackbuffer(n3).rgb);
-                fNbrMax = ffxMax(fNbrMax, ffxMax(ffxMax(d0.r, ffxMax(d0.g, d0.b)), ffxMax(d1.r, ffxMax(d1.g, d1.b))));
-                fNbrMax = ffxMax(fNbrMax, ffxMax(ffxMax(d2.r, ffxMax(d2.g, d2.b)), ffxMax(d3.r, ffxMax(d3.g, d3.b))));
-                const FfxFloat32 fEdge = ffxSaturate(fRawDelta / 0.035f) * ffxSaturate(fNbrMax / 0.02f);
-                fStaticFactor = ffxMax(fStaticFactor, fEdge);
-            }
-
-            if (fStaticFactor > FFX_FRAMEINTERPOLATION_EPSILON)
-            {
-                fInterpolatedColor.rgb = ffxLerp(fInterpolatedColor.rgb, fPresentColor, fStaticFactor);
+                const FfxFloat32 fSceneShare = MlrSceneShareUnderUi(iPxPos, fCurrentInterpolationSource, fPresentColor);
+                fInterpolatedColor.rgb = ffxSaturate(fPresentColor + fSceneShare * (fInterpolatedColor.rgb - fCurrentInterpolationSource));
                 bWriteColor = true;
+            }
+            else
+            {
+                const FfxFloat32 fStaticFactor = CalculateStaticContentFactor(RawRGBToLinear(fCurrentInterpolationSource), RawRGBToLinear(fPresentColor));
+
+                if (fStaticFactor > FFX_FRAMEINTERPOLATION_EPSILON)
+                {
+                    fInterpolatedColor.rgb = ffxLerp(fInterpolatedColor.rgb, fPresentColor, fStaticFactor);
+                    bWriteColor = true;
+                }
             }
         }
     }

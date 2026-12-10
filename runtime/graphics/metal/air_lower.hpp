@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -246,7 +247,7 @@ private:
 
     enum class FragOut : uint8_t { None, Float, UInt, SInt, Depth, SampleMask };
 
-    enum class VsOut : uint8_t { Float, UInt, Clip, Layer };  // Layer: BuiltIn Layer / ViewportIndex (scalar int)
+    enum class VsOut : uint8_t { Float, UInt, Clip, Layer, PointSize };  // Layer: BuiltIn Layer / ViewportIndex (scalar int)
 
     struct FragInputVar {
         uint32_t var = 0;
@@ -436,7 +437,7 @@ private:
     // patch_control_point_input list, read by MTL_CONTROL_POINT_FN calls), TessCoord, PrimitiveId.
     bool tess_eval{};
     std::vector<VertexInputVar> tess_cp_inputs{};  // parallel to mod.patch_cp_inputs; var = array of cps vec4
-    uint32_t in_tess_coord{}, in_patch_id{};
+    uint32_t in_tess_coord{}, in_patch_id{};  // in_patch_id: BuiltIn PrimitiveId, also a fragment [[primitive_id]]
     // Lowers a vec4 stage input (float / uint / sint lanes) to the AIR type `air_t` (scalar or <n x T>, n <= 4);
     // 0 when the type is not handled.
     uint32_t shape_stage_input(uint32_t raw, const VertexInputVar& vin, uint32_t air_t);
@@ -482,6 +483,8 @@ private:
     // texture through the float-typed image is undefined in Vulkan (format numeric type must match the
     // OpTypeImage Sampled Type), so .u./.s. reads and gathers use these aliases instead.
     uint32_t t_img2d_arr_u{}, var_tex_u{}, t_img2d_arr_s{}, var_tex_s{};
+    // The same for 3D (binding 3) and cube (binding 4) textures: [0] uint, [1] int.
+    uint32_t t_img3d_i[2]{}, var_tex3d_i[2]{}, t_imgcube_i[2]{}, var_texcube_i[2]{};
 
     // --- State set up by declare_subgroup_and_demote() (or used from there on).
     uint32_t var_sg_lane{};
@@ -758,7 +761,7 @@ private:
     uint32_t emit_stage_args_load(uint32_t spv_val_type, uint64_t align, uint32_t addr_u64);
     uint32_t emit_root_load(uint32_t air_t, uint32_t res_t, uint32_t root, uint32_t off, uint32_t dyn = 0, bool read_only = false,
                             uint64_t align = 4);
-    std::pair<uint32_t, uint32_t> first_leaf_ptr(const LocalPtrRef& lp, uint32_t want_bits = 0);
+    std::pair<uint32_t, uint32_t> first_leaf_ptr(const LocalPtrRef& lp, uint32_t want_bits = 0, uint32_t* steps = nullptr);
     uint32_t multi_elem(const MultiLocalPtr& m);
     std::vector<uint32_t> multi_chains(const MultiLocalPtr& m);
     uint32_t multi_is(const MultiLocalPtr& m, size_t c);
@@ -773,6 +776,20 @@ private:
     void emit_local_gep(const AirInst& gi);
     void refresh_local_ptr(uint32_t vid, int depth);
     uint32_t ensure_u64(uint32_t spv_id, uint32_t air_tid);
+    uint32_t gep_index_u64(uint32_t idx_vid);
+    // Threadgroup memory of threads outside a dispatchThreads grid (thread_inactive): Metal never launches them, so they
+    // must not write it. Their stores run in wg_store functions (`if (!inactive) root[path] = value;`, one per variable,
+    // path shape and value type: a call does not split the AIR block), their atomics add / and / min ... a neutral value.
+    struct WgStoreFn {
+        uint32_t id = 0, fn_t = 0;
+        uint32_t root = 0, elem_t = 0;
+        std::vector<uint32_t> path;  // constant id, or 0 = the next u32 / index parameter
+        std::vector<uint32_t> param_types;
+    };
+    std::map<std::string, WgStoreFn> wg_store_fns{};
+    bool guarded_wg_store(uint32_t pvi, const std::vector<uint32_t>& sub_path, uint32_t elem_t, uint32_t val);
+    void emit_wg_store_fns();
+    uint32_t wg_atomic_operand(uint16_t spv_op, uint32_t rt, uint32_t val);
     void resolve_ce(uint32_t vid);
     void lower_gep(const AirInst& inst);
     void lower_load(const AirInst& inst);
@@ -902,6 +919,7 @@ private:
     bool call_simd_is_first(const AirInst& inst, const std::string& cname);
     bool call_llvm_abs(const AirInst& inst, const std::string& cname);
     bool call_popcount(const AirInst& inst, const std::string& cname);
+    void lower_bit_op(const AirInst& inst, const std::string& cname, bool reverse);
     bool call_llvm_bitreverse(const AirInst& inst, const std::string& cname);
     bool call_clz(const AirInst& inst, const std::string& cname);
     bool call_extract_bits(const AirInst& inst, const std::string& cname);

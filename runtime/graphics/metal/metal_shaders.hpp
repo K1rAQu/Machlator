@@ -192,6 +192,9 @@ uint32_t translator_ab();
 // reads of such buffers are OpImageFetch (air_lower_textures.cpp tb_fetch_fn). Off when the device lacks update-after-
 // bind / dynamic indexing for uniform texel buffers: a cache variant of its own (_q64). Set before the first shader.
 constexpr uint32_t kTexelBufferBinding = 8;
+// Texture-buffer kinds of the signed 8- / 16-bit formats (metal_runtime texture_buffer_layout): stored as their unsigned
+// twins (kinds 4, 6, 8), sign-extended when read.
+constexpr uint32_t kTexBufKindR8Sint = 23, kTexBufKindRGBA8Sint = 24, kTexBufKindR16Sint = 25;
 constexpr uint32_t kTexBufViewFlag = 0x10000u;  // TexBufEntry meta bit: the slot has a native view
 void set_texel_buffer_views(bool on);
 bool texel_buffer_views();
@@ -405,7 +408,12 @@ bool translate_air_to_spirv(
 // v65: pull-model interpolation (interpolant<T, P> parameters read by air.interpolate_{center,centroid,sample,offset}_
 //      {perspective,no_perspective}): Control's material pixel shaders (Metal Shader Converter) all fell back,
 //      "Unsupported call air.interpolate_sample_perspective.v2f32", and drew nothing into the G-buffer.
-constexpr uint32_t kShaderCacheVersion = 65;
+// v66 (audit of 2026-12-10): integer 1D / 3D / cube textures read through integer views, signed textures written through
+//      signed ones, signed 8- / 16-bit texture buffers; NaN rules of fmin / fmax / clamp / saturate, precise pow of a
+//      negative base, rint; constant-expression operators; popcount / reverse_bits of 8 / 16 / 64-bit values; negative
+//      32-bit GEP indices; threads_per_grid of dispatchThreads; threads outside the grid no longer write threadgroup
+//      memory; fragment [[primitive_id]]; [[point_size]]; 16-bit [[vertex_id]] / [[instance_id]].
+constexpr uint32_t kShaderCacheVersion = 66;
 
 // Compute [[stage_in]] (a kernel fetching through the MTLStageInputOutputDescriptor of its pipeline: UE4's hull
 // kernels). The descriptor is pipeline state: specialization constants SpecId kStageInSpecBase + location * 4 + k:

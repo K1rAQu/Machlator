@@ -38,7 +38,10 @@ void set_app_paths(const std::string& bundle_dir, const std::string& docs_dir);
 void set_app_identity(const std::string& bundle_id, const std::string& executable_name);
 const std::string& app_executable_name();
 void set_run_loop_max_ms(uint64_t max_ms);
+// The player ends the game: it is asked to end as by Cmd+Q on a Mac, on its main thread (any thread may call this).
 void request_app_quit();
+// 0: not asked, 1: asked, 2: the game saved what it wanted and may be ended.
+int app_quit_state();
 // Android activity resumed (true) / paused (false) -> the game window becomes / resigns key
 // (windowDidBecomeKey: / windowDidResignKey: + occlusion), delivered on the main run loop thread.
 void set_app_focused(bool focused);
@@ -114,6 +117,10 @@ bool cf_is_string(const void* obj);
 // Contents of a string object; "" for nil and for any other object (logged once per class).
 std::string cf_string_utf8(const void* s);
 std::u16string cf_string_utf16(const void* s);
+// An NSDate (NSDateObj in the .cpp files: the object header, then one double) holds seconds since 2001-01-01 UTC. Until
+// 0.3.8 it held seconds from the moment it was made, and a date kept for a while meant another moment.
+inline constexpr double kReferenceDateUnix = 978307200.0;
+double reference_date_now();
 void* cf_make_string(const std::string& utf8);  // new host NSString, +1
 // What the NSDictionary / CFDictionary shims store `key` under: a string's contents, any other object by identity
 // (Foundation would use -isEqual: / -hash; the game's keys are strings, others are logged once per class).

@@ -626,8 +626,20 @@ void log_sched(double secs) {
     };
     std::vector<const Delta*> workers;
     std::vector<const Delta*> others;
+    // The game's job workers: the largest group of threads (three or more) whose names differ only in the final number.
+    auto stem = [](const std::string& n) { return n.substr(0, n.find_last_not_of("0123456789") + 1); };
+    std::map<std::string, size_t> stems;
+    for (const Delta& d : ds) ++stems[stem(d.name)];
+    std::string pool;
+    size_t pool_n = 2;
+    for (const auto& [s, n] : stems) {
+        if (!s.empty() && n > pool_n) {
+            pool = s;
+            pool_n = n;
+        }
+    }
     for (const Delta& d : ds) {
-        if (d.name.rfind("redDispatcher", 0) == 0) {
+        if (!pool.empty() && stem(d.name) == pool) {
             workers.push_back(&d);
         } else if (others.size() < 5 && d.run > 0) {
             others.push_back(&d);
@@ -641,7 +653,7 @@ void log_sched(double secs) {
         clk += b;
     }
     char wl[48];
-    std::snprintf(wl, sizeof(wl), "redDispatcher x%zu (each)", workers.size());
+    std::snprintf(wl, sizeof(wl), "%.24s x%zu (each)", pool.empty() ? "job workers" : pool.c_str(), workers.size());
     MLR_LOGI(kTag, "Thread scheduling %.1fs (M2): %s | cluster clocks avg:%s", secs, describe(wl, workers).c_str(),
              clk.empty() ? " n/a" : clk.c_str());
     std::string line;

@@ -102,26 +102,7 @@ void haptics_to_vibrator(int amplitude, int duration_ms) {
 // after it (an attached thread may not exit).
 jmethodID g_open_url = nullptr;
 
-bool open_url_in_browser(const char* url) {
-    if (!g_vm || !g_jni_class || !g_open_url || !url) return false;
-    JNIEnv* env = nullptr;
-    bool attached = false;
-    if (g_vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
-        if (attach_keeping_name(&env) != JNI_OK) return false;
-        attached = true;
-    }
-    bool ok = false;
-    if (jstring s = env->NewStringUTF(url)) {
-        ok = env->CallStaticBooleanMethod(g_jni_class, g_open_url, s) == JNI_TRUE;
-        env->DeleteLocalRef(s);
-    }
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
-        ok = false;
-    }
-    if (attached) g_vm->DetachCurrentThread();
-    return ok;
-}
+bool open_url_in_browser(const char* url);  // below: it needs run_on_jni_stack
 
 // --- The game's network (runtime/frameworks/host_net.hpp) -> HostNet.kt ---------------------------------------------
 // Called on the runtime's connection threads and on the game's own network threads (SecTrust): a thread that is not
@@ -217,6 +198,28 @@ std::string take_jni_exception(JNIEnv* env) {
     if (cls) env->DeleteLocalRef(cls);
     env->DeleteLocalRef(exc);
     return out;
+}
+
+// The game's main thread runs on the runtime's own stack, where a call into ART fails at once (run_on_jni_stack):
+// until 0.3.8 a link opened from there did nothing, and the reason was not logged.
+bool open_url_in_browser(const char* url) {
+    if (!g_vm || !g_jni_class || !g_open_url || !url) return false;
+    bool ok = false;
+    run_on_jni_stack([&] {
+        VmThread vm;
+        JNIEnv* env = vm.env();
+        if (!env) return;
+        if (jstring s = env->NewStringUTF(url)) {
+            ok = env->CallStaticBooleanMethod(g_jni_class, g_open_url, s) == JNI_TRUE;
+            if (!env->ExceptionCheck()) env->DeleteLocalRef(s);
+        }
+        if (env->ExceptionCheck()) {
+            const std::string exc = take_jni_exception(env);
+            MLR_LOGW("MLR_FW", "openURL: exception: %s", exc.c_str());
+            ok = false;
+        }
+    });
+    return ok;
 }
 
 void host_http_impl(const machlator::frameworks::HostHttpRequest& req, machlator::frameworks::HostHttpResponse& resp) {
@@ -651,6 +654,16 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeRequestFrameProbe(JNIEnv* env, jcla
         return out;
     };
     return machlator::gfx::metal::request_frame_probe(get(label), get(log_dir)) ? JNI_TRUE : JNI_FALSE;
+}
+
+// The player quits: the game is asked to end (frameworks::request_app_quit); nativeQuitState() is 2 when it has.
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeRequestQuit(JNIEnv* /*env*/, jclass /*clazz*/) {
+    machlator::frameworks::request_app_quit();
+}
+extern "C" JNIEXPORT jint JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeQuitState(JNIEnv* /*env*/, jclass /*clazz*/) {
+    return static_cast<jint>(machlator::frameworks::app_quit_state());
 }
 
 // Orderly exit (Back twice, or the game returned): pipeline cache and log reach the disk before the launcher kills

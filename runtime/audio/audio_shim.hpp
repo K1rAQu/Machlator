@@ -31,7 +31,7 @@ void register_audio_shims(loader::SymbolResolver& resolver);
 // false (the default) = stereo: the gate is patched, Wwise renders a 2-channel main mix.
 // true = the legacy spatial output (36-channel ambisonic bed + object voices), the binary left as it is.
 // Call it once at start, before the game runs (launcher -> JNI, like the other A/B setters); it only stores the
-// value and logs one line (to logcat when the log file is not open yet). apply_output_mode logs the mode again.
+// value and logs one line (to logcat when the log file is not open yet). The profile that applies it logs the mode again.
 void set_legacy_spatial_output(bool legacy);
 bool legacy_spatial_output();
 
@@ -40,11 +40,9 @@ bool legacy_spatial_output();
 // start, in-game panel live; JNI nativeSetAudioGain).
 void set_output_gain_percent(int percent);
 
-// Applies the mode chosen above to the loaded game executable: in stereo mode, verifies the 20 words around vm
-// 0x100499010 and writes the nop (a window that already holds the nop is reported as applied); in legacy mode it
-// only logs. Any mismatch is logged with the words found and the binary is left as it is (= the legacy behaviour).
-// Call it once, after the main image is mapped and before its entry point runs (the Cyberpunk 2077 profile calls it next to its patches).
-void apply_output_mode(const loader::LoadedImage& main_img);
+// A profile that applies the mode above to its game (cp2077: the Wwise sink's spatial gate) says what it did; `text` is a
+// literal, shown in the audio lines of the log.
+void note_output_mode(const char* text);
 
 // CoreAudio AudioChannelLayout decoded into per-channel labels (kAudioChannelLabel_* values, in buffer order).
 // `known` is false when the tag / labels could not be decoded (logged once per tag by the decoder).

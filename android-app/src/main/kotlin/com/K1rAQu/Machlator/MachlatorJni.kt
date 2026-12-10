@@ -471,6 +471,12 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeSetSocName(name: String)
 
+    // The player quits: asks the game to end as Cmd+Q does (it may save first); nativeQuitState() is 2 when it has.
+    @JvmStatic
+    external fun nativeRequestQuit()
+    @JvmStatic
+    external fun nativeQuitState(): Int
+
     // Orderly exit: saves the pipeline cache (if it gained entries) and flushes the log. Blocks while the cache is
     // written; call it off the UI thread, then end the process.
     @JvmStatic

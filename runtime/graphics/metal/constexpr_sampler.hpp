@@ -63,6 +63,9 @@ void constexpr_sampler_registry_open(const std::string& cache_dir);
 // Reserved slot of a state (registers it on first use). When all kConstexprSamplerSlots are taken: 0 (the default
 // sampler), logged.
 uint32_t constexpr_sampler_slot(uint64_t bits);
+// Every registered state is in the file (tries to write it again when not). A translated module names its slot as a
+// constant, so it may go to the shader cache only when this holds.
+bool constexpr_sampler_registry_saved();
 size_t constexpr_sampler_count();
 // Entry i (registration order): its state bits and slot. False past the end.
 bool constexpr_sampler_at(size_t i, uint64_t& bits, uint32_t& slot);

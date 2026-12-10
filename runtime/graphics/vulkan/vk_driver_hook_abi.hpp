@@ -35,9 +35,18 @@ struct VkHookParams {
     const void* caller_addr;        // address inside libdl (namespace-privileged caller)
 };
 
+// A KGSL context the driver created with fault info (mlr_vkhook_kgsl_contexts).
+struct VkHookKgslContext {
+    int fd;       // the driver's /dev/kgsl-3d0
+    uint32_t id;  // drawctxt id
+};
+constexpr int kVkHookMaxKgslContexts = 32;
+
 }  // namespace machlator::gfx::vk
 
 extern "C" {
+// Contexts created so far (at most `max`), for IOCTL_KGSL_GET_FAULT_REPORT after a DEVICE_LOST.
+typedef int (*MlrVkHookKgslContextsFn)(machlator::gfx::vk::VkHookKgslContext* out, int max);
 // Returns 0 on success, negative on ABI mismatch / bad parameters.
 typedef int (*MlrVkHookInitFn)(const machlator::gfx::vk::VkHookParams* params);
 // Returns the hook's accumulated status text; *hal_loaded = 1 when the custom HAL was loaded.

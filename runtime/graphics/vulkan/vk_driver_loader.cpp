@@ -16,8 +16,11 @@
 
 #include <android/dlext.h>
 #include <dlfcn.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cerrno>
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
@@ -50,6 +53,7 @@ struct LinkerApi {
 
 LinkerApi g_api;
 MlrVkHookStatusFn g_hook_status = nullptr;
+MlrVkHookKgslContextsFn g_hook_contexts = nullptr;
 
 // Readable mapping check (/proc/self/maps) before decoding code bytes of libdl.
 bool address_readable(uintptr_t addr) {
@@ -241,6 +245,7 @@ void* open_custom_vulkan_loader(const VkDriverConfig& cfg) {
         g_hook_status = nullptr;
         return nullptr;
     }
+    g_hook_contexts = reinterpret_cast<MlrVkHookKgslContextsFn>(dlsym(hook, "mlr_vkhook_kgsl_contexts"));
     VkHookParams params{};
     params.abi_version = kVkHookAbiVersion;
     params.driver_dir = cfg.driver_dir.c_str();
@@ -278,6 +283,75 @@ bool custom_driver_hal_loaded() {
     int loaded = 0;
     g_hook_status(&loaded);
     return loaded != 0;
+}
+
+namespace {
+// msm_kgsl.h: struct kgsl_pagefault_report, kgsl_fault, kgsl_fault_report (graphics-kernel, Linux 5.15 and newer).
+struct KgslPagefault {
+    uint64_t addr;
+    uint64_t reserved[2];
+    uint32_t type;
+    uint32_t pad;
+};
+struct KgslFault {
+    uint64_t list;
+    uint32_t type;
+    uint32_t count;
+    uint32_t size;
+    uint32_t pad;
+};
+struct KgslFaultReport {
+    uint64_t list;
+    uint32_t nents;
+    uint32_t size;
+    uint32_t context_id;
+    uint32_t pad;
+};
+constexpr unsigned long kIoctlGetFaultReport = _IOWR(0x09, 0x5E, KgslFaultReport);
+constexpr uint32_t kFaultTypePagefault = 1;
+}  // namespace
+
+std::vector<uint64_t> log_kgsl_faults() {
+    std::vector<uint64_t> out;
+    if (!g_hook_contexts) return out;
+    VkHookKgslContext ctx[kVkHookMaxKgslContexts];
+    const int n = g_hook_contexts(ctx, kVkHookMaxKgslContexts);
+    int lost = 0;
+    for (int i = 0; i < n; ++i) {
+        KgslFault f{};
+        KgslFaultReport rep{reinterpret_cast<uint64_t>(&f), 1, sizeof(KgslFault), ctx[i].id, 0};
+        // First call: how many. EINVAL = this context is not lost (or already destroyed).
+        if (ioctl(ctx[i].fd, kIoctlGetFaultReport, &rep) != 0) {
+            if (errno != EINVAL) {
+                MLR_LOGW(kTag, "KGSL fault report of context %u failed: %s (errno %d)", ctx[i].id, strerror(errno), errno);
+            }
+            continue;
+        }
+        ++lost;
+        if (f.type != kFaultTypePagefault || f.count == 0) {
+            MLR_LOGE(kTag, "KGSL context %u was lost WITHOUT a page fault: the GPU hung (a shader that does not end, or "
+                     "the hardware), no memory address is involved", ctx[i].id);
+            continue;
+        }
+        std::vector<KgslPagefault> pf(std::min<uint32_t>(f.count, 64));
+        f.list = reinterpret_cast<uint64_t>(pf.data());
+        f.count = static_cast<uint32_t>(pf.size());
+        f.size = sizeof(KgslPagefault);
+        rep = {reinterpret_cast<uint64_t>(&f), 1, sizeof(KgslFault), ctx[i].id, 0};
+        if (ioctl(ctx[i].fd, kIoctlGetFaultReport, &rep) != 0) {
+            MLR_LOGW(kTag, "KGSL fault report of context %u failed: %s (errno %d)", ctx[i].id, strerror(errno), errno);
+            continue;
+        }
+        MLR_LOGE(kTag, "KGSL context %u was lost after %zu page fault(s):", ctx[i].id, pf.size());
+        for (const KgslPagefault& p : pf) {
+            MLR_LOGE(kTag, "  page fault at 0x%llx:%s%s%s%s%s", static_cast<unsigned long long>(p.addr),
+                     (p.type & 1) ? " read" : "", (p.type & 2) ? " write" : "", (p.type & 4) ? ", not mapped" : "",
+                     (p.type & 8) ? ", no permission" : "", (p.type & 32) ? ", stalled the GPU" : "");
+            if (p.addr) out.push_back(p.addr);
+        }
+    }
+    if (lost == 0) MLR_LOGW(kTag, "KGSL fault report: none of the driver's %d contexts is marked lost by the kernel", n);
+    return out;
 }
 
 }  // namespace machlator::gfx::vk

@@ -327,7 +327,8 @@ object SaveArchive {
         val f = File(dir, "saves_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.ROOT).format(now) + ".zip")
         val tmp = File(dir, f.name + ".part")
         tmp.outputStream().use { export(home, it, info, now) }
-        if (!tmp.renameTo(f)) { tmp.delete(); return null }
+        // Null means "there was nothing to back up": a backup that could not be kept stops the import instead.
+        if (!tmp.renameTo(f)) { tmp.delete(); throw java.io.IOException("the backup of the current saves could not be written") }
         backups(dir).drop(KEEP_BACKUPS).forEach { it.delete() }
         return f
     }

@@ -18,6 +18,9 @@ package com.K1rAQu.Machlator
 object GameGraphics {
     const val BOOL = 1
     const val FLOAT = 3
+    /** The game profiles that have groups here (= the profile ids of runtime/profiles). */
+    const val PROFILE_CP2077 = "cp2077"
+    const val PROFILE_PALWORLD = "palworld"
     private const val FT = "Developer/FeatureToggles"
     private const val SH = "Rendering/Shadows"
 
@@ -37,7 +40,7 @@ object GameGraphics {
     }
 
     class Group(val id: String, private val titleEn: String, private val titleRu: String, val levels: List<Level>,
-                private val titleUk: String = "") {
+                private val titleUk: String = "", val profile: String = PROFILE_CP2077) {
         val title: String get() = tr(titleEn, titleRu, titleUk.ifEmpty { titleEn })
         val ultra: Int get() = levels.lastIndex
         /** Every variable some level of the group touches. */
@@ -181,9 +184,86 @@ object GameGraphics {
                 uk = "ВИМК", hintUk = "без волосся, декалей і погоди: близько −0,9 мс у порожній сцені"),
             ULTRA,
         ), titleUk = "Деталі світу"),
-    )
+    ) + palworldGroups()
+
+    /** The groups of one game: only they are shown and applied while it runs. */
+    fun groupsFor(profileId: String): List<Group> = groups.filter { it.profile == profileId }
 
     fun group(id: String): Group? = groups.firstOrNull { it.id == id }
+
+    // ---- Palworld (user, 2026-12-10: view distance and LOD levels that change while the game runs) -----------------
+    // Unreal console variables, sent by the profile through the game's own console command function (group "ue":
+    // the variable's name, the value itself), and the profile's cap on the loading range of the far world pieces
+    // (group "pal", "far_range_cm"; 0 = the game's own ranges). The engine has no "back to the game's value" for a
+    // console variable, so every level names its values and the last level, "GAME", sends nothing: chosen at start
+    // the game keeps its own values; chosen in the middle of a run it takes effect at the next start (the far pieces
+    // are the exception: their cap is lifted at once).
+    private fun ue(name: String, value: Float) = Op("ue", name, FLOAT, 0, value)
+    private fun farRange(km: Int) = listOf(Op("pal", "far_range_cm", FLOAT, 0, km * 100000f))
+    // A getter: `groups` above is built before the properties declared here get their values.
+    private val PAL_GAME get() = Level("GAME", "ИГРА", "as the game set it (after a lower level: from the next start)",
+        "как задала игра (после более низкого уровня: со следующего запуска)", emptyList(),
+        uk = "ГРА", hintUk = "як задала гра (після нижчого рівня: з наступного запуску)")
+
+    private fun palworldGroups(): List<Group> = listOf(
+        Group("pal_view", "View distance", "Дальность видимости", listOf(
+            Level("30 %", "30 %", "objects disappear at 30 % of their distance", "объекты пропадают на 30 % своей дальности",
+                listOf(ue("r.ViewDistanceScale", 0.3f)), hintUk = "об'єкти зникають на 30 % своєї дальності"),
+            Level("50 %", "50 %", "objects disappear at half their distance", "объекты пропадают на половине своей дальности",
+                listOf(ue("r.ViewDistanceScale", 0.5f)), hintUk = "об'єкти зникають на половині своєї дальності"),
+            Level("65 %", "65 %", "what the game gives handhelds", "как игра ставит портативным консолям",
+                listOf(ue("r.ViewDistanceScale", 0.65f)), hintUk = "як гра ставить портативним консолям"),
+            Level("80 %", "80 %", "a little closer than full", "чуть ближе полной",
+                listOf(ue("r.ViewDistanceScale", 0.8f)), hintUk = "трохи ближче за повну"),
+            Level("100 %", "100 %", "full distance", "полная дальность",
+                listOf(ue("r.ViewDistanceScale", 1f)), hintUk = "повна дальність"),
+            PAL_GAME,
+        ), titleUk = "Дальність видимості", profile = PROFILE_PALWORLD),
+        Group("pal_far", "Far world pieces", "Дальние куски мира", listOf(
+            Level("1 KM", "1 КМ", "far rocks, towers and islands load within 1 km (the game: up to 12 km)",
+                "дальние скалы, башни и острова грузятся в пределах 1 км (игра: до 12 км)", farRange(1),
+                uk = "1 КМ", hintUk = "далекі скелі, вежі й острови вантажаться в межах 1 км (гра: до 12 км)"),
+            Level("2 KM", "2 КМ", "within 2 km", "в пределах 2 км", farRange(2), uk = "2 КМ", hintUk = "у межах 2 км"),
+            Level("4 KM", "4 КМ", "within 4 km", "в пределах 4 км", farRange(4), uk = "4 КМ", hintUk = "у межах 4 км"),
+            Level("8 KM", "8 КМ", "within 8 km", "в пределах 8 км", farRange(8), uk = "8 КМ", hintUk = "у межах 8 км"),
+            Level("GAME", "ИГРА", "as the game set it: up to 12 km", "как задала игра: до 12 км",
+                listOf(Op("pal", "far_range_cm", FLOAT, 0, 0f)), uk = "ГРА", hintUk = "як задала гра: до 12 км"),
+        ), titleUk = "Далекі шматки світу", profile = PROFILE_PALWORLD),
+        Group("pal_lod", "Mesh detail (LOD)", "Детализация мешей (LOD)", listOf(
+            Level("LOWEST", "МИНИМУМ", "simple models four times closer, characters one level simpler",
+                "простые модели вчетверо ближе, персонажи на уровень проще",
+                listOf(ue("r.StaticMeshLODDistanceScale", 4f), ue("r.SkeletalMeshLODBias", 1f)),
+                uk = "МІНІМУМ", hintUk = "прості моделі вчетверо ближче, персонажі на рівень простіші"),
+            Level("LOW", "НИЗКО", "simple models twice closer (what the game gives handhelds)",
+                "простые модели вдвое ближе (как игра ставит портативным консолям)",
+                listOf(ue("r.StaticMeshLODDistanceScale", 2f), ue("r.SkeletalMeshLODBias", 0f)),
+                uk = "НИЗЬКО", hintUk = "прості моделі вдвічі ближче (як гра ставить портативним консолям)"),
+            Level("MEDIUM", "СРЕДНЕ", "simple models one and a half times closer", "простые модели в полтора раза ближе",
+                listOf(ue("r.StaticMeshLODDistanceScale", 1.5f), ue("r.SkeletalMeshLODBias", 0f)),
+                uk = "СЕРЕДНЬО", hintUk = "прості моделі в півтора раза ближче"),
+            Level("FULL", "ПОЛНАЯ", "the models' own distances", "собственные дальности моделей",
+                listOf(ue("r.StaticMeshLODDistanceScale", 1f), ue("r.SkeletalMeshLODBias", 0f)),
+                uk = "ПОВНА", hintUk = "власні дальності моделей"),
+            PAL_GAME,
+        ), titleUk = "Деталізація мешів (LOD)", profile = PROFILE_PALWORLD),
+        Group("pal_foliage", "Foliage", "Листва", listOf(
+            Level("LOWEST", "МИНИМУМ", "grass and bushes simplify at 40 % of the distance, small ones are not drawn",
+                "трава и кусты упрощаются на 40 % дальности, мелкие не рисуются",
+                listOf(ue("foliage.LODDistanceScale", 0.4f), ue("foliage.MinimumScreenSize", 0.2f)),
+                uk = "МІНІМУМ", hintUk = "трава й кущі спрощуються на 40 % дальності, дрібні не малюються"),
+            Level("LOW", "НИЗКО", "60 % of the distance, small plants cut as on handhelds",
+                "60 % дальности, мелкая растительность отсекается как на портативных консолях",
+                listOf(ue("foliage.LODDistanceScale", 0.6f), ue("foliage.MinimumScreenSize", 0.1f)),
+                uk = "НИЗЬКО", hintUk = "60 % дальності, дрібна рослинність відсікається як на портативних консолях"),
+            Level("MEDIUM", "СРЕДНЕ", "80 % of the distance", "80 % дальности",
+                listOf(ue("foliage.LODDistanceScale", 0.8f), ue("foliage.MinimumScreenSize", 0.02f)),
+                uk = "СЕРЕДНЬО", hintUk = "80 % дальності"),
+            Level("FULL", "ПОЛНАЯ", "full distance, every plant drawn", "полная дальность, рисуется всё",
+                listOf(ue("foliage.LODDistanceScale", 1f), ue("foliage.MinimumScreenSize", 0.000005f)),
+                uk = "ПОВНА", hintUk = "повна дальність, малюється все"),
+            PAL_GAME,
+        ), titleUk = "Листя", profile = PROFILE_PALWORLD),
+    )
 
     // ---- population: a slider instead of an on / off group --------------------------------------------------
 
@@ -226,14 +306,19 @@ object GameGraphics {
         return missing
     }
 
-    /** Applies the saved level of every group. False while the game is not ready for it. */
-    fun applyAll(live: LiveSettings): Boolean {
+    /**
+     * Applies the saved level of every group of the running game ([profileId]). False while the game is not ready
+     * for it; true at once for a game without groups.
+     */
+    fun applyAll(live: LiveSettings, profileId: String): Boolean {
+        val mine = groupsFor(profileId)
+        if (mine.isEmpty()) return true
         if (!MachlatorJni.nativeGameVarsReady()) return false
-        for (g in groups) {
+        for (g in mine) {
             val level = live.gfxLevel(g)
             if (level != g.ultra) apply(g, level)
         }
-        if (live.population != 100) applyPopulation(live.population)
+        if (profileId == PROFILE_CP2077 && live.population != 100) applyPopulation(live.population)
         return true
     }
 }

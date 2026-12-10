@@ -404,6 +404,9 @@ VkRenderPass compat_render_pass(const RtSignature& sig) {
 // Fixed-function state of a graphics pipeline: everything but the stages, the layout and the render pass. One
 // definition for the full compile and for the pipeline-library parts (metal_runtime_pso_gpl.inl), so a linked pipeline
 // and the full one replacing it carry the same state. Holds pointers into itself: not copyable.
+// The topology a point or line variant is built for (resolve_pso_variant sets it around its compile); the game's
+// pipelines themselves are triangles.
+thread_local VkPrimitiveTopology t_variant_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 struct GfxFixedState {
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
@@ -426,7 +429,8 @@ struct GfxFixedState {
             vi.pVertexAttributeDescriptions = vin->attrs.data();
         }
         // Rasterization disabled: vertex-only buffer writers; point list = one invocation per vertex.
-        ia.topology = rasterization_enabled ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+        ia.topology = rasterization_enabled ? t_variant_topology : VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+        if (ia.topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP) ia.primitiveRestartEnable = VK_TRUE;  // dynamic where it can be
         vps.viewportCount = 1;
         vps.scissorCount = 1;
 

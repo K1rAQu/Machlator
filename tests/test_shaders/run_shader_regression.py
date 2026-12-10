@@ -42,6 +42,8 @@ import run_air_corpus as corpus  # noqa: E402  (build(), find_spirv_val(), ROOT,
 
 ROOT = corpus.ROOT
 REG = corpus.WORK / "regress"
+# The translated modules (4 GB for cp_main): MACHLATOR_REGRESS_SPV puts them on a faster disk.
+SPV = Path(os.environ.get("MACHLATOR_REGRESS_SPV") or REG / "spv")
 LOP = Path(r"D:\Ports\Lies of P\Lies of P\Lies Of P.app\Contents\UE4\LiesofP\Content")
 # Cyberpunk's two shader caches are game files: they are read where they already lie and never copied into this
 # repository. MACHLATOR_CP_SHADERS names the folder; otherwise work/shaders here, then the CyPort checkout's.
@@ -64,7 +66,7 @@ CONFIGS = {
 
 def run_one(exe, val, set_name, src, cfg_name, jobs):
     """Translates one set in one configuration, validates, returns {module: record}."""
-    out_dir = REG / "spv" / f"{set_name}_{cfg_name}"
+    out_dir = SPV / f"{set_name}_{cfg_name}"
     if out_dir.exists():
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True)

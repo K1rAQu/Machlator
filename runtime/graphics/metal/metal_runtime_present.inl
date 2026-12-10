@@ -701,15 +701,72 @@ inline void acquire_retry_pause(int64_t attempt_t0) {
     }
 }
 
-bool acquire_drawable_image(uint32_t& idx, VkSemaphore sem, VkResult& res) {
+// The swapchain an image was acquired from, read under the same lock: another thread may replace it right after.
+struct AcquiredFrom {
+    uint64_t gen = 0;
+    VkImage image = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkExtent2D extent{};
+    VkFormat format = VK_FORMAT_UNDEFINED;
+};
+void note_acquired_from(uint32_t idx, AcquiredFrom& from) MLR_REQUIRES(g_swapchain_op_mtx) {
+    from = {g_swapchain_gen.load(std::memory_order_relaxed), g_vk->swapchain_images()[idx], g_vk->swapchain_views()[idx],
+            g_vk->swapchain_extent(), g_vk->swapchain_format()};
+}
+
+// Swapchain images of drawables the game let go of without presenting them (Metal puts such a drawable back into the
+// layer's pool). Vulkan has no call that returns an acquired image, so the next -nextDrawable takes it from here; until
+// 0.3.8 each one was lost for good, and after a few of them the acquire waited for ever. `sem`: the acquire semaphore
+// nothing has waited on yet, or null.
+struct ReturnedImage {
+    uint32_t index = 0;
+    VkSemaphore sem = VK_NULL_HANDLE;
+    uint64_t gen = 0;
+};
+std::mutex g_returned_mtx;
+std::vector<ReturnedImage> g_returned_images;
+bool take_returned_image(ReturnedImage& out) MLR_REQUIRES(g_swapchain_op_mtx) {
+    std::lock_guard lock(g_returned_mtx);
+    const uint64_t gen = g_swapchain_gen.load(std::memory_order_relaxed);
+    while (!g_returned_images.empty()) {
+        out = g_returned_images.back();
+        g_returned_images.pop_back();
+        if (out.gen == gen) return true;
+        if (out.sem != VK_NULL_HANDLE) vkDestroySemaphore(g_vk->device(), out.sem, nullptr);  // its swapchain is gone
+    }
+    return false;
+}
+
+// Metal's nextDrawable gives up after one second and returns nil. Here a frame can take that long on the GPU while
+// nothing is wrong, so the limit is longer; without one, a game holding every drawable stopped here for ever.
+constexpr int64_t kAcquireGiveUpNs = 3'000'000'000;
+
+// `sem` may come back changed (a returned image brings its own, or none).
+bool acquire_drawable_image(uint32_t& idx, VkSemaphore& sem, VkResult& res, AcquiredFrom& from) {
+    const int64_t give_up = mono_now_ns() + kAcquireGiveUpNs;
     for (;;) {
         const int64_t t0 = mono_now_ns();
         {
             std::lock_guard slock(g_swapchain_op_mtx);
-            if (g_vk->acquire_next_image(idx, sem, &res, 2'000'000)) return true;
+            if (ReturnedImage r; take_returned_image(r)) {
+                if (sem != VK_NULL_HANDLE) {
+                    std::vector<VkSemaphore> unused{sem};
+                    recycle_semaphores(g_vk->device(), unused);
+                }
+                idx = r.index;
+                sem = r.sem;
+                res = VK_SUCCESS;
+                note_acquired_from(idx, from);
+                return true;
+            }
+            if (g_vk->acquire_next_image(idx, sem, &res, 2'000'000)) {
+                note_acquired_from(idx, from);
+                return true;
+            }
         }
         if (res != VK_TIMEOUT && res != VK_NOT_READY) return false;
         if (g_surface_lost.load(std::memory_order_acquire)) return false;
+        if (t0 > give_up) return false;
         acquire_retry_pause(t0);
     }
 }
@@ -783,6 +840,14 @@ struct Frame {
 // R16G16B16A16_SFLOAT for a 10-bit or float frame). A new render size or format replaces them once the GPU is idle.
 bool ensure_targets(uint32_t w, uint32_t h, VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM) {
     if (g_targets[0].img.image != VK_NULL_HANDLE && g_target_w == w && g_target_h == h && g_target_fmt == fmt) return true;
+    // Images that could not be made are not tried again on every frame (presenting thread only).
+    static int64_t s_retry_ns = 0;
+    static uint32_t s_fail_w = 0, s_fail_h = 0;
+    const int64_t mono = mono_now_ns();
+    if (mono < s_retry_ns && s_fail_w == w && s_fail_h == h) return false;
+    s_fail_w = w;
+    s_fail_h = h;
+    s_retry_ns = mono + 5'000'000'000LL;  // taken back below when they are made
     VkDevice dev = g_vk->device();
     if (g_targets[0].img.image != VK_NULL_HANDLE) {
         std::lock_guard qlock(g_vk->queue_mutex());
@@ -816,6 +881,7 @@ bool ensure_targets(uint32_t w, uint32_t h, VkFormat fmt = VK_FORMAT_R8G8B8A8_UN
         t.tex->height = h;
         if (t.tex->array_view == VK_NULL_HANDLE) return false;
     }
+    s_retry_ns = 0;
     g_target_w = w;
     g_target_h = h;
     g_target_fmt = fmt;

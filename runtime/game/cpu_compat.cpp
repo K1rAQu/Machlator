@@ -3,10 +3,13 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
+#include <cstring>
+#include <iterator>
 #include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 #include "../core/logger.hpp"
@@ -18,6 +21,38 @@ namespace machlator::game {
 namespace {
 
 constexpr const char* kTag = "MLR_RUN";
+
+// LC_DATA_IN_CODE: the jump tables and constants the compiler put between the instructions. A word there that looks
+// like a searched instruction is data, and patching it would change it.
+class DataInCode {
+public:
+    explicit DataInCode(const loader::LoadedImage* img) {
+        struct Entry {
+            uint32_t offset;  // from the Mach-O header, which is mapped at img->base
+            uint16_t length, kind;
+        };
+        const auto& lc = img->parsed.data_in_code;
+        const uint8_t* at = img->parsed.slice_data();
+        if (!at || lc.datasize < sizeof(Entry) ||
+            static_cast<uint64_t>(lc.dataoff) + lc.datasize > img->parsed.slice_size) return;
+        ranges_.reserve(lc.datasize / sizeof(Entry));
+        for (size_t i = 0; i + sizeof(Entry) <= lc.datasize; i += sizeof(Entry)) {
+            Entry e;
+            std::memcpy(&e, at + lc.dataoff + i, sizeof(e));
+            const uintptr_t lo = static_cast<uintptr_t>(img->base) + e.offset;
+            ranges_.push_back({lo, lo + e.length});
+        }
+        std::sort(ranges_.begin(), ranges_.end());
+    }
+    bool covers(const void* p) const {
+        const auto a = reinterpret_cast<uintptr_t>(p);
+        auto it = std::upper_bound(ranges_.begin(), ranges_.end(), std::pair<uintptr_t, uintptr_t>{a, ~uintptr_t{0}});
+        return it != ranges_.begin() && a < std::prev(it)->second;
+    }
+
+private:
+    std::vector<std::pair<uintptr_t, uintptr_t>> ranges_;
+};
 
 // CPUs without FEAT_SHA3 (no HWCAP_SHA3; the game is built for Apple M1, which has it): the main binary uses EOR3
 // (three-way vector XOR, 91 sites, e.g. the hash loop at 0x101027eb8) unconditionally, so such a phone dies with
@@ -38,6 +73,7 @@ void patch_frint_without_frintts(loader::LoadedImage* img) {
 #endif
     if ((getauxval(AT_HWCAP2) & HWCAP2_FRINT) != 0) return;
     const auto base = static_cast<uintptr_t>(img->base);
+    const DataInCode data(img);
     std::vector<VerifiedInsnPatch> patches;
     for (const auto& seg : img->parsed.segments) {
         for (const auto& sec : seg.sections) {
@@ -47,7 +83,7 @@ void patch_frint_without_frintts(loader::LoadedImage* img) {
             const size_t n = static_cast<size_t>(sec.size / 4);
             for (size_t i = 0; i < n; ++i) {
                 // FRINT32X / FRINT64X (vector, 2S / 4S / 2D): 0 Q 1 01110 0 sz 1 00001 1111o 10 Rn Rd
-                if ((host[i] & 0xBFBFEC00u) == 0x2E21E800u) {
+                if ((host[i] & 0xBFBFEC00u) == 0x2E21E800u && !data.covers(host + i)) {
                     const auto addr = reinterpret_cast<uintptr_t>(host + i);
                     patches.push_back({"frint32x_to_frintx", addr - base, host[i], (host[i] & ~0xF000u) | 0x9000u});
                 }
@@ -77,6 +113,7 @@ void patch_eor3_without_sha3(loader::LoadedImage* img) {
         uintptr_t addr;
         uint32_t word;
     };
+    const DataInCode data(img);
     std::vector<Site> sites;
     for (const auto& seg : img->parsed.segments) {
         for (const auto& sec : seg.sections) {
@@ -85,7 +122,7 @@ void patch_eor3_without_sha3(loader::LoadedImage* img) {
             if (!host) continue;
             const size_t n = static_cast<size_t>(sec.size / 4);
             for (size_t i = 0; i < n; ++i) {
-                if ((host[i] & 0xFFE08000u) == 0xCE000000u) {  // EOR3 Vd.16B, Vn.16B, Vm.16B, Va.16B
+                if ((host[i] & 0xFFE08000u) == 0xCE000000u && !data.covers(host + i)) {  // EOR3 Vd.16B, Vn.16B, Vm.16B, Va.16B
                     sites.push_back({reinterpret_cast<uintptr_t>(host + i), host[i]});
                 }
             }
@@ -279,6 +316,7 @@ void patch_tpidrro_reads(loader::LoadedImage* img) {
     };
     std::vector<Site> sites;
     size_t skipped = 0;
+    const DataInCode data(img);
     for (const auto& seg : img->parsed.segments) {
         for (const auto& sec : seg.sections) {
             if ((sec.flags & 0x80000400u) == 0 || sec.size < 4) continue;  // S_ATTR_(PURE|SOME)_INSTRUCTIONS
@@ -286,7 +324,7 @@ void patch_tpidrro_reads(loader::LoadedImage* img) {
             if (!host) continue;
             const size_t n = static_cast<size_t>(sec.size / 4);
             for (size_t i = 0; i < n; ++i) {
-                if ((host[i] & 0xFFFFFFE0u) != 0xD53BD060u) continue;  // mrs Xt, TPIDRRO_EL0
+                if ((host[i] & 0xFFFFFFE0u) != 0xD53BD060u || data.covers(host + i)) continue;  // mrs Xt, TPIDRRO_EL0
                 if ((host[i] & 31u) >= 30u) {  // x30 is what the stub works with; xzr reads nothing
                     ++skipped;
                     continue;

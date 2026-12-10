@@ -15,6 +15,7 @@ void upload_run_close_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES_SHARED(g_vk_c
 bool fg_snap_on();
 bool fg_snap_watched(VkImage img);
 void fg_snap_tag(MlrMTLCommandBuffer* cb, VkImage color);
+bool fg_snap_velocity_capture();  // the game's profile asked for its velocity pass (set_velocity_pass_capture)
 void fg_snap_note_velocity(MlrMTLTexture* depth, MlrMTLTexture* motion);
 void fg_snap_note_velocity_viewport(uint32_t cw, uint32_t ch);
 
@@ -394,7 +395,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         RecGuard rg(cb);
         flush_compute_writes_locked(cb);  // a compute encoder that was never ended
     }
-    if (rpd->color_attachments && rpd->depth_attachment && rpd->depth_attachment->texture) {
+    if (fg_snap_velocity_capture() && rpd->color_attachments && rpd->depth_attachment && rpd->depth_attachment->texture) {
         MlrMTLTexture* dtex = rpd->depth_attachment->texture;
         for (uint32_t i = 0; i < kMaxColorAttachments; ++i) {
             auto* a = rpd->color_attachments->atts[i];
@@ -805,12 +806,7 @@ void* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrMTLRenderPassDescriptor
         crefs[i].attachment = static_cast<uint32_t>(ads.size());
         ads.push_back(ad);
         views.push_back(cviews[i]);
-        VkClearValue cv{};
-        cv.color.float32[0] = static_cast<float>(a->clear_color.r);
-        cv.color.float32[1] = static_cast<float>(a->clear_color.g);
-        cv.color.float32[2] = static_cast<float>(a->clear_color.b);
-        cv.color.float32[3] = static_cast<float>(a->clear_color.a);
-        clears.push_back(cv);
+        clears.push_back(clear_value_for(ad.format, a->clear_color.r, a->clear_color.g, a->clear_color.b, a->clear_color.a));
         att_tex.push_back(shadowed[i] ? nullptr : tex);  // a shadowed 3D image keeps its home layout (shadow3d::store)
     }
     VkAttachmentReference dref{VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};

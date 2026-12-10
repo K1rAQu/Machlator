@@ -44,6 +44,7 @@
 #include "../core/logger.hpp"
 #include "../core/trampoline_pool.hpp"
 #include "../darwin/darwin_abi.hpp"
+#include "../darwin/gog_services.hpp"
 #include "../darwin/darwin_crt.hpp"
 #include "../darwin/darwin_libsystem_ext.hpp"
 #include "../darwin/darwin_sync.hpp"
@@ -70,7 +71,6 @@ extern "C" void darwin_set_reported_memory(uint64_t bytes);  // darwin_sysctl_en
 extern "C" uint64_t darwin_reported_memory_override();       // darwin_sysctl_env.cpp: 0 = the device's RAM
 
 extern "C" void darwin_set_qos_mapping_enabled(bool enabled);  // darwin_threads.cpp
-extern "C" void darwin_set_game_services_enabled(bool enabled);  // darwin_sysctl_env.cpp
 extern "C" void darwin_set_epic_exchange_code(const char* code);  // darwin_sysctl_env.cpp (eos_login)
 extern "C" void darwin_set_program_args(int argc, char** argv, char** envp);  // darwin_sysctl_env.cpp
 
@@ -1267,7 +1267,7 @@ GamePaths prepare_process(const RunnerConfig& cfg, GameProfile* profile) {
     return paths;
 }
 
-// Markers that switch something outside the Metal layer: autorelease pools, QoS mapping, the GOG shim. Before the
+// Markers that switch something outside the Metal layer: autorelease pools, QoS mapping. Before the
 // ObjC runtime and the Darwin layer are registered.
 void apply_marker_switches(const MarkerSettings& m) {
     if (m.no_autorelease) objc::set_autorelease_enabled(false);
@@ -1276,7 +1276,6 @@ void apply_marker_switches(const MarkerSettings& m) {
                  "the launcher's Debug switch turns it on)");
     }
     if (m.no_qos) darwin_set_qos_mapping_enabled(false);
-    if (m.raw_galaxy) darwin_set_game_services_enabled(true);
 }
 
 // A/B switches of the runtime audit (launcher debug mode, "Runtime A/B"; docs/runtime-audit.md): set before any game
@@ -2019,6 +2018,7 @@ int run_game(const RunnerConfig& cfg) {
     if (profile) profile->prepare(cfg);
     const MarkerSettings markers = read_marker_settings(cfg.game_root, log_dir);
     apply_marker_switches(markers);
+    if (!markers.raw_galaxy) darwin::install_offline_gog_services(cfg.game_root, paths.bundle_dir);
     // 8 GB phone simulation: the game is told an 8 GB phone's RAM (when the setting is Auto) before anything sizes
     // itself from it (configure_metal's low-memory defaults, the memory budget); the balloon comes after Vulkan.
     if ((cfg.ab_flags & RunnerConfig::kExpRam8Gb) && darwin_reported_memory_override() == 0) {
@@ -2059,6 +2059,7 @@ int run_game(const RunnerConfig& cfg) {
     dyld.set_before_initializers_hook([&trampolines] {
         trampolines.seal();
         log_unresolved_summary();  // before the image's initializers: also in a log that ends in one of them
+        objc::run_pending_loads();
     });
     // ObjC classes, categories, selrefs and class refs of every bundled dylib (until 0.1.67 only the executable's:
     // Palworld's libEOSSDK allocated one of its own classes, read as a host class with a garbage instance size and

@@ -988,6 +988,10 @@ struct QosStart {
 void* qos_start_trampoline(void* p) {
     QosStart s = *static_cast<QosStart*>(p);
     delete static_cast<QosStart*>(p);
+    if (s.qos == 0) {  // no class of its own, made by a thread with a lowered one
+        setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 0);
+        return s.fn(s.arg);
+    }
     darwin_pthread_set_qos_class_self_np(s.qos, s.rel);
     return s.fn(s.arg);
 }
@@ -1073,6 +1077,12 @@ extern "C" int darwin_pthread_create(
     int rc;
     if (with_qos) {
         auto* start = new QosStart{start_routine, arg, attr_qos, attr_rel};
+        rc = pthread_create(thread, nattr, &qos_start_trampoline, start);
+        if (rc != 0) delete start;
+    } else if (getpriority(PRIO_PROCESS, 0) > 0) {
+        // Linux hands the creator's nice value down, Darwin does not: a thread started by a background-class one ran in
+        // the background for good. A raised one (GameThread's) is still inherited: the game's frame threads gain from it.
+        auto* start = new QosStart{start_routine, arg, 0, 0};
         rc = pthread_create(thread, nattr, &qos_start_trampoline, start);
         if (rc != 0) delete start;
     } else {

@@ -78,12 +78,16 @@ object GogStore {
     }
 
     /** Tokens that are good for a while yet; GOG's access token lives about an hour and is renewed here. */
-    @Synchronized
-    private fun valid(ctx: Context): GogSession.Tokens {
+    private fun valid(ctx: Context): GogSession.Tokens = synchronized(renewLock) { validNow(ctx) }
+
+    /** Held during a renewal (network): not the object's own monitor, which [load] takes on the UI thread. */
+    private val renewLock = Any()
+
+    private fun validNow(ctx: Context): GogSession.Tokens {
         val t = tokens ?: throw IllegalStateException(tr("Not signed in to GOG", "Нет входа в GOG", "Немає входу в GOG"))
         if (t.access.isNotEmpty() && t.expiresAt - System.currentTimeMillis() > 5 * 60_000) return t
         return try {
-            session.refresh(t).also { save(ctx, it) }
+            session.refresh(t).also { if (tokens === t) save(ctx, it) }  // signed out meanwhile: not kept
         } catch (e: GogSession.HttpError) {
             if (e.code == 400 || e.code == 401) {
                 // The kept token no longer works: a new sign-in is needed.
@@ -102,17 +106,22 @@ object GogStore {
     /** The tab shows GOG's sign-in page. */
     fun beginWeb() { auth = Auth.WEB; error = null; changed() }
 
-    fun cancelSignIn() { if (auth == Auth.WEB || auth == Auth.BUSY) { auth = Auth.SIGNED_OUT; changed() } }
+    /** Counts sign-ins given up: what GOG answers to one of them is not kept. */
+    @Volatile private var generation = 0
+
+    fun cancelSignIn() { if (auth == Auth.WEB || auth == Auth.BUSY) { generation++; auth = Auth.SIGNED_OUT; changed() } }
 
     /** The sign-in page ended with a one-time [code]: it is exchanged for tokens, then the list is read. */
     fun finishSignIn(ctx: Context, code: String) {
         val app = ctx.applicationContext
         if (auth == Auth.BUSY) return
         auth = Auth.BUSY; error = null
+        val gen = ++generation
         changed()
         worker("signin") {
             try {
                 val t = session.exchange(code)
+                if (gen != generation) { log("sign-in: given up meanwhile, not kept"); return@worker }
                 if (tokens?.userId != t.userId) { games = emptyList(); updatedAt = 0; gamesOnAccount = 0 }
                 save(app, t)
                 account = null
@@ -121,6 +130,7 @@ object GogStore {
                 refresh(app)
             } catch (e: Throwable) {
                 log("sign-in: $e")
+                if (gen != generation) return@worker
                 auth = Auth.SIGNED_OUT
                 error = e.message ?: e.toString()
                 changed()
@@ -298,13 +308,15 @@ object GogStore {
 
     private val prepareLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
 
-    private fun prepareNow(app: Context, game: GogSession.Game, parent: File, prep: StorePrep?, adopt: Boolean): Prepared =
+    private fun prepareNow(app: Context, game: GogSession.Game, dest: File, prep: StorePrep?, adopt: Boolean): Prepared =
         synchronized(prepareLocks.getOrPut(game.id) { Any() }) {
             prep?.check()
             valid(app)
-            if (owned.isEmpty()) owned = runCatching { session.owned(valid(app)) }.getOrDefault(emptySet())
+            // Without the list of what the account owns the plan would leave the add-ons out and the game would be
+            // installed without them: a failure here ends the preparation with its reason.
+            if (owned.isEmpty()) owned = session.owned(valid(app))
             prep?.stage(StorePrep.Stage.FILE_LISTS)
-            val gog = session.plan(game.id, game.title, StoreJob.folderFor(parent, game.title, "GOG ${game.id}"),
+            val gog = session.plan(game.id, game.title, dest,
                 StoreJob.journalDir(app, "gog", game.id), owned, prep) { valid(app) }
             prep?.stage(StorePrep.Stage.PROCESSOR)
             val down = StoreDownload(gog, ::log)
@@ -328,7 +340,7 @@ object GogStore {
     fun prepare(ctx: Context, game: GogSession.Game, parent: File, prep: StorePrep, done: (Prepared?, String?) -> Unit) {
         val app = ctx.applicationContext
         worker("prepare") {
-            val p = try { prepareNow(app, game, parent, prep, adopt = true) } catch (e: StorePrep.Cancelled) {
+            val p = try { prepareNow(app, game, StoreJob.destFor(app, "gog", game.id, parent, game.title, "GOG ${game.id}"), prep, adopt = true) } catch (e: StorePrep.Cancelled) {
                 log("prepare: ${game.title}: cancelled by the player")
                 return@worker
             } catch (e: Throwable) {
@@ -349,11 +361,8 @@ object GogStore {
             "Гри вже немає у списку: оновіть список"))
         else worker("resume") {
             try {
-                val dest = File(job.dest)
-                val p = prepareNow(ctx.applicationContext, game, dest.parentFile ?: dest, job.prep, adopt = false)
-                if (p.remaining > 0 && p.free < p.room) done(null, null, tr("Not enough room to continue", "Не хватает места, чтобы продолжить",
-                    "Не вистачає місця, щоб продовжити"))
-                else done(p.plan, p.gog, null)
+                val p = prepareNow(ctx.applicationContext, game, File(job.dest), job.prep, adopt = false)
+                done(p.plan, p.gog, null)  // the room is asked for by StoreDownload.run, after its look at the folder
             } catch (e: StorePrep.Cancelled) {
                 log("resume: stopped by the player")
                 done(null, null, "stopped")

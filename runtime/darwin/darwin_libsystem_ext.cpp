@@ -1723,7 +1723,22 @@ ssize_t sendto_impl(int fd, const void* buf, size_t n, int flags, const void* ad
     errno = e;
     return r < 0 ? fail_host() : r;
 }
+// A close() from another thread ends a blocked recv / accept on macOS; on Linux the call sleeps on. While one of these
+// is in a call that may block, darwin_close shuts the socket down first (socket_wait_wake).
+struct SocketWait {
+    int fd;
+    explicit SocketWait(int f) : fd(f) { socket_wait_add(fd, 1); }
+    ~SocketWait() {
+        const int e = errno;
+        socket_wait_add(fd, -1);
+        errno = e;
+    }
+    SocketWait(const SocketWait&) = delete;
+    SocketWait& operator=(const SocketWait&) = delete;
+};
+
 ssize_t recv_impl(int fd, void* buf, size_t n, int flags) {
+    const SocketWait wait(fd);
     const ssize_t r = ::recv(fd, buf, n, msg_flags_to_host(flags));
     if (r < 0) {
         const int e = errno;
@@ -1738,6 +1753,7 @@ ssize_t recv_impl(int fd, void* buf, size_t n, int flags) {
 ssize_t recvfrom_impl(int fd, void* buf, size_t n, int flags, void* addr, socklen_t* len) {
     sockaddr_storage h{};
     socklen_t hl = sizeof(h);
+    const SocketWait wait(fd);
     const ssize_t r = ::recvfrom(fd, buf, n, msg_flags_to_host(flags), reinterpret_cast<sockaddr*>(&h), &hl);
     const int e = errno;
     if ((r >= 0 || !sockjournal::would_block(e)) && sockjournal::take(fd)) {
@@ -1753,6 +1769,7 @@ ssize_t recvfrom_impl(int fd, void* buf, size_t n, int flags, void* addr, sockle
 int accept_impl(int fd, void* addr, socklen_t* len) {
     sockaddr_storage h{};
     socklen_t hl = sizeof(h);
+    const SocketWait wait(fd);
     const int c = ::accept(fd, reinterpret_cast<sockaddr*>(&h), &hl);
     if (c < 0) return fail_host();
     if (addr && len) *len = sockaddr_to_darwin(h, hl, addr, *len);

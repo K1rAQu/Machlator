@@ -19,6 +19,7 @@
 #include "../../audio/audio_shim.hpp"
 #include "../../core/logger.hpp"
 #include "../../darwin/darwin_abi.hpp"
+#include "../../darwin/gog_services.hpp"
 #include "../../game/game_profile.hpp"
 #include "../../game/game_runner.hpp"
 #include "../../game/runner_markers.hpp"
@@ -28,6 +29,7 @@
 #include "../../vfs/net_vfs.hpp"
 #include "bink_trace.hpp"
 #include "cp2077_cvars.hpp"
+#include "cp2077_engine.hpp"
 #include "cp2077_memory_budget.hpp"
 
 namespace machlator::game {
@@ -748,7 +750,14 @@ public:
         darwin::add_game_path_alias("/Applications/Cyberpunk 2077/");
         // What archive/ holds as this process lists it (case, counts, names): runs where the game opened only some
         // archives although the launcher's check found them all (log machlator_20261203_162116).
-        darwin::log_game_archive_tree(cfg.game_root);
+        log_game_archive_tree(cfg.game_root);
+        serve_user_ini(cfg.data_dir);
+        register_engine_hooks();
+        // Phantom Liberty (GOG product 1256837418) copied without Contents/Resources: its archives prove it.
+        for (const char* f : {"archive/mac/ep1/ep1.addcont_keystone", "archive/pc/ep1/ep1.addcont_keystone",
+                              "archive/mac/ep1/ep1_2_gamedata.archive", "archive/pc/ep1/ep1_2_gamedata.archive"}) {
+            darwin::add_gog_dlc_file("1256837418", f);
+        }
         prepare_fsr3_upscaler_option(cfg);
     }
 
@@ -776,7 +785,8 @@ public:
         mip_floor_ok_ = apply_texture_mip_floor(img.image, mem_budget_.texture_mip_floor);
         // docs/runtime-audit.md O2: Wwise renders stereo instead of 36-channel ambisonics (verified one-word patch of
         // its spatial gate; A/B bit "old spatial audio" leaves the binary as it is). Before the entry point.
-        audio::apply_output_mode(*img.image);
+        apply_audio_output_mode(*img.image);
+        arm_fg_present_checkpoint(*img.image);
     }
 
     void image_ready(const GameImage& img) override {
@@ -784,6 +794,10 @@ public:
         cvars::attach(static_cast<uintptr_t>(img.image->base), img.image->span_size,
                       img.markers->cvar_commands.c_str());
         membudget::apply(mem_budget_, mip_floor_ok_);
+        // With FSR 2.1 / XeSS / TAA instead of the MetalFX upscaler, ApplyMetalFXFrameInterpolation (0x10439c34c) passes
+        // the depth texture for both depth and motion; the G-buffer and velocity passes (0x10451f2b0, 0x104520380,
+        // 0x104520f40) still render the RG16Float motion-vector texture (0x15eab19c) next to the scene depth (0x61f178d4).
+        gfx::metal::set_velocity_pass_capture(true);
         start_frame_generation_state_log(img.image);
     }
 

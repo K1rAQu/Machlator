@@ -257,6 +257,8 @@ void sync_darwin_errno_from_host();
 // the game holds (fopen, fileno): read / write / lseek / fstat on it are not refused even if the game once closed an
 // earlier descriptor with this number.
 int guest_fd_adopt(int fd);
+// A thread is about to block in recv / accept on the game's socket (+1), or came back (-1).
+void socket_wait_add(int fd, int delta);
 void guest_fd_to_stdio(int fd);
 void guest_fd_stdio_seen(int fd);
 bool guest_fd_check_replace(int to, const void* caller);
@@ -274,10 +276,15 @@ void add_game_path_alias(const std::string& macos_dir);
 // (ASCII case-insensitive), so a game file can be changed without touching the read-only game folder. Logged once per
 // suffix when first served.
 void set_game_file_override(const std::string& suffix, const std::string& host_path);
-// Logs what <game_root>/archive holds as the host lists it: every folder with its exact letter case (archive/Mac and
-// archive/mac can both exist where the storage tells case apart) and per archive folder the number of entries and
-// .archive files, with the names of the .archive files. Evidence for runs where the game opens only some archives.
-void log_game_archive_tree(const std::string& game_root);
+// Lists `name` in the game folder that ends with dir_suffix ("/engine/config", no trailing slash, ASCII case-insensitive)
+// while host_path exists, for games that find their files by listing a folder. What opening it gives is
+// set_game_file_override's. One entry per folder; call it before the game starts.
+void add_virtual_dir_entry(const std::string& dir_suffix, const std::string& name, const std::string& host_path);
+
+// dlsym on the library with this file name is answered by `fn` alone (the C name without '_'; null = no such symbol).
+// Before the game starts; one library (gog_services.cpp).
+using DlsymOverrideFn = void* (*)(const char* symbol);
+void set_dlsym_override(const std::string& image_basename, DlsymOverrideFn fn);
 
 // File I/O journal (darwin_errno_fs.cpp): failed and short reads of the game's files, and the files it opened last.
 // write_file_io_report: one summary line ("File reads: N failed, M short in K file(s)"); with `details` (a crash on

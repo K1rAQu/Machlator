@@ -1734,7 +1734,10 @@ bool translate_air_to_spirv(
         }
     }
     if (!translate_air_to_spirv_uncached(fn, out_spirv, out_error, info)) return false;
-    if (!path.empty() && !info.passthrough && disk_cache_store(path, fn, out_spirv, info)) info.cache_path = path;
+    if (!path.empty() && !info.passthrough && constexpr_sampler_registry_saved() &&
+        disk_cache_store(path, fn, out_spirv, info)) {
+        info.cache_path = path;
+    }
     if (!info.fallback && !info.passthrough) {
         note_subgroup_use(fn, out_spirv);  // diagnostics only (subgroups narrower than 64 lanes)
         const size_t words_before = out_spirv.size();

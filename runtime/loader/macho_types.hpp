@@ -34,6 +34,7 @@ inline constexpr uint32_t kLcMain = 0x28u | kLcReqDyld;
 inline constexpr uint32_t kLcBuildVersion = 0x32u;
 inline constexpr uint32_t kLcDyldExportsTrie = 0x33u | kLcReqDyld;
 inline constexpr uint32_t kLcDyldChainedFixups = 0x34u | kLcReqDyld;
+inline constexpr uint32_t kLcDataInCode = 0x29u;
 
 // Section types (lower byte of section_64::flags)
 inline constexpr uint32_t kSectionTypeMask = 0x000000FFu;

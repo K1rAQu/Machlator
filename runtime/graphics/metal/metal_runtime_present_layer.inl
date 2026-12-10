@@ -261,6 +261,32 @@ void apply_surface_changes() {
                  g_vk->swapchain_extent().width, g_vk->swapchain_extent().height, ok ? "recreated" : "FAILED");
         return;
     }
+    if (!g_surface_lost.load(std::memory_order_acquire) && g_vk->swapchain() == VK_NULL_HANDLE) {
+        // A rebuild failed (the window was busy, memory was short): tried again twice a second, or the screen would
+        // stay frozen until the next surface.
+        static std::atomic<int64_t> s_next_ns{0};
+        static std::atomic<uint32_t> s_tries{0};
+        const int64_t now = mono_now_ns();
+        int64_t next = s_next_ns.load(std::memory_order_relaxed);
+        if (now < next || !s_next_ns.compare_exchange_strong(next, now + 500'000'000LL)) return;
+        bool ok = false;
+        {
+            ExclusiveRec lock(g_vk_cmd_mtx, kExSwapchain);
+            std::lock_guard slock(g_swapchain_op_mtx);
+            std::lock_guard qlock(g_vk->queue_mutex());
+            if (g_surface_lost.load(std::memory_order_acquire) || g_vk->swapchain() != VK_NULL_HANDLE) return;
+            vkDeviceWaitIdle(g_vk->device());
+            purge_swapchain_fb_cache_locked();
+            ok = g_vk->recreate_swapchain(0, 0);
+            if (ok) g_swapchain_gen.fetch_add(1, std::memory_order_relaxed);
+        }
+        const uint32_t n = s_tries.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (ok || n <= 5 || n % 100 == 0) {
+            MLR_LOGW(kTag, "No swapchain on a living surface: rebuild attempt %u %s", n, ok ? "succeeded" : "failed");
+        }
+        if (ok) s_tries.store(0, std::memory_order_relaxed);
+        return;
+    }
     if (g_surface_lost.load(std::memory_order_acquire) && g_vk->swapchain() != VK_NULL_HANDLE) {
         // surface_lost() releases it on the activity's thread; this is only reached when it could not (the runner was
         // closing, see g_surface_closing).

@@ -27,7 +27,7 @@ layout(push_constant) uniform Params {
     vec2 depth_size;      // depthTexture width/height
     vec2 reactive_size;   // reactiveMaskTexture width/height
     vec2 out_size;        // outputTexture width/height
-    vec2 jitter;          // jitterOffsetX/Y (input pixels)
+    vec2 jitter;          // -jitterOffsetX/Y (input pixels)
     vec2 motion_scale;    // motionVectorScaleX/Y (motion value -> input pixels)
     float history_weight; // >0 = temporal accumulation enabled, 0 = reset or spatial scaler
     float use_motion;     // 1 = motionTexture valid

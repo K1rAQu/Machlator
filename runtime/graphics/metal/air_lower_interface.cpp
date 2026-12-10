@@ -56,8 +56,19 @@ uint32_t AirLowering::load_compute_builtin_u3(const std::string& s) {
     } else if (s == "air.threads_per_grid") {
         uint32_t nwg = spv.alloc_id();
         spv.emit_op(61 /* OpLoad */, {t_v3u32, nwg, in_nwg});
+        const uint32_t whole = spv.alloc_id();
+        spv.emit_op(132 /* OpIMul */, {t_v3u32, whole, nwg, wg_size_const});
+        // dispatchThreads: the grid as the game gave it (StageArgs grid_size, x != 0), not rounded up to whole threadgroups.
+        const uint32_t gaddr = spv.alloc_id();
+        spv.emit_op(128 /* OpIAdd */, {t_u64, gaddr, stage_args_bda, spv.const_u64(kStageArgsGridOffset)});
+        const uint32_t grid = emit_stage_args_load(t_v3u32, 4, gaddr);
+        const uint32_t gx = spv.alloc_id(), has = spv.alloc_id(), has3 = spv.alloc_id();
+        const uint32_t t_v3b = spv.type_vector(t_bool, 3);
+        spv.emit_op(81 /* OpCompositeExtract */, {t_u32, gx, grid, 0});
+        spv.emit_op(171 /* OpINotEqual */, {t_bool, has, gx, spv.const_u32(0)});
+        spv.emit_op(80 /* OpCompositeConstruct */, {t_v3b, has3, has, has, has});
         id = spv.alloc_id();
-        spv.emit_op(132 /* OpIMul */, {t_v3u32, id, nwg, wg_size_const});
+        spv.emit_op(169 /* OpSelect */, {t_v3u32, id, has3, grid, whole});
     } else if (s == "air.thread_index_in_threadgroup") {
         id = splat_x(load_u32_builtin(in_lidx));
     } else if (s == "air.thread_index_in_simdgroup" && in_sg_lane) {
@@ -316,6 +327,11 @@ void AirLowering::lower_ret(const AirInst& inst) {
                         uint32_t s = spv.alloc_id();
                         spv.emit_op(81 /* OpCompositeExtract */, {t_u32, s, v4, 0});
                         spv.emit_op(62 /* OpStore */, {out_targets[fi], s});
+                    } else if (fi < out_targets.size() && out_targets[fi] && kind == VsOut::PointSize) {
+                        const uint32_t v4 = coerce_to_v4f32(fv, fair_t);
+                        const uint32_t s = spv.alloc_id();
+                        spv.emit_op(81 /* OpCompositeExtract */, {t_f32, s, v4, 0});
+                        spv.emit_op(62 /* OpStore */, {out_targets[fi], s});
                     } else if (fi < out_targets.size() && out_targets[fi] && kind == VsOut::UInt) {
                         spv.emit_op(62 /* OpStore */, {out_targets[fi], coerce_to_v4int(fv, fair_t, false)});
                     } else if (fi < out_targets.size() && out_targets[fi]) {
@@ -492,6 +508,14 @@ void AirLowering::declare_stage_interface() {
                 iface_vars.push_back(var);
                 out_targets[om.field_idx] = var;
                 vs_out_kind[om.field_idx] = VsOut::Layer;
+                continue;
+            }
+            if (om.semantic == "air.point_size") {
+                uint32_t var = spv.add_variable(spv.type_pointer(kSpvStorageOutput, t_f32), kSpvStorageOutput);
+                spv.add_decorate(var, kSpvDecBuiltIn, {1 /* PointSize */});
+                iface_vars.push_back(var);
+                out_targets[om.field_idx] = var;
+                vs_out_kind[om.field_idx] = VsOut::PointSize;
                 continue;
             }
             if (om.semantic != "air.vertex_output") {
@@ -736,6 +760,16 @@ void AirLowering::declare_stage_interface() {
                     spv.type_pointer(kSpvStorageInput, spv.type_array(t_u32, spv.const_u32(1))), kSpvStorageInput);
                 spv.add_decorate(in_sample_mask, kSpvDecBuiltIn, {20 /* SampleMask */});
                 iface_vars.push_back(in_sample_mask);
+            } else if (pm.semantic == "air.primitive_id" && !pm.unused) {
+                // Fragment [[primitive_id]] -> BuiltIn PrimitiveId. A fragment input needs one of the capabilities Geometry,
+                // Tessellation, ...: Tessellation, which the device enables whenever the driver offers it (vk_context.cpp).
+                if (in_patch_id == 0) {
+                    spv.add_capability(3 /* Tessellation */);
+                    in_patch_id = spv.add_variable(spv.type_pointer(kSpvStorageInput, t_u32), kSpvStorageInput);
+                    spv.add_decorate(in_patch_id, kSpvDecBuiltIn, {7 /* PrimitiveId */});
+                    spv.add_decorate(in_patch_id, 14 /* Flat */);
+                    iface_vars.push_back(in_patch_id);
+                }
             } else if ((pm.semantic == "air.render_target_array_index" || pm.semantic == "air.viewport_array_index") &&
                        !pm.unused) {
                 // Layered passes: the layer / viewport the primitive went to (BuiltIn Layer 9 / ViewportIndex 10).
@@ -1269,14 +1303,21 @@ void AirLowering::bind_parameters() {
         }
         uint32_t spv_t = map_type(v.type_id);
         v.spv_type = spv_t;
+        // A uint built-in in a `ushort` parameter ([[vertex_id]], [[instance_id]], ... may be 16-bit in Metal).
+        auto load_id = [&](uint32_t var) {
+            uint32_t id = spv.alloc_id();
+            spv.emit_op(61 /* OpLoad */, {t_u32, id, var});
+            if (spv_t != t_u32 && spv_t != 0) {
+                const uint32_t c = spv.alloc_id();
+                spv.emit_op(spv_t == t_i32 ? 124 /* OpBitcast */ : 113 /* OpUConvert */, {spv_t, c, id});
+                id = c;
+            }
+            return id;
+        };
         if (pm.semantic == "air.vertex_id") {
-            uint32_t id = spv.alloc_id();
-            spv.emit_op(61 /* OpLoad */, {t_u32, id, in_vid});
-            v.spv_id = id;
+            v.spv_id = load_id(in_vid);
         } else if (pm.semantic == "air.instance_id") {
-            uint32_t id = spv.alloc_id();
-            spv.emit_op(61 /* OpLoad */, {t_u32, id, in_iid});
-            v.spv_id = id;
+            v.spv_id = load_id(in_iid);
         } else if ((pm.semantic == "air.base_vertex" && in_base_vertex != 0) ||
                    (pm.semantic == "air.base_instance" && in_base_instance != 0) ||
                    (pm.semantic == "air.render_target_array_index" && in_layer != 0) ||
@@ -1427,9 +1468,8 @@ void AirLowering::bind_parameters() {
                 MLR_LOGW("AIR2SPV", "%s: sample_mask input of unexpected type: reads as 0", fn.name.c_str());
                 v.spv_id = spv.const_null(spv_t);
             }
-        } else if (pm.semantic == "air.patch_id" && in_patch_id != 0) {
-            v.spv_id = spv.alloc_id();
-            spv.emit_op(61 /* OpLoad */, {t_u32, v.spv_id, in_patch_id});
+        } else if ((pm.semantic == "air.patch_id" || pm.semantic == "air.primitive_id") && in_patch_id != 0) {
+            v.spv_id = load_id(in_patch_id);
         } else if (pm.semantic == "air.patch_control_point_input" && tess_eval) {
             // Opaque: only MTL_CONTROL_POINT_FN reads it (call_patch_control_point).
             v.spv_id = spv.const_null(spv_t);

@@ -189,6 +189,24 @@ struct alignas(8) DarwinString {
 };
 static_assert(sizeof(DarwinString) == 24);
 
+// The bytes given to append / insert / replace may be part of the string itself (s.append(s)): they move or are freed
+// when it grows. Then a copy of them is used.
+class SourceBytes {
+public:
+    SourceBytes(const DarwinString* self, const char* s, size_t n) : p_(s) {
+        const char* lo = self->data();
+        if (s && n > 0 && s >= lo && s <= lo + self->size()) {
+            copy_.assign(s, n);
+            p_ = copy_.data();
+        }
+    }
+    const char* get() const { return p_; }
+
+private:
+    std::string copy_;
+    const char* p_;
+};
+
 void dstr_dtor(DarwinString* self) {
     if (self) self->destroy();
 }
@@ -220,23 +238,17 @@ DarwinString* dstr_assign_char(DarwinString* self, char c) {
     return self;
 }
 
+DarwinString* dstr_append_n(DarwinString* self, const char* s, size_t n);
 DarwinString* dstr_append_cstr(DarwinString* self, const char* s) {
-    size_t add = s ? std::strlen(s) : 0;
-    size_t cur = self->size();
-    self->reserve(cur + add);
-    char* dst = self->mutable_data();
-    if (add > 0) std::memcpy(dst + cur, s, add);
-    dst[cur + add] = '\0';
-    if (self->is_long()) self->l.size = cur + add;
-    else self->set_short_size(cur + add);
-    return self;
+    return dstr_append_n(self, s, s ? std::strlen(s) : 0);
 }
 
 DarwinString* dstr_append_n(DarwinString* self, const char* s, size_t n) {
+    const SourceBytes src(self, s, n);
     size_t cur = self->size();
     self->reserve(cur + n);
     char* dst = self->mutable_data();
-    if (n > 0 && s) std::memcpy(dst + cur, s, n);
+    if (n > 0 && s) std::memcpy(dst + cur, src.get(), n);
     dst[cur + n] = '\0';
     if (self->is_long()) self->l.size = cur + n;
     else self->set_short_size(cur + n);
@@ -278,10 +290,11 @@ DarwinString* dstr_erase(DarwinString* self, size_t pos, size_t n) {
 DarwinString* dstr_insert_n(DarwinString* self, size_t pos, const char* s, size_t n) {
     size_t cur = self->size();
     if (pos > cur) pos = cur;
+    const SourceBytes src(self, s, n);
     self->reserve(cur + n);
     char* d = self->mutable_data();
     std::memmove(d + pos + n, d + pos, cur - pos + 1);
-    if (n > 0 && s) std::memcpy(d + pos, s, n);
+    if (n > 0 && s) std::memcpy(d + pos, src.get(), n);
     size_t ns = cur + n;
     if (self->is_long()) self->l.size = ns;
     else self->set_short_size(ns);
@@ -293,8 +306,9 @@ DarwinString* dstr_insert_cstr(DarwinString* self, size_t pos, const char* s) {
 }
 
 DarwinString* dstr_replace_n(DarwinString* self, size_t pos, size_t n1, const char* s, size_t n2) {
+    const SourceBytes src(self, s, n2);
     dstr_erase(self, pos, n1);
-    return dstr_insert_n(self, pos, s, n2);
+    return dstr_insert_n(self, pos, src.get(), n2);
 }
 
 size_t dstr_find(const DarwinString* self, char c, size_t pos) {
@@ -341,8 +355,8 @@ DarwinString dstr_concat_cstr_dstr(const char* lhs, const DarwinString* rhs) {
 
 template <typename T>
 DarwinString darwin_to_string_fmt(const char* fmt, T val) {
-    char buf[64];
-    int n = std::snprintf(buf, sizeof(buf), fmt, val);
+    char buf[400];  // %f of the largest double is 317 characters (64 until 0.3.8: the rest was read past the buffer)
+    int n = std::min(std::snprintf(buf, sizeof(buf), fmt, val), static_cast<int>(sizeof(buf)) - 1);
     DarwinString out;
     out.init_empty();
     if (n > 0) out.assign_bytes(buf, static_cast<size_t>(n));
@@ -421,6 +435,9 @@ struct DarwinFileStatus {
 DarwinFileStatus d_fs_status(const DarwinPath* p, DarwinErrorCode* ec) {
     std::error_code lec;
     std::filesystem::path fp(std::string_view(p->pn.data(), p->pn.size()));
+    // The same place the file calls (open, stat) would look at.
+    if (!p->pn.size()) fp.clear();
+    else fp = remap_darwin_path(std::string(p->pn.data(), p->pn.size()).c_str());
     auto st = std::filesystem::status(fp, lec);
     // The game asks this per file it opens: rate-limited (it was one line per call).
     static std::atomic<uint64_t> s_calls{0};
@@ -1904,7 +1921,13 @@ void init_apple_stream_vtables() {
 // The path a file stream of the game opens: for a game run from a PC (runtime/vfs) a file of its folder is fetched
 // whole first (the stream reads past the darwin layer), and one opened for writing is the overlay's copy. "" = refuse.
 std::string stream_path(const char* path, unsigned mode) {
-    if (!path || !vfs::active()) return path ? path : "";
+    if (!path) return "";
+    if (!vfs::active()) {
+        // As open(): the Mac's home and application folders, and names that differ in case only.
+        const std::string host = remap_darwin_path(path);
+        if (mode & (std::ios_base::out | std::ios_base::app | std::ios_base::trunc)) note_host_path_changed(host);
+        return host;
+    }
     const bool out = (mode & (std::ios_base::out | std::ios_base::app | std::ios_base::trunc)) != 0;
     const bool in = (mode & std::ios_base::in) != 0;
     int flags = out ? (in ? O_RDWR : O_WRONLY) : O_RDONLY;
