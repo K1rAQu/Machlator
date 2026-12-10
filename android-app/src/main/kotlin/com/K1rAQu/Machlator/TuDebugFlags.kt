@@ -11,11 +11,11 @@ package com.K1rAQu.Machlator
  */
 object TuDebugFlags {
     data class Flag(val name: String, private val en: String, private val ru: String = en) {
-        val hint: String get() = tr(en, ru)
+        val hint: String get() = tr(en, ru, en)
     }
 
     data class Group(private val en: String, private val ru: String, val flags: List<Flag>) {
-        val title: String get() = tr(en, ru)
+        val title: String get() = tr(en, ru, en)
     }
 
     val GROUPS = listOf(
@@ -128,7 +128,7 @@ object TuDebugFlags {
 
     fun ir3DebugLabel(value: String): String =
         IR3_DEBUG_OPTIONS.firstOrNull { it.name == value }
-            ?.let { if (it.name.isEmpty()) tr("not set", "не задано") else it.name } ?: value
+            ?.let { if (it.name.isEmpty()) tr("not set", "не задано", "не задано") else it.name } ?: value
 
     fun parse(value: String): Set<String> =
         value.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()

@@ -91,7 +91,7 @@ object EpicStore {
     private fun valid(ctx: Context): EpicSession.Tokens {
         access?.let { if (it.accessExpiresAt - System.currentTimeMillis() > 5 * 60_000) return it }
         return locked(ctx) {
-            val kept = readKept(ctx) ?: throw IllegalStateException(tr("Not signed in to Epic", "Нет входа в Epic"))
+            val kept = readKept(ctx) ?: throw IllegalStateException(tr("Not signed in to Epic", "Нет входа в Epic", "Немає входу в Epic"))
             try {
                 session.refresh(kept.refresh).also { keep(ctx, it) }
             } catch (e: EpicSession.HttpError) {
@@ -102,7 +102,7 @@ object EpicStore {
                     auth = Auth.SIGNED_OUT
                     changed()
                 }
-                throw IllegalStateException(tr("Epic did not renew the sign-in: ", "Epic не продлил вход: ") + e.message)
+                throw IllegalStateException(tr("Epic did not renew the sign-in: ", "Epic не продлил вход: ", "Epic не продовжив вхід: ") + e.message)
             }
         }
     }
@@ -387,12 +387,14 @@ object EpicStore {
     /** For a download kept from before: the build is read again, then it goes on from what is on disk. */
     private val preparer = StoreJob.Preparer { ctx, job, done ->
         val game = games.firstOrNull { it.appName == job.id }
-        if (game == null) done(null, null, tr("The game is no longer in the list: refresh the library", "Игры уже нет в списке: обновите список"))
+        if (game == null) done(null, null, tr("The game is no longer in the list: refresh the library", "Игры уже нет в списке: обновите список",
+            "Гри вже немає у списку: оновіть список"))
         else worker("resume") {
             try {
                 val dest = File(job.dest)
                 val p = prepareNow(ctx.applicationContext, game, dest.parentFile ?: dest, job.prep, adopt = false)
-                if (p.remaining > 0 && p.free < p.room) done(null, null, tr("Not enough room to continue", "Не хватает места, чтобы продолжить"))
+                if (p.remaining > 0 && p.free < p.room) done(null, null, tr("Not enough room to continue", "Не хватает места, чтобы продолжить",
+                    "Не вистачає місця, щоб продовжити"))
                 else { rememberInstall(ctx, p.plan.dest, game); done(p.plan, p.epic, null) }
             } catch (e: StorePrep.Cancelled) {
                 log("resume: stopped by the player")

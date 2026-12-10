@@ -407,7 +407,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val gpu = maxTempC(gpuTempZones)
         val batt = if (battTenths != Int.MIN_VALUE) battTenths / 10.0 else null
         val parts = arrayListOf<Pair<String, CharSequence>>(
-            "CPU" to tempValue(cpu, false), "GPU" to tempValue(gpu, false), tr("Battery", "Батарея") to tempValue(batt, true))
+            "CPU" to tempValue(cpu, false), "GPU" to tempValue(gpu, false), tr("Battery", "Батарея", "Батарея") to tempValue(batt, true))
         // Battery charge: on a nearly empty battery the phone's battery limiter lowers GPU / CPU clocks with no thermal
         // status at all (log 20261201_160858: 2 %, every shader 20-25 % slower than an hour before on a hotter phone).
         val level = battery?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
@@ -416,7 +416,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val plugged = (battery?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         val saver = pm.isPowerSaveMode
-        if (pct in 0..15 && !plugged) parts += tr("charge", "заряд") to hud.colored("$pct%", Ui.DANGER)
+        if (pct in 0..15 && !plugged) parts += tr("charge", "заряд", "заряд") to hud.colored("$pct%", Ui.DANGER)
         hud.temps.text = hud.line(*parts.toTypedArray())
         val batteryKey = "${when { pct < 0 -> -1; pct <= 5 -> 5; pct <= 10 -> 10; pct <= 15 -> 15; pct <= 20 -> 20; else -> 100 }}" +
             "/$plugged/$saver"
@@ -520,10 +520,10 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                     "CPU" to "$cpuPct%",
                     // The busiest thread's share of one core: a game held back by one thread (its main or render
                     // thread at 100 %) shows a low total above.
-                    tr("thread", "поток") to (if (topThreadPct >= 0) "$topThreadPct%" else "—"),
+                    tr("thread", "поток", "потік") to (if (topThreadPct >= 0) "$topThreadPct%" else "—"),
                     "GPU" to "$gpuPct%",
-                    tr("RAM", "ОЗУ") to String.format(Locale.US, tr("%.1f / %.1f GB", "%.1f / %.1f ГБ"), usedB / gb, memInfo.totalMem / gb),
-                    tr("game", "игра") to String.format(Locale.US, tr("%.1f GB", "%.1f ГБ"), readProcessRss() / gb),
+                    tr("RAM", "ОЗУ", "ОЗП") to String.format(Locale.US, tr("%.1f / %.1f GB", "%.1f / %.1f ГБ", "%.1f / %.1f ГБ"), usedB / gb, memInfo.totalMem / gb),
+                    tr("game", "игра", "гра") to String.format(Locale.US, tr("%.1f GB", "%.1f ГБ", "%.1f ГБ"), readProcessRss() / gb),
                 )
             }
         }
@@ -670,7 +670,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             val frames = perfStats[1]
             val fpsStr = "${fpsX10 / 10}.${fpsX10 % 10}"
             // Average frame time over the same window the FPS is measured on.
-            val msStr = if (fpsX10 > 0) String.format(Locale.US, tr("%.1f ms", "%.1f мс"), 10_000.0 / fpsX10) else tr("— ms", "— мс")
+            val msStr = if (fpsX10 > 0) String.format(Locale.US, tr("%.1f ms", "%.1f мс", "%.1f мс"), 10_000.0 / fpsX10) else tr("— ms", "— мс", "— мс")
             // Frames added by frame generation, per second, over a window of at least a second.
             val nowMs = SystemClock.elapsedRealtime()
             if (nowMs - fgWindowMs >= 1000L) {
@@ -682,7 +682,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             // LSFG stands in for FSR 3.1 while the game gives no motion vectors (fsrHint 1).
             val fgName = if (LiveSettings.effectiveFgEngine(live.fgEngine, metalFx) == LiveSettings.FG_ENGINE_FSR &&
                 fsrHint != FsrFgHint.NO_VECTORS_LSFG) "FSR" else "LSFG"
-            val fgStr = if (fgRate > 0.5) String.format(Locale.US, tr("%.1f with $fgName", "%.1f с $fgName"), fpsX10 / 10.0 + fgRate) else ""
+            val fgStr = if (fgRate > 0.5) String.format(Locale.US, tr("%.1f with $fgName", "%.1f с $fgName", "%.1f с $fgName"), fpsX10 / 10.0 + fgRate) else ""
             val mode = hudMode
             // Temperatures (every 2 s) also when the HUD is off: their thermal-status log line keeps working.
             if (tick % 8 == 0) updateTemps()
@@ -806,20 +806,23 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val queued = s[2] + s[3]
         val built = s[4] + s[5]
         if (building == 0L && queued == 0L && waits == 0L && skips == 0L) {
-            hud.pipe.text = hud.line(tr("Pipelines", "Пайплайны") to String.format(Locale.US, tr("idle, %d built", "простой, собрано %d"), built))
+            hud.pipe.text = hud.line(tr("Pipelines", "Пайплайны", "Пайплайни") to String.format(Locale.US, tr("idle, %d built", "простой, собрано %d",
+                "простій, зібрано %d"), built))
             hud.pipe2.visibility = android.view.View.GONE
             return
         }
         hud.pipe.text = hud.line(
-            tr("Pipelines: building", "Пайплайны: строятся") to String.format(Locale.US, tr("%d gfx + %d compute", "%d гр. + %d выч."), s[0], s[1]),
-            tr("queue", "очередь") to String.format(Locale.US, tr("%d urgent + %d background", "%d срочно + %d фон"), s[2], s[3]),
-            tr("done", "готово") to String.format(Locale.US, tr("%d cached + %d new, %d translated", "%d кэш + %d новых, %d перев."), s[4], s[5], s[6]),
+            tr("Pipelines: building", "Пайплайны: строятся", "Пайплайни: будуються") to String.format(Locale.US, tr("%d gfx + %d compute", "%d гр. + %d выч.",
+                "%d гр. + %d обч."), s[0], s[1]),
+            tr("queue", "очередь", "черга") to String.format(Locale.US, tr("%d urgent + %d background", "%d срочно + %d фон", "%d терміново + %d фон"), s[2], s[3]),
+            tr("done", "готово", "готово") to String.format(Locale.US, tr("%d cached + %d new, %d translated", "%d кэш + %d новых, %d перев.",
+                "%d кеш + %d нових, %d перекл."), s[4], s[5], s[6]),
         )
         val parts = arrayListOf<Pair<String, CharSequence>>(
-            tr("Last 5 s: waits", "За 5 с: ожиданий") to String.format(Locale.US, tr("%d (%d ms)", "%d (%d мс)"), waits, waitMs),
-            tr("skips", "пропусков") to "$skips",
+            tr("Last 5 s: waits", "За 5 с: ожиданий", "За 5 с: очікувань") to String.format(Locale.US, tr("%d (%d ms)", "%d (%d мс)", "%d (%d мс)"), waits, waitMs),
+            tr("skips", "пропусков", "пропусків") to "$skips",
         )
-        if (last.isNotEmpty()) parts += tr("last", "последний") to String.format(Locale.US, tr("%s %.1f ms", "%s %.1f мс"), last, s[10] / 10.0)
+        if (last.isNotEmpty()) parts += tr("last", "последний", "останній") to String.format(Locale.US, tr("%s %.1f ms", "%s %.1f мс", "%s %.1f мс"), last, s[10] / 10.0)
         hud.pipe2.text = hud.line(*parts.toTypedArray())
         hud.pipe2.visibility = android.view.View.VISIBLE
     }
@@ -839,16 +842,16 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val state = fsr4State[6]
         val us = fsr4State[7]
         val path = fsr4State[8] and 15
-        val bench = if (fsr4State[8] and 16 != 0) tr(" (speed test)", " (тест скорости)") else ""
+        val bench = if (fsr4State[8] and 16 != 0) tr(" (speed test)", " (тест скорости)", " (тест швидкості)") else ""
         val pathName = when (path) {
             1 -> "dot"
             2 -> "plain"
-            else -> tr("calibrating", "калибровка")
+            else -> tr("calibrating", "калибровка", "калібрування")
         }
         fsr4Text.text = when (state) {
-            1 -> if (us > 0) "FSR4 $pathName $us " + tr("µs", "мкс") + bench else "FSR4 $pathName$bench"
+            1 -> if (us > 0) "FSR4 $pathName $us " + tr("µs", "мкс", "мкс") + bench else "FSR4 $pathName$bench"
             2 -> "FSR4 → FSR 3.1: " + MachlatorJni.nativeGetFsr4Reason()
-            else -> tr("FSR4: waiting for the game's MetalFX upscaler", "FSR4: ждёт апскейлер MetalFX игры")
+            else -> tr("FSR4: waiting for the game's MetalFX upscaler", "FSR4: ждёт апскейлер MetalFX игры", "FSR4: чекає апскейлер MetalFX гри")
         }
         fsr4Text.setTextColor(if (state == 2) Ui.WARN else Ui.MUTED)
         fsr4Text.visibility = android.view.View.VISIBLE
@@ -875,11 +878,11 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val hitPct = if (hits + misses > 0) hits * 100 / (hits + misses) else 100L
         val totalPct = if (netStats[1] + netStats[2] > 0) netStats[1] * 100 / (netStats[1] + netStats[2]) else 100L
         val parts = arrayListOf<Pair<String, CharSequence>>(
-            tr("PC", "ПК") to String.format(Locale.US, tr("%.1f MB/s", "%.1f МБ/с"), mbs),
-            tr("from cache", "из кэша") to String.format(Locale.US, tr("%d%% (all %d%%)", "%d%% (всего %d%%)"), hitPct, totalPct),
-            tr("cache", "кэш") to String.format(Locale.US, tr("%.1f / %.1f GB", "%.1f / %.1f ГБ"), netStats[4] / 1e9, netStats[5] / 1e9),
+            tr("PC", "ПК", "ПК") to String.format(Locale.US, tr("%.1f MB/s", "%.1f МБ/с", "%.1f МБ/с"), mbs),
+            tr("from cache", "из кэша", "з кешу") to String.format(Locale.US, tr("%d%% (all %d%%)", "%d%% (всего %d%%)", "%d%% (усього %d%%)"), hitPct, totalPct),
+            tr("cache", "кэш", "кеш") to String.format(Locale.US, tr("%.1f / %.1f GB", "%.1f / %.1f ГБ", "%.1f / %.1f ГБ"), netStats[4] / 1e9, netStats[5] / 1e9),
         )
-        if (netStats[6] > 0) parts += tr("errors", "ошибок") to hud.colored("${netStats[6]}", Ui.WARN)
+        if (netStats[6] > 0) parts += tr("errors", "ошибок", "помилок") to hud.colored("${netStats[6]}", Ui.WARN)
         netText.text = hud.line(*parts.toTypedArray())
         netText.visibility = android.view.View.VISIBLE
     }
@@ -938,9 +941,9 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // The HUD: one small card (GameHud) under the controls, so it never takes a touch. Its place, opacity and size
         // are the player's (applyHudMode).
         hud = GameHud(this)
-        hud.setFps("0.0", tr("— ms", "— мс"), "")
-        hud.load.text = hud.line("CPU" to "—", "GPU" to "—", tr("RAM", "ОЗУ") to "—")
-        hud.pipe.text = hud.line(tr("Pipelines", "Пайплайны") to "—")
+        hud.setFps("0.0", tr("— ms", "— мс", "— мс"), "")
+        hud.load.text = hud.line("CPU" to "—", "GPU" to "—", tr("RAM", "ОЗУ", "ОЗП") to "—")
+        hud.pipe.text = hud.line(tr("Pipelines", "Пайплайны", "Пайплайни") to "—")
         val overlay = hud.root
         root.addView(overlay, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT))
         applyHudMode()
@@ -1081,7 +1084,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
      */
     private fun applyAspect(mode: Int): Boolean {
         if (!setAspectSize(mode)) {
-            Toast.makeText(this, tr("The screen is not wider than 16:9: nothing to change", "Экран не шире 16:9: менять нечего"), Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, tr("The screen is not wider than 16:9: nothing to change", "Экран не шире 16:9: менять нечего",
+                "Екран не ширший за 16:9: змінювати нічого"), Toast.LENGTH_SHORT).show()
             return false
         }
         surfaceView.setAspect(gameWidth, gameHeight)
@@ -1135,12 +1139,14 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private fun showShaderStubs(count: Long) {
         if (count <= 0L) return
         // Shown with the HUD off too.
-        hud.warn(tr("Shaders stubbed after GPU faults: $count — the picture is incomplete (reset: launcher → Game graphics)", "Шейдеров-заглушек после сбоев GPU: $count — картинка неполная (сброс: лаунчер → Графика игры)"))
+        hud.warn(tr("Shaders stubbed after GPU faults: $count — the picture is incomplete (reset: launcher → Game graphics)", "Шейдеров-заглушек после сбоев GPU: $count — картинка неполная (сброс: лаунчер → Графика игры)",
+            "Шейдерів-заглушок після збоїв GPU: $count — картинка неповна (скидання: лаунчер → Графіка гри)"))
         if (!stubToastShown) {
             stubToastShown = true
             Toast.makeText(this, tr("Shaders disabled after GPU faults: $count — the picture is incomplete. Reset: " +
                 "launcher → \"Game graphics\".", "Отключено шейдеров после сбоев GPU: $count — картинка неполная. " +
-                "Сброс: лаунчер → «Графика игры»."), Toast.LENGTH_LONG).show()
+                "Сброс: лаунчер → «Графика игры».",
+                    "Вимкнено шейдерів після збоїв GPU: $count — картинка неповна. Скидання: лаунчер → «Графіка гри»."), Toast.LENGTH_LONG).show()
         }
     }
 
@@ -1186,13 +1192,14 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     /** The "next layout" button of the on-screen controls: the game's next layout comes on screen and is remembered. */
     private fun switchLayout() {
         if (controls.profiles.size < 2) {
-            Toast.makeText(this, tr("This game has one layout: add another in the settings", "У игры одна раскладка: добавьте вторую в настройках"), Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, tr("This game has one layout: add another in the settings", "У игры одна раскладка: добавьте вторую в настройках",
+                "У гри одна розкладка: додайте другу в налаштуваннях"), Toast.LENGTH_SHORT).show()
             return
         }
         val p = controls.selectNext()
         ControlStore.save(this, controls)
         applyPadSettings()
-        Toast.makeText(this, tr("Layout: ${p.name}", "Раскладка: ${p.name}"), Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, tr("Layout: ${p.name}", "Раскладка: ${p.name}", "Розкладка: ${p.name}"), Toast.LENGTH_SHORT).show()
     }
 
     private fun openSettings() {
@@ -1258,8 +1265,10 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         if (announce && changed) {
             Toast.makeText(
                 this,
-                if (now) tr("Controller: ${names.joinToString()} — touch controls hidden", "Контроллер: ${names.joinToString()} — сенсорное управление скрыто")
-                else tr("Controller disconnected — touch controls are back", "Контроллер отключён — сенсорное управление возвращено"),
+                if (now) tr("Controller: ${names.joinToString()} — touch controls hidden", "Контроллер: ${names.joinToString()} — сенсорное управление скрыто",
+                    "Контролер: ${names.joinToString()} — сенсорне керування сховано")
+                else tr("Controller disconnected — touch controls are back", "Контроллер отключён — сенсорное управление возвращено",
+                    "Контролер від'єднано — сенсорне керування повернуто"),
                 Toast.LENGTH_SHORT,
             ).show()
         }
@@ -1386,7 +1395,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                     GameKeepAliveService.stop(this)
                     runOnUiThread {
                         hud.say(tr("The PC of this game is not paired any more.",
-                            "ПК этой игры больше не сопряжён."))
+                            "ПК этой игры больше не сопряжён.",
+                            "ПК цієї гри більше не спарено."))
                         perfHandler.postDelayed({ finish(); Process.killProcess(Process.myPid()) }, 3000L)
                     }
                     return@Thread
@@ -1431,13 +1441,15 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                     // Leave the summary (last log lines) on screen for a moment.
                     launched = false
                     showRecentLog()
-                    hud.say(if (code == 0) tr("PSO compilation finished", "Компиляция PSO завершена") else tr("PSO compilation: error ($code)", "Компиляция PSO: ошибка ($code)"))
+                    hud.say(if (code == 0) tr("PSO compilation finished", "Компиляция PSO завершена", "Компіляцію PSO завершено") else tr("PSO compilation: error ($code)", "Компиляция PSO: ошибка ($code)",
+                        "Компіляція PSO: помилка ($code)"))
                     perfHandler.postDelayed({
                         finish()
                         Process.killProcess(Process.myPid())
                     }, 4000L)
                 } else {
-                    hud.say(tr("Exited with code $code — the log is saved.", "Завершено с кодом: $code — лог сохранён."))
+                    hud.say(tr("Exited with code $code — the log is saved.", "Завершено с кодом: $code — лог сохранён.",
+                        "Завершено з кодом: $code — лог збережено."))
                     GameKeepAliveService.stop(this)
                     finish()
                     Process.killProcess(Process.myPid())
@@ -1569,7 +1581,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val inst = EpicStore.installedFor(this, appBundle) ?: return true
         val title = LoadingView.signInTitle("Epic Games")
         while (true) {
-            showSignIn(title, tr("Asking Epic for a one-time sign-in code…", "Запрашиваю у Epic одноразовый код входа…"))
+            showSignIn(title, tr("Asking Epic for a one-time sign-in code…", "Запрашиваю у Epic одноразовый код входа…",
+                "Запитую в Epic одноразовий код входу…"))
             val why = try {
                 MachlatorJni.nativeSetStoreArgs(EpicStore.launchArguments(this, inst).toTypedArray())
                 return true
@@ -1577,13 +1590,15 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 StoreLog.i("MLR_EPIC", "launch: ${inst.appName}: no sign-in code: $e")
                 e.message ?: e.toString()
             }
-            when (askOnStartScreen(tr("Could not sign in to Epic Games", "Не удалось войти в Epic Games"), why,
+            when (askOnStartScreen(tr("Could not sign in to Epic Games", "Не удалось войти в Epic Games", "Не вдалося увійти в Epic Games"), why,
                 tr("The game starts signed in to the account: that needs the network and a valid sign-in in the Stores tab. " +
                     "Signed out, a game that needs the network will not let you in.",
                     "Игра запускается со входом в аккаунт: нужны сеть и действующий вход на вкладке «Магазины». Без входа " +
-                        "игра, которой нужна сеть, дальше не пустит."),
-                listOf(tr("Try again", "Повторить") to StoreAnswer.RETRY, tr("Start signed out", "Запустить без входа") to StoreAnswer.WITHOUT,
-                    tr("Close", "Закрыть") to StoreAnswer.CLOSE))) {
+                        "игра, которой нужна сеть, дальше не пустит.",
+                    "Гра запускається зі входом в обліковий запис: потрібні мережа і чинний вхід на вкладці «Магазини». " +
+                    "Без входу гра, якій потрібна мережа, далі не пустить."),
+                listOf(tr("Try again", "Повторить", "Повторити") to StoreAnswer.RETRY, tr("Start signed out", "Запустить без входа", "Запустити без входу") to StoreAnswer.WITHOUT,
+                    tr("Close", "Закрыть", "Закрити") to StoreAnswer.CLOSE))) {
                 StoreAnswer.RETRY -> continue
                 StoreAnswer.WITHOUT -> return true
                 StoreAnswer.CLOSE -> return false
@@ -1600,9 +1615,11 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private fun steamSignIn(app: Int, logPath: String): Boolean {
         val title = LoadingView.signInTitle("Steam")
         val hint = tr("The Steam account of the Stores tab. Achievements, friends and online play work through it.",
-            "Аккаунт Steam со вкладки «Магазины». Через него работают достижения, друзья и сетевая игра.")
+            "Аккаунт Steam со вкладки «Магазины». Через него работают достижения, друзья и сетевая игра.",
+            "Обліковий запис Steam із вкладки «Магазини». Через нього працюють досягнення, друзі та мережева гра.")
         val offlineHint = tr("Without Steam the game starts offline: no achievements, friends or online play.",
-            "Без Steam игра запустится офлайн: без достижений, друзей и сетевой игры.")
+            "Без Steam игра запустится офлайн: без достижений, друзей и сетевой игры.",
+            "Без Steam гра запуститься офлайн: без досягнень, друзів і мережевої гри.")
         // The host's log next to the game's: machlator_<time>.log -> steam_host_<time>.log.
         val hostLog = File(logPath).takeIf { logPath.isNotEmpty() }?.let { File(it.parentFile, it.name.replace("machlator_", "steam_host_")).path }
         val t0 = SystemClock.elapsedRealtime()
@@ -1610,11 +1627,11 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             steamSkipped = false
             val cannot = SteamHost.start(this, app, hostLog)
             val failed = cannot ?: run {
-                showSignIn(title, tr("Starting the Steam client…", "Запуск клиента Steam…"), hint,
-                    listOf(tr("Start without Steam", "Запустить без Steam") to { steamSkipped = true }))
+                showSignIn(title, tr("Starting the Steam client…", "Запуск клиента Steam…", "Запуск клієнта Steam…"), hint,
+                    listOf(tr("Start without Steam", "Запустить без Steam", "Запустити без Steam") to { steamSkipped = true }))
                 SteamHost.waitReady(applicationContext, 60_000, { steamSkipped }) { stage ->
                     val s = (SystemClock.elapsedRealtime() - t0) / 1000
-                    runOnUiThread { if (storeSigningIn && !isDestroyed) loadingView.signInDetail(tr("$stage · $s s", "$stage · $s с")) }
+                    runOnUiThread { if (storeSigningIn && !isDestroyed) loadingView.signInDetail(tr("$stage · $s s", "$stage · $s с", "$stage · $s с")) }
                 }
             }
             if (steamSkipped) {
@@ -1629,15 +1646,15 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                     return true
                 }
             }
-            val why = failed ?: tr("The Steam client is not downloaded.", "Клиент Steam не скачан.")
+            val why = failed ?: tr("The Steam client is not downloaded.", "Клиент Steam не скачан.", "Клієнт Steam не завантажено.")
             MachlatorJni.nativeLogLine("Steam: not signed in: $why")
             // "Try again" only where it can help: not for a missing client or a missing sign-in (the launcher's job).
             val choices = buildList {
-                if (cannot == null) add(tr("Try again", "Повторить") to StoreAnswer.RETRY)
-                add(tr("Start without Steam", "Запустить без Steam") to StoreAnswer.WITHOUT)
-                add(tr("Close", "Закрыть") to StoreAnswer.CLOSE)
+                if (cannot == null) add(tr("Try again", "Повторить", "Повторити") to StoreAnswer.RETRY)
+                add(tr("Start without Steam", "Запустить без Steam", "Запустити без Steam") to StoreAnswer.WITHOUT)
+                add(tr("Close", "Закрыть", "Закрити") to StoreAnswer.CLOSE)
             }
-            when (askOnStartScreen(tr("Could not sign in to Steam", "Не удалось войти в Steam"), why, offlineHint, choices)) {
+            when (askOnStartScreen(tr("Could not sign in to Steam", "Не удалось войти в Steam", "Не вдалося увійти в Steam"), why, offlineHint, choices)) {
                 StoreAnswer.RETRY -> {
                     // A host that failed may still be on its way out: it goes first, the next start is a fresh one.
                     SteamHost.stop(this)
@@ -1695,7 +1712,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private fun quitGame() {
         if (quitting) return
         quitting = true
-        hud.say(tr("Quitting: saving the shader cache and the log…", "Выход: сохраняю кэш шейдеров и лог…"))
+        hud.say(tr("Quitting: saving the shader cache and the log…", "Выход: сохраняю кэш шейдеров и лог…", "Вихід: зберігаю кеш шейдерів і лог…"))
         perfHandler.postDelayed({ Process.killProcess(Process.myPid()) }, 6000L)
         Thread({
             try {
@@ -1729,7 +1746,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             return
         }
         lastBackMs = now
-        Toast.makeText(this, tr("Press Back again to quit the game", "Нажмите «Назад» ещё раз, чтобы выйти из игры"), Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, tr("Press Back again to quit the game", "Нажмите «Назад» ещё раз, чтобы выйти из игры",
+            "Натисніть «Назад» ще раз, щоб вийти з гри"), Toast.LENGTH_SHORT).show()
     }
 
     @Deprecated("Deprecated in Java")

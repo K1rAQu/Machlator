@@ -7,7 +7,7 @@ import kotlin.math.abs
 import kotlin.system.exitProcess
 
 /** The launcher's tr() lives in L10n.kt (Android); the test reads the English texts. */
-fun tr(en: String, @Suppress("UNUSED_PARAMETER") ru: String): String = en
+fun tr(en: String, @Suppress("UNUSED_PARAMETER") ru: String, @Suppress("UNUSED_PARAMETER") uk: String? = null): String = en
 
 private var failed = 0
 private var passed = 0

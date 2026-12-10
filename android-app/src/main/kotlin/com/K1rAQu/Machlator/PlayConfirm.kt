@@ -45,7 +45,8 @@ class PlayConfirm(
         // One game at a time: with a game's process alive there is nothing to ask about.
         if (GameRemoval.gameRunning(activity)) {
             android.widget.Toast.makeText(activity, tr("A game is already running or still closing. Return to it from its notification, or try again in a few seconds.",
-                "Игра уже запущена или ещё закрывается. Вернитесь в неё через уведомление или повторите через несколько секунд."),
+                "Игра уже запущена или ещё закрывается. Вернитесь в неё через уведомление или повторите через несколько секунд.",
+                "Гру вже запущено або вона ще закривається. Поверніться до неї через сповіщення або повторіть за кілька секунд."),
                 android.widget.Toast.LENGTH_LONG).show()
             return
         }
@@ -73,7 +74,7 @@ class PlayConfirm(
                     ellipsize = android.text.TextUtils.TruncateAt.END
                 })
                 addView(TextView(activity).apply {
-                    text = tr("Start the game?", "Запустить игру?")
+                    text = tr("Start the game?", "Запустить игру?", "Запустити гру?")
                     setTextColor(Ui.MUTED)
                     textSize = 13f
                     setPadding(0, dp(2), 0, 0)
@@ -86,14 +87,15 @@ class PlayConfirm(
         }
         if (StoreJob.active != null) {
             body.addView(ui.body(tr("Downloads pause while the game runs and continue when you are back in the launcher.",
-                "Загрузки встанут на паузу, пока идёт игра, и продолжатся, когда вернётесь в лаунчер."), Ui.DIM, 12.5f)
+                "Загрузки встанут на паузу, пока идёт игра, и продолжатся, когда вернётесь в лаунчер.",
+                "Завантаження стануть на паузу, поки йде гра, і продовжаться, коли повернетеся в лаунчер."), Ui.DIM, 12.5f)
                 .apply { setPadding(0, dp(8), 0, 0) })
         }
         body.addView(LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
-            addView(ui.ghost(tr("Cancel", "Отмена"), Ui.MUTED) { dialog.dismiss() },
+            addView(ui.ghost(tr("Cancel", "Отмена", "Скасувати"), Ui.MUTED) { dialog.dismiss() },
                 LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(ui.primary(tr("Play", "Играть")) {
+            addView(ui.primary(tr("Play", "Играть", "Грати")) {
                 // Once: the window takes a moment to go, and a second press in that moment started the game again.
                 if (started) return@primary
                 started = true
@@ -130,8 +132,8 @@ class PlayConfirm(
     private fun howItStarts(e: GameEntry): String {
         val prefs = activity.getSharedPreferences(GameLibrary.prefsName(e.id), android.content.Context.MODE_PRIVATE)
         val driverId = prefs.getString(LogStorage.KEY_VK_DRIVER, DriverStore.SYSTEM_ID) ?: DriverStore.SYSTEM_ID
-        val driver = if (driverId == DriverStore.SYSTEM_ID) tr("System", "Системный")
-                     else DriverStore.find(activity, driverId)?.name ?: tr("System", "Системный")
+        val driver = if (driverId == DriverStore.SYSTEM_ID) tr("System", "Системный", "Системний")
+                     else DriverStore.find(activity, driverId)?.name ?: tr("System", "Системный", "Системний")
         val upscaler = runCatching {
             val p = Properties()
             val f = File(GameLibrary.gameDir(activity, e.id), "live_settings.properties")
@@ -145,8 +147,8 @@ class PlayConfirm(
         // game the choice does nothing, and its page hides it too.
         val hasUpscaler = MetalFxProbe.cached(File(GameLibrary.dataDir(activity, e.id), "metalfx.txt"))?.upscaler == true
         return listOf(
-            tr("Driver: ", "Драйвер: ") + driver,
-            if (hasUpscaler) tr("MetalFX upscaler: ", "Апскейлер MetalFX: ") + upLabel else "",
+            tr("Driver: ", "Драйвер: ", "Драйвер: ") + driver,
+            if (hasUpscaler) tr("MetalFX upscaler: ", "Апскейлер MetalFX: ", "Апскейлер MetalFX: ") + upLabel else "",
             e.engine,
         ).filter { it.isNotEmpty() }.joinToString(" · ")
     }

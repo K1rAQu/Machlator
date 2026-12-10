@@ -62,7 +62,7 @@ Other arm64 Mac games may or may not start: there is no general compatibility ye
   Bluetooth controllers.
 - **Custom Vulkan drivers.** Install Mesa **Turnip** or Qualcomm driver packages (adrenotools `.zip`) from the launcher.
 - **In-game overlay.** HUD (FPS, temperatures, CPU / GPU / RAM load) and live settings.
-- English and Russian interface.
+- English, Ukrainian and Russian interface.
 
 ## Requirements
 

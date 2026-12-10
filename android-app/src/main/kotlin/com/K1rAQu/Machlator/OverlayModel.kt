@@ -160,27 +160,27 @@ object OverlayModel {
     fun sections(f: OverlayFacts): List<OverlaySection> = OverlaySection.values().filter { items(it, f).isNotEmpty() }
 
     fun title(s: OverlaySection): String = when (s) {
-        OverlaySection.GAME -> tr("Game", "Игра")
-        OverlaySection.PICTURE -> tr("Picture", "Изображение")
-        OverlaySection.PERFORMANCE -> tr("Performance", "Производительность")
-        OverlaySection.CONTROLS -> tr("Controls", "Управление")
-        OverlaySection.GAME_GRAPHICS -> tr("Game graphics", "Графика игры")
-        OverlaySection.DEBUG -> tr("Debug", "Отладка")
+        OverlaySection.GAME -> tr("Game", "Игра", "Гра")
+        OverlaySection.PICTURE -> tr("Picture", "Изображение", "Зображення")
+        OverlaySection.PERFORMANCE -> tr("Performance", "Производительность", "Продуктивність")
+        OverlaySection.CONTROLS -> tr("Controls", "Управление", "Керування")
+        OverlaySection.GAME_GRAPHICS -> tr("Game graphics", "Графика игры", "Графіка гри")
+        OverlaySection.DEBUG -> tr("Debug", "Отладка", "Налагодження")
     }
 
     /** The name under a section's icon on the rail: one short word. */
     fun railTitle(s: OverlaySection): String = when (s) {
-        OverlaySection.PICTURE -> tr("Picture", "Картинка")
-        OverlaySection.PERFORMANCE -> tr("Speed", "Скорость")
-        OverlaySection.GAME_GRAPHICS -> tr("Graphics", "Графика")
+        OverlaySection.PICTURE -> tr("Picture", "Картинка", "Картинка")
+        OverlaySection.PERFORMANCE -> tr("Speed", "Скорость", "Швидкість")
+        OverlaySection.GAME_GRAPHICS -> tr("Graphics", "Графика", "Графіка")
         else -> title(s)
     }
 
     /** The mark on a block whose change does not (or may not) take effect while the game runs; "" = it does. */
     fun applyLabel(a: OverlayApply): String = when (a) {
         OverlayApply.LIVE -> ""
-        OverlayApply.MAYBE_NEXT_START -> tr("may need a restart", "может потребовать перезапуска")
-        OverlayApply.NEXT_START -> tr("after a restart", "после перезапуска")
+        OverlayApply.MAYBE_NEXT_START -> tr("may need a restart", "может потребовать перезапуска", "може знадобитися перезапуск")
+        OverlayApply.NEXT_START -> tr("after a restart", "после перезапуска", "після перезапуску")
     }
 
     /** "1920×1080 (16:9)" for the run's render size; the aspect is named when it is a common one. */

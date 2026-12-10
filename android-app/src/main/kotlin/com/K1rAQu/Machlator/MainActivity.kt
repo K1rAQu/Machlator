@@ -60,8 +60,8 @@ class MainActivity : Activity() {
         const val EXTRA_AUTOSTART = "autostart"
 
         private val TABS: List<Pair<Icon, String>>
-            get() = listOf(Icon.PLAY to tr("Game", "Игра"), Icon.DISPLAY to tr("Graphics", "Графика"),
-                Icon.CHIP to tr("System", "Система"), Icon.BUG to tr("Debug", "Отладка"), Icon.LOG to tr("Logs", "Логи"))
+            get() = listOf(Icon.PLAY to tr("Game", "Игра", "Гра"), Icon.DISPLAY to tr("Graphics", "Графика", "Графіка"),
+                Icon.CHIP to tr("System", "Система", "Система"), Icon.BUG to tr("Debug", "Отладка", "Налагодження"), Icon.LOG to tr("Logs", "Логи", "Логи"))
         private const val TAB_PLAY = 0
         private const val TAB_GFX = 1
         private const val TAB_SYSTEM = 2
@@ -86,7 +86,7 @@ class MainActivity : Activity() {
         private val GAME_RAM_OPTIONS_MB: List<Int>
             get() = listOf(0) + listOf(8192, 6144, 4096).filter { DEVICE_RAM_MB == 0 || it < DEVICE_RAM_MB }
         private val GAME_RAM_LABELS: List<String>
-            get() = GAME_RAM_OPTIONS_MB.map { if (it == 0) tr("Auto", "Авто") else tr("${it / 1024} GB", "${it / 1024} ГБ") }
+            get() = GAME_RAM_OPTIONS_MB.map { if (it == 0) tr("Auto", "Авто", "Авто") else tr("${it / 1024} GB", "${it / 1024} ГБ", "${it / 1024} ГБ") }
     }
 
     private lateinit var ui: UiKit
@@ -444,7 +444,7 @@ class MainActivity : Activity() {
                 refreshStatus()
                 dlg.dismiss()
             }
-            .setNegativeButton(tr("Cancel", "Отмена"), null)
+            .setNegativeButton(tr("Cancel", "Отмена", "Скасувати"), null)
             .show()
     }
 
@@ -452,7 +452,7 @@ class MainActivity : Activity() {
 
     private fun chooseIr3DebugDialog() {
         val opts = TuDebugFlags.IR3_DEBUG_OPTIONS
-        val items = opts.map { (if (it.name.isEmpty()) tr("not set", "не задано") else it.name) + " — " + it.hint }.toTypedArray()
+        val items = opts.map { (if (it.name.isEmpty()) tr("not set", "не задано", "не задано") else it.name) + " — " + it.hint }.toTypedArray()
         AlertDialog.Builder(this)
             .setTitle("IR3_SHADER_DEBUG")
             .setSingleChoiceItems(items, opts.indexOfFirst { it.name == ir3Debug }) { dlg, which ->
@@ -462,7 +462,7 @@ class MainActivity : Activity() {
                 refreshStatus()
                 dlg.dismiss()
             }
-            .setNegativeButton(tr("Cancel", "Отмена"), null)
+            .setNegativeButton(tr("Cancel", "Отмена", "Скасувати"), null)
             .show()
     }
 
@@ -500,7 +500,7 @@ class MainActivity : Activity() {
         }
         setPadding(dp(12), dp(10), dp(20), dp(10))
         addView(ui.iconButton(Icon.BACK, Ui.TEXT, filled = false) { backToLibrary() }.apply {
-            contentDescription = tr("Library", "Библиотека")
+            contentDescription = tr("Library", "Библиотека", "Бібліотека")
         })
         val bmp = GameIcons.get(this@MainActivity, game.id)
         if (bmp != null) {
@@ -541,12 +541,14 @@ class MainActivity : Activity() {
         if (!isSteamInstall()) return null
         fun desc() = if (SteamRuntime.installedVersion(this) != null) {
             tr("On: the game works through the Steam client (achievements, friends, multiplayer). Off: it starts offline.",
-                "Вкл.: игра работает через клиент Steam (достижения, друзья, сетевая игра). Выкл.: запускается офлайн.")
+                "Вкл.: игра работает через клиент Steam (достижения, друзья, сетевая игра). Выкл.: запускается офлайн.",
+                "Увімк.: гра працює через клієнт Steam (досягнення, друзі, мережева гра). Вимк.: запускається офлайн.")
         } else {
             tr("The Steam client is not downloaded yet (Store tab, Steam settings): until then the game starts offline.",
-                "Клиент Steam ещё не скачан (вкладка «Магазин», настройки Steam) — до этого игра запускается офлайн.")
+                "Клиент Steam ещё не скачан (вкладка «Магазин», настройки Steam) — до этого игра запускается офлайн.",
+                "Клієнт Steam ще не завантажено (вкладка «Магазини», налаштування Steam) — до цього гра запускається офлайн.")
         }
-        val (row, _) = ui.toggle(tr("Start with Steam", "Запускать со Steam"), desc(), steamMode) { steamMode = it; savePrefs() }
+        val (row, _) = ui.toggle(tr("Start with Steam", "Запускать со Steam", "Запускати зі Steam"), desc(), steamMode) { steamMode = it; savePrefs() }
         // Up to 0.2.35 the text was read once, when the screen was built: a client downloaded afterwards (the store's
         // Steam settings) still showed as "not downloaded" on this screen. Read again on every return to the screen.
         val descView = ((row.getChildAt(0) as? LinearLayout)?.getChildAt(1) as? TextView)
@@ -563,7 +565,7 @@ class MainActivity : Activity() {
 
     private fun buildNavBar(rail: Boolean): View {
         val back = if (rail) ui.iconButton(Icon.BACK, Ui.TEXT, filled = false) { backToLibrary() }.apply {
-            contentDescription = tr("Library", "Библиотека")
+            contentDescription = tr("Library", "Библиотека", "Бібліотека")
         } else null
         val (bar, mark) = ui.bottomNav(TABS, vertical = rail, top = back) { selectTab(it) }
         markTab = mark
@@ -590,7 +592,7 @@ class MainActivity : Activity() {
         val col = pageColumn()
 
         val hero = ui.panel(Ui.ACCENT)
-        hero.addView(ui.header("01", tr("Start", "Запуск"), "macOS · arm64"))
+        hero.addView(ui.header("01", tr("Start", "Запуск", "Запуск"), "macOS · arm64"))
         playStatusBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, dp(8), 0, dp(4))
@@ -604,7 +606,7 @@ class MainActivity : Activity() {
         }
         hero.addView(startBlockBox, ui.full(View(this), 10))
         steamToggle()?.let { hero.addView(it) }
-        startButton = ui.primary(tr("Start", "Запустить")) { launchGame() }
+        startButton = ui.primary(tr("Start", "Запустить", "Запустити")) { launchGame() }
         hero.addView(startButton, ui.full(View(this), 12))
         // A game installed from Steam: its add-ons and language pack are chosen in the Steam tab's window, which this
         // opens (user, 2026-12-10: an installed game had no way to its add-ons).
@@ -618,9 +620,9 @@ class MainActivity : Activity() {
         // A bundle with more than one thing to start (the game and its own launcher, say): which one "Start" opens.
         val targets = runCatching { MacBundles.launchTargets(File(game.appDir)) }.getOrDefault(emptyList())
         if (targets.size > 1) {
-            hero.addView(ui.label(tr("What to start", "Что запускать")))
+            hero.addView(ui.label(tr("What to start", "Что запускать", "Що запускати")))
             val saved = prefs().getString(KEY_LAUNCH_TARGET, null)
-            val options = listOf(tr("Ask every time", "Спрашивать каждый раз")) + targets.map { targetLabel(it) }
+            val options = listOf(tr("Ask every time", "Спрашивать каждый раз", "Питати щоразу")) + targets.map { targetLabel(it) }
             hero.addView(ui.select(options, (targets.indexOfFirst { it.file.absolutePath == saved } + 1).coerceAtLeast(0)) { i ->
                 prefs().edit().apply { if (i == 0) remove(KEY_LAUNCH_TARGET) else putString(KEY_LAUNCH_TARGET, targets[i - 1].file.absolutePath) }.apply()
             }.first)
@@ -628,15 +630,16 @@ class MainActivity : Activity() {
         col.addView(hero, ui.panelLp())
 
         val pic = ui.panel(Ui.ACCENT2)
-        pic.addView(ui.header("02", tr("Picture", "Картинка"), "RENDER"))
-        pic.addView(ui.label(tr("Render resolution", "Разрешение рендера"), top = 0))
+        pic.addView(ui.header("02", tr("Picture", "Картинка", "Картинка"), "RENDER"))
+        pic.addView(ui.label(tr("Render resolution", "Разрешение рендера", "Роздільність рендера"), top = 0))
         resolutionBtn = ui.ghost(resolutionLabel(), Ui.ACCENT) { chooseResolutionDialog() }
         pic.addView(resolutionBtn, ui.full(View(this), 0))
         // The screen's shape the game gets (user, 2026-12-09; up to 0.2.44 a 16:9 / widescreen switch).
-        pic.addView(ui.label(tr("Aspect ratio", "Соотношение сторон")))
+        pic.addView(ui.label(tr("Aspect ratio", "Соотношение сторон", "Співвідношення сторін")))
         val (aspectSeg, setAspect) = ui.segmented(LiveSettings.ASPECT_LABELS, live.aspectMode) { i ->
             if (i == LiveSettings.ASPECT_SCREEN && screenAspect() <= 16.0 / 9.0 + 0.01) {
-                Toast.makeText(this, tr("The screen is not wider than 16:9: nothing to change", "Экран не шире 16:9: менять нечего"), Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, tr("The screen is not wider than 16:9: nothing to change", "Экран не шире 16:9: менять нечего",
+                    "Екран не ширший за 16:9: змінювати нічого"), Toast.LENGTH_SHORT).show()
             }
             live.aspectMode = i
             resolutionBtn.text = resolutionLabel()
@@ -649,13 +652,16 @@ class MainActivity : Activity() {
             "and more GPU load. A game that does not support a ratio shows bars or stretches it. Also switchable in the game.",
             "Высота остаётся выбранной высотой рендера, ширина следует соотношению. «Экран» — пропорции самого телефона, " +
             "картинка на всю ширину (настоящий более широкий обзор, не растяжение). Шире — больше пикселей и нагрузка на " +
-            "GPU. Игра, которая не поддерживает соотношение, покажет полосы или растянет. Переключается и в игре."),
+            "GPU. Игра, которая не поддерживает соотношение, покажет полосы или растянет. Переключается и в игре.",
+            "Висота залишається вибраною висотою рендера, ширина йде за співвідношенням. «Екран» — пропорції самого " +
+            "телефона, картинка на всю ширину (справжній ширший огляд, не розтягування). Ширше — більше пікселів і " +
+            "навантаження на GPU. Гра, яка не підтримує співвідношення, покаже смуги або розтягне. Перемикається і в грі."),
             Ui.DIM, 11f))
         liveSync += {
             setAspect(live.aspectMode)
             resolutionBtn.text = resolutionLabel()
         }
-        val (fpsBox, fpsBar) = ui.slider(tr("FPS limit", "Лимит FPS"), LiveSettings.FPS_SLIDER_OFF, LiveSettings.FPS_LIMIT_MAX,
+        val (fpsBox, fpsBar) = ui.slider(tr("FPS limit", "Лимит FPS", "Ліміт FPS"), LiveSettings.FPS_SLIDER_OFF, LiveSettings.FPS_LIMIT_MAX,
             LiveSettings.fpsToSlider(live.fpsLimit), { LiveSettings.fpsSliderText(it) },
             onChange = { live.fpsLimit = LiveSettings.fpsFromSlider(it) },
             onDone = { live.save(this); refreshStatus() },
@@ -665,14 +671,17 @@ class MainActivity : Activity() {
         pic.addView(ui.body(tr("An even game frame pace. With frame generation (Graphics tab), set the limit slightly below what " +
             "the game holds steadily.",
             "Ровный темп кадров игры. С генерацией кадров (вкладка «Графика») ставьте лимит чуть ниже " +
-            "того, что игра держит стабильно."), Ui.DIM, 11f))
+            "того, что игра держит стабильно.",
+            "Рівний темп кадрів гри. З генерацією кадрів (вкладка «Графіка») ставте ліміт трохи нижче того, що гра тримає " +
+            "стабільно."), Ui.DIM, 11f))
         liveSync += {
             syncBar(fpsBar, ui.sliderProgress(LiveSettings.fpsToSlider(live.fpsLimit), LiveSettings.FPS_SLIDER_OFF,
                 LiveSettings.FPS_LIMIT_MAX, LiveSettings.FPS_STEP))
         }
-        val (thermalRow, thermalSw) = ui.toggle(tr("Thermal guard", "Тепловая защита"),
+        val (thermalRow, thermalSw) = ui.toggle(tr("Thermal guard", "Тепловая защита", "Тепловий захист"),
             tr("When the phone is about to overheat, the game is held to 30 fps until it cools down a little.",
-                "Когда телефон близок к перегреву, игра держится на 30 fps, пока он немного не остынет."),
+                "Когда телефон близок к перегреву, игра держится на 30 fps, пока он немного не остынет.",
+                "Коли телефон близький до перегріву, гра тримається на 30 fps, доки він трохи не охолоне."),
             live.thermalGuard) { on ->
             live.thermalGuard = on
             live.save(this)
@@ -682,16 +691,17 @@ class MainActivity : Activity() {
         col.addView(pic, ui.panelLp())
 
         val pso = ui.panel(Ui.ACCENT)
-        pso.addView(ui.header("03", tr("Shaders", "Шейдеры"), "PSO"))
+        pso.addView(ui.header("03", tr("Shaders", "Шейдеры", "Шейдери"), "PSO"))
         pso.addView(ui.toggle(
-            tr("PSO warm-up at start", "Прогрев PSO при запуске"),
+            tr("PSO warm-up at start", "Прогрев PSO при запуске", "Прогрів PSO під час запуску"),
             tr("Recorded PSOs that are still missing are compiled first: fewer hitches in the game.",
-                "Сначала докомпилируются недостающие записанные PSO — меньше фризов в игре."),
+                "Сначала докомпилируются недостающие записанные PSO — меньше фризов в игре.",
+                "Спочатку докомпілюються відсутні записані PSO — менше фризів у грі."),
             psoWarmup,
         ) { psoWarmup = it; savePrefs() }.first)
         // How hard the compiles may heat the phone (compile_gov in the runtime): all cores while cool, then fewer
         // threads with rests between jobs as the CPU warms up; the modes differ in where that starts.
-        pso.addView(ui.body(tr("Shader compiling", "Компиляция шейдеров"), Ui.TEXT, 13f))
+        pso.addView(ui.body(tr("Shader compiling", "Компиляция шейдеров", "Компіляція шейдерів"), Ui.TEXT, 13f))
         val (compileSeg, setCompileSeg) = ui.segmented(LiveSettings.COMPILE_LABELS, live.compileMode) {
             live.compileMode = it
             live.save(this)
@@ -700,15 +710,17 @@ class MainActivity : Activity() {
         pso.addView(ui.body(tr("Fast: all cores up to ~85 °C. Balanced: slows down from ~70 °C. Quiet: two threads, " +
             "keeps the phone cool, takes longer.",
             "Быстро: все ядра примерно до 85 °C. Сбалансированно: замедляется с ~70 °C. Тихо: два потока, телефон " +
-            "остаётся прохладным, но дольше."), Ui.DIM, 11f))
+            "остаётся прохладным, но дольше.",
+            "Швидко: усі ядра приблизно до 85 °C. Збалансовано: сповільнюється з ~70 °C. Тихо: два потоки, телефон " +
+            "залишається прохолодним, але довше."), Ui.DIM, 11f))
         liveSync += { setCompileSeg(live.compileMode) }
         pso.addView(ui.row(
-            ui.ghost(tr("Compile now", "Скомпилировать сейчас")) { launchGame(psoWarmupOnly = true) },
-            ui.ghost(tr("Clear cache", "Очистить кэш"), Ui.DANGER) { clearCacheDialog() },
+            ui.ghost(tr("Compile now", "Скомпилировать сейчас", "Скомпілювати зараз")) { launchGame(psoWarmupOnly = true) },
+            ui.ghost(tr("Clear cache", "Очистить кэш", "Очистити кеш"), Ui.DANGER) { clearCacheDialog() },
         ))
         col.addView(pso, ui.panelLp())
         // The game's saves live in the app's private folder: export / import / restore them here.
-        saves = SavesUi(this, ui, game) { en, ru -> tr(en, ru) }
+        saves = SavesUi(this, ui, game)
         col.addView(saves.build("04"), ui.panelLp())
         return col
     }
@@ -733,7 +745,7 @@ class MainActivity : Activity() {
         val items = GameActivity.RESOLUTIONS.map { (name, w, h) -> "$name — $w×$h" }.toTypedArray()
         val current = GameActivity.RESOLUTIONS.indexOfFirst { it.third == renderHeight }
         AlertDialog.Builder(this)
-            .setTitle(tr("Render resolution", "Разрешение рендера"))
+            .setTitle(tr("Render resolution", "Разрешение рендера", "Роздільність рендера"))
             .setSingleChoiceItems(items, current) { dlg, which ->
                 renderHeight = GameActivity.RESOLUTIONS[which].third
                 resolutionBtn.text = resolutionLabel()
@@ -741,7 +753,7 @@ class MainActivity : Activity() {
                 refreshStatus()
                 dlg.dismiss()
             }
-            .setNegativeButton(tr("Cancel", "Отмена"), null)
+            .setNegativeButton(tr("Cancel", "Отмена", "Скасувати"), null)
             .show()
     }
 
@@ -751,17 +763,20 @@ class MainActivity : Activity() {
         val col = pageColumn()
 
         val drv = ui.panel(Ui.ACCENT2)
-        drv.addView(ui.header("01", tr("Vulkan driver", "Драйвер Vulkan"), "ADRENOTOOLS"))
+        drv.addView(ui.header("01", tr("Vulkan driver", "Драйвер Vulkan", "Драйвер Vulkan"), "ADRENOTOOLS"))
         driversBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         drv.addView(driversBox)
-        drv.addView(ui.ghost(tr("Install or remove drivers: Components", "Установить или удалить драйверы — «Компоненты»")) {
+        drv.addView(ui.ghost(tr("Install or remove drivers: Components", "Установить или удалить драйверы — «Компоненты»",
+            "Встановити або видалити драйвери — «Компоненти»")) {
             backToLibrary(LibraryActivity.TAB_COMPONENTS)
         }, ui.full(View(this), 12))
         drv.addView(ui.body(
             tr("The driver this game runs on. If it fails to load, the game starts on the system driver and the " +
                 "log says why.",
                 "Драйвер, на котором запускается эта игра. Если он не загрузится, игра запустится на системном — " +
-                "причина будет в логе."),
+                "причина будет в логе.",
+                "Драйвер, на якому запускається ця гра. Якщо він не завантажиться, гра запуститься на системному — причина " +
+                "буде в лозі."),
             Ui.DIM, 12f,
         ))
         col.addView(drv, ui.panelLp())
@@ -789,12 +804,18 @@ class MainActivity : Activity() {
                 "какую ещё позволяют нагрев и батарея; частота памяти подстраивается как обычно, запрос снимается " +
                 "сам, когда игра останавливается. «Не спать»: GPU не выключается, управление его частотой отключено " +
                 "(GPU Turbo прежних версий). Оба режима греют сильнее, и горячий телефон раньше сбросит частоты; " +
-                "сравнивайте с «Выкл». Переключается и в игре."),
+                "сравнивайте с «Выкл». Переключается и в игре.",
+                "Лише Adreno (KGSL). «Макс. частота»: поки гра показує кадри, GPU тримає найвищу частоту, яку ще " +
+                "дозволяють нагрів і батарея; частота пам'яті підлаштовується як зазвичай, запит знімається сам, коли гра " +
+                "зупиняється. «Не спати»: GPU не вимикається, керування його частотою вимкнено (GPU Turbo попередніх " +
+                "версій). Обидва режими гріють сильніше, і гарячий телефон раніше скине частоти; порівнюйте з «Вимк». " +
+                "Перемикається і в грі."),
             Ui.DIM, 11f,
         ))
         if (!adreno) {
             turbo.addView(ui.body(tr("Not available: this phone's GPU is not an Adreno.",
-                "Недоступно: GPU этого телефона — не Adreno."), Ui.DIM, 11f))
+                "Недоступно: GPU этого телефона — не Adreno.",
+                "Недоступно: GPU цього телефона — не Adreno."), Ui.DIM, 11f))
         }
         col.addView(turbo, ui.panelLp())
 
@@ -804,7 +825,7 @@ class MainActivity : Activity() {
         // applied while the game runs). The user.ini editor and the Potato preset of earlier builds are gone; a
         // user.ini they left behind is still applied at every start, so it is shown here until it is removed.
         val gfx = ui.panel(Ui.ACCENT2)
-        gfx.addView(ui.header("04", tr("Game graphics", "Графика игры"), tr("IN GAME", "В ИГРЕ")))
+        gfx.addView(ui.header("04", tr("Game graphics", "Графика игры", "Графіка гри"), tr("IN GAME", "В ИГРЕ", "У ГРІ")))
         // The presets are made of Cyberpunk 2077's engine variables (GameGraphics): only that game has them in its
         // panel. Up to 0.2.90 every game's page promised them.
         if (game.profileId == OverlayModel.PROFILE_CP2077) gfx.addView(ui.body(
@@ -812,7 +833,9 @@ class MainActivity : Activity() {
                 "gear → Game graphics. Each group has presets from Off to Ultra; they change on the fly and the " +
                 "choice is remembered.",
                 "Тени, туман, отражения, освещение, сглаживание и эффекты переключаются прямо в игре: шестерёнка → " +
-                "«Графика игры». У каждой группы пресеты от «Выкл» до «Ультра», меняются на лету, выбор запоминается."),
+                "«Графика игры». У каждой группы пресеты от «Выкл» до «Ультра», меняются на лету, выбор запоминается.",
+                "Тіні, туман, відбиття, освітлення, згладжування й ефекти перемикаються просто в грі: шестерня → «Графіка " +
+                "гри». У кожної групи пресети від «Вимк» до «Ультра», змінюються на льоту, вибір запам'ятовується."),
             Ui.MUTED, 11.5f,
         ))
         // The game's MetalFX upscaler: which implementation runs it (0.1.237); also in the in-game panel. Only for a game
@@ -821,7 +844,8 @@ class MainActivity : Activity() {
         val mfxBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         gfx.addView(mfxBox)
         val mfxAbsent = ui.body(tr("The game has no MetalFX upscaler: the choice of its implementation is not needed.",
-            "У игры нет апскейлера MetalFX: выбор его реализации не нужен."), Ui.DIM, 11f)
+            "У игры нет апскейлера MetalFX: выбор его реализации не нужен.",
+            "У гри немає апскейлера MetalFX: вибір його реалізації не потрібен."), Ui.DIM, 11f)
         gfx.addView(mfxAbsent)
         fun paintMfxBox() {
             mfxBox.visibility = if (mfxUpscaler) View.VISIBLE else View.GONE
@@ -829,7 +853,7 @@ class MainActivity : Activity() {
         }
         mfxSync += { paintMfxBox() }
         paintMfxBox()
-        mfxBox.addView(ui.label(tr("MetalFX upscaler (game)", "Апскейлер MetalFX (игры)"), top = 8))
+        mfxBox.addView(ui.label(tr("MetalFX upscaler (game)", "Апскейлер MetalFX (игры)", "Апскейлер MetalFX (гри)"), top = 8))
         // FSR 4 and its speed test are in the Debug tab (0.2.26); here FSR 4 shows as the FSR 3.1 it builds on, with a note.
         fun mfxIndex() = live.mtlfxUpscaler.coerceAtMost(LiveSettings.MTLFX_FSR3)
         val (mfxSeg, setMfx) = ui.segmented(LiveSettings.MTLFX_PLAIN_LABELS, mfxIndex(), Ui.ACCENT2) { i ->
@@ -838,7 +862,8 @@ class MainActivity : Activity() {
             liveSync.forEach { it() }
         }
         val fsr4Note = ui.body(tr("FSR 4 is on (Debug tab): FSR 3.1 plus the network.",
-            "Включён FSR 4 (вкладка «Отладка»): FSR 3.1 плюс сеть."), Ui.MUTED, 11f)
+            "Включён FSR 4 (вкладка «Отладка»): FSR 3.1 плюс сеть.",
+            "Увімкнено FSR 4 (вкладка «Налагодження»): FSR 3.1 плюс мережа."), Ui.MUTED, 11f)
         fun paintMfx() {
             setMfx(mfxIndex())
             fsr4Note.visibility = if (live.upscalerInUse() == LiveSettings.MTLFX_FSR4) View.VISIBLE else View.GONE
@@ -855,7 +880,10 @@ class MainActivity : Activity() {
                 "Когда в графическом меню игры выбран апскейлер MetalFX. «Наш» — временной апскейлер Machlator с резкостью. " +
                 "SGSR 2 — Snapdragon Game Super Resolution 2 (Qualcomm), сделан для GPU телефонов, без резкости. " +
                 "FSR 3.1 — AMD FidelityFX Super Resolution 3.1, самый качественный и самый тяжёлый, с резкостью. " +
-                "Переключается и в игре."),
+                "Переключается и в игре.",
+                "Коли в графічному меню гри вибрано апскейлер MetalFX. «Наш» — часовий апскейлер Machlator із різкістю. " +
+                "SGSR 2 — Snapdragon Game Super Resolution 2 (Qualcomm), зроблений для GPU телефонів, без різкості. FSR " +
+                "3.1 — AMD FidelityFX Super Resolution 3.1, найякісніший і найважчий, із різкістю. Перемикається і в грі."),
             Ui.DIM, 11f,
         ))
         val oldIni = File(dataDir(), "config_overrides/user.ini")
@@ -863,12 +891,14 @@ class MainActivity : Activity() {
             val note = ui.body(tr("A user.ini from an old version was found: it is applied at every start and may conflict with the " +
                 "presets.",
                 "Найден user.ini от старой версии: он применяется при каждом запуске и может " +
-                "спорить с пресетами."), Ui.DANGER, 11.5f)
+                "спорить с пресетами.",
+                "Знайдено user.ini від старої версії: він застосовується під час кожного запуску і може конфліктувати з " +
+                "пресетами."), Ui.DANGER, 11.5f)
             gfx.addView(note)
             var del: View? = null
-            del = ui.ghost(tr("Delete the old user.ini", "Удалить старый user.ini"), Ui.DANGER) {
+            del = ui.ghost(tr("Delete the old user.ini", "Удалить старый user.ini", "Видалити старий user.ini"), Ui.DANGER) {
                 oldIni.delete()
-                note.text = tr("The old user.ini was deleted.", "Старый user.ini удалён.")
+                note.text = tr("The old user.ini was deleted.", "Старый user.ini удалён.", "Старий user.ini видалено.")
                 note.setTextColor(Ui.MUTED)
                 del?.visibility = View.GONE
             }
@@ -880,16 +910,19 @@ class MainActivity : Activity() {
         // Low latency and ADPF: launcher settings since 0.1.198 (the markers machlator_no_low_latency / machlator_adpf
         // are gone), also in the in-game panel, applied while the game runs.
         val shaders = ui.panel(Ui.ACCENT)
-        shaders.addView(ui.header("", tr("Shaders", "Шейдеры")))
+        shaders.addView(ui.header("", tr("Shaders", "Шейдеры", "Шейдери")))
         val (asyncRow, asyncSw) = ui.toggle(
-            tr("Do not wait for shader compiles", "Не ждать сборки шейдеров"),
+            tr("Do not wait for shader compiles", "Не ждать сборки шейдеров", "Не чекати збирання шейдерів"),
             tr("A compute shader the game uses for the first time compiles in the background: no stutter in a new " +
                 "place, but what it draws appears a moment late (brief flicker is possible). Off: the picture is " +
                 "always complete and the frame waits for the compile. On by default for Unreal Engine games. Also " +
                 "switchable in the game.",
                 "Вычислительный шейдер, который игра использует впервые, собирается в фоне: в новом месте нет рывка, но " +
                     "то, что он рисует, появляется чуть позже (возможно короткое мерцание). Выкл — картинка всегда полная, " +
-                    "а кадр ждёт сборки. Для игр на Unreal Engine включено по умолчанию. Переключается и в игре."),
+                    "а кадр ждёт сборки. Для игр на Unreal Engine включено по умолчанию. Переключается и в игре.",
+                "Обчислювальний шейдер, який гра використовує вперше, збирається у фоні: у новому місці немає ривка, але " +
+                "те, що він малює, з'являється трохи пізніше (можливе коротке мерехтіння). Вимк — картинка завжди повна, а " +
+                "кадр чекає збирання. Для ігор на Unreal Engine увімкнено за замовчуванням. Перемикається і в грі."),
             live.asyncCompute,
         ) { live.asyncCompute = it; live.save(this) }
         liveSync += { if (asyncSw.isChecked != live.asyncCompute) asyncSw.isChecked = live.asyncCompute }
@@ -897,18 +930,20 @@ class MainActivity : Activity() {
         col.addView(shaders, ui.panelLp())
 
         val pace = ui.panel(Ui.ACCENT)
-        pace.addView(ui.header("05", tr("Latency and power", "Задержка и энергия"), "LATENCY / ADPF"))
+        pace.addView(ui.header("05", tr("Latency and power", "Задержка и энергия", "Затримка й енергія"), "LATENCY / ADPF"))
         val (latRow, latSw) = ui.toggle(
-            tr("Low latency", "Низкая задержка (Low latency)"),
+            tr("Low latency", "Низкая задержка (Low latency)", "Низька затримка (Low latency)"),
             tr("Without frame generation, the next frame starts only when the GPU is ready to take it: faster " +
                 "response, but ~6 fps less when GPU-bound. Also switchable in the game.",
                 "Без генерации кадров следующий кадр начинается, только когда GPU готов его взять: отклик быстрее, но " +
-                "при упоре в GPU ~6 fps меньше. Переключается и в игре."),
+                "при упоре в GPU ~6 fps меньше. Переключается и в игре.",
+                "Без генерації кадрів наступний кадр починається, лише коли GPU готовий його взяти: відгук швидший, але " +
+                "при впиранні в GPU ~6 fps менше. Перемикається і в грі."),
             live.lowLatency,
         ) { live.lowLatency = it; live.save(this) }
         liveSync += { if (latSw.isChecked != live.lowLatency) latSw.isChecked = live.lowLatency }
         pace.addView(latRow)
-        pace.addView(ui.label(tr("ADPF (Android performance hints)", "ADPF (подсказки нагрузки Android)"), top = 6))
+        pace.addView(ui.label(tr("ADPF (Android performance hints)", "ADPF (подсказки нагрузки Android)", "ADPF (підказки навантаження Android)"), top = 6))
         val (adpfSeg, setAdpf) = ui.segmented(LiveSettings.ADPF_LABELS, live.adpf, Ui.ACCENT2) { i ->
             live.adpf = i
             live.save(this)
@@ -921,7 +956,10 @@ class MainActivity : Activity() {
                 "default. Also switchable in the game.",
                 "Android узнаёт, сколько времени кадра нужно CPU, и может снижать частоты ядер, пока CPU успевает за " +
                 "GPU: меньше нагрев. «Эконом» — ещё и просьба беречь энергию (Android 15+). По умолчанию включено. " +
-                "Переключается и в игре."),
+                "Переключается и в игре.",
+                "Android дізнається, скільки часу кадру потрібно CPU, і може знижувати частоти ядер, поки CPU встигає за " +
+                "GPU: менше нагрів. «Економ» — ще й прохання берегти енергію (Android 15+). За замовчуванням увімкнено. " +
+                "Перемикається і в грі."),
             Ui.DIM, 11f,
         ))
         col.addView(pace, ui.panelLp())
@@ -945,7 +983,8 @@ class MainActivity : Activity() {
                 val parts = line.trim().split(' ')
                 val tag = parts.firstOrNull() ?: continue
                 if (tag.length != 15 || tag[2] != ':') continue
-                val drv = parts.firstOrNull { it.startsWith("d=") }?.substring(2) ?: tr("driver not recorded", "драйвер не записан")
+                val drv = parts.firstOrNull { it.startsWith("d=") }?.substring(2) ?: tr("driver not recorded", "драйвер не записан",
+                    "драйвер не записано")
                 val key = "$tag ($drv)"
                 counts[key] = (counts[key] ?: 0) + 1
             }
@@ -953,27 +992,33 @@ class MainActivity : Activity() {
         if (counts.isEmpty()) return
         val stubs = counts.count { it.value >= 2 }
         val list = counts.entries.joinToString("\n") { (k, n) ->
-            tr("  $k: $n faults — ", "  $k: сбоев $n — ") +
-                if (n >= 2) tr("disabled (stub)", "отключён (заглушка)") else tr("works, under suspicion", "работает, под подозрением")
+            tr("  $k: $n faults — ", "  $k: сбоев $n — ", "  $k: збоїв $n — ") +
+                if (n >= 2) tr("disabled (stub)", "отключён (заглушка)", "вимкнено (заглушка)") else tr("works, under suspicion", "работает, под подозрением",
+                    "працює, під підозрою")
         }
         val note = ui.body(
             (if (stubs > 0) tr("Shaders disabled after GPU faults: the in-game picture is incomplete (for example, cs:9e8b is " +
                 "the volumetric fog). ",
                 "Шейдеры, отключённые после сбоев GPU: картинка в игре неполная (например, cs:9e8b — " +
-                "объёмный туман). ") else tr("Shaders suspected in GPU faults. ", "Шейдеры, на которые падало подозрение при сбоях GPU. ")) +
+                "объёмный туман). ",
+                "Шейдери, вимкнені після збоїв GPU: картинка в грі неповна (наприклад, cs:9e8b — об'ємний туман). ") else tr("Shaders suspected in GPU faults. ", "Шейдеры, на которые падало подозрение при сбоях GPU. ",
+                    "Шейдери, на які падала підозра під час збоїв GPU. ")) +
                 tr("A reset brings them back; if a shader really crashes the GPU, it is disabled again after two " +
                     "faults.\n$list",
-                    "Сброс вернёт их; если шейдер действительно роняет GPU, после двух сбоев он отключится снова.\n$list"),
+                    "Сброс вернёт их; если шейдер действительно роняет GPU, после двух сбоев он отключится снова.\n$list",
+                    "Скидання поверне їх; якщо шейдер справді валить GPU, після двох збоїв він вимкнеться знову.\n$list"),
             if (stubs > 0) Ui.DANGER else Ui.MUTED, 11.5f,
         )
         panel.addView(note)
         var del: View? = null
-        del = ui.ghost(tr("Reset the GPU fault list", "Сбросить список сбоев GPU"), Ui.DANGER) {
+        del = ui.ghost(tr("Reset the GPU fault list", "Сбросить список сбоев GPU", "Скинути список збоїв GPU"), Ui.DANGER) {
             val ok = files.all { !it.exists() || it.delete() }
             note.text = if (ok) tr("GPU fault list reset: all shaders run for real from the next start.",
-                "Список сбоев GPU сброшен: все шейдеры работают по-настоящему со следующего запуска.")
+                "Список сбоев GPU сброшен: все шейдеры работают по-настоящему со следующего запуска.",
+                "Список збоїв GPU скинуто: усі шейдери працюють по-справжньому з наступного запуску.")
             else tr("Could not delete the GPU fault list (is the game running?).",
-                "Не удалось удалить список сбоев GPU (игра запущена?).")
+                "Не удалось удалить список сбоев GPU (игра запущена?).",
+                "Не вдалося видалити список збоїв GPU (гру запущено?).")
             note.setTextColor(Ui.MUTED)
             if (ok) del?.visibility = View.GONE
         }
@@ -986,7 +1031,7 @@ class MainActivity : Activity() {
 
     private fun buildFrameGenPanel(): View {
         val fg = ui.panel(Ui.ACCENT)
-        fg.addView(ui.header("03", tr("Frame generation", "Генерация кадров"), "LSFG / FSR 3.1"))
+        fg.addView(ui.header("03", tr("Frame generation", "Генерация кадров", "Генерація кадрів"), "LSFG / FSR 3.1"))
         fg.addView(ui.body(
             tr("Frames inserted between the game's frames, by one of two engines. LSFG (Lossless Scaling 3.1): its " +
                 "shaders come from your own Lossless.dll (in the folder of the Lossless Scaling program installed " +
@@ -995,7 +1040,11 @@ class MainActivity : Activity() {
                 "Вставные кадры между кадрами игры, одним из двух движков. LSFG (Lossless Scaling 3.1): шейдеры берутся " +
                 "из вашего файла Lossless.dll (папка установленной в Steam программы Lossless Scaling), в приложение " +
                 "он не входит. FSR 3.1 (AMD): встроен, файл не нужен, но работает только пока игра масштабирует " +
-                "картинку через MetalFX (оттуда берутся векторы движения)."),
+                "картинку через MetalFX (оттуда берутся векторы движения).",
+                "Вставні кадри між кадрами гри, одним із двох рушіїв. LSFG (Lossless Scaling 3.1): шейдери беруться з " +
+                "вашого файлу Lossless.dll (папка встановленої в Steam програми Lossless Scaling), до застосунку він не " +
+                "входить. FSR 3.1 (AMD): вбудований, файл не потрібен, але працює лише поки гра масштабує картинку через " +
+                "MetalFX (звідти беруться вектори руху)."),
             Ui.MUTED, 11.5f,
         ))
         // The engine choice only for a game with a MetalFX upscaler (FSR 3.1 needs its motion vectors); any other game
@@ -1003,7 +1052,7 @@ class MainActivity : Activity() {
         startMfxProbe()
         val engineBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         fg.addView(engineBox)
-        engineBox.addView(ui.label(tr("Engine", "Движок")))
+        engineBox.addView(ui.label(tr("Engine", "Движок", "Рушій")))
         lateinit var paintFg: () -> Unit
         val (engine, setEngine) = ui.segmented(LiveSettings.FG_ENGINE_LABELS, live.fgEngine.coerceIn(0, 1)) { i ->
             live.fgEngine = i
@@ -1018,10 +1067,11 @@ class MainActivity : Activity() {
             setPadding(0, dp(10), 0, 0)
         }
         fg.addView(lsfgStatusText)
-        fg.addView(ui.ghost(tr("Lossless.dll is installed in Components", "Lossless.dll устанавливается в «Компонентах»")) {
+        fg.addView(ui.ghost(tr("Lossless.dll is installed in Components", "Lossless.dll устанавливается в «Компонентах»",
+            "Lossless.dll встановлюється в «Компонентах»")) {
             backToLibrary(LibraryActivity.TAB_COMPONENTS)
         }, ui.full(View(this), 10))
-        fg.addView(ui.label(tr("Frame multiplier", "Множитель кадров")))
+        fg.addView(ui.label(tr("Frame multiplier", "Множитель кадров", "Множник кадрів")))
         val (mult, setMult) = ui.segmented(LiveSettings.FRAME_GEN_LABELS,
             LiveSettings.FRAME_GEN_VALUES.indexOf(live.frameGen).coerceAtLeast(0)) { i ->
             live.frameGen = LiveSettings.FRAME_GEN_VALUES[i]
@@ -1032,15 +1082,16 @@ class MainActivity : Activity() {
         fg.addView(mult)
         val lsfgBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         fg.addView(lsfgBox)
-        lsfgBox.addView(ui.label(tr("Motion field resolution (Flow Scale)", "Разрешение поля движения (Flow Scale)")))
+        lsfgBox.addView(ui.label(tr("Motion field resolution (Flow Scale)", "Разрешение поля движения (Flow Scale)",
+            "Роздільність поля руху (Flow Scale)")))
         val (flow, setFlow) = ui.segmented(LiveSettings.FG_FLOW_VALUES.map { "$it %" },
             LiveSettings.FG_FLOW_VALUES.indexOf(live.fgFlow).coerceAtLeast(0)) { i ->
             live.fgFlow = LiveSettings.FG_FLOW_VALUES[i]
             savePrefs()
         }
         lsfgBox.addView(flow)
-        lsfgBox.addView(ui.label(tr("Mode", "Режим")))
-        val (perf, setPerf) = ui.segmented(listOf(tr("Performance", "Производительность"), tr("Quality", "Качество")), if (live.fgPerformance) 0 else 1) { i ->
+        lsfgBox.addView(ui.label(tr("Mode", "Режим", "Режим")))
+        val (perf, setPerf) = ui.segmented(listOf(tr("Performance", "Производительность", "Продуктивність"), tr("Quality", "Качество", "Якість")), if (live.fgPerformance) 0 else 1) { i ->
             live.fgPerformance = i == 0
             savePrefs()
         }
@@ -1069,14 +1120,20 @@ class MainActivity : Activity() {
             "LSFG с новым DLL транслирует шейдеры (несколько секунд, в фоне). Режим: сеть LSFG производительность / " +
             "качество. FSR 3.1 делает один кадр на кадр игры (×3 работает как ×2), у него нет Flow Scale и режима, он " +
             "не вставляет кадры, пока игра идёт быстрее половины частоты экрана, а интерфейс игры может дрожать на " +
-            "движущемся фоне (он видит кадр вместе с интерфейсом). Всё это переключается и в игре."),
+            "движущемся фоне (он видит кадр вместе с интерфейсом). Всё это переключается и в игре.",
+            "Плавніша картинка, але відгук пізніше на кадр гри, і генерація забирає час GPU. Перший запуск LSFG з новим " +
+            "DLL транслює шейдери (кілька секунд, у фоні). Режим: мережа LSFG продуктивність / якість. FSR 3.1 робить один " +
+            "кадр на кадр гри (×3 працює як ×2), у нього немає Flow Scale і режиму, він не вставляє кадри, поки гра йде " +
+            "швидше за половину частоти екрана, а інтерфейс гри може тремтіти на рухомому тлі (він бачить кадр разом з " +
+            "інтерфейсом). Усе це перемикається і в грі."),
             Ui.DIM, 11f))
 
         // Only for a game whose files name MTLFXFrameInterpolator (user, 2026-12-09).
         val gameFgBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         fg.addView(gameFgBox)
         // The game's own frame generation (its "MetalFX" setting): which generator makes the frame (0.1.201).
-        gameFgBox.addView(ui.label(tr("Game frame generation (MetalFX): generator", "Генерация кадров игры (MetalFX): генератор"), top = 10))
+        gameFgBox.addView(ui.label(tr("Game frame generation (MetalFX): generator", "Генерация кадров игры (MetalFX): генератор",
+            "Генерація кадрів гри (MetalFX): генератор"), top = 10))
         val (gfgSeg, setGfg) = ui.segmented(LiveSettings.GAME_FG_LABELS, LiveSettings.gameFgIndex(live.gameFgEngine),
             Ui.ACCENT2) { i ->
             live.gameFgEngine = LiveSettings.GAME_FG_CHOICES[i]
@@ -1098,7 +1155,13 @@ class MainActivity : Activity() {
             "глубине, без них по камере. «Камера»: только по движению камеры (движущиеся объекты стоят). LSFG: на " +
             "кадре без интерфейса (нужен Lossless.dll); множитель выше можно оставить выключенным. FSR 3.1: генерация " +
             "кадров AMD на кадре без интерфейса, по векторам и глубине игры плюс оптический поток (при апскейлере " +
-            "MetalFX; иначе как MetalFX). Переключается и в игре."), Ui.DIM, 11f))
+            "MetalFX; иначе как MetalFX). Переключается и в игре.",
+            "Працює, коли в грі вибрано Графіка → Генерація кадрів → MetalFX. Кадр будується без інтерфейсу — між двома " +
+            "справжніми, показується перед новим (як у MetalFX); інтерфейс гра малює поверх сама. MetalFX: як задумано в " +
+            "грі — за векторами руху гри (з апскейлером MetalFX) і глибиною, без них за камерою. «Камера»: лише за рухом " +
+            "камери (рухомі об'єкти стоять). LSFG: на кадрі без інтерфейсу (потрібен Lossless.dll); множник вище можна " +
+            "залишити вимкненим. FSR 3.1: генерація кадрів AMD на кадрі без інтерфейсу, за векторами й глибиною гри плюс " +
+            "оптичний потік (з апскейлером MetalFX; інакше як MetalFX). Перемикається і в грі."), Ui.DIM, 11f))
 
         gameFgBox.visibility = if (mfxFrameGen) View.VISIBLE else View.GONE
         mfxSync += { gameFgBox.visibility = if (mfxFrameGen) View.VISIBLE else View.GONE }
@@ -1107,7 +1170,7 @@ class MainActivity : Activity() {
             // The game's FSR 3 frame generation: always in the game's Frame Generation menu since 0.1.243 (0.1.238-0.1.242
             // behind a launcher test switch). It needs AMD FSR 3 in Resolution Scaling (the game's own upscaler, which
             // gives the generator its sizes; always listed and the first-run default since 0.1.241).
-            fg.addView(ui.label(tr("Game frame generation (FSR 3)", "Генерация кадров игры (FSR 3)"), top = 10))
+            fg.addView(ui.label(tr("Game frame generation (FSR 3)", "Генерация кадров игры (FSR 3)", "Генерація кадрів гри (FSR 3)"), top = 10))
             fg.addView(ui.body(tr("In the game: Graphics → Resolution Scaling = AMD FSR 3, then Frame Generation = FSR 3. " +
                 "With MetalFX or FSR 2 scaling the generator has no frame size and its extra frames are copies. The game " +
                 "paces the two frames itself. While any frame generation runs, the screen is asked for its fastest " +
@@ -1115,7 +1178,10 @@ class MainActivity : Activity() {
                 "В игре: Графика → Масштабирование = AMD FSR 3, затем Генерация кадров = FSR 3. С MetalFX или FSR 2 " +
                 "у генератора нет размера кадра, и добавленные кадры будут копиями. Кадры по времени расставляет сама " +
                 "игра. Пока работает любая генерация кадров, у экрана запрашивается максимальная частота, если система " +
-                "её разрешает."), Ui.DIM, 11f))
+                "её разрешает.",
+                "У грі: Графіка → Масштабування = AMD FSR 3, потім Генерація кадрів = FSR 3. З MetalFX або FSR 2 у " +
+                "генератора немає розміру кадру, і додані кадри будуть копіями. Кадри в часі розставляє сама гра. Поки " +
+                "працює будь-яка генерація кадрів, в екрана запитується максимальна частота, якщо система її дозволяє."), Ui.DIM, 11f))
         }
         return fg
     }
@@ -1124,11 +1190,12 @@ class MainActivity : Activity() {
         if (!::lsfgStatusText.isInitialized) return
         val f = lsfgDll()
         if (f.exists()) {
-            lsfgStatusText.text = tr("Lossless.dll: installed, ", "Lossless.dll: установлен, ") + sizeText(f.length())
+            lsfgStatusText.text = tr("Lossless.dll: installed, ", "Lossless.dll: установлен, ", "Lossless.dll: встановлено, ") + sizeText(f.length())
             lsfgStatusText.setTextColor(Ui.OK)
         } else {
             lsfgStatusText.text = tr("Lossless.dll not chosen: frame generation (LSFG) is unavailable",
-                "Lossless.dll не выбран — генерация кадров (LSFG) недоступна")
+                "Lossless.dll не выбран — генерация кадров (LSFG) недоступна",
+                "Lossless.dll не вибрано — генерація кадрів (LSFG) недоступна")
             lsfgStatusText.setTextColor(Ui.WARN)
         }
     }
@@ -1160,13 +1227,13 @@ class MainActivity : Activity() {
         }
         val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         texts.addView(TextView(this).apply {
-            text = d?.name ?: tr("System driver", "Системный драйвер")
+            text = d?.name ?: tr("System driver", "Системный драйвер", "Системний драйвер")
             setTextColor(Ui.TEXT)
             textSize = 15f
             typeface = Ui.MEDIUM
         })
         val meta = if (d == null) {
-            tr("Built into the phone", "Встроен в телефон")
+            tr("Built into the phone", "Встроен в телефон", "Вбудований у телефон")
         } else {
             listOf(d.vendor, d.driverVersion, sizeText(d.sizeBytes)).filter { it.isNotBlank() }.joinToString(" · ")
         }
@@ -1178,7 +1245,7 @@ class MainActivity : Activity() {
         })
         if (d != null && d.minApi > Build.VERSION.SDK_INT) {
             texts.addView(TextView(this).apply {
-                text = tr("Needs Android API ${d.minApi}+", "Требует Android API ${d.minApi}+")
+                text = tr("Needs Android API ${d.minApi}+", "Требует Android API ${d.minApi}+", "Потребує Android API ${d.minApi}+")
                 setTextColor(Ui.WARN)
                 textSize = 12.5f
             })
@@ -1201,7 +1268,8 @@ class MainActivity : Activity() {
         refreshDrivers()
         if (d != null && d.minApi > Build.VERSION.SDK_INT) {
             Toast.makeText(this, tr("The driver needs API ${d.minApi}+, this device has ${Build.VERSION.SDK_INT}",
-                "Драйвер рассчитан на API ${d.minApi}+, у вас ${Build.VERSION.SDK_INT}"), Toast.LENGTH_LONG).show()
+                "Драйвер рассчитан на API ${d.minApi}+, у вас ${Build.VERSION.SDK_INT}",
+                "Драйвер розрахований на API ${d.minApi}+, у вас ${Build.VERSION.SDK_INT}"), Toast.LENGTH_LONG).show()
         }
     }
 
@@ -1212,10 +1280,10 @@ class MainActivity : Activity() {
         val p = prefs()
 
         val access = ui.panel(Ui.DANGER)
-        access.addView(ui.header("01", tr("File access", "Доступ к файлам"), "STORAGE"))
+        access.addView(ui.header("01", tr("File access", "Доступ к файлам", "Доступ до файлів"), "STORAGE"))
         permStatusText = ui.body("", Ui.TEXT, 12.5f)
         access.addView(permStatusText)
-        permButton = ui.ghost(tr("Grant all-files access", "Выдать доступ ко всем файлам"), Ui.DANGER) { requestAllFilesAccess() }
+        permButton = ui.ghost(tr("Grant all-files access", "Выдать доступ ко всем файлам", "Надати доступ до всіх файлів"), Ui.DANGER) { requestAllFilesAccess() }
         access.addView(permButton, ui.full(View(this), 10))
         // Shown only while access is missing (the launcher's Settings page has the switch too).
         if (!Environment.isExternalStorageManager()) col.addView(access, ui.panelLp())
@@ -1228,30 +1296,33 @@ class MainActivity : Activity() {
         // A game from a PC: where it comes from and the phone's cache of it (the same setting as in "Games from a PC").
         if (this.game.isNet) {
             val net = ui.panel(Ui.ACCENT)
-            net.addView(ui.header("02", tr("Game from a PC", "Игра с ПК"), "NETWORK"))
+            net.addView(ui.header("02", tr("Game from a PC", "Игра с ПК", "Гра з ПК"), "NETWORK"))
             val host = NetHosts.find(this, this.game.netHost)
-            net.addView(ui.stat(tr("PC", "ПК"), host?.let { "${it.name} (${it.addr})" } ?: this.game.netHost, Ui.TEXT))
-            net.addView(ui.stat(tr("Cache folder", "Папка кэша"), GameLibrary.netCacheDir(this, this.game.id).absolutePath, Ui.TEXT))
+            net.addView(ui.stat(tr("PC", "ПК", "ПК"), host?.let { "${it.name} (${it.addr})" } ?: this.game.netHost, Ui.TEXT))
+            net.addView(ui.stat(tr("Cache folder", "Папка кэша", "Папка кешу"), GameLibrary.netCacheDir(this, this.game.id).absolutePath, Ui.TEXT))
             net.addView(NetHosts.cacheSizeBlock(this, ui))
             col.addView(net, ui.panelLp())
         }
 
         val ingame = ui.panel(Ui.ACCENT2)
-        ingame.addView(ui.header("03", tr("In game", "В игре"), "HUD / PAD"))
-        ingame.addView(ui.label(tr("HUD over the game", "HUD поверх игры"), top = 0))
+        ingame.addView(ui.header("03", tr("In game", "В игре", "У грі"), "HUD / PAD"))
+        ingame.addView(ui.label(tr("HUD over the game", "HUD поверх игры", "HUD поверх гри"), top = 0))
         val (hud, setHud) = ui.segmented(LiveSettings.HUD_LABELS, live.hudMode) { i ->
             live.hudMode = i
             live.save(this)
         }
         ingame.addView(hud)
         ingame.addView(ui.body(tr("Compact (default): frames per second and the frame time. Detailed: also CPU / GPU / RAM load, temperatures and the shader compiler. Its place, opacity and size: in the game, gear → HUD.",
-                "Компактный (по умолчанию) — кадры в секунду и время кадра. Подробный — ещё нагрузка CPU / GPU / ОЗУ, температуры и компилятор шейдеров. Положение, прозрачность и размер — в игре: шестерёнка → HUD."),
+                "Компактный (по умолчанию) — кадры в секунду и время кадра. Подробный — ещё нагрузка CPU / GPU / ОЗУ, температуры и компилятор шейдеров. Положение, прозрачность и размер — в игре: шестерёнка → HUD.",
+                "Компактний (за замовчуванням) — кадри за секунду і час кадру. Докладний — ще навантаження CPU / GPU / " +
+                "ОЗП, температури й компілятор шейдерів. Розташування, прозорість і розмір — у грі: шестерня → HUD."),
             Ui.DIM, 11f))
         ingame.addView(ui.divider())
-        val (padRow, padSw) = ui.toggle(tr("Touch controls", "Сенсорное управление"),
+        val (padRow, padSw) = ui.toggle(tr("Touch controls", "Сенсорное управление", "Сенсорне керування"),
             tr("On-screen controls. A USB / Bluetooth controller is picked up automatically and hides the " +
                 "on-screen one.",
-                "Экранное управление. Контроллер по USB / Bluetooth подхватывается сам и скрывает экранное."),
+                "Экранное управление. Контроллер по USB / Bluetooth подхватывается сам и скрывает экранное.",
+                "Екранне керування. Контролер через USB / Bluetooth підхоплюється сам і ховає екранне."),
             live.padEnabled) { live.padEnabled = it; live.save(this) }
         ingame.addView(padRow)
         // The list is read from disk each time: the game process (editor, in-game panel) changes it too.
@@ -1279,21 +1350,22 @@ class MainActivity : Activity() {
                 }, REQ_IMPORT_LAYOUT)
             })
         ingame.addView(padBlock.root)
-        val (sens, sensBar) = ui.slider(tr("Look sensitivity (swipe, mouse stick)", "Чувствительность обзора (свайп, стик мыши)"),
+        val (sens, sensBar) = ui.slider(tr("Look sensitivity (swipe, mouse stick)", "Чувствительность обзора (свайп, стик мыши)",
+            "Чутливість огляду (свайп, стік миші)"),
             LiveSettings.LOOK_SENS_MIN, LiveSettings.LOOK_SENS_MAX, live.lookSens, { "$it %" },
             onChange = { live.lookSens = it },
             onDone = { live.save(this) },
             step = 10,
         )
         ingame.addView(sens)
-        ingame.addView(ui.label(tr("Auto-hide when not touched", "Автоскрытие без касаний"), top = 4))
+        ingame.addView(ui.label(tr("Auto-hide when not touched", "Автоскрытие без касаний", "Автоприховування без дотиків"), top = 4))
         val (hide, setHide) = ui.segmented(LiveSettings.AUTO_HIDE_LABELS,
             LiveSettings.AUTO_HIDE_SECONDS.indexOf(live.padAutoHideSec).coerceAtLeast(0)) { i ->
             live.padAutoHideSec = LiveSettings.AUTO_HIDE_SECONDS[i]
             live.save(this)
         }
         ingame.addView(hide)
-        val (opacity, opacityBar) = ui.slider(tr("Opacity", "Непрозрачность"), 20, 100, live.padOpacity, { "$it %" },
+        val (opacity, opacityBar) = ui.slider(tr("Opacity", "Непрозрачность", "Непрозорість"), 20, 100, live.padOpacity, { "$it %" },
             onChange = { live.padOpacity = it },
             onDone = { live.save(this) },
             step = 5,
@@ -1304,7 +1376,10 @@ class MainActivity : Activity() {
             "vibration and gyroscope aiming are there.",
             "Скрытые кнопки продолжают работать: первое касание и нажимает, и возвращает их на экран. " +
             "Шестерёнка у верхнего края экрана открывает настройки прямо в игре: там редактор раскладки, размер элементов, " +
-            "вибрация и прицеливание гироскопом."), Ui.DIM, 11f))
+            "вибрация и прицеливание гироскопом.",
+            "Сховані кнопки працюють далі: перший дотик і натискає, і повертає їх на екран. Шестерня біля верхнього краю " +
+            "екрана відкриває налаштування просто в грі: там редактор розкладки, розмір елементів, вібрація і прицілювання " +
+            "гіроскопом."), Ui.DIM, 11f))
         liveSync += {
             setHud(live.hudMode)
             if (padSw.isChecked != live.padEnabled) padSw.isChecked = live.padEnabled
@@ -1317,7 +1392,7 @@ class MainActivity : Activity() {
         col.addView(ingame, ui.panelLp())
 
         val ram = ui.panel(Ui.DANGER)
-        ram.addView(ui.header("04", tr("Memory for the game", "Память для игры"), "RAM"))
+        ram.addView(ui.header("04", tr("Memory for the game", "Память для игры", "Пам'ять для гри"), "RAM"))
         val (ramSeg, _) = ui.segmented(GAME_RAM_LABELS, GAME_RAM_OPTIONS_MB.indexOf(gameRamMb).coerceAtLeast(0)) { i ->
             gameRamMb = GAME_RAM_OPTIONS_MB[i]
             savePrefs()
@@ -1338,7 +1413,14 @@ class MainActivity : Activity() {
                 "ниже «Низкого» (каждая ступень — примерно в 4 раза меньше памяти на крупные текстуры; меню игры " +
                 "по-прежнему показывает ваш выбор), а кэш BLAS трассировки лучей получает 700 / 525 / 350 МиБ. " +
                 "Рендер-таргеты, геометрия и память игры на CPU от настройки не зависят. «Авто» — память телефона " +
-                "(меньше 10 ГБ — ограничения ближайшего значения). Применяется при запуске игры."),
+                "(меньше 10 ГБ — ограничения ближайшего значения). Применяется при запуске игры.",
+                "Скільки пам'яті може займати гра. Менше 10 ГБ — гра вмикає свій режим нестачі пам'яті (коротший кеш " +
+                "ресурсів, рідша рослинність, натовп і машини). Понад це обмежується деталізація текстур: 8 ГБ — не вище " +
+                "«Середнього», 6 ГБ — не вище «Низького», 4 ГБ — ще на сходинку нижче «Низького» (кожна сходинка — " +
+                "приблизно в 4 рази менше пам'яті на великі текстури; меню гри й далі показує ваш вибір), а кеш BLAS " +
+                "трасування променів отримує 700 / 525 / 350 МіБ. Рендер-таргети, геометрія і пам'ять гри на CPU від " +
+                "налаштування не залежать. «Авто» — пам'ять телефона (менше 10 ГБ — обмеження найближчого значення). " +
+                "Застосовується під час запуску гри."),
             Ui.DIM, 11f,
         ))
         // The budgets behind this setting are Cyberpunk 2077's (its profile patches the texture detail and the ray
@@ -1346,17 +1428,18 @@ class MainActivity : Activity() {
         if (this.game.profileId == MachlatorJni.PROFILE_CP2077) col.addView(ram, ui.panelLp()) else gameRamMb = 0
 
         val cpu = ui.panel(Ui.ACCENT)
-        cpu.addView(ui.header("05", tr("CPU cores", "Ядра CPU"), "AFFINITY"))
+        cpu.addView(ui.header("05", tr("CPU cores", "Ядра CPU", "Ядра CPU"), "AFFINITY"))
         val cpuStatus = ui.body("", Ui.TEXT, 12f)
-        fun cpuText() { cpuStatus.text = tr("Cores available to the game: ${live.cpuSummary()}", "Игре доступны ядра: ${live.cpuSummary()}") }
+        fun cpuText() { cpuStatus.text = tr("Cores available to the game: ${live.cpuSummary()}", "Игре доступны ядра: ${live.cpuSummary()}",
+            "Грі доступні ядра: ${live.cpuSummary()}") }
         cpuText()
         cpu.addView(cpuStatus)
         val (grid, repaintCores) = ui.chips(LiveSettings.coreLabels(), 4, isOn = { live.coreEnabled(it) }) { i ->
             if (live.toggleCore(i)) { live.save(this); cpuText() }
-            else Toast.makeText(this, tr("At least one core must stay on", "Должно остаться хотя бы одно ядро"), Toast.LENGTH_SHORT).show()
+            else Toast.makeText(this, tr("At least one core must stay on", "Должно остаться хотя бы одно ядро", "Має залишитися хоча б одне ядро"), Toast.LENGTH_SHORT).show()
         }
         cpu.addView(grid, ui.full(View(this), 8))
-        cpu.addView(ui.ghost(tr("All cores", "Все ядра"), Ui.ACCENT2) {
+        cpu.addView(ui.ghost(tr("All cores", "Все ядра", "Усі ядра"), Ui.ACCENT2) {
             live.cpuMask = 0L
             live.save(this)
             cpuText()
@@ -1365,7 +1448,9 @@ class MainActivity : Activity() {
         cpu.addView(ui.body(tr("All by default. The game does not use disabled cores (none of its threads). The clock shown is " +
             "the core's maximum. Also changeable in the game.",
             "По умолчанию — все. Отключённые ядра игра не использует (все её потоки). Частота — " +
-            "максимум ядра. Меняется и в игре."), Ui.DIM, 11f))
+            "максимум ядра. Меняется и в игре.",
+            "За замовчуванням — усі. Вимкнені ядра гра не використовує (усі її потоки). Частота — максимум ядра. " +
+            "Змінюється і в грі."), Ui.DIM, 11f))
         liveSync += { cpuText(); repaintCores() }
         col.addView(cpu, ui.panelLp())
 
@@ -1374,26 +1459,28 @@ class MainActivity : Activity() {
         if (discordLib != null) {
             val discord = ui.panel(Ui.ACCENT)
             discord.addView(ui.header("", "Discord", "SDK"))
-            val (row, _) = ui.toggle(tr("Disable Discord SDK", "Отключить Discord SDK"),
+            val (row, _) = ui.toggle(tr("Disable Discord SDK", "Отключить Discord SDK", "Вимкнути Discord SDK"),
                 tr("The game's $discordLib is replaced by an offline stub: no Discord connection, no Discord threads " +
                     "(the real library aborted Palworld). Off: the game's own library runs.",
                     "$discordLib игры заменяется офлайн-заглушкой: без подключения к Discord и без его потоков " +
-                    "(настоящая библиотека роняла Palworld). Выключено — работает библиотека игры."),
+                    "(настоящая библиотека роняла Palworld). Выключено — работает библиотека игры.",
+                    "$discordLib гри замінюється офлайн-заглушкою: без підключення до Discord і без його потоків (справжня " +
+                    "бібліотека валила Palworld). Вимкнено — працює бібліотека гри."),
                 discordStub) { discordStub = it; savePrefs() }
             discord.addView(row)
             col.addView(discord, ui.panelLp())
         }
 
         val about = ui.panel(Ui.DIM)
-        about.addView(ui.header("06", tr("About", "О программе"), "BUILD"))
-        about.addView(ui.stat(tr("Version", "Версия"), appVersion(), Ui.TEXT))
-        about.addView(ui.stat(tr("Package", "Пакет"), packageName, Ui.TEXT))
-        about.addView(ui.stat(tr("Device", "Устройство"), "${Build.MANUFACTURER} ${Build.MODEL}", Ui.TEXT))
+        about.addView(ui.header("06", tr("About", "О программе", "Про програму"), "BUILD"))
+        about.addView(ui.stat(tr("Version", "Версия", "Версія"), appVersion(), Ui.TEXT))
+        about.addView(ui.stat(tr("Package", "Пакет", "Пакет"), packageName, Ui.TEXT))
+        about.addView(ui.stat(tr("Device", "Устройство", "Пристрій"), "${Build.MANUFACTURER} ${Build.MODEL}", Ui.TEXT))
         about.addView(ui.stat("Android", "${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})", Ui.TEXT))
         about.addView(ui.stat("SoC", SocNames.display(), Ui.TEXT))
         about.addView(ui.stat("CPU", LiveSettings.coreClassesText(), Ui.TEXT))
         if (DEVICE_RAM_MB > 0) {
-            about.addView(ui.stat("RAM", String.format(Locale.US, tr("%.1f GB", "%.1f ГБ"), DEVICE_RAM_MB / 1024.0), Ui.TEXT))
+            about.addView(ui.stat("RAM", String.format(Locale.US, tr("%.1f GB", "%.1f ГБ", "%.1f ГБ"), DEVICE_RAM_MB / 1024.0), Ui.TEXT))
         }
         col.addView(about, ui.panelLp())
         return col
@@ -1409,13 +1496,15 @@ class MainActivity : Activity() {
         val col = pageColumn()
 
         val master = ui.panel(Ui.DANGER)
-        master.addView(ui.header("01", tr("Debug mode", "Режим отладки"), "DEBUG"))
+        master.addView(ui.header("01", tr("Debug mode", "Режим отладки", "Режим налагодження"), "DEBUG"))
         master.addView(ui.toggle(
-            tr("Apply debug settings", "Применять отладочные параметры"),
+            tr("Apply debug settings", "Применять отладочные параметры", "Застосовувати налагоджувальні параметри"),
             tr("Off: the game starts clean, with no time limit, no TU_DEBUG / TU_AUTOTUNE / IR3 flags, no debug " +
                 "logs, shader debugging or performance diagnostics. The values below stay saved.",
                 "Выкл — игра запускается чисто: без лимита времени, без флагов TU_DEBUG / TU_AUTOTUNE / IR3, без " +
-                "debug-логов, отладки шейдеров и диагностики производительности. Сами значения ниже сохраняются."),
+                "debug-логов, отладки шейдеров и диагностики производительности. Сами значения ниже сохраняются.",
+                "Вимк — гра запускається чисто: без ліміту часу, без прапорців TU_DEBUG / TU_AUTOTUNE / IR3, без " +
+                "debug-логів, налагодження шейдерів і діагностики продуктивності. Самі значення нижче зберігаються."),
             debugMode,
         ) { on ->
             debugMode = on
@@ -1434,57 +1523,68 @@ class MainActivity : Activity() {
         col.addView(debugBody)
 
         val run = ui.panel(Ui.ACCENT)
-        run.addView(ui.header("02", tr("Diagnostic run", "Диагностический прогон"), "SIGALRM"))
+        run.addView(ui.header("02", tr("Diagnostic run", "Диагностический прогон", "Діагностичний прогін"), "SIGALRM"))
         val limits = listOf(0, 15, 30)
-        val (seg, _) = ui.segmented(listOf(tr("No limit", "Без лимита"), tr("15 s", "15 с"), tr("30 s", "30 с")), limits.indexOf(alarmSec).coerceAtLeast(0)) { i ->
+        val (seg, _) = ui.segmented(listOf(tr("No limit", "Без лимита", "Без ліміту"), tr("15 s", "15 с", "15 с"), tr("30 s", "30 с", "30 с")), limits.indexOf(alarmSec).coerceAtLeast(0)) { i ->
             alarmSec = limits[i]
             savePrefs()
             refreshStatus()
         }
         run.addView(seg)
         run.addView(ui.body(tr("15 / 30 sec: the game quits by itself on the timer and writes a report to the log.",
-            "15 / 30 сек — игра сама завершается по таймеру и пишет отчёт в лог."), Ui.DIM, 11f))
+            "15 / 30 сек — игра сама завершается по таймеру и пишет отчёт в лог.",
+            "15 / 30 сек — гра сама завершується за таймером і пише звіт у лог."), Ui.DIM, 11f))
         debugBody.addView(run, ui.panelLp())
 
         val diag = ui.panel(Ui.ACCENT2)
-        diag.addView(ui.header("03", tr("Logs and diagnostics", "Логи и диагностика"), "DIAG"))
-        diag.addView(ui.toggle(tr("Performance diagnostics", "Диагностика производительности"),
+        diag.addView(ui.header("03", tr("Logs and diagnostics", "Логи и диагностика", "Логи й діагностика"), "DIAG"))
+        diag.addView(ui.toggle(tr("Performance diagnostics", "Диагностика производительности", "Діагностика продуктивності"),
             tr("Frame GPU profile (GPU top), driver shader statistics and ir3 dumps in the log. Needed to " +
                 "analyse logs; it has some overhead.",
                 "GPU-профиль кадра (GPU top), статистика шейдеров драйвера и дампы ir3 в логе. Нужна для анализа " +
-                "логов; у неё есть накладные расходы."), perfDiag) {
+                "логов; у неё есть накладные расходы.",
+                "GPU-профіль кадру (GPU top), статистика шейдерів драйвера і дампи ir3 в лозі. Потрібна для аналізу логів; " +
+                "має накладні витрати."), perfDiag) {
             perfDiag = it; savePrefs(); refreshStatus()
         }.first)
-        diag.addView(ui.toggle(tr("Verbose debug logs", "Подробные Debug-логи"), tr("MLR_LOGD: many more lines in the log", "MLR_LOGD: заметно больше строк в логе"), debugLog) {
+        diag.addView(ui.toggle(tr("Verbose debug logs", "Подробные Debug-логи", "Докладні Debug-логи"), tr("MLR_LOGD: many more lines in the log", "MLR_LOGD: заметно больше строк в логе",
+            "MLR_LOGD: помітно більше рядків у лозі"), debugLog) {
             debugLog = it; savePrefs(); refreshStatus()
         }.first)
-        diag.addView(ui.toggle(tr("Shader debugging", "Отладка шейдеров"),
-            tr("AIR dump of all stubs and a purple screen-output test", "Дамп AIR всех заглушек и фиолетовый тест вывода на экран"), shaderDebug) {
+        diag.addView(ui.toggle(tr("Shader debugging", "Отладка шейдеров", "Налагодження шейдерів"),
+            tr("AIR dump of all stubs and a purple screen-output test", "Дамп AIR всех заглушек и фиолетовый тест вывода на экран",
+                "Дамп AIR усіх заглушок і фіолетовий тест виводу на екран"), shaderDebug) {
             shaderDebug = it; savePrefs(); refreshStatus()
         }.first)
-        diag.addView(ui.toggle(tr("GPU breadcrumbs", "GPU breadcrumbs"),
+        diag.addView(ui.toggle(tr("GPU breadcrumbs", "GPU breadcrumbs", "GPU breadcrumbs"),
             tr("For GPU crashes (DEVICE_LOST): marks every pass, dispatch and draw on the GPU, so the log names the one " +
                 "that crashed and its buffers. Slower. Only this switch turns them on: starting again after a crash " +
                 "does not.",
                 "Для падений GPU (DEVICE_LOST): метка после каждого прохода, dispatch и draw, и лог называет тот, на " +
                 "котором GPU упал, и его буферы. Медленнее. Включает их только этот переключатель: повторный запуск " +
-                "после падения их не включает."),
+                "после падения их не включает.",
+                "Для падінь GPU (DEVICE_LOST): мітка після кожного проходу, dispatch і draw, і лог називає той, на якому " +
+                "GPU впав, і його буфери. Повільніше. Вмикає їх лише цей перемикач: повторний запуск після падіння їх не " +
+                "вмикає."),
             gpuBreadcrumbs) {
             gpuBreadcrumbs = it; savePrefs(); refreshStatus()
         }.first)
-        diag.addView(ui.toggle(tr("Do not wait for pipeline compiles", "Не ждать компиляцию конвейеров"),
+        diag.addView(ui.toggle(tr("Do not wait for pipeline compiles", "Не ждать компиляцию конвейеров", "Не чекати компіляцію конвеєрів"),
             tr("Against freezes when a shader is used for the first time: pipelines compile in the background and an " +
                 "object is not drawn until its pipeline is ready, so it appears a few frames late. Full-screen passes " +
                 "and compute still wait. Experimental: something drawn only once (a cached shadow) may stay missing.",
                 "Против фризов при первом использовании шейдера: конвейеры компилируются в фоне, а объект не рисуется, " +
                 "пока его конвейер не готов, и появляется на несколько кадров позже. Полноэкранные проходы и compute " +
-                "по-прежнему ждут. Экспериментально: то, что рисуется один раз (кэшированная тень), может не появиться."),
+                "по-прежнему ждут. Экспериментально: то, что рисуется один раз (кэшированная тень), может не появиться.",
+                "Проти фризів під час першого використання шейдера: конвеєри компілюються у фоні, а об'єкт не малюється, " +
+                "доки його конвеєр не готовий, і з'являється на кілька кадрів пізніше. Повноекранні проходи й compute, як " +
+                "і раніше, чекають. Експериментально: те, що малюється один раз (кешована тінь), може не з'явитися."),
             pipelinesNoWait) {
             pipelinesNoWait = it; savePrefs(); refreshStatus()
         }.first)
-        diag.addView(ui.label(tr("Split large indexed draws", "Разбивать большие indexed draw")))
+        diag.addView(ui.label(tr("Split large indexed draws", "Разбивать большие indexed draw", "Розбивати великі indexed draw")))
         val splitModes = listOf(MachlatorJni.SPLIT_DRAWS_AUTO, MachlatorJni.SPLIT_DRAWS_OFF, MachlatorJni.SPLIT_DRAWS_ON)
-        val (splitSeg, _) = ui.segmented(listOf(tr("Auto", "Авто"), tr("Off", "Выкл"), tr("On", "Вкл")),
+        val (splitSeg, _) = ui.segmented(listOf(tr("Auto", "Авто", "Авто"), tr("Off", "Выкл", "Вимк"), tr("On", "Вкл", "Увімк")),
             splitModes.indexOf(splitDraws).coerceAtLeast(0)) { i ->
             splitDraws = splitModes[i]; savePrefs(); refreshStatus()
         }
@@ -1494,7 +1594,10 @@ class MainActivity : Activity() {
             "On turns it on with any driver, Qualcomm's included. Slightly slower.",
             "Для DEVICE_LOST на Adreno 830 (Snapdragon 8 Elite): indexed draw больше 6144 индексов уходит на GPU " +
             "частями с ожиданием между ними. «Авто» включает это только для Turnip на Adreno 830; «Вкл» — на любом " +
-            "драйвере, в том числе Qualcomm. Немного медленнее."), Ui.DIM, 11f))
+            "драйвере, в том числе Qualcomm. Немного медленнее.",
+            "Для DEVICE_LOST на Adreno 830 (Snapdragon 8 Elite): indexed draw понад 6144 індекси йде на GPU частинами з " +
+            "очікуванням між ними. «Авто» вмикає це лише для Turnip на Adreno 830; «Увімк» — на будь-якому драйвері, " +
+            "зокрема Qualcomm. Трохи повільніше."), Ui.DIM, 11f))
         debugBody.addView(diag, ui.panelLp())
 
         val tu = ui.panel(Ui.ACCENT)
@@ -1502,7 +1605,9 @@ class MainActivity : Activity() {
         tu.addView(ui.body(tr("Environment variables of the Mesa Turnip driver. Proprietary Qualcomm drivers ignore them; old " +
             "Turnip builds skip flags they do not know.",
             "Переменные окружения драйвера Mesa Turnip. Проприетарные драйверы Qualcomm их игнорируют; " +
-            "старые сборки Turnip незнакомые флаги пропускают."), Ui.MUTED, 11.5f))
+            "старые сборки Turnip незнакомые флаги пропускают.",
+            "Змінні оточення драйвера Mesa Turnip. Пропрієтарні драйвери Qualcomm їх ігнорують; старі збірки Turnip " +
+            "незнайомі прапорці пропускають."), Ui.MUTED, 11.5f))
         tuDebugValue = TextView(this).apply {
             setTextColor(Ui.ACCENT2)
             textSize = 11.5f
@@ -1512,14 +1617,14 @@ class MainActivity : Activity() {
         }
         tu.addView(tuDebugValue, ui.full(View(this), 10))
         tu.addView(ui.row(
-            ui.ghost(tr("Bannerlator preset", "Пресет Bannerlator"), Ui.ACCENT) {
+            ui.ghost(tr("Bannerlator preset", "Пресет Bannerlator", "Пресет Bannerlator"), Ui.ACCENT) {
                 tuFlags.clear()
                 tuFlags += TuDebugFlags.BANNERLATOR_PRESET
                 tuChecks.forEach { (name, cb) -> cb.isChecked = name in tuFlags }
                 refreshTuDebug()
                 savePrefs()
             },
-            ui.ghost(tr("Reset", "Сбросить"), Ui.DANGER) {
+            ui.ghost(tr("Reset", "Сбросить", "Скинути"), Ui.DANGER) {
                 tuFlags.clear()
                 tuChecks.values.forEach { it.isChecked = false }
                 tuDebugExtra.setText("")
@@ -1527,21 +1632,27 @@ class MainActivity : Activity() {
                 savePrefs()
             },
         ))
-        tu.addView(ui.body(tr("Bannerlator preset = noconform,sysmem.", "Пресет Bannerlator = noconform,sysmem."), Ui.DIM, 11f))
-        tu.addView(ui.label(tr("TU_AUTOTUNE_ALGO: sysmem / GMEM per render pass", "TU_AUTOTUNE_ALGO — sysmem / GMEM по рендер-пассам"), Ui.ACCENT, 11f, top = 14))
+        tu.addView(ui.body(tr("Bannerlator preset = noconform,sysmem.", "Пресет Bannerlator = noconform,sysmem.",
+            "Пресет Bannerlator = noconform,sysmem."), Ui.DIM, 11f))
+        tu.addView(ui.label(tr("TU_AUTOTUNE_ALGO: sysmem / GMEM per render pass", "TU_AUTOTUNE_ALGO — sysmem / GMEM по рендер-пассам",
+            "TU_AUTOTUNE_ALGO — sysmem / GMEM за рендер-пасами"), Ui.ACCENT, 11f, top = 14))
         tuAutotuneBtn = ui.ghost(autotuneButtonLabel(), Ui.ACCENT) { chooseAutotuneDialog() }
         tu.addView(tuAutotuneBtn, ui.full(View(this), 0))
         tu.addView(ui.body(tr("profiled times every pass on the GPU in both modes and keeps the faster one. The sysmem / gmem " +
             "flags below override this choice.",
             "profiled меряет время GPU каждого пасса в обоих режимах и оставляет быстрый. Флаги " +
-            "sysmem / gmem ниже перекрывают этот выбор."), Ui.DIM, 11f))
-        tu.addView(ui.label(tr("IR3_SHADER_DEBUG: the ir3 shader compiler", "IR3_SHADER_DEBUG — компилятор шейдеров ir3"), Ui.ACCENT, 11f, top = 14))
+            "sysmem / gmem ниже перекрывают этот выбор.",
+            "profiled вимірює час GPU кожного пасу в обох режимах і залишає швидший. Прапорці sysmem / gmem нижче " +
+            "перекривають цей вибір."), Ui.DIM, 11f))
+        tu.addView(ui.label(tr("IR3_SHADER_DEBUG: the ir3 shader compiler", "IR3_SHADER_DEBUG — компилятор шейдеров ir3",
+            "IR3_SHADER_DEBUG — компілятор шейдерів ir3"), Ui.ACCENT, 11f, top = 14))
         ir3DebugBtn = ui.ghost(ir3DebugButtonLabel(), Ui.ACCENT) { chooseIr3DebugDialog() }
         tu.addView(ir3DebugBtn, ui.full(View(this), 0))
         tu.addView(ui.body(tr("With a value set, a separate pipeline cache file is used: the first start compiles the shaders " +
             "again.",
             "Со значением используется свой файл кэша пайплайнов: первый запуск компилирует шейдеры " +
-            "заново."), Ui.DIM, 11f))
+            "заново.",
+            "Зі значенням використовується свій файл кешу пайплайнів: перший запуск компілює шейдери заново."), Ui.DIM, 11f))
         for (group in TuDebugFlags.GROUPS) {
             tu.addView(ui.label(group.title, Ui.ACCENT, 11f, top = 14))
             for (flag in group.flags) {
@@ -1554,9 +1665,10 @@ class MainActivity : Activity() {
                 tu.addView(cb)
             }
         }
-        tu.addView(ui.label(tr("Extra TU_DEBUG flags (comma-separated)", "Дополнительные флаги TU_DEBUG (через запятую)"), top = 14))
+        tu.addView(ui.label(tr("Extra TU_DEBUG flags (comma-separated)", "Дополнительные флаги TU_DEBUG (через запятую)",
+            "Додаткові прапорці TU_DEBUG (через кому)"), top = 14))
         tuDebugExtra = ui.input(prefs().getString(LogStorage.KEY_TU_DEBUG_EXTRA, "") ?: "")
-        tuDebugExtra.hint = tr("e.g. flag1,flag2", "напр. flag1,flag2")
+        tuDebugExtra.hint = tr("e.g. flag1,flag2", "напр. flag1,flag2", "напр. flag1,flag2")
         tuDebugExtra.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
             override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
@@ -1570,66 +1682,86 @@ class MainActivity : Activity() {
         // experiments, robustImageAccess off, the object life cycle test and the texture garbage hunt switches were
         // retired; marker files next to the game folder became the switches below).
         val gpu = ui.panel(Ui.ACCENT2)
-        gpu.addView(ui.header("05", tr("GPU diagnostics", "Диагностика GPU"), "GPU"))
+        gpu.addView(ui.header("05", tr("GPU diagnostics", "Диагностика GPU", "Діагностика GPU"), "GPU"))
         gpu.addView(ui.body(tr("For hunting picture errors and GPU crashes. Each one makes frames slower. Leave them " +
             "off for normal play. Applied at the next game start.",
             "Для поиска ошибок картинки и падений GPU. Каждый замедляет кадры. Для обычной игры оставьте " +
-            "выключенными. Применяются при следующем запуске игры."), Ui.MUTED, 11.5f))
+            "выключенными. Применяются при следующем запуске игры.",
+            "Для пошуку помилок картинки й падінь GPU. Кожен сповільнює кадри. Для звичайної гри залиште вимкненими. " +
+            "Застосовуються під час наступного запуску гри."), Ui.MUTED, 11.5f))
         fun flagToggle(panel: LinearLayout, bit: Int, title: String, text: String) {
             panel.addView(ui.toggle(title, text, abFlags and bit != 0) { on ->
                 abFlags = if (on) abFlags or bit else abFlags and bit.inv()
                 savePrefs(); refreshStatus()
             }.first)
         }
-        flagToggle(gpu, MachlatorJni.EXP_SYNC_FULL_BLIT, tr("Full barrier after every copy", "Полный барьер после каждого копирования"),
+        flagToggle(gpu, MachlatorJni.EXP_SYNC_FULL_BLIT, tr("Full barrier after every copy", "Полный барьер после каждого копирования",
+            "Повний бар'єр після кожного копіювання"),
             tr("A full GPU barrier at every blit / copy and at every render pass start. If an artifact goes away, " +
                 "the cause is missing synchronization.",
                 "Полный барьер GPU на каждом blit / копировании и в начале каждого прохода рендера. Если артефакт " +
-                "пропал — причина в недостающей синхронизации."))
-        flagToggle(gpu, MachlatorJni.EXP_BARRIERS_ALL, tr("Full barriers everywhere", "Полные барьеры везде"),
+                "пропал — причина в недостающей синхронизации.",
+                "Повний бар'єр GPU на кожному blit / копіюванні і на початку кожного проходу рендера. Якщо артефакт зник — " +
+                "причина в бракуючій синхронізації."))
+        flagToggle(gpu, MachlatorJni.EXP_BARRIERS_ALL, tr("Full barriers everywhere", "Полные барьеры везде", "Повні бар'єри всюди"),
             tr("A full GPU barrier at every render pass start and end, every compute dispatch and every copy. Much " +
                 "slower.",
                 "Полный барьер GPU в начале и конце каждого прохода, на каждом compute-диспатче и копировании. " +
-                "Сильно медленнее."))
-        flagToggle(gpu, MachlatorJni.EXP_ZERO_NEW_TEXTURES, tr("Zero new textures", "Обнулять новые текстуры"),
+                "Сильно медленнее.",
+                "Повний бар'єр GPU на початку і в кінці кожного проходу, на кожному compute-диспатчі й копіюванні. Значно " +
+                "повільніше."))
+        flagToggle(gpu, MachlatorJni.EXP_ZERO_NEW_TEXTURES, tr("Zero new textures", "Обнулять новые текстуры", "Обнуляти нові текстури"),
             tr("Every new color texture is cleared to zero when created. If garbage turns black, the game reads a " +
                 "texture before anything was written to it.",
                 "Каждая новая цветная текстура очищается нулями при создании. Если мусор стал чёрным — игра читает " +
-                "текстуру до того, как в неё что-то записали."))
-        flagToggle(gpu, MachlatorJni.EXP_DRAW_BOUNDS, tr("Draw bounds check", "Проверка границ отрисовок"),
+                "текстуру до того, как в неё что-то записали.",
+                "Кожна нова кольорова текстура очищається нулями під час створення. Якщо сміття стало чорним — гра читає " +
+                "текстуру до того, як у неї щось записали."))
+        flagToggle(gpu, MachlatorJni.EXP_DRAW_BOUNDS, tr("Draw bounds check", "Проверка границ отрисовок", "Перевірка меж відмальовувань"),
             tr("Before every draw the CPU checks that vertex, index and indirect reads stay inside their buffers and " +
                 "writes DRAW BOUNDS lines to the log. Lower fps.",
                 "Перед каждой отрисовкой CPU проверяет, что чтение вершин, индексов и аргументов не выходит за " +
-                "буферы, и пишет строки DRAW BOUNDS в лог. Fps ниже."))
-        flagToggle(gpu, MachlatorJni.EXP_ROBUST_BUFFER, tr("robustBufferAccess", "robustBufferAccess"),
+                "буферы, и пишет строки DRAW BOUNDS в лог. Fps ниже.",
+                "Перед кожним відмальовуванням CPU перевіряє, що читання вершин, індексів і аргументів не виходить за " +
+                "буфери, і пише рядки DRAW BOUNDS у лог. Fps нижче."))
+        flagToggle(gpu, MachlatorJni.EXP_ROBUST_BUFFER, tr("robustBufferAccess", "robustBufferAccess", "robustBufferAccess"),
             tr("Out-of-range vertex and buffer reads return zeros instead of crashing the GPU. Slightly slower.",
-                "Чтение вершин и буферов за их пределами возвращает нули, а не роняет GPU. Чуть медленнее."))
-        flagToggle(gpu, MachlatorJni.EXP_NO_UBO_CBUFFERS, tr("Constant buffers without UBOs", "Константные буферы без UBO"),
+                "Чтение вершин и буферов за их пределами возвращает нули, а не роняет GPU. Чуть медленнее.",
+                "Читання вершин і буферів за їхніми межами повертає нулі, а не валить GPU. Трохи повільніше."))
+        flagToggle(gpu, MachlatorJni.EXP_NO_UBO_CBUFFERS, tr("Constant buffers without UBOs", "Константные буферы без UBO",
+            "Константні буфери без UBO"),
             tr("System Adreno driver only: shaders read constant buffers by address instead of uniform buffers. " +
                 "A/B check when the picture is broken on the system driver but right on Turnip.",
                 "Только системный драйвер Adreno: шейдеры читают константные буферы по адресу, а не через uniform-буферы. " +
-                "Проверка, когда на системном драйвере картинка сломана, а на Turnip правильная."))
+                "Проверка, когда на системном драйвере картинка сломана, а на Turnip правильная.",
+                "Лише системний драйвер Adreno: шейдери читають константні буфери за адресою, а не через uniform-буфери. " +
+                "Перевірка, коли на системному драйвері картинка зламана, а на Turnip правильна."))
         debugBody.addView(gpu, ui.panelLp())
 
         val ab = ui.panel(Ui.ACCENT)
-        ab.addView(ui.header("06", tr("Experiments", "Опыты"), "EXP"))
-        flagToggle(ab, MachlatorJni.EXP_RT_GPU_FAMILY, tr("Report a ray tracing GPU (Apple M3)", "Сообщать GPU с трассировкой лучей (Apple M3)"),
+        ab.addView(ui.header("06", tr("Experiments", "Опыты", "Досліди"), "EXP"))
+        flagToggle(ab, MachlatorJni.EXP_RT_GPU_FAMILY, tr("Report a ray tracing GPU (Apple M3)", "Сообщать GPU с трассировкой лучей (Apple M3)",
+            "Повідомляти GPU з трасуванням променів (Apple M3)"),
             tr("MTLDevice answers yes for GPU families Apple8 / Apple9 while ray query is on, so games that check " +
                 "for them (Control) offer ray tracing. Was the marker file machlator_rt_family.",
                 "MTLDevice отвечает «да» на семейства GPU Apple8 / Apple9, когда включён ray query: игры, которые их " +
-                "проверяют (Control), предлагают трассировку лучей. Раньше — файл-маркер machlator_rt_family."))
-        flagToggle(ab, MachlatorJni.EXP_RAM_8GB, tr("Simulate an 8 GB phone", "Эмуляция телефона 8 ГБ"),
+                "проверяют (Control), предлагают трассировку лучей. Раньше — файл-маркер machlator_rt_family.",
+                "MTLDevice відповідає «так» на сімейства GPU Apple8 / Apple9, коли увімкнено ray query: ігри, які їх " +
+                "перевіряють (Control), пропонують трасування променів. Раніше — файл-маркер machlator_rt_family."))
+        flagToggle(ab, MachlatorJni.EXP_RAM_8GB, tr("Simulate an 8 GB phone", "Эмуляция телефона 8 ГБ", "Емуляція телефона 8 ГБ"),
             tr("At start the game process takes the RAM above an 8 GB phone's as GPU memory and keeps it; the game " +
                 "gets the 8 GB budgets. For memory tests on a phone with more RAM.",
                 "При запуске процесс игры занимает ОЗУ сверх телефона на 8 ГБ памятью GPU и держит её; игра получает " +
-                "бюджеты 8 ГБ. Для проверки памяти на телефоне, где ОЗУ больше."))
-        ab.addView(ui.label(tr("CPU count told to the game", "Число ядер для игры"), top = 10))
+                "бюджеты 8 ГБ. Для проверки памяти на телефоне, где ОЗУ больше.",
+                "Під час запуску процес гри займає ОЗП понад телефон на 8 ГБ пам'яттю GPU і тримає її; гра отримує бюджети " +
+                "8 ГБ. Для перевірки пам'яті на телефоні, де ОЗП більше."))
+        ab.addView(ui.label(tr("CPU count told to the game", "Число ядер для игры", "Кількість ядер для гри"), top = 10))
         // "System" = the cores the game may use (all, or the "CPU cores" choice); then this phone's own count and the
         // two below it (the field holds up to 15).
         val cpuTop = LiveSettings.CPU_COUNT.coerceAtMost(15)
         val cpuValues = listOf(0) + (0..2).map { cpuTop - it }.filter { it >= 1 }
         val cpuNow = (abFlags and MachlatorJni.EXP_CPU_COUNT_MASK) ushr MachlatorJni.EXP_CPU_COUNT_SHIFT
-        val (cpuSeg, _) = ui.segmented(listOf(tr("System", "Система")) + cpuValues.drop(1).map { it.toString() },
+        val (cpuSeg, _) = ui.segmented(listOf(tr("System", "Система", "Система")) + cpuValues.drop(1).map { it.toString() },
             cpuValues.indexOf(cpuNow).coerceAtLeast(0), Ui.ACCENT2) { i ->
             abFlags = (abFlags and MachlatorJni.EXP_CPU_COUNT_MASK.inv()) or
                 (cpuValues[i] shl MachlatorJni.EXP_CPU_COUNT_SHIFT)
@@ -1652,11 +1784,13 @@ class MainActivity : Activity() {
         var syncing = false
         lateinit var useSw: Switch
         val (useRow, useSwitch) = ui.toggle(
-            tr("FSR 4 as the MetalFX upscaler", "FSR 4 как апскейлер MetalFX"),
+            tr("FSR 4 as the MetalFX upscaler", "FSR 4 как апскейлер MetalFX", "FSR 4 як апскейлер MetalFX"),
             tr("FSR 3.1 upscales, then the port's INT8 network refines the picture on the GPU. Needs a package (below) " +
                 "or the speed test; falls back to FSR 3.1 when the network cannot run. Off: FSR 3.1.",
                 "FSR 3.1 увеличивает кадр, затем сеть INT8 порта дорабатывает картинку на GPU. Нужен пакет (ниже) или " +
-                "тест скорости; если сеть не может работать, остаётся FSR 3.1. Выкл — FSR 3.1."),
+                "тест скорости; если сеть не может работать, остаётся FSR 3.1. Выкл — FSR 3.1.",
+                "FSR 3.1 збільшує кадр, потім мережа INT8 порту доопрацьовує картинку на GPU. Потрібен пакет (нижче) або " +
+                "тест швидкості; якщо мережа не може працювати, залишається FSR 3.1. Вимк — FSR 3.1."),
             live.mtlfxUpscaler == LiveSettings.MTLFX_FSR4,
         ) { on ->
             if (syncing) return@toggle
@@ -1673,11 +1807,13 @@ class MainActivity : Activity() {
         useSw = useSwitch
         p.addView(useRow)
         val (benchRow, benchSw) = ui.toggle(
-            tr("FSR 4 speed test", "Тест скорости FSR 4"),
+            tr("FSR 4 speed test", "Тест скорости FSR 4", "Тест швидкості FSR 4"),
             tr("The network runs on random weights and leaves the picture as it is: its GPU time (log MLR_FSR4, Full " +
                 "HUD) without a package. Works with FSR 4 chosen.",
                 "Сеть работает на случайных весах и не меняет картинку: её время на GPU (лог MLR_FSR4, полный HUD) " +
-                    "без пакета. Работает при выбранном FSR 4."),
+                    "без пакета. Работает при выбранном FSR 4.",
+                "Мережа працює на випадкових вагах і не змінює картинку: її час на GPU (лог MLR_FSR4, повний HUD) без " +
+                "пакета. Працює з вибраним FSR 4."),
             live.fsr4Benchmark,
         ) { on ->
             if (syncing) return@toggle
@@ -1700,20 +1836,21 @@ class MainActivity : Activity() {
             pkgBox.removeAllViews()
             val pkg = Components.fsr4Package(this)
             val name = if (pkg.isFile) Components.fsr4Name(pkg).ifEmpty { "fsr4.mlrnn" } else ""
-            pkgBox.addView(ui.label(tr("Network package (all games)", "Пакет сети (для всех игр)"), top = 10))
+            pkgBox.addView(ui.label(tr("Network package (all games)", "Пакет сети (для всех игр)", "Пакет мережі (для всіх ігор)"), top = 10))
             pkgBox.addView(ui.body(
-                if (pkg.isFile) tr("Installed · $name · ", "Установлен · $name · ") + sizeText(pkg.length())
-                else tr("Not installed: FSR 4 needs the speed test", "Не установлен — FSR 4 работает только с тестом скорости"),
+                if (pkg.isFile) tr("Installed · $name · ", "Установлен · $name · ", "Встановлено · $name · ") + sizeText(pkg.length())
+                else tr("Not installed: FSR 4 needs the speed test", "Не установлен — FSR 4 работает только с тестом скорости",
+                    "Не встановлено — FSR 4 працює лише з тестом швидкості"),
                 if (pkg.isFile) Ui.TEXT else Ui.MUTED, 12.5f))
-            pkgBox.addView(ui.ghost(tr("Choose a .mlrnn file", "Выбрать файл .mlrnn")) {
+            pkgBox.addView(ui.ghost(tr("Choose a .mlrnn file", "Выбрать файл .mlrnn", "Вибрати файл .mlrnn")) {
                 startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
                     type = "*/*"
                 }, REQ_PICK_FSR4)
             }, ui.full(View(this), 8))
             // Two taps, like every other deletion: the package is the player's own file.
-            if (pkg.isFile) pkgBox.addView(ui.confirmButton(tr("Delete the package", "Удалить пакет"),
-                tr("Tap again to delete", "Ещё раз — удалить")) {
+            if (pkg.isFile) pkgBox.addView(ui.confirmButton(tr("Delete the package", "Удалить пакет", "Видалити пакет"),
+                tr("Tap again to delete", "Ещё раз — удалить", "Ще раз — видалити")) {
                 Components.deleteFsr4Package(this)
                 paintPackage()
             }, ui.full(View(this), 6))
@@ -1725,7 +1862,9 @@ class MainActivity : Activity() {
             "speed test runs the network on random weights and leaves the picture as it is. Also switchable in the " +
             "game while debug mode is on.",
             "Веса берутся из пакета .mlrnn, в приложение они не входят. Без пакета тест скорости гоняет сеть на " +
-            "случайных весах, картинку не меняя. В игре тоже переключается, пока включён режим отладки."), Ui.DIM, 11f))
+            "случайных весах, картинку не меняя. В игре тоже переключается, пока включён режим отладки.",
+            "Ваги беруться з пакета .mlrnn, до застосунку вони не входять. Без пакета тест швидкості ганяє мережу на " +
+            "випадкових вагах, не змінюючи картинку. У грі теж перемикається, поки увімкнено режим налагодження."), Ui.DIM, 11f))
         return p
     }
 
@@ -1735,28 +1874,28 @@ class MainActivity : Activity() {
     private fun refreshTuDebug() {
         if (!::tuDebugExtra.isInitialized) return
         val v = tuDebugString()
-        tuDebugValue.text = if (v.isEmpty()) tr("TU_DEBUG not set", "TU_DEBUG не задан") else "TU_DEBUG=$v"
+        tuDebugValue.text = if (v.isEmpty()) tr("TU_DEBUG not set", "TU_DEBUG не задан", "TU_DEBUG не задано") else "TU_DEBUG=$v"
     }
 
     /** What the debug tab adds to the next launch ("" = nothing: the switch is off or nothing is set). */
     private fun debugSummary(driver: DriverStore.Driver?): String {
         if (!debugMode) return ""
         val parts = ArrayList<String>()
-        if (alarmSec != 0) parts += tr("limit $alarmSec s", "лимит $alarmSec с")
+        if (alarmSec != 0) parts += tr("limit $alarmSec s", "лимит $alarmSec с", "ліміт $alarmSec с")
         val tu = tuDebugString()
         if (tu.isNotEmpty()) parts += "TU_DEBUG=$tu"
         if (driver != null && driver.isMesa && tuAutotune.isNotEmpty()) parts += "autotune=$tuAutotune"
         if (driver != null && driver.isMesa && ir3Debug.isNotEmpty()) parts += "ir3=$ir3Debug"
-        if (perfDiag) parts += tr("diagnostics", "диагностика")
-        if (debugLog) parts += tr("debug log", "debug-лог")
-        if (shaderDebug) parts += tr("shader debugging", "отладка шейдеров")
+        if (perfDiag) parts += tr("diagnostics", "диагностика", "діагностика")
+        if (debugLog) parts += tr("debug log", "debug-лог", "debug-лог")
+        if (shaderDebug) parts += tr("shader debugging", "отладка шейдеров", "налагодження шейдерів")
         if (gpuBreadcrumbs) parts += "GPU breadcrumbs"
-        if (splitDraws == MachlatorJni.SPLIT_DRAWS_ON) parts += tr("draw split on", "разбиение draw вкл")
-        if (splitDraws == MachlatorJni.SPLIT_DRAWS_OFF) parts += tr("draw split off", "разбиение draw выкл")
-        if (pipelinesNoWait) parts += tr("pipelines not waited for", "без ожидания конвейеров")
+        if (splitDraws == MachlatorJni.SPLIT_DRAWS_ON) parts += tr("draw split on", "разбиение draw вкл", "розбиття draw увімк")
+        if (splitDraws == MachlatorJni.SPLIT_DRAWS_OFF) parts += tr("draw split off", "разбиение draw выкл", "розбиття draw вимк")
+        if (pipelinesNoWait) parts += tr("pipelines not waited for", "без ожидания конвейеров", "без очікування конвеєрів")
         if (abFlags != 0) parts += "A/B 0x" + Integer.toHexString(abFlags)
         if (live.mtlfxUpscaler == LiveSettings.MTLFX_FSR4) parts += "FSR 4"
-        if (live.fsr4Benchmark) parts += tr("FSR 4 speed test", "тест скорости FSR 4")
+        if (live.fsr4Benchmark) parts += tr("FSR 4 speed test", "тест скорости FSR 4", "тест швидкості FSR 4")
         return parts.joinToString(" · ")
     }
 
@@ -1765,7 +1904,7 @@ class MainActivity : Activity() {
     private fun buildLogsPage(): View {
         val col = pageColumn()
         val panel = ui.panel(Ui.ACCENT2)
-        panel.addView(ui.header("01", tr("Run log", "Журнал запуска"), "LOG"))
+        panel.addView(ui.header("01", tr("Run log", "Журнал запуска", "Журнал запуску"), "LOG"))
         logMetaText = TextView(this).apply {
             setTextColor(Ui.MUTED)
             textSize = 12f
@@ -1774,17 +1913,17 @@ class MainActivity : Activity() {
         }
         panel.addView(logMetaText)
         panel.addView(ui.row(
-            ui.ghost(tr("Share", "Поделиться"), Ui.ACCENT) { shareCurrentLog() },
-            ui.ghost(tr("To Downloads", "В Загрузки")) { exportCurrentLog() },
+            ui.ghost(tr("Share", "Поделиться", "Поділитися"), Ui.ACCENT) { shareCurrentLog() },
+            ui.ghost(tr("To Downloads", "В Загрузки", "У Завантаження")) { exportCurrentLog() },
         ))
         panel.addView(ui.row(
-            ui.ghost(tr("All logs", "Все логи")) { chooseLogDialog() },
-            ui.ghost(tr("Copy", "Копировать")) { copyTailToClipboard() },
-            ui.ghost(tr("Refresh", "Обновить")) { loadLatestOrSelectedLog(forceLatest = true) },
+            ui.ghost(tr("All logs", "Все логи", "Усі логи")) { chooseLogDialog() },
+            ui.ghost(tr("Copy", "Копировать", "Копіювати")) { copyTailToClipboard() },
+            ui.ghost(tr("Refresh", "Обновить", "Оновити")) { loadLatestOrSelectedLog(forceLatest = true) },
             gap = 6,
         ))
         // This game's logs and shader dumps (LogCleanup); every game's: the launcher's settings.
-        panel.addView(ui.ghost(tr("Delete this game's logs", "Удалить логи этой игры"), Ui.MUTED) {
+        panel.addView(ui.ghost(tr("Delete this game's logs", "Удалить логи этой игры", "Видалити логи цієї гри"), Ui.MUTED) {
             val running = runCatching {
                 (getSystemService(ACTIVITY_SERVICE) as android.app.ActivityManager).runningAppProcesses.orEmpty()
                     .any { it.processName.endsWith(":game") }
@@ -1812,9 +1951,10 @@ class MainActivity : Activity() {
     private fun refreshStatus() {
         if (!::pathEdit.isInitialized || !::playStatusBox.isInitialized || !::tuDebugExtra.isInitialized) return
         val hasAllFiles = Environment.isExternalStorageManager()
-        permStatusText.text = if (hasAllFiles) tr("All-files access: granted", "Доступ ко всем файлам: выдан") else
+        permStatusText.text = if (hasAllFiles) tr("All-files access: granted", "Доступ ко всем файлам: выдан", "Доступ до всіх файлів: надано") else
             tr("All-files access is not granted: it is needed to read the game and write logs.",
-                "Доступ ко всем файлам не выдан — он нужен для чтения игры и записи логов.")
+                "Доступ ко всем файлам не выдан — он нужен для чтения игры и записи логов.",
+                "Доступ до всіх файлів не надано — він потрібен для читання гри й запису логів.")
         permStatusText.setTextColor(if (hasAllFiles) Ui.OK else Ui.DANGER)
         permButton.visibility = if (hasAllFiles) View.GONE else View.VISIBLE
 
@@ -1826,19 +1966,22 @@ class MainActivity : Activity() {
         val files = filesCheck?.takeIf { filesCheckRoot == rootPath }
         if (checksFiles && hasAllFiles && exeOk && files == null && !filesCheckRunning) checkGameFiles()
         val exeStatus = when {
-            !root.exists() -> tr("Folder not found: ${root.absolutePath}", "Папка не найдена: ${root.absolutePath}")
-            !exe.exists() -> tr("Binary not found: ${exe.absolutePath}", "Бинарник не найден: ${exe.absolutePath}")
-            !exe.canRead() -> tr("No read permission: ${exe.absolutePath}", "Нет прав чтения: ${exe.absolutePath}")
-            else -> tr("Binary OK: ", "Бинарник OK: ") + sizeText(exe.length())
+            !root.exists() -> tr("Folder not found: ${root.absolutePath}", "Папка не найдена: ${root.absolutePath}",
+                "Папку не знайдено: ${root.absolutePath}")
+            !exe.exists() -> tr("Binary not found: ${exe.absolutePath}", "Бинарник не найден: ${exe.absolutePath}",
+                "Бінарник не знайдено: ${exe.absolutePath}")
+            !exe.canRead() -> tr("No read permission: ${exe.absolutePath}", "Нет прав чтения: ${exe.absolutePath}",
+                "Немає прав читання: ${exe.absolutePath}")
+            else -> tr("Binary OK: ", "Бинарник OK: ", "Бінарник OK: ") + sizeText(exe.length())
         }
         val filesStatus = when {
             !exeOk || !checksFiles -> null
-            files == null -> tr("Game files: checking…", "Файлы игры: проверка…")
-            files.ok -> tr("Game files: OK (${files.checkedFiles})", "Файлы игры: OK (${files.checkedFiles})")
-            else -> tr("Game files: ${filesSummary(files)}", "Файлы игры: ${filesSummary(files)}")
+            files == null -> tr("Game files: checking…", "Файлы игры: проверка…", "Файли гри: перевірка…")
+            files.ok -> tr("Game files: OK (${files.checkedFiles})", "Файлы игры: OK (${files.checkedFiles})", "Файли гри: OK (${files.checkedFiles})")
+            else -> tr("Game files: ${filesSummary(files)}", "Файлы игры: ${filesSummary(files)}", "Файли гри: ${filesSummary(files)}")
         }
         gameStatusText.text = listOfNotNull(exeStatus, filesStatus,
-            tr("Log folder: ${logsDir().absolutePath}", "Папка логов: ${logsDir().absolutePath}")).joinToString("\n")
+            tr("Log folder: ${logsDir().absolutePath}", "Папка логов: ${logsDir().absolutePath}", "Папка логів: ${logsDir().absolutePath}")).joinToString("\n")
         gameStatusText.setTextColor(if (!exeOk || (files != null && !files.ok)) Ui.WARN else Ui.OK)
 
         // Above the start button: why the game cannot start; the button stays tappable and says the same.
@@ -1847,7 +1990,7 @@ class MainActivity : Activity() {
         startBlockBox.visibility = if (blocker != null) View.VISIBLE else View.GONE
         startButton.alpha = if (blocker != null) 0.4f else 1f
         if (blocker != null) {
-            startBlockBox.addView(ui.body(tr("Cannot start: ", "Запуск невозможен: ") + blocker.title, Ui.DANGER, 14f).apply {
+            startBlockBox.addView(ui.body(tr("Cannot start: ", "Запуск невозможен: ", "Запуск неможливий: ") + blocker.title, Ui.DANGER, 14f).apply {
                 typeface = Ui.BOLD
                 setPadding(0, 0, 0, 0)
             })
@@ -1860,40 +2003,42 @@ class MainActivity : Activity() {
         val driver = DriverStore.find(this, driverId)
         playStatusBox.removeAllViews()
         playStatusBox.addView(
-            if (game.profileId.isNotEmpty()) ui.stat(tr("Game profile", "Профиль игры"), tr("Yes", "Есть"), Ui.OK)
-            else ui.stat(tr("Game profile", "Профиль игры"), tr("None: experimental", "Нет: экспериментально"), Ui.WARN))
+            if (game.profileId.isNotEmpty()) ui.stat(tr("Game profile", "Профиль игры", "Профіль гри"), tr("Yes", "Есть", "Є"), Ui.OK)
+            else ui.stat(tr("Game profile", "Профиль игры", "Профіль гри"), tr("None: experimental", "Нет: экспериментально", "Немає: експериментально"), Ui.WARN))
         if (blocker == null && exeOk && checksFiles) {
             val filesStat = when {
-                files == null -> ui.stat(tr("Game files", "Файлы игры"), tr("checking…", "проверка…"), Ui.MUTED)
-                !files.ep1Installed -> ui.stat(tr("Game files", "Файлы игры"), tr("OK · no Phantom Liberty", "OK · без Phantom Liberty"), Ui.WARN)
-                else -> ui.stat(tr("Game files", "Файлы игры"), "OK", Ui.OK)
+                files == null -> ui.stat(tr("Game files", "Файлы игры", "Файли гри"), tr("checking…", "проверка…", "перевірка…"), Ui.MUTED)
+                !files.ep1Installed -> ui.stat(tr("Game files", "Файлы игры", "Файли гри"), tr("OK · no Phantom Liberty", "OK · без Phantom Liberty",
+                    "OK · без Phantom Liberty"), Ui.WARN)
+                else -> ui.stat(tr("Game files", "Файлы игры", "Файли гри"), "OK", Ui.OK)
             }
             if (files != null) filesStat.setOnClickListener { showFilesReport(files) }
             playStatusBox.addView(filesStat)
         }
-        playStatusBox.addView(ui.stat(tr("Render", "Рендер"), resolutionLabel(), Ui.TEXT))
-        playStatusBox.addView(ui.stat(tr("Driver", "Драйвер"), driver?.name ?: tr("System", "Системный"), if (driver != null) Ui.ACCENT2 else Ui.TEXT))
+        playStatusBox.addView(ui.stat(tr("Render", "Рендер", "Рендер"), resolutionLabel(), Ui.TEXT))
+        playStatusBox.addView(ui.stat(tr("Driver", "Драйвер", "Драйвер"), driver?.name ?: tr("System", "Системный", "Системний"), if (driver != null) Ui.ACCENT2 else Ui.TEXT))
         if (live.frameGen != 0) {
             if (LiveSettings.effectiveFgEngine(live.fgEngine, mfx) == LiveSettings.FG_ENGINE_FSR) {
                 // Built in; one generated frame per game frame whatever the multiplier.
-                playStatusBox.addView(ui.stat(tr("Frame generation", "Генерация кадров"), "FSR 3.1 x2", Ui.ACCENT2))
+                playStatusBox.addView(ui.stat(tr("Frame generation", "Генерация кадров", "Генерація кадрів"), "FSR 3.1 x2", Ui.ACCENT2))
             } else {
                 // LSFG needs the player's Lossless.dll.
                 val ok = lsfgDll().exists()
-                playStatusBox.addView(ui.stat(tr("Frame generation", "Генерация кадров"),
-                    if (ok) "LSFG x${live.frameGen}" else tr("no Lossless.dll", "нет Lossless.dll"),
+                playStatusBox.addView(ui.stat(tr("Frame generation", "Генерация кадров", "Генерація кадрів"),
+                    if (ok) "LSFG x${live.frameGen}" else tr("no Lossless.dll", "нет Lossless.dll", "немає Lossless.dll"),
                     if (ok) Ui.ACCENT2 else Ui.WARN))
             }
         }
-        if (live.fpsLimit != 0) playStatusBox.addView(ui.stat(tr("FPS limit", "Лимит FPS"), "${live.fpsLimit}", Ui.ACCENT2))
-        if (gameRamMb != 0) playStatusBox.addView(ui.stat(tr("Memory for the game", "Память для игры"), tr("${gameRamMb / 1024} GB", "${gameRamMb / 1024} ГБ"), Ui.WARN))
-        if (live.cpuMask != 0L) playStatusBox.addView(ui.stat(tr("CPU cores", "Ядра CPU"), live.cpuSummary(), Ui.WARN))
+        if (live.fpsLimit != 0) playStatusBox.addView(ui.stat(tr("FPS limit", "Лимит FPS", "Ліміт FPS"), "${live.fpsLimit}", Ui.ACCENT2))
+        if (gameRamMb != 0) playStatusBox.addView(ui.stat(tr("Memory for the game", "Память для игры", "Пам'ять для гри"), tr("${gameRamMb / 1024} GB", "${gameRamMb / 1024} ГБ",
+            "${gameRamMb / 1024} ГБ"), Ui.WARN))
+        if (live.cpuMask != 0L) playStatusBox.addView(ui.stat(tr("CPU cores", "Ядра CPU", "Ядра CPU"), live.cpuSummary(), Ui.WARN))
         if (live.gpuTurbo != LiveSettings.TURBO_OFF) {
             playStatusBox.addView(ui.stat("GPU Turbo", LiveSettings.turboLabel(live.gpuTurbo), Ui.WARN))
         }
         val dbg = debugSummary(driver)
         if (dbg.isNotEmpty()) {
-            playStatusBox.addView(ui.body(tr("Debug: $dbg", "Отладка: $dbg"), Ui.WARN, 10.5f).apply { typeface = Ui.REGULAR })
+            playStatusBox.addView(ui.body(tr("Debug: $dbg", "Отладка: $dbg", "Налагодження: $dbg"), Ui.WARN, 10.5f).apply { typeface = Ui.REGULAR })
         }
     }
 
@@ -1920,38 +2065,42 @@ class MainActivity : Activity() {
         val exe = gameExe()
         val appName = File(game.appDir).name
         // Up to 0.2.90 every notice sent the player to the System tab, which shows nothing about a missing game.
-        val toLibrary = tr("Tap: back to the library", "Нажмите — вернуться в библиотеку")
+        val toLibrary = tr("Tap: back to the library", "Нажмите — вернуться в библиотеку", "Натисніть — повернутися до бібліотеки")
         return when {
-            game.problem.isNotEmpty() -> Blocker(tr("this game cannot run", "эта игра не запустится"),
+            game.problem.isNotEmpty() -> Blocker(tr("this game cannot run", "эта игра не запустится", "ця гра не запуститься"),
                 game.shownProblem(), "", onStart = false) {}
-            !Environment.isExternalStorageManager() -> Blocker(tr("no file access", "нет доступа к файлам"),
+            !Environment.isExternalStorageManager() -> Blocker(tr("no file access", "нет доступа к файлам", "немає доступу до файлів"),
                 tr("All-files access is needed to read the game and write logs.",
-                    "Доступ ко всем файлам нужен, чтобы читать игру и писать логи."),
-                tr("Tap: grant access", "Нажмите — выдать доступ")) { requestAllFilesAccess() }
-            !root.isDirectory -> Blocker(tr("game folder not found", "папка игры не найдена"),
+                    "Доступ ко всем файлам нужен, чтобы читать игру и писать логи.",
+                    "Доступ до всіх файлів потрібен, щоб читати гру й писати логи."),
+                tr("Tap: grant access", "Нажмите — выдать доступ", "Натисніть — надати доступ")) { requestAllFilesAccess() }
+            !root.isDirectory -> Blocker(tr("game folder not found", "папка игры не найдена", "папку гри не знайдено"),
                 tr("$rootPath does not exist. If the game was moved, add it again in the library.",
-                    "$rootPath не существует. Если игру перенесли, добавьте её заново в библиотеке."),
+                    "$rootPath не существует. Если игру перенесли, добавьте её заново в библиотеке.",
+                    "$rootPath не існує. Якщо гру перенесли, додайте її заново в бібліотеці."),
                 toLibrary, onStart = false) { backToLibrary() }
-            !exe.isFile -> Blocker(tr("no game in this folder", "в этой папке нет игры"),
+            !exe.isFile -> Blocker(tr("no game in this folder", "в этой папке нет игры", "у цій папці немає гри"),
                 tr("${exe.absolutePath} is missing. If $appName was moved, add it again in the library.",
-                    "Нет файла ${exe.absolutePath}. Если $appName перенесли, добавьте игру заново в библиотеке."),
+                    "Нет файла ${exe.absolutePath}. Если $appName перенесли, добавьте игру заново в библиотеке.",
+                    "Немає файлу ${exe.absolutePath}. Якщо $appName перенесли, додайте гру заново в бібліотеці."),
                 toLibrary, onStart = false) { backToLibrary() }
-            !exe.canRead() -> Blocker(tr("the game cannot be read", "игру нельзя прочитать"),
-                tr("No read permission: ${exe.absolutePath}", "Нет прав чтения: ${exe.absolutePath}"),
+            !exe.canRead() -> Blocker(tr("the game cannot be read", "игру нельзя прочитать", "гру не можна прочитати"),
+                tr("No read permission: ${exe.absolutePath}", "Нет прав чтения: ${exe.absolutePath}", "Немає прав читання: ${exe.absolutePath}"),
                 "", onStart = false) {}
             files != null && !files.ok -> Blocker(
-                if (GameFiles.anotherVersion(files)) tr("another game version", "другая версия игры")
-                else tr("game files missing or damaged", "не хватает файлов игры или они повреждены"),
+                if (GameFiles.anotherVersion(files)) tr("another game version", "другая версия игры", "інша версія гри")
+                else tr("game files missing or damaged", "не хватает файлов игры или они повреждены", "бракує файлів гри або вони пошкоджені"),
                 filesSummary(files) + tr(". The game would stop right after the start.",
-                    ". Игра остановится сразу после запуска."),
-                tr("Tap: the list of files", "Нажмите — список файлов")) { showFilesReport(files) }
+                    ". Игра остановится сразу после запуска.",
+                    ". Гра зупиниться одразу після запуску."),
+                tr("Tap: the list of files", "Нажмите — список файлов", "Натисніть — список файлів")) { showFilesReport(files) }
             else -> null
         }
     }
 
     private fun filesSummary(r: GameFiles.Result): String = listOfNotNull(
-        r.missingCount.takeIf { it > 0 }?.let { tr("$it missing", "не хватает: $it") },
-        r.wrongSizeCount.takeIf { it > 0 }?.let { tr("$it with a wrong size", "неверный размер: $it") },
+        r.missingCount.takeIf { it > 0 }?.let { tr("$it missing", "не хватает: $it", "бракує: $it") },
+        r.wrongSizeCount.takeIf { it > 0 }?.let { tr("$it with a wrong size", "неверный размер: $it", "неправильний розмір: $it") },
     ).joinToString(", ")
 
     /**
@@ -1990,17 +2139,17 @@ class MainActivity : Activity() {
             setPadding(dp(20), dp(10), dp(20), dp(10))
         }
         val title = when {
-            r.ok -> tr("Game files: OK", "Файлы игры: OK")
-            else -> tr("The game cannot start: ${filesSummary(r)}", "Игра не запустится: ${filesSummary(r)}")
+            r.ok -> tr("Game files: OK", "Файлы игры: OK", "Файли гри: OK")
+            else -> tr("The game cannot start: ${filesSummary(r)}", "Игра не запустится: ${filesSummary(r)}", "Гра не запуститься: ${filesSummary(r)}")
         }
         AlertDialog.Builder(this)
             .setTitle(title)
             .setView(ScrollView(this).apply { addView(body) })
             .setPositiveButton("OK", null)
-            .setNeutralButton(tr("Copy", "Скопировать")) { _, _ ->
+            .setNeutralButton(tr("Copy", "Скопировать", "Скопіювати")) { _, _ ->
                 val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("Machlator game files", text))
-                Toast.makeText(this, tr("Copied", "Скопировано"), Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, tr("Copied", "Скопировано", "Скопійовано"), Toast.LENGTH_SHORT).show()
             }
             .show()
     }
@@ -2008,7 +2157,7 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------- launch
 
     private fun targetLabel(t: MacBundles.LaunchTarget): String =
-        t.name + (if (t.main) tr(" (main)", " (основной)") else "") + (if (t.helper) tr(" · tool", " · служебный") else "")
+        t.name + (if (t.main) tr(" (main)", " (основной)", " (основний)") else "") + (if (t.helper) tr(" · tool", " · служебный", " · службовий") else "")
 
     /** What this start opens when the bundle has more than one thing to start; null = the bundle's main executable. */
     private var launchOverride: String? = null
@@ -2025,15 +2174,16 @@ class MainActivity : Activity() {
         if (saved != null && targets.any { it.file.absolutePath == saved }) { launchOverride = saved; return true }
         var picked = 0
         val remember = android.widget.CheckBox(this).apply {
-            text = tr("Remember the choice (it can be changed on this screen)", "Запомнить выбор (менять — на этом экране)")
+            text = tr("Remember the choice (it can be changed on this screen)", "Запомнить выбор (менять — на этом экране)",
+                "Запам'ятати вибір (змінювати — на цьому екрані)")
             setTextColor(Ui.MUTED)
         }
         AlertDialog.Builder(this)
-            .setTitle(tr("What to open", "Что открыть"))
+            .setTitle(tr("What to open", "Что открыть", "Що відкрити"))
             .setSingleChoiceItems(targets.map { targetLabel(it) }.toTypedArray(), 0) { _, which -> picked = which }
             .setView(LinearLayout(this).apply { setPadding(dp(20), 0, dp(20), 0); addView(remember) })
-            .setNegativeButton(tr("Cancel", "Отмена"), null)
-            .setPositiveButton(tr("Start", "Запустить")) { _, _ ->
+            .setNegativeButton(tr("Cancel", "Отмена", "Скасувати"), null)
+            .setPositiveButton(tr("Start", "Запустить", "Запустити")) { _, _ ->
                 val path = targets[picked].file.absolutePath
                 if (remember.isChecked) prefs().edit().putString(KEY_LAUNCH_TARGET, path).apply()
                 launchOverride = path
@@ -2054,7 +2204,8 @@ class MainActivity : Activity() {
     private fun anotherGameRuns(): Boolean {
         if (!GameRemoval.gameRunning(this)) return false
         Toast.makeText(this, tr("A game is already running or still closing. Return to it from its notification, or try again in a few seconds.",
-            "Игра уже запущена или ещё закрывается. Вернитесь в неё через уведомление или повторите через несколько секунд."),
+            "Игра уже запущена или ещё закрывается. Вернитесь в неё через уведомление или повторите через несколько секунд.",
+            "Гру вже запущено або вона ще закривається. Поверніться до неї через сповіщення або повторіть за кілька секунд."),
             Toast.LENGTH_LONG).show()
         return true
     }
@@ -2077,7 +2228,7 @@ class MainActivity : Activity() {
             // A game without a file list: only what the library found out about the bundle.
             val blocker = startBlocker(gameRoot, null)
             if (blocker != null) {
-                Toast.makeText(this, tr("Cannot start: ", "Запуск невозможен: ") + blocker.title, Toast.LENGTH_LONG).show()
+                Toast.makeText(this, tr("Cannot start: ", "Запуск невозможен: ", "Запуск неможливий: ") + blocker.title, Toast.LENGTH_LONG).show()
                 if (blocker.onStart) blocker.action()
                 return
             }
@@ -2092,7 +2243,7 @@ class MainActivity : Activity() {
             val blocker = startBlocker(gameRoot, files)
             if (blocker != null) {
                 if (files == null || files.ok) {
-                    Toast.makeText(this, tr("Cannot start: ", "Запуск невозможен: ") + blocker.title, Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, tr("Cannot start: ", "Запуск невозможен: ", "Запуск неможливий: ") + blocker.title, Toast.LENGTH_LONG).show()
                 }
                 if (blocker.onStart) blocker.action()
                 return
@@ -2104,12 +2255,13 @@ class MainActivity : Activity() {
             }
         }
         if (!Environment.isExternalStorageManager()) {
-            Toast.makeText(this, tr("Grant all-files access first", "Сначала выдайте доступ ко всем файлам"), Toast.LENGTH_LONG).show()
+            Toast.makeText(this, tr("Grant all-files access first", "Сначала выдайте доступ ко всем файлам", "Спочатку надайте доступ до всіх файлів"), Toast.LENGTH_LONG).show()
             requestAllFilesAccess()
             return
         }
         if (!exe.exists() || !exe.canRead()) {
-            Toast.makeText(this, tr("Game file unavailable: ${exe.absolutePath}", "Файл игры недоступен: ${exe.absolutePath}"), Toast.LENGTH_LONG).show()
+            Toast.makeText(this, tr("Game file unavailable: ${exe.absolutePath}", "Файл игры недоступен: ${exe.absolutePath}",
+                "Файл гри недоступний: ${exe.absolutePath}"), Toast.LENGTH_LONG).show()
             return
         }
         val driver = DriverStore.find(this, driverId)
@@ -2218,16 +2370,19 @@ class MainActivity : Activity() {
             val psoSize = if (pso.exists()) dirSize(pso) else 0L
             val items = arrayOf(
                 tr("Compiled cache (${sizeText(total - psoSize)}): the PSO library stays, the warm-up rebuilds it",
-                    "Скомпилированный кэш (${sizeText(total - psoSize)}) — библиотека PSO остаётся, прогрев пересоберёт его"),
+                    "Скомпилированный кэш (${sizeText(total - psoSize)}) — библиотека PSO остаётся, прогрев пересоберёт его",
+                    "Скомпільований кеш (${sizeText(total - psoSize)}) — бібліотека PSO залишається, прогрів збере його заново"),
                 tr("Everything, including the PSO library (${sizeText(total)}): shaders are recorded again in the game",
-                    "Всё, включая библиотеку PSO (${sizeText(total)}) — шейдеры заново записываются в игре"),
+                    "Всё, включая библиотеку PSO (${sizeText(total)}) — шейдеры заново записываются в игре",
+                    "Усе, разом із бібліотекою PSO (${sizeText(total)}) — шейдери заново записуються в грі"),
             )
             runOnUiThread {
                 if (isFinishing) return@runOnUiThread
                 AlertDialog.Builder(this)
-                    .setTitle(tr("Clear the shader cache? (the game must be closed)", "Очистить кэш шейдеров? (игра должна быть закрыта)"))
+                    .setTitle(tr("Clear the shader cache? (the game must be closed)", "Очистить кэш шейдеров? (игра должна быть закрыта)",
+                        "Очистити кеш шейдерів? (гра має бути закрита)"))
                     .setItems(items) { _, which -> clearShaderCache(keepPsoLibrary = which == 0) }
-                    .setNegativeButton(tr("Cancel", "Отмена"), null)
+                    .setNegativeButton(tr("Cancel", "Отмена", "Скасувати"), null)
                     .show()
             }
         }.start()
@@ -2244,7 +2399,8 @@ class MainActivity : Activity() {
                     ?.all { it.deleteRecursively() } ?: true
             } else root.deleteRecursively()
             runOnUiThread {
-                Toast.makeText(this, if (ok) tr("Shader cache cleared", "Кэш шейдеров очищен") else tr("Some cache files could not be deleted", "Часть файлов кэша не удалось удалить"),
+                Toast.makeText(this, if (ok) tr("Shader cache cleared", "Кэш шейдеров очищен", "Кеш шейдерів очищено") else tr("Some cache files could not be deleted", "Часть файлов кэша не удалось удалить",
+                    "Частину файлів кешу не вдалося видалити"),
                     Toast.LENGTH_SHORT).show()
                 refreshStatus()
             }
@@ -2268,7 +2424,8 @@ class MainActivity : Activity() {
                 val text = layoutExportText ?: return
                 layoutExportText = null
                 val ok = runCatching { contentResolver.openOutputStream(uri)?.use { it.write(text.toByteArray()) } != null }.getOrDefault(false)
-                Toast.makeText(this, if (ok) tr("Layout saved", "Раскладка сохранена") else tr("Could not write the file", "Не удалось записать файл"),
+                Toast.makeText(this, if (ok) tr("Layout saved", "Раскладка сохранена", "Розкладку збережено") else tr("Could not write the file", "Не удалось записать файл",
+                    "Не вдалося записати файл"),
                     Toast.LENGTH_SHORT).show()
             }
             REQ_IMPORT_LAYOUT -> {
@@ -2285,7 +2442,7 @@ class MainActivity : Activity() {
                         String(out.toByteArray())
                     }
                 }.getOrNull()
-                if (text == null) Toast.makeText(this, tr("Could not read the file", "Не удалось прочитать файл"), Toast.LENGTH_SHORT).show()
+                if (text == null) Toast.makeText(this, tr("Could not read the file", "Не удалось прочитать файл", "Не вдалося прочитати файл"), Toast.LENGTH_SHORT).show()
                 else onLayoutFile?.invoke(text)
             }
             REQ_EXPORT_LOG -> {
@@ -2299,8 +2456,9 @@ class MainActivity : Activity() {
                             resolver.openOutputStream(uri)?.use { out -> src.inputStream().use { it.copyTo(out) } } != null
                         }.getOrDefault(false)
                         runOnUiThread {
-                            Toast.makeText(applicationContext, if (ok) tr("Log saved: ${src.name}", "Лог сохранён: ${src.name}")
-                                else tr("Could not write the file", "Не удалось записать файл"), Toast.LENGTH_SHORT).show()
+                            Toast.makeText(applicationContext, if (ok) tr("Log saved: ${src.name}", "Лог сохранён: ${src.name}",
+                                "Лог збережено: ${src.name}")
+                                else tr("Could not write the file", "Не удалось записать файл", "Не вдалося записати файл"), Toast.LENGTH_SHORT).show()
                         }
                     }.start()
                 }
@@ -2325,8 +2483,10 @@ class MainActivity : Activity() {
         }
         val f = selectedLogFile
         if (f == null || !f.exists()) {
-            logMetaText.text = tr("No logs yet\n${logsDir().absolutePath}", "Логов пока нет\n${logsDir().absolutePath}")
-            logPreviewText.text = tr("The tail of the log appears here after the game was started.", "Здесь появится конец лога после запуска игры.")
+            logMetaText.text = tr("No logs yet\n${logsDir().absolutePath}", "Логов пока нет\n${logsDir().absolutePath}",
+                "Логів поки немає\n${logsDir().absolutePath}")
+            logPreviewText.text = tr("The tail of the log appears here after the game was started.", "Здесь появится конец лога после запуска игры.",
+                "Тут з'явиться кінець лога після запуску гри.")
             return
         }
         // The file is read off the UI thread (a log is megabytes on shared storage: reading it here froze the screen
@@ -2349,10 +2509,11 @@ class MainActivity : Activity() {
             runOnUiThread {
                 if (gen != logLoadGen || isFinishing || isDestroyed) return@runOnUiThread
                 logMetaText.text = "${f.name} · ${sizeText(f.length())} · " +
-                    countText(count, "line", "lines", "строка", "строки", "строк") + "\n${f.parent}"
+                    countText(count, "line", "lines", "строка", "строки", "строк", "рядок", "рядки", "рядків") + "\n${f.parent}"
                 logPreviewText.text = when {
-                    err != null -> tr("Read error: ${err.message}", "Ошибка чтения: ${err.message}")
-                    count > tailCount -> tr("… last $tailCount of $count lines …\n\n", "… последние $tailCount из $count строк …\n\n") +
+                    err != null -> tr("Read error: ${err.message}", "Ошибка чтения: ${err.message}", "Помилка читання: ${err.message}")
+                    count > tailCount -> tr("… last $tailCount of $count lines …\n\n", "… последние $tailCount из $count строк …\n\n",
+                        "… останні $tailCount із $count рядків …\n\n") +
                         tail.joinToString("\n")
                     else -> tail.joinToString("\n")
                 }
@@ -2365,7 +2526,7 @@ class MainActivity : Activity() {
     private fun shareCurrentLog() {
         val f = selectedLogFile
         if (f == null || !f.exists()) {
-            Toast.makeText(this, tr("No active log", "Нет активного лога"), Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, tr("No active log", "Нет активного лога", "Немає активного лога"), Toast.LENGTH_SHORT).show()
             return
         }
         val send = Intent(Intent.ACTION_SEND).apply {
@@ -2374,13 +2535,13 @@ class MainActivity : Activity() {
             putExtra(Intent.EXTRA_SUBJECT, "Machlator log ${f.name}")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        startActivity(Intent.createChooser(send, tr("Send log ${f.name}", "Отправить лог ${f.name}")))
+        startActivity(Intent.createChooser(send, tr("Send log ${f.name}", "Отправить лог ${f.name}", "Надіслати лог ${f.name}")))
     }
 
     private fun exportCurrentLog() {
         val f = selectedLogFile
         if (f == null || !f.exists()) {
-            Toast.makeText(this, tr("No active log", "Нет активного лога"), Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, tr("No active log", "Нет активного лога", "Немає активного лога"), Toast.LENGTH_SHORT).show()
             return
         }
         startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
@@ -2393,11 +2554,11 @@ class MainActivity : Activity() {
     private fun chooseLogDialog() {
         val logs = allLogFiles()
         if (logs.isEmpty()) {
-            Toast.makeText(this, tr("No logs", "Логи отсутствуют"), Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, tr("No logs", "Логи отсутствуют", "Логів немає"), Toast.LENGTH_SHORT).show()
             return
         }
         AlertDialog.Builder(this)
-            .setTitle(tr("Choose a log file", "Выберите лог-файл"))
+            .setTitle(tr("Choose a log file", "Выберите лог-файл", "Виберіть лог-файл"))
             .setItems(logs.map { "${it.name} (${sizeText(it.length())})" }.toTypedArray()) { _, which ->
                 selectedLogFile = logs[which]
                 loadLatestOrSelectedLog(forceLatest = false)
@@ -2408,7 +2569,7 @@ class MainActivity : Activity() {
     private fun copyTailToClipboard() {
         val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText("Machlator Log", logPreviewText.text))
-        Toast.makeText(this, tr("Log tail copied", "Хвост лога скопирован"), Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, tr("Log tail copied", "Хвост лога скопирован", "Хвіст лога скопійовано"), Toast.LENGTH_SHORT).show()
     }
 
     private fun appVersion(): String =

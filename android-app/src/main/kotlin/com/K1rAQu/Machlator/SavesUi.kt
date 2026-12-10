@@ -21,7 +21,6 @@ class SavesUi(
     private val activity: Activity,
     private val ui: UiKit,
     private val game: GameEntry,
-    private val tr: (String, String) -> String,
 ) {
     companion object {
         const val REQ_EXPORT_SAVES = 1010
@@ -48,19 +47,22 @@ class SavesUi(
 
     fun build(number: String): LinearLayout {
         val panel = ui.panel(Ui.ACCENT2)
-        panel.addView(ui.header(number, tr("Saves", "Сохранения"), "SAVE"))
-        info = ui.body(tr("Counting...", "Подсчёт..."), Ui.MUTED, 11.5f)
+        panel.addView(ui.header(number, tr("Saves", "Сохранения", "Збереження"), "SAVE"))
+        info = ui.body(tr("Counting...", "Подсчёт...", "Підрахунок..."), Ui.MUTED, 11.5f)
         panel.addView(info)
         panel.addView(ui.row(
-            ui.ghost(tr("Export saves", "Экспорт сохранений"), Ui.ACCENT) { startExport() },
-            ui.ghost(tr("Import saves", "Импорт сохранений"), Ui.ACCENT) { startImport() },
+            ui.ghost(tr("Export saves", "Экспорт сохранений", "Експорт збережень"), Ui.ACCENT) { startExport() },
+            ui.ghost(tr("Import saves", "Импорт сохранений", "Імпорт збережень"), Ui.ACCENT) { startImport() },
         ))
         panel.addView(ui.body(tr("The saves and the game's settings, without caches, logs or sign-in data. Before an " +
             "import the current saves are backed up (the last 3 are kept). The same folder is in the system's Files " +
             "app under \"Machlator\"; files there can be changed only while the game is closed.",
             "Сохранения и настройки игры, без кэшей, логов и данных входа. Перед импортом текущие сохранения " +
             "копируются в резерв (хранятся последние 3). Та же папка есть в системном приложении «Файлы» в разделе " +
-            "«Machlator»; менять файлы там можно, только пока игра закрыта."), Ui.DIM, 11f))
+            "«Machlator»; менять файлы там можно, только пока игра закрыта.",
+            "Збереження і налаштування гри, без кешів, логів і даних входу. Перед імпортом поточні збереження копіюються в " +
+            "резерв (зберігаються останні 3). Та сама папка є в системному застосунку «Файли» в розділі «Machlator»; " +
+            "змінювати файли там можна, лише поки гру закрито."), Ui.DIM, 11f))
         refresh()
         return panel
     }
@@ -71,13 +73,13 @@ class SavesUi(
             val items = SaveArchive.collect(home)
             val bytes = items.sumOf { it.size }
             activity.runOnUiThread {
-                info.text = if (items.isEmpty()) tr("No saves yet.", "Сохранений пока нет.")
+                info.text = if (items.isEmpty()) tr("No saves yet.", "Сохранений пока нет.", "Збережень поки немає.")
                 else filesText(items.size) + ", " + sizeText(bytes)
             }
         }, "mlr-saves-count").start()
     }
 
-    private fun toast(en: String, ru: String) = toast(tr(en, ru))
+    private fun toast(en: String, ru: String) = toast(tr(en, ru, en))
 
     private fun toast(text: String) = activity.runOnUiThread {
         Toast.makeText(activity.applicationContext, text, Toast.LENGTH_LONG).show()
@@ -121,7 +123,7 @@ class SavesUi(
             activity.contentResolver.openOutputStream(uri)?.use { SaveArchive.export(home, it, archiveInfo()) }
                 ?: error("no output stream")
         }
-        r.onSuccess { m -> toast(tr("Saves exported: ", "Сохранения выгружены: ") + filesText(m.files.size)) }
+        r.onSuccess { m -> toast(tr("Saves exported: ", "Сохранения выгружены: ", "Збереження вивантажено: ") + filesText(m.files.size)) }
         r.onFailure { e -> toast("Export failed: ${e.message}", "Экспорт не удался: ${e.message}") }
     }
 
@@ -144,19 +146,22 @@ class SavesUi(
             val msg = StringBuilder()
             if (other) {
                 msg.append(tr("These saves are from another game: ${m.gameTitle} (${m.bundleId}).\n\n",
-                    "Эти сохранения от другой игры: ${m.gameTitle} (${m.bundleId}).\n\n"))
+                    "Эти сохранения от другой игры: ${m.gameTitle} (${m.bundleId}).\n\n",
+                    "Ці збереження від іншої гри: ${m.gameTitle} (${m.bundleId}).\n\n"))
             }
             msg.append(filesText(m.files.size) + tr(", archive of ${m.created.replace('T', ' ')} (game ${m.gameVersion}). " +
                 "They replace this game's current saves; those are backed up first.",
                 ", архив от ${m.created.replace('T', ' ')} (игра ${m.gameVersion}). Они заменят " +
-                "текущие сохранения этой игры; текущие сначала копируются в резерв."))
+                "текущие сохранения этой игры; текущие сначала копируются в резерв.",
+                ", архів від ${m.created.replace('T', ' ')} (гра ${m.gameVersion}). Вони замінять поточні збереження цієї " +
+                "гри; поточні спочатку копіюються в резерв."))
             AlertDialog.Builder(activity)
-                .setTitle(tr("Import saves?", "Импортировать сохранения?"))
+                .setTitle(tr("Import saves?", "Импортировать сохранения?", "Імпортувати збереження?"))
                 .setMessage(msg.toString())
-                .setPositiveButton(if (other) tr("Import anyway", "Всё равно импортировать") else tr("Import", "Импортировать")) { _, _ ->
+                .setPositiveButton(if (other) tr("Import anyway", "Всё равно импортировать", "Усе одно імпортувати") else tr("Import", "Импортировать", "Імпортувати")) { _, _ ->
                     Thread({ applyStaged() }, "mlr-saves-apply").start()
                 }
-                .setNegativeButton(tr("Cancel", "Отмена")) { _, _ -> SaveArchive.deleteTree(staging) }
+                .setNegativeButton(tr("Cancel", "Отмена", "Скасувати")) { _, _ -> SaveArchive.deleteTree(staging) }
                 .setOnCancelListener { SaveArchive.deleteTree(staging) }
                 .show()
         }
@@ -173,7 +178,7 @@ class SavesUi(
             SaveArchive.backup(home, backupDir(activity, game.id), archiveInfo())
             SaveArchive.replaceSaves(home, staging)
         }
-        r.onSuccess { n -> toast(tr("Saves imported: ", "Сохранения импортированы: ") + filesText(n)) }
+        r.onSuccess { n -> toast(tr("Saves imported: ", "Сохранения импортированы: ", "Збереження імпортовано: ") + filesText(n)) }
         r.onFailure { e -> toast("Import failed: ${e.message}", "Импорт не удался: ${e.message}") }
         SavesDocumentsProvider.notifyRoots(activity)  // the free space under "Machlator" in the Files app
         activity.runOnUiThread { if (!activity.isFinishing && !activity.isDestroyed) refresh() }

@@ -164,7 +164,7 @@ class LiveSettings {
     }
 
     /** "off" or "30 fps". */
-    fun fpsLimitLabel(): String = if (fpsLimit == 0) tr("off", "выкл") else "$fpsLimit fps"
+    fun fpsLimitLabel(): String = if (fpsLimit == 0) tr("off", "выкл", "вимк") else "$fpsLimit fps"
 
     /** The mask to hand to the kernel: the chosen cores, or all of them when nothing is restricted. */
     fun effectiveCpuMask(): Long = if (cpuMask == 0L) allCoresMask() else cpuMask
@@ -180,8 +180,9 @@ class LiveSettings {
     }
 
     fun cpuSummary(): String =
-        if (cpuMask == 0L) tr("all $CPU_COUNT", "все $CPU_COUNT")
-        else tr("${java.lang.Long.bitCount(cpuMask)} of $CPU_COUNT", "${java.lang.Long.bitCount(cpuMask)} из $CPU_COUNT")
+        if (cpuMask == 0L) tr("all $CPU_COUNT", "все $CPU_COUNT", "усі $CPU_COUNT")
+        else tr("${java.lang.Long.bitCount(cpuMask)} of $CPU_COUNT", "${java.lang.Long.bitCount(cpuMask)} из $CPU_COUNT",
+            "${java.lang.Long.bitCount(cpuMask)} із $CPU_COUNT")
 
     fun save(ctx: Context) {
         val p = Properties()
@@ -248,22 +249,23 @@ class LiveSettings {
         // Label lists are getters: they follow the interface language (L10n).
         // HUD_FULL_LOG (the last log lines over the game) is no longer offered to the player (removed at the player's wish);
         // the shader warm-up run still shows them (GameActivity.hudMode).
-        val HUD_LABELS get() = listOf(tr("Off", "Выкл"), tr("Compact", "Компактный"), tr("Detailed", "Подробный"))
+        val HUD_LABELS get() = listOf(tr("Off", "Выкл", "Вимк"), tr("Compact", "Компактный", "Компактний"), tr("Detailed", "Подробный", "Докладний"))
         val HUD_SCALES = listOf(85, 100, 120, 140)
-        val HUD_SCALE_LABELS get() = listOf(tr("Small", "Мелкий"), tr("Normal", "Обычный"), tr("Large", "Крупный"), tr("Huge", "Огромный"))
+        val HUD_SCALE_LABELS get() = listOf(tr("Small", "Мелкий", "Дрібний"), tr("Normal", "Обычный", "Звичайний"), tr("Large", "Крупный", "Великий"), tr("Huge", "Огромный",
+            "Величезний"))
         const val PAD_SCALE_MIN = 60
         const val PAD_SCALE_MAX = 140
-        val HAPTIC_LABELS get() = listOf(tr("Off", "Выкл"), tr("Light", "Лёгкая"), tr("Strong", "Сильная"))
-        val GYRO_LABELS get() = listOf(tr("Off", "Выкл"), tr("Marked buttons", "С кнопками"), tr("Always", "Всегда"))
+        val HAPTIC_LABELS get() = listOf(tr("Off", "Выкл", "Вимк"), tr("Light", "Лёгкая", "Легка"), tr("Strong", "Сильная", "Сильна"))
+        val GYRO_LABELS get() = listOf(tr("Off", "Выкл", "Вимк"), tr("Marked buttons", "С кнопками", "З кнопками"), tr("Always", "Всегда", "Завжди"))
         const val SCHEME_PAD = 0
         const val SCHEME_TOUCH = 1
-        val SCHEME_LABELS get() = listOf(tr("Gamepad", "Геймпад"), tr("Touch", "Касания"))
+        val SCHEME_LABELS get() = listOf(tr("Gamepad", "Геймпад", "Геймпад"), tr("Touch", "Касания", "Дотики"))
         const val LOOK_SENS_MIN = 20
         const val LOOK_SENS_MAX = 300
         val AUTO_HIDE_SECONDS = listOf(0, 3, 5, 10)
-        val AUTO_HIDE_LABELS get() = listOf(tr("Never", "Нет"), tr("3 s", "3 с"), tr("5 s", "5 с"), tr("10 s", "10 с"))
+        val AUTO_HIDE_LABELS get() = listOf(tr("Never", "Нет", "Ні"), tr("3 s", "3 с", "3 с"), tr("5 s", "5 с", "5 с"), tr("10 s", "10 с", "10 с"))
         val FRAME_GEN_VALUES = listOf(0, 2, 3)
-        val FRAME_GEN_LABELS get() = listOf(tr("Off", "Выкл"), "×2", "×3")
+        val FRAME_GEN_LABELS get() = listOf(tr("Off", "Выкл", "Вимк"), "×2", "×3")
         val FG_FLOW_VALUES = listOf(25, 50, 75, 100)
         const val ASPECT_16_9 = 0
         const val ASPECT_SCREEN = 1
@@ -271,7 +273,7 @@ class LiveSettings {
         const val ASPECT_16_10 = 3
         const val ASPECT_4_3 = 4
         /** The choices in the order shown (index = aspectMode). */
-        val ASPECT_LABELS get() = listOf("16:9", tr("Screen", "Экран"), "21:9", "16:10", "4:3")
+        val ASPECT_LABELS get() = listOf("16:9", tr("Screen", "Экран", "Екран"), "21:9", "16:10", "4:3")
 
         /** Width / height of [mode]; [screen] is the phone's own (long side / short side). */
         fun aspectRatio(mode: Int, screen: Double): Double = when (mode) {
@@ -294,13 +296,13 @@ class LiveSettings {
         const val ADPF_OFF = 0
         const val ADPF_ON = 1
         const val ADPF_EFFICIENT = 2
-        val ADPF_LABELS get() = listOf(tr("Off", "Выкл"), tr("On", "Вкл"), tr("Eco", "Эконом"))
+        val ADPF_LABELS get() = listOf(tr("Off", "Выкл", "Вимк"), tr("On", "Вкл", "Увімк"), tr("Eco", "Эконом", "Економ"))
         const val MTLFX_OURS = 0
         const val MTLFX_SGSR2 = 1
         const val MTLFX_FSR3 = 2
         /** FSR 3.1 followed by the port's INT8 network (runtime/graphics/nn); needs a package or the speed test. */
         const val MTLFX_FSR4 = 3
-        val MTLFX_LABELS get() = listOf(tr("Ours", "Наш"), "SGSR 2", "FSR 3.1", "FSR 4")
+        val MTLFX_LABELS get() = listOf(tr("Ours", "Наш", "Наш"), "SGSR 2", "FSR 3.1", "FSR 4")
         /** The choices outside debug mode (FSR 4 is in the Debug tab). */
         val MTLFX_PLAIN_LABELS get() = MTLFX_LABELS.take(MTLFX_FSR4)
         /** FSR 4 is Debug-only: outside debug mode a saved FSR 4 runs as FSR 3.1. */
@@ -308,15 +310,16 @@ class LiveSettings {
             if (saved == MTLFX_FSR4 && !debugMode) MTLFX_FSR3 else saved
         /** The hint of an FSR 4 that cannot be chosen (no package, speed test off). */
         val FSR4_NEEDS_PACKAGE get() = tr("Install the FSR 4 package (Debug tab, FSR 4) or turn on its speed test",
-            "Установите пакет FSR 4 (вкладка «Отладка», FSR 4) или включите его тест скорости")
+            "Установите пакет FSR 4 (вкладка «Отладка», FSR 4) или включите его тест скорости",
+            "Встановіть пакет FSR 4 (вкладка «Налагодження», FSR 4) або увімкніть його тест швидкості")
         const val TURBO_OFF = 0
         const val TURBO_MAX_CLOCK = 1
         const val TURBO_KEEP_AWAKE = 2
-        val TURBO_LABELS get() = listOf(tr("Off", "Выкл"), tr("Max clock", "Макс. частота"), tr("Awake", "Не спать"))
+        val TURBO_LABELS get() = listOf(tr("Off", "Выкл", "Вимк"), tr("Max clock", "Макс. частота", "Макс. частота"), tr("Awake", "Не спать", "Не спати"))
         /** What the launcher's status box and the HUD say for a GPU Turbo mode ("" = off). */
         fun turboLabel(mode: Int): String = when (mode) {
-            TURBO_MAX_CLOCK -> tr("Max clock", "Макс. частота")
-            TURBO_KEEP_AWAKE -> tr("Awake", "Не спать")
+            TURBO_MAX_CLOCK -> tr("Max clock", "Макс. частота", "Макс. частота")
+            TURBO_KEEP_AWAKE -> tr("Awake", "Не спать", "Не спати")
             else -> ""
         }
         const val GAME_FG_AUTO = 0
@@ -332,7 +335,7 @@ class LiveSettings {
          */
         val GAME_FG_CHOICES = listOf(GAME_FG_AUTO, GAME_FG_CAMERA, GAME_FG_LSFG, GAME_FG_FSR)
         /** The third generator is LSFG ("FG ENGINE" 0.1.209-0.1.234, while WFG / Win-FG could take its place). */
-        val GAME_FG_LABELS get() = listOf("MetalFX", tr("Camera", "Камера"), "LSFG", "FSR 3.1")
+        val GAME_FG_LABELS get() = listOf("MetalFX", tr("Camera", "Камера", "Камера"), "LSFG", "FSR 3.1")
         fun gameFgIndex(engine: Int): Int = GAME_FG_CHOICES.indexOf(engine).coerceAtLeast(0)
 
         private const val K_MTLFX_UPSCALER = "mtlfx_upscaler"
@@ -364,7 +367,7 @@ class LiveSettings {
         const val SPATIAL_OFF = 0
         const val SPATIAL_FSR1 = 1
         const val SPATIAL_SGSR1 = 2
-        val SPATIAL_LABELS get() = listOf(tr("Off", "Выкл"), "AMD FSR 1", "Snapdragon SGSR 1")
+        val SPATIAL_LABELS get() = listOf(tr("Off", "Выкл", "Вимк"), "AMD FSR 1", "Snapdragon SGSR 1")
         /** LSFG's multipliers (frame generation "off" is a choice of its own). */
         val LSFG_MULTIPLIERS = listOf(2, 3)
         private const val K_FRAME_GEN = "frame_gen"
@@ -385,7 +388,7 @@ class LiveSettings {
         const val COMPILE_FAST = 0
         const val COMPILE_BALANCED = 1
         const val COMPILE_QUIET = 2
-        val COMPILE_LABELS get() = listOf(tr("Fast", "Быстро"), tr("Balanced", "Сбалансированно"), tr("Quiet", "Тихо"))
+        val COMPILE_LABELS get() = listOf(tr("Fast", "Быстро", "Швидко"), tr("Balanced", "Сбалансированно", "Збалансовано"), tr("Quiet", "Тихо", "Тихо"))
         private const val K_GFX_PREFIX = "gfx."
         private const val K_POPULATION = "gfx_population"
 
@@ -401,7 +404,7 @@ class LiveSettings {
         fun fpsToSlider(fps: Int): Int =
             if (fps == 0) FPS_SLIDER_OFF
             else ((fps + FPS_STEP / 2) / FPS_STEP * FPS_STEP).coerceIn(FPS_LIMIT_MIN, FPS_LIMIT_MAX)
-        fun fpsSliderText(pos: Int): String = if (pos < FPS_LIMIT_MIN) tr("off", "выкл") else "$pos fps"
+        fun fpsSliderText(pos: Int): String = if (pos < FPS_LIMIT_MIN) tr("off", "выкл", "вимк") else "$pos fps"
 
         /** Cores of this device (at most 64 fit the mask). */
         val CPU_COUNT: Int = Runtime.getRuntime().availableProcessors().coerceIn(1, 64)
@@ -412,7 +415,7 @@ class LiveSettings {
         /** "CPU 7\n3.2 GHz" for every core: the labels of the core picker (launcher and in-game panel). */
         fun coreLabels(): List<String> = (0 until CPU_COUNT).map { i ->
             val mhz = coreMaxMhz(i)
-            if (mhz > 0) "CPU $i\n" + String.format(java.util.Locale.US, tr("%.1f GHz", "%.1f ГГц"), mhz / 1000.0)
+            if (mhz > 0) "CPU $i\n" + String.format(java.util.Locale.US, tr("%.1f GHz", "%.1f ГГц", "%.1f ГГц"), mhz / 1000.0)
             else "CPU $i"
         }
 
@@ -422,18 +425,13 @@ class LiveSettings {
          */
         fun coreClassesText(): String {
             val n = CPU_COUNT
-            val ru = when {
-                n % 10 == 1 && n % 100 != 11 -> "ядро"
-                n % 10 in 2..4 && n % 100 !in 12..14 -> "ядра"
-                else -> "ядер"
-            }
-            val head = tr("$n cores", "$n $ru")
+            val head = countText(n, "core", "cores", "ядро", "ядра", "ядер", "ядро", "ядра", "ядер")
             val mhz = (0 until CPU_COUNT).map { coreMaxMhz(it) }
             if (mhz.all { it == 0 }) return head
             val classes = mhz.groupBy { it }.toSortedMap().entries.joinToString(" + ") { (m, cores) ->
                 if (m == 0) "${cores.size}×?" else "${cores.size}×" + String.format(java.util.Locale.US, "%.1f", m / 1000.0)
             }
-            return "$head: $classes " + tr("GHz", "ГГц")
+            return "$head: $classes " + tr("GHz", "ГГц", "ГГц")
         }
 
         /** Maximum frequency of core i in MHz (0 when sysfs does not tell): tells the big cores from the small ones. */

@@ -173,7 +173,7 @@ class GameSettingsPanel(
         setPadding(dp(19), dp(4), dp(19), dp(4))
     }
     private val exitLabel = TextView(activity).apply {
-        text = tr("Exit", "Выход")
+        text = tr("Exit", "Выход", "Вихід")
         textSize = 11f
         gravity = Gravity.CENTER
         maxLines = 1
@@ -201,7 +201,7 @@ class GameSettingsPanel(
     /** The exit button at rest (a red icon and "Exit") or armed (a red pill: "Sure?", a second tap quits). */
     private fun paintExit(armed: Boolean) {
         exitImage.setImageDrawable(IconDrawable(Icon.LOGOUT, if (armed) Ui.ON_ACCENT else Ui.DANGER))
-        exitLabel.text = if (armed) tr("Sure?", "Точно?") else tr("Exit", "Выход")
+        exitLabel.text = if (armed) tr("Sure?", "Точно?", "Точно?") else tr("Exit", "Выход", "Вихід")
         exitLabel.setTextColor(if (armed) Ui.ON_ACCENT else Ui.DANGER)
         exitLabel.typeface = if (armed) Ui.MEDIUM else Ui.REGULAR
         exitCell.background = if (armed) RoundDrawable(Ui.DANGER, 0, 0f, dp(14).toFloat()) else null

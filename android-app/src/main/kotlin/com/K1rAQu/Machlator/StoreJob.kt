@@ -247,7 +247,8 @@ object StoreJob {
     fun pauseForGame(ctx: Context) {
         for (j in jobs) if (j.state == State.RUNNING || j.state == State.PREPARING || j.state == State.QUEUED) {
             j.afterGame = true
-            j.pauseNote = tr("Paused while a game runs; continues when you are back in the launcher.", "На паузе, пока запущена игра; продолжится, когда вернётесь в лаунчер.")
+            j.pauseNote = tr("Paused while a game runs; continues when you are back in the launcher.", "На паузе, пока запущена игра; продолжится, когда вернётесь в лаунчер.",
+                "На паузі, поки запущено гру; продовжиться, коли повернетеся в лаунчер.")
             pause(ctx, j)
         }
     }
@@ -319,7 +320,8 @@ object StoreJob {
 
     /** What a download waiting for Wi-Fi shows. */
     fun waitWifiNote(): String = tr("Waiting for Wi‑Fi: downloading over a mobile or metered network is off in Settings.",
-        "Ждёт Wi‑Fi: загрузка через мобильную или лимитную сеть выключена в настройках.")
+        "Ждёт Wi‑Fi: загрузка через мобильную или лимитную сеть выключена в настройках.",
+        "Чекає Wi‑Fi: завантаження через мобільну або лімітну мережу вимкнено в налаштуваннях.")
 
     /**
      * The network changed ([StoreNet] calls this on its own thread): on a mobile or metered network with that not
@@ -365,13 +367,19 @@ object StoreJob {
         val m = e.message ?: e.toString()
         val shop = storeName(job)
         return when {
-            m.contains("not enough room") -> tr("Not enough free space on the storage.", "Не хватает свободного места в памяти.")
-            m.contains("could not be written") -> tr("The game's folder could not be written to.", "Не удалось записать в папку игры.")
+            m.contains("not enough room") -> tr("Not enough free space on the storage.", "Не хватает свободного места в памяти.",
+                "Не вистачає вільного місця в пам'яті.")
+            m.contains("could not be written") -> tr("The game's folder could not be written to.", "Не удалось записать в папку игры.",
+                "Не вдалося записати в папку гри.")
             m.contains("refuse") -> tr("$shop's servers refuse part of the game's files, also after asking for them again. Try later or sign in again.",
-                "Серверы $shop отказывают в части файлов игры, даже после повторного запроса. Попробуйте позже или войдите заново.")
+                "Серверы $shop отказывают в части файлов игры, даже после повторного запроса. Попробуйте позже или войдите заново.",
+                "Сервери $shop відмовляють у частині файлів гри, навіть після повторного запиту. Спробуйте пізніше або " +
+                "увійдіть заново.")
             m.contains("checksum") || m.contains("do not match") -> tr("Downloaded data came damaged again and again; nothing damaged was kept. Try again later.",
-                "Загруженные данные снова и снова приходили повреждёнными; повреждённое не сохранено. Попробуйте позже.")
-            m.contains("no content server") -> tr("$shop named no server to download from.", "$shop не назвал серверов для загрузки.")
+                "Загруженные данные снова и снова приходили повреждёнными; повреждённое не сохранено. Попробуйте позже.",
+                "Завантажені дані знову і знову приходили пошкодженими; пошкоджене не збережено. Спробуйте пізніше.")
+            m.contains("no content server") -> tr("$shop named no server to download from.", "$shop не назвал серверов для загрузки.",
+                "$shop не назвав серверів для завантаження.")
             else -> if (m.length > 160) m.take(157) + "…" else m
         }
     }
@@ -465,8 +473,10 @@ object StoreJob {
                     job.note = s?.let {
                         val shop = storeName(job)
                         if (it.retryInSec > 0) tr("$shop servers are not answering (${it.reason}); retrying in ${it.retryInSec} s",
-                            "Серверы $shop не отвечают (${it.reason}); повтор через ${it.retryInSec} с")
-                        else tr("$shop servers are not answering (${it.reason}); retrying", "Серверы $shop не отвечают (${it.reason}); повторяю")
+                            "Серверы $shop не отвечают (${it.reason}); повтор через ${it.retryInSec} с",
+                            "Сервери $shop не відповідають (${it.reason}); повтор через ${it.retryInSec} с")
+                        else tr("$shop servers are not answering (${it.reason}); retrying", "Серверы $shop не отвечают (${it.reason}); повторяю",
+                            "Сервери $shop не відповідають (${it.reason}); повторюю")
                     }
                     onProgress?.invoke()
                 }
@@ -488,7 +498,8 @@ object StoreJob {
                 }) { job.stop }
                 if (outcome == StoreDownload.Outcome.UNREACHABLE) {
                     job.pauseNote = tr("${storeName(job)} servers have not answered for 30 minutes; the download tries again by itself in 10 minutes.",
-                        "Серверы ${storeName(job)} не отвечают 30 минут; загрузка сама попробует снова через 10 минут.")
+                        "Серверы ${storeName(job)} не отвечают 30 минут; загрузка сама попробует снова через 10 минут.",
+                        "Сервери ${storeName(job)} не відповідають 30 хвилин; завантаження саме спробує знову через 10 хвилин.")
                     scheduleRetry(app, job)
                     log("download: ${job.store} ${job.id}: the servers do not answer; trying again in ${RETRY_AFTER_OUTAGE_MS / 60000} min")
                 }
@@ -503,8 +514,10 @@ object StoreJob {
                     GameLibrary.applyStoreTitles(app)
                     log("download: done, ${found.size} bundle(s) added to the library from ${plan.dest}")
                     notice = if (found.isEmpty()) tr("${plan.name}: downloaded, but no .app was found in ${plan.dest}; nothing was added to Games.",
-                        "${plan.name}: загружено, но в ${plan.dest} не нашлось .app; в «Игры» ничего не добавлено.")
-                    else tr("${plan.name} is installed and added to Games.", "${plan.name} установлена и добавлена в «Игры».")
+                        "${plan.name}: загружено, но в ${plan.dest} не нашлось .app; в «Игры» ничего не добавлено.",
+                        "${plan.name}: завантажено, але в ${plan.dest} не знайшлося .app; до «Ігор» нічого не додано.")
+                    else tr("${plan.name} is installed and added to Games.", "${plan.name} установлена и добавлена в «Игры».",
+                        "${plan.name} встановлено й додано до «Ігор».")
                     // Its own record goes, and any other record of the same folder with it.
                     synchronized(this) { jobs = jobs.filter { it !== job && it.dest != job.dest } }
                     journalDir(app, job.store, job.id).deleteRecursively()

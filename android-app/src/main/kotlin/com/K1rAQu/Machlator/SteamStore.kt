@@ -134,7 +134,7 @@ object SteamStore {
         val p = prefs(ctx)
         val name = p.getString("account", null)
         val token = p.getString("token", null)
-        if (name == null || token == null) throw IllegalStateException(tr("Not signed in to Steam", "Нет входа в Steam"))
+        if (name == null || token == null) throw IllegalStateException(tr("Not signed in to Steam", "Нет входа в Steam", "Немає входу в Steam"))
         val s = connect()
         val r = s.logOn(name, token)
         if (r != "OK") {
@@ -143,7 +143,7 @@ object SteamStore {
                 p.edit().remove("token").apply()
                 auth = Auth.SIGNED_OUT
             }
-            throw IllegalStateException(tr("Steam refused the logon: ", "Steam отказал во входе: ") + r)
+            throw IllegalStateException(tr("Steam refused the logon: ", "Steam отказал во входе: ", "Steam відмовив у вході: ") + r)
         }
         sessionReady = true
         readRegionNames(ctx.applicationContext, s)
@@ -171,7 +171,7 @@ object SteamStore {
         sessionReady = false
         val s = SteamSession(::log)
         session = s
-        if (!s.connect()) throw IllegalStateException(tr("No connection to Steam", "Нет связи со Steam"))
+        if (!s.connect()) throw IllegalStateException(tr("No connection to Steam", "Нет связи со Steam", "Немає зв'язку зі Steam"))
         return s
     }
 
@@ -188,7 +188,7 @@ object SteamStore {
         if (account != signed.account) { games = emptyList(); updatedAt = 0; gamesOnAccount = 0 }
         account = signed.account
         val r = s.logOn(signed.account, signed.refreshToken)
-        if (r != "OK") throw IllegalStateException(tr("Steam refused the logon: ", "Steam отказал во входе: ") + r)
+        if (r != "OK") throw IllegalStateException(tr("Steam refused the logon: ", "Steam отказал во входе: ", "Steam відмовив у вході: ") + r)
         sessionReady = true
         readRegionNames(ctx.applicationContext, s)
         if (gen != generation) return
@@ -208,7 +208,7 @@ object SteamStore {
     fun signInWithPassword(ctx: Context, name: String, password: String) {
         val app = ctx.applicationContext
         val gen = ++generation
-        auth = Auth.BUSY; busyText = tr("Connecting to Steam…", "Соединение со Steam…"); error = null
+        auth = Auth.BUSY; busyText = tr("Connecting to Steam…", "Соединение со Steam…", "З'єднання зі Steam…"); error = null
         changed()
         worker("signin") {
             try {
@@ -222,12 +222,13 @@ object SteamStore {
                             auth = Auth.NEED_CODE
                             changed()
                             val code = runCatching { answer.get(10, TimeUnit.MINUTES) }.getOrNull()
-                            if (gen == generation && code != null) { auth = Auth.BUSY; busyText = tr("Checking the code…", "Проверяю код…"); changed() }
+                            if (gen == generation && code != null) { auth = Auth.BUSY; busyText = tr("Checking the code…", "Проверяю код…",
+                                "Перевіряю код…"); changed() }
                             code
                         }
                     },
                     onWaitingForApp = { if (gen == generation) { auth = Auth.WAIT_APP; changed() } },
-                ) ?: throw IllegalStateException(tr("Steam did not let in: ", "Steam не пустил: ") + s.lastError)
+                ) ?: throw IllegalStateException(tr("Steam did not let in: ", "Steam не пустил: ", "Steam не пустив: ") + s.lastError)
                 signedIn(app, s, signed, gen)
             } catch (e: Throwable) {
                 log("sign-in: $e")
@@ -241,14 +242,14 @@ object SteamStore {
     fun signInWithQr(ctx: Context) {
         val app = ctx.applicationContext
         val gen = ++generation
-        auth = Auth.BUSY; busyText = tr("Connecting to Steam…", "Соединение со Steam…"); error = null; qrUrl = null
+        auth = Auth.BUSY; busyText = tr("Connecting to Steam…", "Соединение со Steam…", "З'єднання зі Steam…"); error = null; qrUrl = null
         changed()
         worker("qr") {
             try {
                 val s = connect()
                 val signed = s.signInWithQr(device()) { url ->
                     if (gen == generation) { qrUrl = url; auth = Auth.QR; changed() }
-                } ?: throw IllegalStateException(tr("The sign-in was not confirmed", "Вход не был подтверждён"))
+                } ?: throw IllegalStateException(tr("The sign-in was not confirmed", "Вход не был подтверждён", "Вхід не було підтверджено"))
                 signedIn(app, s, signed, gen)
             } catch (e: Throwable) {
                 log("QR sign-in: $e")
@@ -586,7 +587,8 @@ object SteamStore {
             prep?.check()
             val s = session(app)
             val servers = servers(app, s)
-            if (servers.isEmpty()) throw IllegalStateException(tr("Steam named no content server", "Steam не назвал серверов с файлами"))
+            if (servers.isEmpty()) throw IllegalStateException(tr("Steam named no content server", "Steam не назвал серверов с файлами",
+                "Steam не назвав серверів із файлами"))
             prep?.stage(StorePrep.Stage.FILE_LISTS)
             val choice = choiceFor(app, game)
             val steam = SteamDownload(s, ::log).plan(game, StoreJob.folderFor(parent, game.name, "Steam ${game.appId}"),
@@ -636,12 +638,14 @@ object SteamStore {
     /** For a download kept from before: its file lists are read again, then it goes on from what is on disk. */
     private val preparer = StoreJob.Preparer { ctx, job, done ->
         val game = games.firstOrNull { it.appId.toString() == job.id }
-        if (game == null) done(null, null, tr("The game is no longer in the list: refresh the library", "Игры уже нет в списке: обновите список"))
+        if (game == null) done(null, null, tr("The game is no longer in the list: refresh the library", "Игры уже нет в списке: обновите список",
+            "Гри вже немає у списку: оновіть список"))
         else worker("resume") {
             try {
                 val dest = File(job.dest)
                 val p = prepareNow(ctx.applicationContext, game, dest.parentFile ?: dest, job.prep, adopt = false)
-                if (p.remaining > 0 && p.free < p.room) done(null, null, tr("Not enough room to continue", "Не хватает места, чтобы продолжить"))
+                if (p.remaining > 0 && p.free < p.room) done(null, null, tr("Not enough room to continue", "Не хватает места, чтобы продолжить",
+                    "Не вистачає місця, щоб продовжити"))
                 else done(p.plan, p.steam, null)
             } catch (e: StorePrep.Cancelled) {
                 log("resume: stopped by the player")

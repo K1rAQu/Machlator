@@ -396,7 +396,7 @@ class ControlPainter {
         val el = s.el
         val held = s.pointer >= 0
         val accent = accentOf(el)
-        if (s.isFloating && editing) drawZone(canvas, s, tr("Stick area", "Зона стика"))
+        if (s.isFloating && editing) drawZone(canvas, s, tr("Stick area", "Зона стика", "Зона стіка"))
         // A floating stick rests faint in the middle of its area and comes up under the thumb.
         val quiet = if (s.isFloating && !held && !editing) 0.45f else 1f
         val keep = am

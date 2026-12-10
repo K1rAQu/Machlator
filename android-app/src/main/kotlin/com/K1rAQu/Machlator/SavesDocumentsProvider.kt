@@ -155,7 +155,8 @@ class SavesDocumentsProvider : DocumentsProvider() {
     private fun ensureGameStopped() {
         if (SavesUi.gameRunning(appCtx)) {
             throw IllegalStateException(tr("Close the game first: files cannot be changed while it runs",
-                "Сначала закройте игру: пока она запущена, файлы менять нельзя"))
+                "Сначала закройте игру: пока она запущена, файлы менять нельзя",
+                "Спочатку закрийте гру: поки її запущено, файли змінювати не можна"))
         }
     }
 
@@ -187,7 +188,8 @@ class SavesDocumentsProvider : DocumentsProvider() {
         val rel = if (parent.rel.isEmpty()) name else "${parent.rel}/$name"
         if (SavesTree.isHidden(rel, dir)) {
             throw IllegalArgumentException(tr("This name is reserved for caches, logs or sign-in data: $name",
-                "Это имя занято под кэши, логи или данные входа: $name"))
+                "Это имя занято под кэши, логи или данные входа: $name",
+                "Цю назву зайнято під кеші, логи або дані входу: $name"))
         }
         val id = SavesTree.childId(parentDocumentId, name)
         val n = SavesTree.resolve(gamesDir, id) ?: throw FileNotFoundException("Bad name: $name")
@@ -218,12 +220,14 @@ class SavesDocumentsProvider : DocumentsProvider() {
         val to = SavesTree.resolve(gamesDir, newId)
         if (to == null || SavesTree.isHidden(to.rel, dir)) {
             throw IllegalArgumentException(tr("This name is reserved for caches, logs or sign-in data: $displayName",
-                "Это имя занято под кэши, логи или данные входа: $displayName"))
+                "Это имя занято под кэши, логи или данные входа: $displayName",
+                "Цю назву зайнято під кеші, логи або дані входу: $displayName"))
         }
-        if (to.file.exists()) throw IllegalStateException(tr("Already exists: $displayName", "Уже есть: $displayName"))
+        if (to.file.exists()) throw IllegalStateException(tr("Already exists: $displayName", "Уже есть: $displayName", "Уже є: $displayName"))
         if (dir && SavesTree.containsHidden(n)) {
             throw IllegalStateException(tr("This folder holds caches or sign-in data and is not renamed",
-                "В этой папке лежат кэши или данные входа, её не переименовать"))
+                "В этой папке лежат кэши или данные входа, её не переименовать",
+                "У цій папці лежать кеші або дані входу, її не перейменувати"))
         }
         if (!n.file.renameTo(to.file)) throw FileNotFoundException("Cannot rename ${n.file.name}")
         notifyChildren(parentId)

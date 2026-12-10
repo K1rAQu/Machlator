@@ -31,7 +31,7 @@ import android.widget.TextView
 class LoadingView(ctx: Context, gameName: String, iconFile: java.io.File?, store: String = "") : LinearLayout(ctx) {
     companion object {
         /** The stage line of a store's sign-in: "Steam sign-in". */
-        fun signInTitle(store: String) = tr("$store sign-in", "Авторизация $store")
+        fun signInTitle(store: String) = tr("$store sign-in", "Авторизация $store", "Авторизація $store")
     }
 
     /** A rounded progress bar: a fraction, or a block sliding back and forth while there is no number to show. */
@@ -219,23 +219,26 @@ class LoadingView(ctx: Context, gameName: String, iconFile: java.io.File?, store
     fun set(stage: Int, done: Int, total: Int, secs: Long, heat: Int = 0) {
         val counted = (stage == 1 || stage == 2) && total > 0
         stageText.text = when (stage) {
-            1 -> tr("Preparing shaders", "Подготовка шейдеров")
-            2 -> tr("Compiling pipelines", "Компиляция пайплайнов")
-            3 -> tr("Loading the game", "Загрузка игры")
-            4 -> tr("The game is starting", "Игра запускается")
-            else -> tr("Starting", "Запуск")
+            1 -> tr("Preparing shaders", "Подготовка шейдеров", "Підготовка шейдерів")
+            2 -> tr("Compiling pipelines", "Компиляция пайплайнов", "Компіляція пайплайнів")
+            3 -> tr("Loading the game", "Загрузка игры", "Завантаження гри")
+            4 -> tr("The game is starting", "Игра запускается", "Гра запускається")
+            else -> tr("Starting", "Запуск", "Запуск")
         }
         bar.fraction = if (counted) done.toFloat() / total else -1f
-        val time = if (secs >= 60) tr("${secs / 60} min ${secs % 60} s", "${secs / 60} мин ${secs % 60} с") else tr("$secs s", "$secs с")
+        val time = if (secs >= 60) tr("${secs / 60} min ${secs % 60} s", "${secs / 60} мин ${secs % 60} с", "${secs / 60} хв ${secs % 60} с") else tr("$secs s", "$secs с", "$secs с")
         // No "0 s": the first second looks exactly like the launcher's own picture of the start ([starting]).
         detailText.text = if (counted) "${done * 100L / total} % · $done / $total · $time" else if (secs > 0) time else ""
         hintText.text = when (stage) {
             // heat: the compile governor's level (compile_gov): 2+ = fewer compile threads and rests between jobs.
             1, 2 -> if (heat >= 2) tr("The phone is hot: compiling slower so it can cool down (setting: Game → Shaders).",
-                "Телефон нагрелся: компиляция замедлена, чтобы он остыл (настройка: Игра → Шейдеры).")
+                "Телефон нагрелся: компиляция замедлена, чтобы он остыл (настройка: Игра → Шейдеры).",
+                "Телефон нагрівся: компіляцію сповільнено, щоб він охолов (налаштування: Гра → Шейдери).")
             else tr("Done once for what the game has shown so far: afterwards it runs without these stutters.",
-                "Делается один раз для того, что игра уже показывала: дальше она идёт без этих рывков.")
-            3, 4 -> if (secs >= 20) tr("A large game takes a minute or two to start.", "Большая игра запускается минуту-две.") else ""
+                "Делается один раз для того, что игра уже показывала: дальше она идёт без этих рывков.",
+                "Робиться один раз для того, що гра вже показувала: далі вона йде без цих ривків.")
+            3, 4 -> if (secs >= 20) tr("A large game takes a minute or two to start.", "Большая игра запускается минуту-две.",
+                "Велика гра запускається хвилину-дві.") else ""
             else -> ""
         }
     }

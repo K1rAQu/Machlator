@@ -317,7 +317,7 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
 
     /** A long explanation of a setting, folded under "More" so the page stays short. */
     fun help(text: String, open: Boolean = false, onToggle: (Boolean) -> Unit = {}): LinearLayout =
-        fold(tr("More", "Подробнее"), body(text, Ui.MUTED, 12.5f).apply { setPadding(0, 0, 0, dp(2)) }, open, quiet = true, onToggle = onToggle)
+        fold(tr("More", "Подробнее", "Докладніше"), body(text, Ui.MUTED, 12.5f).apply { setPadding(0, 0, 0, dp(2)) }, open, quiet = true, onToggle = onToggle)
 
     fun row(vararg views: View, gap: Int = 8): LinearLayout = LinearLayout(ctx).apply {
         orientation = LinearLayout.HORIZONTAL

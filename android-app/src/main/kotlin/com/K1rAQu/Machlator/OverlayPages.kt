@@ -107,7 +107,8 @@ internal object GamePage {
         // One button that steps through the modes (user, 2026-12-10). The pipeline rows are switched on in Debug.
         h.cycleRow("HUD", tr("Compact: frames per second and the frame time. Detailed: also CPU, GPU and memory load and " +
             "temperatures.", "Компактный: кадры в секунду и время кадра. Подробный: ещё нагрузка CPU, GPU, памяти и " +
-            "температуры."), LiveSettings.HUD_LABELS, h.live.hudMode.coerceIn(0, 2)) { i ->
+            "температуры.",
+                "Компактний: кадри за секунду і час кадру. Докладний: ще навантаження CPU, GPU, пам'яті й температури."), LiveSettings.HUD_LABELS, h.live.hudMode.coerceIn(0, 2)) { i ->
             h.live.hudMode = i
             h.save()
             h.onHudChanged()
@@ -117,18 +118,18 @@ internal object GamePage {
     @Suppress("UNUSED_PARAMETER")
     private fun hudPlace(h: OverlayHost, item: OverlayItem) {
         val live = h.live
-        h.selectRow(tr("HUD position", "Положение HUD"), "", GameHud.POSITION_LABELS, live.hudPos.coerceIn(0, 5)) { i ->
+        h.selectRow(tr("HUD position", "Положение HUD", "Розташування HUD"), "", GameHud.POSITION_LABELS, live.hudPos.coerceIn(0, 5)) { i ->
             live.hudPos = i
             h.save()
             h.onHudChanged()
         }
-        h.selectRow(tr("HUD text size", "Размер текста HUD"), "", LiveSettings.HUD_SCALE_LABELS,
+        h.selectRow(tr("HUD text size", "Размер текста HUD", "Розмір тексту HUD"), "", LiveSettings.HUD_SCALE_LABELS,
             LiveSettings.HUD_SCALES.indexOf(live.hudScale).coerceAtLeast(0)) { i ->
             live.hudScale = LiveSettings.HUD_SCALES[i]
             h.save()
             h.onHudChanged()
         }
-        h.sliderRow(tr("HUD opacity", "Непрозрачность HUD"), "", 20, 100, live.hudOpacity, 5, { "$it %" },
+        h.sliderRow(tr("HUD opacity", "Непрозрачность HUD", "Непрозорість HUD"), "", 20, 100, live.hudOpacity, 5, { "$it %" },
             onChange = { v ->
                 live.hudOpacity = v
                 h.onHudChanged()
@@ -139,15 +140,16 @@ internal object GamePage {
     @Suppress("UNUSED_PARAMETER")
     private fun panel(h: OverlayHost, item: OverlayItem) {
         val prefs = h.live.overlay
-        h.switchRow(tr("Pause while this panel is open", "Пауза, пока открыта панель"),
+        h.switchRow(tr("Pause while this panel is open", "Пауза, пока открыта панель", "Пауза, поки відкрито панель"),
             tr("The game is told its window lost the focus; most games pause, some only mute the sound.",
-                "Игре сообщается, что окно потеряло фокус: большинство игр встаёт на паузу, некоторые только глушат звук."),
+                "Игре сообщается, что окно потеряло фокус: большинство игр встаёт на паузу, некоторые только глушат звук.",
+                "Грі повідомляється, що вікно втратило фокус: більшість ігор стає на паузу, деякі лише глушать звук."),
             prefs.pauseOnOpen) { on ->
             prefs.pauseOnOpen = on
             h.save()
             h.onPanelPrefs()
         }
-        h.selectRow(tr("Panel side", "Сторона панели"), "", listOf(tr("Left", "Слева"), tr("Right", "Справа")),
+        h.selectRow(tr("Panel side", "Сторона панели", "Сторона панелі"), "", listOf(tr("Left", "Слева", "Ліворуч"), tr("Right", "Справа", "Праворуч")),
             if (prefs.leftSide) 0 else 1) { i ->
             prefs.leftSide = i == 0
             h.save()
@@ -170,29 +172,32 @@ internal object ControlsPage {
     @Suppress("UNUSED_PARAMETER")
     private fun show(h: OverlayHost, item: OverlayItem) {
         val live = h.live
-        h.switchRow(tr("On-screen controls", "Экранное управление"),
-            tr("Off: only the service buttons stay on screen.", "Выкл: на экране остаются только служебные кнопки."),
+        h.switchRow(tr("On-screen controls", "Экранное управление", "Екранне керування"),
+            tr("Off: only the service buttons stay on screen.", "Выкл: на экране остаются только служебные кнопки.",
+                "Вимк: на екрані залишаються лише службові кнопки."),
             live.padEnabled) { on ->
             live.padEnabled = on
             h.save()
             h.onPadChanged()
         }
-        h.selectRow(tr("Hide when not touched", "Скрывать без касаний"),
+        h.selectRow(tr("Hide when not touched", "Скрывать без касаний", "Ховати без дотиків"),
             tr("Hidden controls keep working: the first touch presses and brings them back.",
-                "Скрытые элементы работают: первое касание и нажимает, и возвращает их."),
+                "Скрытые элементы работают: первое касание и нажимает, и возвращает их.",
+                "Сховані елементи працюють: перший дотик і натискає, і повертає їх."),
             LiveSettings.AUTO_HIDE_LABELS, LiveSettings.AUTO_HIDE_SECONDS.indexOf(live.padAutoHideSec).coerceAtLeast(0)) { i ->
             live.padAutoHideSec = LiveSettings.AUTO_HIDE_SECONDS[i]
             h.save()
             h.onPadChanged()
         }
-        h.sliderRow(tr("Opacity", "Непрозрачность"), "", 20, 100, live.padOpacity, 5, { "$it %" },
+        h.sliderRow(tr("Opacity", "Непрозрачность", "Непрозорість"), "", 20, 100, live.padOpacity, 5, { "$it %" },
             onChange = { v ->
                 live.padOpacity = v
                 h.onPadChanged()
             },
             onDone = { h.save() })
-        h.sliderRow(tr("Size of every control", "Размер всех элементов"),
-            tr("Each control's own size is in the layout editor.", "Размер каждого элемента отдельно задаётся в редакторе раскладки."),
+        h.sliderRow(tr("Size of every control", "Размер всех элементов", "Розмір усіх елементів"),
+            tr("Each control's own size is in the layout editor.", "Размер каждого элемента отдельно задаётся в редакторе раскладки.",
+                "Розмір кожного елемента окремо задається в редакторі розкладки."),
             LiveSettings.PAD_SCALE_MIN, LiveSettings.PAD_SCALE_MAX, live.padScale, 5, { "$it %" },
             onChange = { v ->
                 live.padScale = v
@@ -204,9 +209,10 @@ internal object ControlsPage {
     @Suppress("UNUSED_PARAMETER")
     private fun look(h: OverlayHost, item: OverlayItem) {
         val live = h.live
-        h.sliderRow(tr("Look sensitivity", "Чувствительность обзора"),
+        h.sliderRow(tr("Look sensitivity", "Чувствительность обзора", "Чутливість огляду"),
             tr("The camera swipe, the camera area, a fire button that aims, a mouse stick.",
-                "Свайп обзора, зона камеры, кнопка огня с прицелом, стик мыши."),
+                "Свайп обзора, зона камеры, кнопка огня с прицелом, стик мыши.",
+                "Свайп огляду, зона камери, кнопка вогню з прицілом, стік миші."),
             LiveSettings.LOOK_SENS_MIN, LiveSettings.LOOK_SENS_MAX, live.lookSens, 10, { "$it %" },
             onChange = { v ->
                 live.lookSens = v
@@ -217,7 +223,7 @@ internal object ControlsPage {
 
     @Suppress("UNUSED_PARAMETER")
     private fun haptics(h: OverlayHost, item: OverlayItem) {
-        h.selectRow(tr("Vibration on a press", "Вибрация при нажатии"), "", LiveSettings.HAPTIC_LABELS,
+        h.selectRow(tr("Vibration on a press", "Вибрация при нажатии", "Вібрація під час натискання"), "", LiveSettings.HAPTIC_LABELS,
             h.live.padHaptics.coerceIn(0, 2)) { i ->
             h.live.padHaptics = i
             h.save()
@@ -230,28 +236,29 @@ internal object ControlsPage {
         val live = h.live
         val extras = ArrayList<OverlayRow>()
         fun paint() = extras.forEach { it.shown = live.gyroMode != 0 }
-        h.selectRow(tr("Gyroscope aiming", "Прицеливание гироскопом"),
+        h.selectRow(tr("Gyroscope aiming", "Прицеливание гироскопом", "Прицілювання гіроскопом"),
             tr("\"Marked buttons\": only while a button marked \"Gyroscope while it is on\" is held, the aim button for instance.",
-                "«С кнопками»: только пока зажата кнопка с отметкой «Гироскоп, пока включена», например прицел."),
+                "«С кнопками»: только пока зажата кнопка с отметкой «Гироскоп, пока включена», например прицел.",
+                "«З кнопками»: лише поки затиснуто кнопку з позначкою «Гіроскоп, поки увімкнена», наприклад приціл."),
             LiveSettings.GYRO_LABELS, live.gyroMode.coerceIn(0, 2)) { i ->
             live.gyroMode = i
             h.save()
             h.onPadChanged()
             paint()
         }
-        extras += h.sliderRow(tr("Gyroscope speed", "Скорость гироскопа"), "", LiveSettings.LOOK_SENS_MIN,
+        extras += h.sliderRow(tr("Gyroscope speed", "Скорость гироскопа", "Швидкість гіроскопа"), "", LiveSettings.LOOK_SENS_MIN,
             LiveSettings.LOOK_SENS_MAX, live.gyroSens, 10, { "$it %" },
             onChange = { v ->
                 live.gyroSens = v
                 h.onPadChanged()
             },
             onDone = { h.save() }).first
-        extras += h.switchRow(tr("Invert up / down", "Инверсия по вертикали"), "", live.gyroInvertY) { on ->
+        extras += h.switchRow(tr("Invert up / down", "Инверсия по вертикали", "Інверсія по вертикалі"), "", live.gyroInvertY) { on ->
             live.gyroInvertY = on
             h.save()
             h.onPadChanged()
         }.first
-        extras += h.switchRow(tr("Invert left / right", "Инверсия по горизонтали"), "", live.gyroInvertX) { on ->
+        extras += h.switchRow(tr("Invert left / right", "Инверсия по горизонтали", "Інверсія по горизонталі"), "", live.gyroInvertX) { on ->
             live.gyroInvertX = on
             h.save()
             h.onPadChanged()
@@ -270,9 +277,10 @@ internal object DebugPage {
     /** The pipeline rows of the detailed HUD (user, 2026-12-10: off unless asked for here). */
     @Suppress("UNUSED_PARAMETER")
     private fun hudPipelines(h: OverlayHost, item: OverlayItem) {
-        h.switchRow(tr("Pipelines in the HUD", "Пайплайны в HUD"),
+        h.switchRow(tr("Pipelines in the HUD", "Пайплайны в HUD", "Пайплайни в HUD"),
             tr("The detailed HUD also shows the pipeline compiler: built, waiting, compiling.",
-                "Подробный HUD показывает ещё и сборку пайплайнов: собрано, в очереди, компилируется."),
+                "Подробный HUD показывает ещё и сборку пайплайнов: собрано, в очереди, компилируется.",
+                "Докладний HUD показує ще й збирання пайплайнів: зібрано, у черзі, компілюється."),
             h.live.hudPipelines) { on ->
             h.live.hudPipelines = on
             h.save()
@@ -283,22 +291,26 @@ internal object DebugPage {
     /** What every render pass of one frame wrote (PROBE lines in the log), for a black or broken picture. */
     @Suppress("UNUSED_PARAMETER")
     private fun frameProbe(h: OverlayHost, item: OverlayItem) {
-        val b = h.ui.ghost(tr("Probe", "Снять"), Ui.ACCENT) {
+        val b = h.ui.ghost(tr("Probe", "Снять", "Зняти"), Ui.ACCENT) {
             val ok = h.onFrameProbe("panel")
-            h.toast(if (ok) tr("The next frame is probed: PROBE / PROBETEX lines in the log", "Следующий кадр будет снят: строки PROBE / PROBETEX в логе")
-            else tr("No probe: one is still pending, or the log folder is unknown", "Снимка не будет: предыдущий ещё не снят или папка логов неизвестна"))
+            h.toast(if (ok) tr("The next frame is probed: PROBE / PROBETEX lines in the log", "Следующий кадр будет снят: строки PROBE / PROBETEX в логе",
+                "Наступний кадр буде знято: рядки PROBE / PROBETEX у лозі")
+            else tr("No probe: one is still pending, or the log folder is unknown", "Снимка не будет: предыдущий ещё не снят или папка логов неизвестна",
+                "Знімка не буде: попередній ще не знято або папка логів невідома"))
             h.close()
         }
-        h.row(tr("Frame probe", "Снимок кадра"),
+        h.row(tr("Frame probe", "Снимок кадра", "Знімок кадру"),
             tr("Writes what every pass of the next frame drew and read to the log (PROBE / PROBETEX lines), for a black or " +
                 "broken picture. The panel closes; the picture stutters for a few seconds.",
                 "Записывает в лог, что нарисовал и прочитал каждый проход следующего кадра (строки PROBE / PROBETEX): для " +
-                "чёрной или сломанной картинки. Панель закроется, картинка на несколько секунд подтормозит."), b)
+                "чёрной или сломанной картинки. Панель закроется, картинка на несколько секунд подтормозит.",
+                "Записує в лог, що намалював і прочитав кожен прохід наступного кадру (рядки PROBE / PROBETEX): для чорної " +
+                "чи зламаної картинки. Панель закриється, картинка на кілька секунд пригальмує."), b)
     }
 
     /** The last lines of the runtime log, refreshed while the block is open. */
     private fun logTail(h: OverlayHost, item: OverlayItem) {
-        val c = h.foldRow(item.id, tr("Log: last lines", "Лог: последние строки"))
+        val c = h.foldRow(item.id, tr("Log: last lines", "Лог: последние строки", "Лог: останні рядки"))
         // A log is read line by line and compared by column: the one place of the overlay where the monospaced face belongs.
         val text = TextView(h.activity).apply {
             setTextColor(Ui.MUTED)
@@ -310,32 +322,35 @@ internal object DebugPage {
         }
         c.addView(text)
         if (h.facts.logPath.isNotEmpty()) {
-            c.addView(h.ui.body(tr("File: ${h.facts.logPath}", "Файл: ${h.facts.logPath}"), Ui.DIM, 12f))
+            c.addView(h.ui.body(tr("File: ${h.facts.logPath}", "Файл: ${h.facts.logPath}", "Файл: ${h.facts.logPath}"), Ui.DIM, 12f))
         }
         h.ticks += {
-            if (c.visibility == View.VISIBLE) text.text = MachlatorJni.nativeGetRecentLog(LOG_LINES).ifEmpty { tr("(nothing yet)", "(пока пусто)") }
+            if (c.visibility == View.VISIBLE) text.text = MachlatorJni.nativeGetRecentLog(LOG_LINES).ifEmpty { tr("(nothing yet)", "(пока пусто)",
+                "(поки порожньо)") }
         }
     }
 
     /** What this run was started with: the facts a report about a problem needs (the only place they are shown). */
     private fun runInfo(h: OverlayHost, item: OverlayItem) {
         val f = h.facts
-        val c = h.foldRow(item.id, tr("This run", "Этот запуск"))
+        val c = h.foldRow(item.id, tr("This run", "Этот запуск", "Цей запуск"))
         fun row(key: String, value: String) = c.addView(h.ui.stat(key, value, Ui.TEXT))
         row("Machlator", f.version.ifEmpty { "?" })
-        if (f.gameName.isNotEmpty()) row(tr("Game", "Игра"), f.gameName)
-        row(tr("Game profile", "Профиль игры"), f.profileId.ifEmpty { tr("none", "нет") })
-        row(tr("Render size", "Размер рендера"), OverlayModel.resolutionText(f.renderWidth, f.renderHeight))
-        row(tr("Vulkan driver", "Драйвер Vulkan"), f.driver.ifEmpty { tr("system", "системный") })
-        if (f.gameRamMb > 0) row(tr("Memory told to the game", "Память, сообщаемая игре"), tr("${f.gameRamMb / 1024} GB", "${f.gameRamMb / 1024} ГБ"))
-        row(tr("MetalFX in the game", "MetalFX в игре"), when {
-            !f.mfxKnown -> tr("not searched yet", "ещё не проверено")
-            f.mfxUpscaler && f.mfxFrameGen -> tr("upscaler, frame generation", "апскейлер, генерация кадров")
-            f.mfxUpscaler -> tr("upscaler", "апскейлер")
-            f.mfxFrameGen -> tr("frame generation", "генерация кадров")
-            else -> tr("none", "нет")
+        if (f.gameName.isNotEmpty()) row(tr("Game", "Игра", "Гра"), f.gameName)
+        row(tr("Game profile", "Профиль игры", "Профіль гри"), f.profileId.ifEmpty { tr("none", "нет", "немає") })
+        row(tr("Render size", "Размер рендера", "Розмір рендера"), OverlayModel.resolutionText(f.renderWidth, f.renderHeight))
+        row(tr("Vulkan driver", "Драйвер Vulkan", "Драйвер Vulkan"), f.driver.ifEmpty { tr("system", "системный", "системний") })
+        if (f.gameRamMb > 0) row(tr("Memory told to the game", "Память, сообщаемая игре", "Пам'ять, яку повідомлено грі"), tr("${f.gameRamMb / 1024} GB", "${f.gameRamMb / 1024} ГБ",
+            "${f.gameRamMb / 1024} ГБ"))
+        row(tr("MetalFX in the game", "MetalFX в игре", "MetalFX у грі"), when {
+            !f.mfxKnown -> tr("not searched yet", "ещё не проверено", "ще не перевірено")
+            f.mfxUpscaler && f.mfxFrameGen -> tr("upscaler, frame generation", "апскейлер, генерация кадров", "апскейлер, генерація кадрів")
+            f.mfxUpscaler -> tr("upscaler", "апскейлер", "апскейлер")
+            f.mfxFrameGen -> tr("frame generation", "генерация кадров", "генерація кадрів")
+            else -> tr("none", "нет", "немає")
         })
-        row("LSFG", if (f.frameGenLaunched) tr("Lossless.dll handed over", "Lossless.dll передан") else tr("no Lossless.dll", "нет Lossless.dll"))
-        if (f.warmupRun) row(tr("Kind of run", "Вид запуска"), tr("shader warm-up", "прогрев шейдеров"))
+        row("LSFG", if (f.frameGenLaunched) tr("Lossless.dll handed over", "Lossless.dll передан", "Lossless.dll передано") else tr("no Lossless.dll", "нет Lossless.dll",
+            "немає Lossless.dll"))
+        if (f.warmupRun) row(tr("Kind of run", "Вид запуска", "Вид запуску"), tr("shader warm-up", "прогрев шейдеров", "прогрів шейдерів"))
     }
 }

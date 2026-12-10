@@ -80,7 +80,7 @@ object GogStore {
     /** Tokens that are good for a while yet; GOG's access token lives about an hour and is renewed here. */
     @Synchronized
     private fun valid(ctx: Context): GogSession.Tokens {
-        val t = tokens ?: throw IllegalStateException(tr("Not signed in to GOG", "Нет входа в GOG"))
+        val t = tokens ?: throw IllegalStateException(tr("Not signed in to GOG", "Нет входа в GOG", "Немає входу в GOG"))
         if (t.access.isNotEmpty() && t.expiresAt - System.currentTimeMillis() > 5 * 60_000) return t
         return try {
             session.refresh(t).also { save(ctx, it) }
@@ -91,7 +91,7 @@ object GogStore {
                 tokens = null
                 auth = Auth.SIGNED_OUT
             }
-            throw IllegalStateException(tr("GOG did not renew the sign-in: ", "GOG не продлил вход: ") + e.message)
+            throw IllegalStateException(tr("GOG did not renew the sign-in: ", "GOG не продлил вход: ", "GOG не продовжив вхід: ") + e.message)
         }
     }
 
@@ -345,12 +345,14 @@ object GogStore {
     /** For a download kept from before: the build is read again, then it goes on from what is on disk. */
     private val preparer = StoreJob.Preparer { ctx, job, done ->
         val game = games.firstOrNull { it.id == job.id }
-        if (game == null) done(null, null, tr("The game is no longer in the list: refresh the library", "Игры уже нет в списке: обновите список"))
+        if (game == null) done(null, null, tr("The game is no longer in the list: refresh the library", "Игры уже нет в списке: обновите список",
+            "Гри вже немає у списку: оновіть список"))
         else worker("resume") {
             try {
                 val dest = File(job.dest)
                 val p = prepareNow(ctx.applicationContext, game, dest.parentFile ?: dest, job.prep, adopt = false)
-                if (p.remaining > 0 && p.free < p.room) done(null, null, tr("Not enough room to continue", "Не хватает места, чтобы продолжить"))
+                if (p.remaining > 0 && p.free < p.room) done(null, null, tr("Not enough room to continue", "Не хватает места, чтобы продолжить",
+                    "Не вистачає місця, щоб продовжити"))
                 else done(p.plan, p.gog, null)
             } catch (e: StorePrep.Cancelled) {
                 log("resume: stopped by the player")
