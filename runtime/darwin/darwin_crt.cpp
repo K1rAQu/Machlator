@@ -572,7 +572,8 @@ char* darwin_strncpy_chk(char* dst, const char* src, size_t n, size_t /*dstlen*/
 char* darwin_strcat_chk(char* dst, const char* src, size_t /*dstlen*/) {
     return std::strcat(dst, src);
 }
-int darwin_sprintf_chk(char* str, int /*flag*/, size_t /*strlen*/, const char* fmt, ...) {
+// Registered only in a build that is not for arm64 (the #else of the table below); arm64 takes the variadic shim.
+[[maybe_unused]] int darwin_sprintf_chk(char* str, int /*flag*/, size_t /*strlen*/, const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     int r = std::vsprintf(str, fmt, ap);
