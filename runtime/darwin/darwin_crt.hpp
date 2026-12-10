@@ -14,4 +14,16 @@ void register_darwin_symbols(
     loader::DyldRuntime* dyld,
     const std::string& executable_path);
 
+// The game's exit(): what it registered with atexit / __cxa_atexit is kept here, apart from the host C library's list,
+// because the process also holds this runtime, the app and the Vulkan driver, whose threads go on running. The host's
+// exit() would destroy their static objects under them (Valheim, log 20261210_212527: exit(0) ended in "FORTIFY:
+// pthread_mutex_lock called on a destroyed mutex" and SIGABRT on ten threads). guest_exit runs the game's handlers, last
+// registered first, flushes stdio, calls the hook and ends the process with _exit.
+int guest_cxa_atexit(void (*func)(void*), void* arg, void* dso_handle);
+[[noreturn]] void guest_exit(int code);
+// exec: the old program's handlers do not run and are gone, as on macOS.
+void forget_guest_exit_handlers();
+// Called right before the process ends (the runner puts the GPU's power settings back there).
+void set_process_end_hook(void (*hook)());
+
 }  // namespace machlator::darwin

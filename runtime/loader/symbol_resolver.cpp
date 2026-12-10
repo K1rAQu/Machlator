@@ -107,6 +107,21 @@ void SymbolResolver::reserve_macho_exports(size_t strong, size_t weak) {
     if (weak) macho_weak_exports_.reserve(macho_weak_exports_.size() + weak);
 }
 
+void SymbolResolver::forget_macho_exports(const std::vector<std::pair<uintptr_t, uintptr_t>>& ranges) {
+    WriteLock lock(tables_lock_);
+    macho_strong_exports_.clear();
+    macho_weak_exports_.clear();
+    for (auto& [lib, symbols] : lib_symbols_) {
+        std::erase_if(symbols, [&ranges](const auto& entry) {
+            const auto a = reinterpret_cast<uintptr_t>(entry.second);
+            for (const auto& [start, end] : ranges) {
+                if (a >= start && a < end) return true;
+            }
+            return false;
+        });
+    }
+}
+
 SymbolResolver::ExportNameStats SymbolResolver::export_name_stats() const {
     ReadLock lock(tables_lock_);
     return name_stats_;

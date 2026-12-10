@@ -37,6 +37,7 @@
 #include "../core/logger.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "darwin_abi.hpp"
+#include "darwin_crt.hpp"
 #include "../vfs/net_vfs.hpp"
 
 #include <fcntl.h>
@@ -51,7 +52,6 @@ void __cxa_end_catch();
 void __cxa_rethrow();
 void __cxa_bad_typeid();
 void __cxa_pure_virtual();
-int __cxa_atexit(void (*func)(void*), void* arg, void* dso_handle);
 int __cxa_guard_acquire(uint64_t* guard);
 void __cxa_guard_release(uint64_t* guard);
 void __cxa_guard_abort(uint64_t* guard);
@@ -2193,7 +2193,7 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("___cxa_rethrow", &__cxa_rethrow);
     reg("___cxa_bad_typeid", &__cxa_bad_typeid);
     reg("___cxa_pure_virtual", &__cxa_pure_virtual);
-    reg("___cxa_atexit", &__cxa_atexit);
+    reg("___cxa_atexit", &guest_cxa_atexit);  // the game's own list, not the host's (darwin_crt.hpp)
     // Own implementation (see guard:: above): the NDK's aborts on a nested acquisition that UE5 busy waits reach.
     reg("___cxa_guard_acquire", &mlr_cxa_guard_acquire);
     reg("___cxa_guard_release", &mlr_cxa_guard_release);

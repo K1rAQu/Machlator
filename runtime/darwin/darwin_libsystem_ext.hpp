@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "../loader/symbol_resolver.hpp"
 
@@ -14,8 +15,8 @@ namespace machlator::darwin {
 //   and keeps its registers; get/make/setcontext with the Darwin ucontext layout (libplatform's arm64 code);
 //   pthread *_np queries; mach_vm_remap, host_page_size, mlock; POSIX calls whose structures or constants differ
 //   (utimes, futimens, setitimer, termios, getifaddrs with sa_len, sendmsg / recvmsg control messages, uname, confstr,
-//   struct passwd); regex; clonefile / copyfile; exec / posix_spawn as the errors macOS gives for a program that cannot
-//   run; ncurses' terminal set-up and curl_global_init.
+//   struct passwd); regex; clonefile / copyfile; exec of another macOS program (set_exec_handler), posix_spawn as the error macOS
+//   gives for a program that cannot run; ncurses' terminal set-up and curl_global_init.
 void register_libsystem_ext(loader::SymbolResolver& resolver);
 
 // The user's language and region as macOS names them, from the phone's locale (MACHLATOR_LOCALE, a BCP 47 tag the
@@ -50,6 +51,14 @@ int mach_thread_abort(uint32_t tid, bool safely);
 // takes GC_stackbottom from pthread_get_stackaddr_np) would otherwise walk from the game stack into unrelated memory.
 // lo = nullptr clears it.
 void set_thread_stack_override(void* lo, size_t size);
+
+// exec*(): Android's kernel cannot run a Mach-O file, so the runner starts the new program in this process, in place of
+// the calling one. `prepare` gets the program's Android path, its arguments (argv[0] first) and, from execve / execle,
+// its environment ("KEY=VALUE"; has_env = false: the current one stays). It answers a Darwin errno, which the caller
+// gets, or 0: then `commit` is called with nothing of ours left on the stack to destroy, and does not return.
+using ExecPrepareFn = int (*)(const std::string& path, std::vector<std::string> argv, std::vector<std::string> envp,
+                              bool has_env);
+void set_exec_handler(ExecPrepareFn prepare, void (*commit)());
 
 }  // namespace machlator::darwin
 

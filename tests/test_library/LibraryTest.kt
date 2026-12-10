@@ -203,6 +203,55 @@ private fun testGameGuide(tmp: File) {
     tmp.deleteRecursively()
 }
 
+// Valheim (Steam): CFBundleExecutable "load" execl()s a program of the bundle Contents/Game/valheim.app.
+private fun testStubLauncher(tmp: File) {
+    println("-- stub launcher (synthetic bundle)")
+    tmp.deleteRecursively()
+    val app = File(tmp, "valheim_Steam.app")
+    val inner = File(app, "Contents/Game/valheim.app")
+    fun plist(dir: File, exe: String, id: String, extra: String = "") = File(dir, "Contents/Info.plist").writeText(
+        """<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>$exe</string>
+        <key>CFBundleIdentifier</key><string>$id</string>$extra</dict></plist>""")
+    val load = File(app, "Contents/MacOS/load").apply { parentFile.mkdirs() }
+    val game = File(inner, "Contents/MacOS/Valheim").apply { parentFile.mkdirs() }
+    File(inner, "Contents/Frameworks").mkdirs()
+    File(inner, "Contents/Frameworks/UnityPlayer.dylib").writeBytes(thinArm64(6))
+    File(inner, "Contents/Frameworks/libsteam_api.dylib").writeBytes(thinArm64(6))
+    plist(app, "load", "com.coffeestain.valheim-steam")
+    plist(inner, "Valheim", "com.test.valheim", "<key>CFBundleGetInfoString</key><string>Unity Player version 6000.0.61f1 (abc).</string>")
+    game.writeBytes(thinArm64(MachO.MH_EXECUTE))
+    fun launcher(vararg strings: String) = load.writeBytes(thinArm64(MachO.MH_EXECUTE) +
+        strings.joinToString("\u0000", "\u0000", "\u0000").toByteArray(Charsets.ISO_8859_1))
+    fun exe() = MacBundles.inspect(app)?.executable?.absoluteFile
+
+    launcher("xattr -cr '%s/../Game'", "%s/../Game/valheim.app/Contents/MacOS/Valheim", "_execl", "_system")
+    val b = MacBundles.inspect(app)
+    eq("stub: the game's executable", b?.executable?.absoluteFile, game.absoluteFile)
+    eq("stub: the outer bundle stays the game's", b?.bundleId, "com.coffeestain.valheim-steam")
+    eq("stub: app dir", b?.appDir, app.absoluteFile)
+    eq("stub: problem", b?.problem, null)
+    eq("stub: engine of the nested bundle", b?.engine, "Unity 6000.0.61f1")
+    eq("stub: store of the nested bundle", b?.store, "Steam")
+    eq("stub: one thing to start", MacBundles.launchTargets(app).map { it.file to it.main }, listOf(game.absoluteFile to true))
+    launcher("%s/VALHEIM.app/Contents/MacOS/%s", "_execv")
+    eq("stub: another case, the name a format", exe(), game.absoluteFile)
+    // Not such a launcher: the bundle's own executable, as before.
+    launcher("%s/../Game/valheim.app/Contents/MacOS/Valheim", "_system")
+    eq("no exec import", exe(), load.absoluteFile)
+    launcher("%s/../Game/other.app/Contents/MacOS/Valheim", "_execl")
+    eq("the named bundle is missing", exe(), load.absoluteFile)
+    launcher("%s/../Game/valheim.app/Contents/MacOS/CrashReporter", "_execl")
+    File(game.parentFile, "CrashReporter").writeBytes(thinArm64(MachO.MH_EXECUTE))
+    eq("a tool is not the game", exe(), load.absoluteFile)
+    launcher("%s/../Game/valheim.app/Contents/MacOS/Valheim", "_execl", "x".repeat(1 shl 20))
+    eq("a large executable is a game, not a launcher", exe(), load.absoluteFile)
+    // The program it starts has no arm64 code: the reason names that program.
+    launcher("%s/../Game/valheim.app/Contents/MacOS/Valheim", "_execl")
+    game.writeBytes(byteArrayOf(0xCF.toByte(), 0xFA.toByte(), 0xED.toByte(), 0xFE.toByte(), 0x07, 0, 0, 1) + ByteArray(64))
+    check("x86_64 only: the problem says so", MacBundles.inspect(app)?.problem?.contains("x86_64 only") == true)
+    tmp.deleteRecursively()
+}
+
 private fun testIcns() {
     println("-- icns")
     check("not an icns", Icns.bestPng("hello, this is not an icon".toByteArray()) == null)
@@ -219,6 +268,7 @@ fun main(args: Array<String>) {
     testIcns()
     testGeneratedPlists(generated)
     testGameGuide(File(generated, "gameguide"))
+    testStubLauncher(File(generated, "stub"))
     var games = 0
     for (arg in args.drop(1)) {
         val (key, path) = arg.split("=", limit = 2)

@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "../core/thread_annotations.hpp"
@@ -62,6 +63,10 @@ public:
                                bool index_by_library = true, bool name_in_image = false);
     // Room for that many more strong / weak exports in the flat tables (no rehash while an image registers).
     void reserve_macho_exports(size_t strong, size_t weak);
+
+    // Another program takes this one's place (exec): the exports of the images in `ranges` (start, end) are no longer
+    // found by any lookup. The images stay mapped; what the runtime itself registered stays.
+    void forget_macho_exports(const std::vector<std::pair<uintptr_t, uintptr_t>>& ranges);
 
     struct ExportNameStats {
         size_t in_image = 0;        // flat-table keys that are views into a mapped image

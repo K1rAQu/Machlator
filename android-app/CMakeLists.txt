@@ -88,6 +88,7 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/graphics/metal/compile_governor.cpp"
     "${RUNTIME_DIR}/graphics/metal/metal_runtime.cpp"
     "${RUNTIME_DIR}/game/game_runner.cpp"
+    "${RUNTIME_DIR}/game/program_image.cpp"
     "${RUNTIME_DIR}/game/game_profile.cpp"
     "${RUNTIME_DIR}/game/runner_markers.cpp"
     "${RUNTIME_DIR}/game/verified_patch.cpp"

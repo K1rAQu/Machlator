@@ -41,6 +41,12 @@ public:
     LoadedImage* load_image(const std::string& path, std::string& out_error, bool run_inits = true);
     void run_all_initializers();
 
+    // Another program takes this one's place (exec): the next load_image starts a new image list, with its executable
+    // as image 0 and its own @executable_path and run paths. The old images stay mapped (threads of the old program may
+    // still run in them, pointers of theirs may be registered with the runtime) but no lookup finds them any more;
+    // crash reports still name their addresses.
+    void begin_new_program();
+
     LoadedImage* find_loaded(const std::string& path_or_name) const;
     void* lookup_symbol(LoadedImage* image, const std::string& name) const;
 
@@ -77,6 +83,7 @@ private:
     // Expanded LC_RPATH entries of every image loaded so far (resolve_dylib_path).
     std::vector<std::string> extra_rpaths_;
     std::vector<std::unique_ptr<LoadedImage>> images_;
+    std::vector<std::unique_ptr<LoadedImage>> retired_images_;  // of programs replaced by begin_new_program
     std::unordered_map<std::string, LoadedImage*> by_basename_;
     std::unordered_set<std::string> loading_;  // basenames whose dependencies are being loaded (cycle guard)
     uint64_t next_image_id_ = 1;

@@ -281,6 +281,22 @@ void DyldRuntime::run_all_initializers() {
     }
 }
 
+void DyldRuntime::begin_new_program() {
+    std::lock_guard lock(mtx_);
+    std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
+    ranges.reserve(images_.size());
+    for (auto& img : images_) {
+        const auto start = static_cast<uintptr_t>(img->base);
+        ranges.emplace_back(start, start + img->span_size);
+        retired_images_.push_back(std::move(img));
+    }
+    images_.clear();
+    by_basename_.clear();
+    extra_rpaths_.clear();
+    executable_dir_.clear();
+    resolver_.forget_macho_exports(ranges);
+}
+
 LoadedImage* DyldRuntime::find_loaded(const std::string& path_or_name) const {
     std::lock_guard lock(mtx_);
     auto it = by_basename_.find(dylib_basename(path_or_name));

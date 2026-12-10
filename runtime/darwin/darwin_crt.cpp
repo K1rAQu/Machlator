@@ -11,6 +11,7 @@
 #include <mutex>
 #include <unordered_set>
 #include <unordered_map>
+#include <vector>
 #include <cmath>
 #include <csetjmp>
 #include <csignal>
@@ -50,6 +51,55 @@
 #include "../vfs/net_vfs.hpp"
 
 namespace machlator::darwin {
+
+namespace {
+struct ExitHandler {
+    void (*func)(void*);
+    void* arg;
+};
+// Never destroyed: a handler may register another one, and other threads may still call atexit while the process ends.
+std::mutex& exit_handlers_mutex() {
+    static auto* m = new std::mutex;
+    return *m;
+}
+std::vector<ExitHandler>& exit_handlers() {
+    static auto* v = new std::vector<ExitHandler>;
+    return *v;
+}
+std::atomic<void (*)()> g_process_end_hook{nullptr};
+}  // namespace
+
+int guest_cxa_atexit(void (*func)(void*), void* arg, void*) {
+    if (!func) return -1;
+    std::lock_guard lock(exit_handlers_mutex());
+    exit_handlers().push_back({func, arg});
+    return 0;
+}
+
+void forget_guest_exit_handlers() {
+    std::lock_guard lock(exit_handlers_mutex());
+    exit_handlers().clear();
+}
+
+void set_process_end_hook(void (*hook)()) { g_process_end_hook = hook; }
+
+void guest_exit(int code) {
+    // One handler at a time, without the lock: a handler may register another or call exit() itself (the rest then run).
+    for (;;) {
+        ExitHandler h{};
+        {
+            std::lock_guard lock(exit_handlers_mutex());
+            if (exit_handlers().empty()) break;
+            h = exit_handlers().back();
+            exit_handlers().pop_back();
+        }
+        h.func(h.arg);
+    }
+    std::fflush(nullptr);
+    if (auto* hook = g_process_end_hook.load()) hook();
+    machlator::flush_log();
+    ::_exit(code);
+}
 
 // Declarations of wrappers defined in other runtime/darwin/*.cpp translation units
 void init_darwin_sys_context(loader::DyldRuntime* dyld, const std::string& exe_path);
@@ -1691,7 +1741,7 @@ void register_darwin_symbols(
         // The logger writes from its own thread; without this the line (and the ones before it) can be lost when the
         // process ends, and a run that the game ended itself looks like a silent kill.
         machlator::flush_log();
-        std::exit(code);
+        guest_exit(code);
     });
     // _exit(code): ends the process at once, without atexit handlers or stdio flushing (Control imports it).
     reg("__exit", +[](int code) {
@@ -1700,7 +1750,9 @@ void register_darwin_symbols(
         machlator::flush_log();
         ::_exit(code);
     });
-    reg("_atexit", &std::atexit);
+    reg("_atexit", +[](void (*func)()) -> int {
+        return guest_cxa_atexit([](void* f) { reinterpret_cast<void (*)()>(f)(); }, reinterpret_cast<void*>(func), nullptr);
+    });
     reg("_popen", +[](const char* cmd, const char*) -> FILE* {
         if (cmd && (std::strstr(cmd, "SPDisplaysDataType") || std::strstr(cmd, "system_profiler"))) {
             static const char kResp[] = "      Chipset Model: Apple M2 Max\n";

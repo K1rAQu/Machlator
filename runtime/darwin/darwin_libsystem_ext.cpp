@@ -175,7 +175,27 @@ __asm__(
     "    ldr x0, [sp, #16]\n"
     "    ldp x29, x30, [sp], #32\n"
     "    ret\n"
-    ".size mlr_darwin_sem_open, .-mlr_darwin_sem_open\n");
+    ".size mlr_darwin_sem_open, .-mlr_darwin_sem_open\n"
+    "\n"
+    // execl / execlp / execle(path, arg0, ...): arg1 and what follows, up to the null pointer (and execle's environment
+    // behind it), are variadic: on the stack. lr stays the caller's.
+    ".globl mlr_darwin_execl\n"
+    ".type mlr_darwin_execl, %function\n"
+    ".p2align 2\n"
+    "mlr_darwin_execl:\n"
+    "    mov x2, sp\n"
+    "    b mlr_execl_stk\n"
+    ".size mlr_darwin_execl, .-mlr_darwin_execl\n"
+    "\n"
+    ".globl mlr_darwin_execle\n"
+    ".type mlr_darwin_execle, %function\n"
+    ".p2align 2\n"
+    "mlr_darwin_execle:\n"
+    "    mov x2, sp\n"
+    "    b mlr_execle_stk\n"
+    ".size mlr_darwin_execle, .-mlr_darwin_execle\n");
+extern "C" int mlr_darwin_execl(const char* path, const char* arg0);
+extern "C" int mlr_darwin_execle(const char* path, const char* arg0);
 extern "C" void mlr_darwin_makecontext();
 extern "C" void* mlr_darwin_sem_open();
 
@@ -2087,8 +2107,10 @@ int getitimer_impl(int which, DarwinTimeval* ov) {
 }
 
 // --- exec / posix_spawn: the program named is a macOS executable (or a path of the Mac); Android's kernel cannot run a
-// Mach-O file. macOS's own answers for that: ENOENT when the path does not exist, ENOEXEC / EBADARCH for a file it
-// cannot run. LLVM's ExecuteAndWait (libmetalirconverter) reports the error to its caller.
+// Mach-O file. exec replaces the calling program, and the runner does that inside this process (set_exec_handler): a
+// small launcher in front of the game (Valheim's Contents/MacOS/load, 0.3.12 log 20261210_205458) ends in one.
+// posix_spawn would need a second process beside this one: macOS's own answers for a program that cannot run, ENOENT
+// when the path does not exist, else ENOEXEC. LLVM's ExecuteAndWait (libmetalirconverter) reports it to its caller.
 int exec_error(const char* path, const char* what, const void* caller) {
     const std::string host = path ? remap_darwin_path(path) : std::string();
     struct stat st {};
@@ -2097,18 +2119,68 @@ int exec_error(const char* path, const char* what, const void* caller) {
              caller_text(caller).c_str(), exists ? "ENOEXEC" : "ENOENT");
     return exists ? kDarwinENOEXEC : kDarwinENOENT;
 }
-int execv_impl(const char* path, char* const*) {
-    set_err(exec_error(path, "execv", __builtin_return_address(0)));
+ExecPrepareFn g_exec_prepare = nullptr;  // set before the game runs
+void (*g_exec_commit)() = nullptr;
+
+std::vector<std::string> string_list(char* const* list) {
+    std::vector<std::string> out;
+    for (; list && *list; ++list) out.emplace_back(*list);
+    return out;
+}
+// True when the runner takes the program: every object made here is gone when this returns, so exec_commit may leave the
+// stack without unwinding it. False: errno is set.
+[[gnu::noinline]] bool exec_accepted(const char* what, const char* path, char* const* argv, char* const* envp,
+                                     bool has_env, const void* caller) {
+    if (!path || !*path) {
+        set_err(kDarwinENOENT);
+        return false;
+    }
+    if (!g_exec_prepare || !g_exec_commit) {
+        set_err(exec_error(path, what, caller));
+        return false;
+    }
+    MLR_LOGI(kTag, "%s('%s') from %s", what, path, caller_text(caller).c_str());
+    const int err = g_exec_prepare(remap_darwin_path(path), string_list(argv), string_list(envp), has_env);
+    if (err != 0) set_err(err);
+    return err == 0;
+}
+// execl's arguments as one array: arg0, then the stack's up to the null pointer. `after` = what follows that pointer.
+[[gnu::noinline]] bool execl_accepted(const char* what, const char* path, const char* arg0, char* const* stack,
+                                      bool with_env, const void* caller) {
+    std::vector<char*> argv;
+    char* const* after = stack;
+    if (arg0) {
+        argv.push_back(const_cast<char*>(arg0));
+        while (*after) argv.push_back(*after++);
+        ++after;
+    }
+    argv.push_back(nullptr);
+    char* const* envp = with_env ? *reinterpret_cast<char* const* const*>(after) : nullptr;
+    return exec_accepted(what, path, argv.data(), envp, with_env, caller);
+}
+
+int execv_impl(const char* path, char* const* argv) {
+    if (exec_accepted("execv", path, argv, nullptr, false, __builtin_return_address(0))) g_exec_commit();
     return -1;
 }
-int execve_impl(const char* path, char* const*, char* const*) {
-    set_err(exec_error(path, "execve", __builtin_return_address(0)));
+int execve_impl(const char* path, char* const* argv, char* const* envp) {
+    if (exec_accepted("execve", path, argv, envp, true, __builtin_return_address(0))) g_exec_commit();
     return -1;
 }
-int execl_impl(const char* path, const char*) {
-    set_err(exec_error(path, "execl", __builtin_return_address(0)));
+}  // namespace
+extern "C" int mlr_execl_stk(const char* path, const char* arg0, char* const* stack) {
+    if (execl_accepted("execl", path, arg0, stack, false, __builtin_return_address(0))) g_exec_commit();
     return -1;
 }
+extern "C" int mlr_execle_stk(const char* path, const char* arg0, char* const* stack) {
+    if (execl_accepted("execle", path, arg0, stack, true, __builtin_return_address(0))) g_exec_commit();
+    return -1;
+}
+void set_exec_handler(ExecPrepareFn prepare, void (*commit)()) {
+    g_exec_prepare = prepare;
+    g_exec_commit = commit;
+}
+namespace {
 int posix_spawn_impl(pid_t* pid, const char* path, const void*, const void*, char* const*, char* const*) {
     if (pid) *pid = 0;
     return exec_error(path, "posix_spawn", __builtin_return_address(0));  // posix_spawn returns the error number
@@ -2425,7 +2497,9 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     // Processes
     reg(sys, "_execv", &execv_impl);
     reg(sys, "_execve", &execve_impl);
-    reg(sys, "_execl", &execl_impl);
+    reg(sys, "_execl", &mlr_darwin_execl);
+    reg(sys, "_execlp", &mlr_darwin_execl);
+    reg(sys, "_execle", &mlr_darwin_execle);
     reg(sys, "_execvp", &execv_impl);
     reg(sys, "_posix_spawn", &posix_spawn_impl);
     reg(sys, "_posix_spawnp", &posix_spawn_impl);

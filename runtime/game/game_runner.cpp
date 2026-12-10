@@ -2,12 +2,14 @@
 #include "cpu_compat.hpp"
 #include "engine_module.hpp"
 #include "game_profile.hpp"
+#include "program_image.hpp"
 #include "runner_markers.hpp"
 #include "verified_patch.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <csetjmp>
 #include <csignal>
 #include <cstdio>
 #include <cctype>
@@ -17,6 +19,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fstream>
 #include <iterator>
 #include <link.h>
 #include <malloc.h>
@@ -24,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <poll.h>
+#include <sstream>
 #include <string>
 #include <time.h>
 #include <unordered_map>
@@ -113,6 +117,10 @@ __asm__(
 #else
 extern "C" void mlr_call_on_stack(void* arg, void (*fn)(void*), void*) { fn(arg); }
 #endif
+
+namespace machlator::darwin {
+void init_darwin_sys_context(loader::DyldRuntime* dyld, const std::string& exe_path);  // darwin_sysctl_env.cpp
+}
 
 namespace machlator::game {
 namespace {
@@ -1136,6 +1144,138 @@ struct GameStart {
     int ret;
 };
 
+// --- The Unity player's own log, copied into this one ----------------------------------------------------------------
+// <log>_unity.log is the file that says why a Unity game stands still (a C# exception, a library that refused to start),
+// and a player sends this log without it (Valheim, logs 20261210_212527 and 214431). Every different line goes here
+// once, up to a limit: an exception thrown every frame repeats the same lines.
+class UnityLogCopy {
+public:
+    void start(const std::string& path) {
+        {
+            std::lock_guard lock(mtx_);
+            if (!path_.empty()) return;
+            path_ = path;
+        }
+        std::thread([this] {
+            pthread_setname_np(pthread_self(), "mlr-unity-log");
+            while (copy_new(false)) std::this_thread::sleep_for(std::chrono::seconds(1));
+        }).detach();
+    }
+    // The end of the process: what the player wrote last, without waiting for a copy in progress.
+    void finish() {
+        if (mtx_.try_lock()) {
+            mtx_.unlock();
+            copy_new(true);
+        }
+    }
+
+private:
+    static constexpr size_t kMaxLines = 1500;
+
+    bool copy_new(bool last) {
+        std::lock_guard lock(mtx_);
+        if (path_.empty() || lines_ >= kMaxLines) return false;
+        const int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return true;  // not created yet
+        char buf[16384];
+        ssize_t n = 0;
+        while (lines_ < kMaxLines && (n = ::pread(fd, buf, sizeof(buf), pos_)) > 0) {
+            pos_ += n;
+            for (ssize_t i = 0; i < n; ++i) {
+                if (buf[i] == '\n') {
+                    put_line();
+                } else if (buf[i] != '\r' && line_.size() < 600) {
+                    line_ += buf[i];
+                }
+            }
+        }
+        ::close(fd);
+        if (last) put_line();
+        return lines_ < kMaxLines;
+    }
+    void put_line() {
+        if (line_.find_first_not_of(" \t") != std::string::npos && lines_ < kMaxLines &&
+            seen_.insert(std::hash<std::string>{}(line_)).second) {
+            MLR_LOGI("MLR_UNITY", "%s", line_.c_str());
+            if (++lines_ == kMaxLines) MLR_LOGI("MLR_UNITY", "(%zu lines copied, the rest is in %s)", lines_, path_.c_str());
+        }
+        line_.clear();
+    }
+
+    std::mutex mtx_;
+    std::string path_;
+    std::string line_;
+    std::unordered_set<size_t> seen_;
+    off_t pos_ = 0;
+    size_t lines_ = 0;
+};
+UnityLogCopy& unity_log_copy() {
+    static auto* c = new UnityLogCopy;  // its thread runs until the process ends
+    return *c;
+}
+
+void on_process_end() {
+    unity_log_copy().finish();
+    gfx::vk::restore_gpu_power_signal_safe();
+}
+
+// --- exec: a program of the game starts another one in its place ------------------------------------------------------
+// Some Mac builds put a small program in front of the game: Valheim's Contents/MacOS/load (0.3.12 log 20261210_205458)
+// clears the quarantine flags of Contents/Game and execl()s Contents/Game/valheim.app/Contents/MacOS/Valheim. On a Mac
+// the process goes on with the new program's image; here the runner leaves the old program's main() (exec_commit jumps
+// back to run_game_on_stack) and run_game loads the new one, with the Vulkan context, the host symbols and the log
+// as they are. The old images stay mapped; threads the old program left behind are not stopped.
+struct ExecRequest {
+    std::string path;
+    std::vector<std::string> argv;
+    std::vector<std::string> env;
+};
+struct ExecState {
+    std::atomic<pid_t> tid{0};  // the thread inside the program's main(), 0 = none
+    jmp_buf back;        // run_game_on_stack's frame
+    bool requested = false;
+    int count = 0;       // programs started this way in this run
+    ExecRequest request;
+};
+ExecState g_exec;  // only the game's main thread touches it; others read tid
+constexpr int kMaxExecs = 8;  // a program that starts itself again and again ends as an error, not as a hang
+
+int exec_prepare(const std::string& asked, std::vector<std::string> argv, std::vector<std::string> envp, bool has_env) {
+    if (g_exec.tid != gettid()) {
+        MLR_LOGW(kTag, "exec('%s') from thread %d, not from the game's main thread: refused (ENOTSUP)", asked.c_str(),
+                 gettid());
+        return darwin::kDarwinENOTSUP;
+    }
+    char cwd[4096];
+    const std::string path = normalize_program_path(asked, getcwd(cwd, sizeof(cwd)) ? cwd : "");
+    vfs::ensure_file(path);  // a network game: the file may not be on the phone yet
+    const ProgramKind kind = probe_program(path);
+    if (kind != ProgramKind::kArm64) {
+        MLR_LOGW(kTag, "exec('%s'): %s, the calling program gets an error", path.c_str(), program_kind_text(kind));
+        switch (kind) {
+            case ProgramKind::kMissing: return darwin::kDarwinENOENT;
+            case ProgramKind::kNotAFile: return darwin::kDarwinEACCES;
+            case ProgramKind::kOtherCpu: return darwin::kDarwinEBADARCH;
+            default: return darwin::kDarwinENOEXEC;
+        }
+    }
+    if (g_exec.count >= kMaxExecs) {
+        MLR_LOGE(kTag, "exec('%s'): %d programs were already started one from another, refused", path.c_str(), kMaxExecs);
+        return darwin::kDarwinENOEXEC;
+    }
+    ++g_exec.count;
+    g_exec.request.path = path;
+    g_exec.request.argv = std::move(argv);
+    g_exec.request.env = has_env ? std::move(envp) : std::vector<std::string>();
+    g_exec.requested = true;
+    return 0;
+}
+
+void exec_commit() {
+    darwin::forget_guest_exit_handlers();
+    longjmp(g_exec.back, 1);
+}
+
 void run_game_on_stack(void* p) {
     auto* g = static_cast<GameStart*>(p);
     MLR_LOGI(kTag, "Running static initializers...");
@@ -1143,7 +1283,11 @@ void run_game_on_stack(void* p) {
     MLR_LOGI(kTag, "Static initializers completed! Trampoline stubs: %zu", g->trampolines->stub_count());
     gfx::metal::set_startup_stage(gfx::metal::StartupStage::GameStarting);
     MLR_LOGI(kTag, "Calling LC_MAIN entry @ %p (64 MiB stack)...", reinterpret_cast<void*>(g->entry));
-    g->ret = g->entry(g->argc, g->argv, g->envp, g->apple);
+    if (setjmp(g_exec.back) == 0) {
+        g_exec.tid = gettid();
+        g->ret = g->entry(g->argc, g->argv, g->envp, g->apple);
+    }
+    g_exec.tid = 0;  // main() returned, or exec_commit came back here
 }
 
 // --- Start-up steps of run_game, in the order it calls them -----------------------------------------------------
@@ -1181,6 +1325,32 @@ struct GamePaths {
     std::string bundle_dir;
     std::string exe_path;
 };
+
+// The program the game is told it is: its bundle (NSBundle mainBundle), bundle id and executable. A program of a bundle
+// nested in the one the launcher named (Valheim: Contents/Game/valheim.app) is that bundle's, as on a Mac; `paths`
+// then names the nested one.
+void set_program_identity(GamePaths& paths, const RunnerConfig& cfg, GameProfile* profile) {
+    std::string bundle_id = profile ? profile->reported_bundle_id() : cfg.bundle_id;
+    const std::string own = bundle_of_executable(paths.exe_path);
+    if (!own.empty() && path_inside(own, paths.bundle_dir)) {
+        MLR_LOGI(kTag, "The program belongs to a bundle inside %s: that one is the game's main bundle", paths.bundle_dir.c_str());
+        paths.bundle_dir = own;
+    }
+    if (!profile && path_inside(paths.bundle_dir, cfg.app_bundle_dir)) {
+        const std::string plist_path = paths.bundle_dir + "/Contents/Info.plist";
+        vfs::ensure_file(plist_path);
+        std::ifstream f(plist_path, std::ios::binary);
+        std::stringstream text;
+        text << f.rdbuf();
+        const std::string id = xml_plist_string(text.str(), "CFBundleIdentifier");
+        if (!id.empty()) bundle_id = id;
+    }
+    frameworks::set_app_paths(paths.bundle_dir, cfg.data_dir);
+    const size_t slash = paths.exe_path.rfind('/');
+    const std::string exe_name = slash == std::string::npos ? paths.exe_path : paths.exe_path.substr(slash + 1);
+    frameworks::set_app_identity(bundle_id, exe_name);
+    MLR_LOGI(kTag, "bundle=%s id=%s executable=%s", paths.bundle_dir.c_str(), bundle_id.c_str(), exe_name.c_str());
+}
 
 // Logs the start banner. Sets up what the game expects of its process: HOME, TMPDIR, the working directory, the
 // macOS paths mapped to Android ones, and the screen it sees.
@@ -1247,14 +1417,7 @@ GamePaths prepare_process(const RunnerConfig& cfg, GameProfile* profile) {
     }
 
     darwin::set_path_mappings(cfg.game_root, cfg.data_dir);
-    frameworks::set_app_paths(paths.bundle_dir, cfg.data_dir);
-    {
-        const size_t slash = paths.exe_path.rfind('/');
-        const std::string exe_name = slash == std::string::npos ? paths.exe_path : paths.exe_path.substr(slash + 1);
-        const std::string bundle_id = profile ? profile->reported_bundle_id() : cfg.bundle_id;
-        frameworks::set_app_identity(bundle_id, exe_name);
-        MLR_LOGI(kTag, "bundle=%s id=%s executable=%s", paths.bundle_dir.c_str(), bundle_id.c_str(), exe_name.c_str());
-    }
+    set_program_identity(paths, cfg, profile);
     frameworks::set_run_loop_max_ms(cfg.run_loop_max_ms);
     // The game has no UserSettings.json resolution of its own here and renders at the size of the screen it sees
     // (NSScreen / NSWindow / CGDisplay modes); CAMetalLayer drawables start at that size. The launcher's resolution
@@ -1889,8 +2052,9 @@ loader::LoadedImage* load_game_image(const std::string& exe_path, loader::DyldRu
 // red::CommandLine (built in main from argv[1..]) takes "-key", "-key=value", "-key:value" or "-key" followed by a
 // value argument; e.g. -meshQualityLevel=Console_XboxSeriesS (Config::MeshQualityLevel: Default / Console /
 // Console_XboxSeriesS), -texQualityLevel=..., -renderPreset=...
+// `exec`: the program was started by another one through exec, with those arguments; null for the launcher's start.
 bool run_game_main(loader::LoadedImage* main_img, const std::string& exe_path, const MarkerSettings& m,
-              loader::DyldRuntime& dyld, TrampolinePool& trampolines, int& ret) {
+                   const ExecRequest* exec, loader::DyldRuntime& dyld, TrampolinePool& trampolines, int& ret) {
     auto* entry = reinterpret_cast<int (*)(int, char**, char**, char**)>(main_img->entry_point());
     const size_t stack_sz = 64ULL * 1024 * 1024;
     void* stack_mem = mmap(nullptr, stack_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -1903,7 +2067,13 @@ bool run_game_main(loader::LoadedImage* main_img, const std::string& exe_path, c
     const uintptr_t stack_top = (reinterpret_cast<uintptr_t>(stack_mem) + stack_sz) & ~0xFULL;
 
     std::string exe_copy = exe_path;
+    std::string argv0 = exe_path;
     std::vector<std::string> args = m.game_args;
+    if (exec) {
+        args = exec_arguments(exec->argv, exe_path, m.game_args);
+        argv0 = args.front();
+        args.erase(args.begin());
+    }
     for (std::string& a : g_script_args) {
         MLR_LOGI(kTag, "Game argument from the launch script: %s", a.c_str());
         args.push_back(std::move(a));
@@ -1936,6 +2106,7 @@ bool run_game_main(loader::LoadedImage* main_img, const std::string& exe_path, c
             if (unity_log.size() > 4 && unity_log.compare(unity_log.size() - 4, 4, ".log") == 0) unity_log.resize(unity_log.size() - 4);
             unity_log += "_unity.log";
             MLR_LOGI(kTag, "Unity player: its own log goes to %s (-logFile)", unity_log.c_str());
+            unity_log_copy().start(unity_log);
             args.push_back("-logFile");
             args.push_back(std::move(unity_log));
         }
@@ -1968,7 +2139,7 @@ bool run_game_main(loader::LoadedImage* main_img, const std::string& exe_path, c
         }
     }
     std::vector<char*> game_argv;
-    game_argv.push_back(exe_copy.data());
+    game_argv.push_back(argv0.data());
     for (std::string& a : args) game_argv.push_back(a.data());
     game_argv.push_back(nullptr);
     const int game_argc = static_cast<int>(game_argv.size()) - 1;
@@ -1985,6 +2156,35 @@ bool run_game_main(loader::LoadedImage* main_img, const std::string& exe_path, c
     darwin::set_thread_stack_override(nullptr, 0);
     ret = start.ret;
     return true;
+}
+
+// The program exec asked for takes the place of the one that ran: its variables, its bundle and executable for
+// everything that asks, an empty image list, and the engine module of its bundle.
+void enter_exec_program(const ExecRequest& request, const RunnerConfig& cfg, GameProfile* profile, GamePaths& paths,
+                        loader::SymbolResolver& resolver, loader::DyldRuntime& dyld, EngineModule*& engine) {
+    MLR_LOGI(kTag, "=== exec: %s takes the place of %s (%zu arguments) ===", request.path.c_str(),
+             paths.exe_path.c_str(), request.argv.empty() ? 0 : request.argv.size() - 1);
+    for (const std::string& kv : request.env) {
+        const size_t eq = kv.find('=');
+        // DYLD_*: the runtime's loader finds a game's libraries by itself. HOME and TMPDIR stay the app's folders.
+        if (eq == std::string::npos || eq == 0 || kv.rfind("DYLD_", 0) == 0 || kv.rfind("HOME=", 0) == 0 ||
+            kv.rfind("TMPDIR=", 0) == 0) {
+            continue;
+        }
+        setenv(kv.substr(0, eq).c_str(), kv.c_str() + eq + 1, 1);
+    }
+    paths.exe_path = request.path;
+    if (const std::string own = bundle_of_executable(request.path); !own.empty()) paths.bundle_dir = own;
+    set_program_identity(paths, cfg, profile);
+    darwin::init_darwin_sys_context(&dyld, paths.exe_path);
+    dyld.begin_new_program();
+    EngineModule* const own_engine = find_engine_for(paths.bundle_dir);
+    if (own_engine && own_engine != engine) {
+        MLR_LOGI(kTag, "Engine module: %s (%s)", own_engine->id(), own_engine->display_name());
+        own_engine->register_host_symbols(resolver, dyld);
+        frameworks::register_host_net_shims(resolver);  // last, as at the start
+        engine = own_engine;
+    }
 }
 
 }  // namespace
@@ -2007,7 +2207,7 @@ int run_game(const RunnerConfig& cfg) {
     g_run_log_path = cfg.log_file_path;
     GameProfile* const profile = find_profile(cfg.profile_id);
     set_active_profile(profile);
-    const GamePaths paths = prepare_process(cfg, profile);
+    GamePaths paths = prepare_process(cfg, profile);
     if (paths.exe_path.empty()) {
         MLR_LOGE(kTag, "No executable to start: the launcher passed neither a path nor a known game profile");
         return 1;
@@ -2075,7 +2275,7 @@ int run_game(const RunnerConfig& cfg) {
     register_host_symbols(resolver, dyld, paths.exe_path, vk_ctx, cfg.discord_stub);
     // The engine module of this game, if its bundle is recognised: after the core's shims, it fills only the names
     // nobody else provides.
-    EngineModule* const engine = find_engine_for(paths.bundle_dir);
+    EngineModule* engine = find_engine_for(paths.bundle_dir);
     if (engine) {
         MLR_LOGI(kTag, "Engine module: %s (%s)", engine->id(), engine->display_name());
         engine->register_host_symbols(resolver, dyld);
@@ -2117,10 +2317,22 @@ int run_game(const RunnerConfig& cfg) {
     install_crash_handlers(cfg.alarm_seconds);
     start_stall_sampler();
 
-    loader::LoadedImage* main_img = load_game_image(paths.exe_path, dyld, vk_ctx, cfg, markers, profile);
-    if (!main_img) return 1;
+    darwin::set_exec_handler(&exec_prepare, &exec_commit);
+    darwin::set_process_end_hook(&on_process_end);
     int ret = -1;
-    if (!run_game_main(main_img, paths.exe_path, markers, dyld, trampolines, ret)) return 1;
+    ExecRequest exec;
+    for (bool by_exec = false;; by_exec = true) {
+        loader::LoadedImage* main_img = load_game_image(paths.exe_path, dyld, vk_ctx, cfg, markers, profile);
+        if (!main_img || !run_game_main(main_img, paths.exe_path, markers, by_exec ? &exec : nullptr, dyld, trampolines, ret)) {
+            // Code of a program that already ran may still be reached (see GameWorld): its world stays.
+            if (by_exec) (void)world.release();
+            return 1;
+        }
+        if (!g_exec.requested) break;
+        g_exec.requested = false;
+        exec = std::move(g_exec.request);
+        enter_exec_program(exec, cfg, profile, paths, resolver, dyld, engine);
+    }
 
     MLR_LOGI(kTag, "Game main() returned %d (trampoline stubs: %zu); the game's images, stubs and the Vulkan context "
              "stay until the process ends", ret, trampolines.stub_count());

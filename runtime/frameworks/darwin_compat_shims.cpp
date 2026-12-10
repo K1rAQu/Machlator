@@ -34,6 +34,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <random>
 #include <regex>
@@ -1888,10 +1889,16 @@ std::string bundle_dir() {
     return p ? cf_string_utf8(p) : std::string();
 }
 // Top-level <key>/<string> pairs of Contents/Info.plist (XML, as the game ships it).
+// Read once per bundle: another one becomes the main bundle when a launcher starts the game through exec.
 const std::unordered_map<std::string, std::string>& info_plist() {
-    static const std::unordered_map<std::string, std::string> s_map = [] {
+    static std::mutex s_mtx;
+    static std::map<std::string, const std::unordered_map<std::string, std::string>> s_maps;  // its entries never move
+    const std::string bundle = bundle_dir();
+    std::lock_guard lock(s_mtx);
+    if (auto it = s_maps.find(bundle); it != s_maps.end()) return it->second;
+    return s_maps.emplace(bundle, [&bundle] {
         std::unordered_map<std::string, std::string> m;
-        const std::string path = bundle_dir() + "/Contents/Info.plist";
+        const std::string path = bundle + "/Contents/Info.plist";
         vfs::ensure_file(path);  // a network game (runtime/vfs)
         std::ifstream f(path);
         if (!f) {
@@ -1909,8 +1916,7 @@ const std::unordered_map<std::string, std::string>& info_plist() {
                  m.size(), m.count("CFBundleIdentifier") ? m.at("CFBundleIdentifier").c_str() : "",
                  m.count("CFBundleShortVersionString") ? m.at("CFBundleShortVersionString").c_str() : "");
         return m;
-    }();
-    return s_map;
+    }()).first->second;
 }
 void* info_value(void* key) {
     if (!key) return nullptr;
@@ -1920,9 +1926,14 @@ void* info_value(void* key) {
 }
 void* nsbundle_object_for_info_key(objc::ObjcObject*, objc::SEL, void* key) { return info_value(key); }
 void* nsbundle_info_dictionary(objc::ObjcObject*, objc::SEL) {
-    static void* s_dict = [] {
+    static std::mutex s_mtx;
+    static std::map<const void*, void*> s_dicts;  // by info_plist()'s map: one per bundle
+    const auto& info = info_plist();
+    std::lock_guard lock(s_mtx);
+    if (auto it = s_dicts.find(&info); it != s_dicts.end()) return it->second;
+    return s_dicts[&info] = [&info] {
         std::vector<const void*> keys, vals;
-        for (const auto& [k, v] : info_plist()) {
+        for (const auto& [k, v] : info) {
             keys.push_back(cf_make_string(k));
             vals.push_back(cf_make_string(v));
         }
@@ -1930,7 +1941,6 @@ void* nsbundle_info_dictionary(objc::ObjcObject*, objc::SEL) {
                                                    nullptr, nullptr)
                                 : nullptr;
     }();
-    return s_dict;
 }
 void* resource_path_for(void* name, void* type, void* subdir) {
     std::string file = name ? cf_string_utf8(name) : "";

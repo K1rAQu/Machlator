@@ -347,8 +347,8 @@ object MacBundles {
     fun launchTargets(app: File): List<LaunchTarget> {
         val contents = child(app, "Contents") ?: return emptyList()
         val mainExe = inspect(app)?.executable?.absoluteFile
-        // A Game Guide launcher only starts the game's executable (execv), which is offered here directly.
-        val guideLauncher = gameGuideLauncher(app)?.absoluteFile
+        // A launcher that only starts the game's executable (exec) is not offered: the executable is, directly.
+        val guideLauncher = (gameGuideLauncher(app) ?: stubLauncher(app))?.absoluteFile
         val out = LinkedHashMap<String, LaunchTarget>()
         fun add(f: File, name: String) {
             if (!f.isFile || out.containsKey(f.absolutePath) || f.absoluteFile == guideLauncher) return
@@ -359,6 +359,8 @@ object MacBundles {
             val lower = name.lowercase()
             out[f.absolutePath] = LaunchTarget(f.absoluteFile, name, f.absoluteFile == mainExe, HELPER_WORDS.any { lower.contains(it) })
         }
+        // The game's executable may lie in a folder the search below does not know (Valheim: Contents/Game/valheim.app).
+        mainExe?.let { add(it, it.name) }
         child(contents, "MacOS")?.listFiles()?.sortedBy { it.name.lowercase() }?.forEach { if (it.isFile && !it.name.startsWith(".")) add(it, it.name) }
         for (dirName in listOf("MacOS", "Helpers", "Resources", "Frameworks", "SharedSupport")) {
             child(contents, dirName)?.listFiles()?.sortedBy { it.name.lowercase() }?.forEach { nested ->
@@ -394,6 +396,59 @@ object MacBundles {
         return child(child(child(app, "Contents"), "MacOS"), name)?.takeIf { it.isFile }
     }
 
+    /** A program that does nothing but start another one is small (Valheim's: 81 KiB); a game's executable is not read. */
+    private const val STUB_MAX_BYTES = 1L shl 20
+
+    /** An import that starts a program, as the symbol table spells it. */
+    private val STARTS_PROGRAM = Regex("\u0000_(?:execl|execle|execlp|execv|execve|execvp|posix_spawn|posix_spawnp)\u0000")
+
+    /** "<...>X.app/Contents/MacOS/<name>" at the end of a C string; the name may be a format ("%s"). */
+    private val APP_PROGRAM = Regex("([^/\u0000]+\\.app)/Contents/MacOS/([^/\u0000]+)\u0000", RegexOption.IGNORE_CASE)
+
+    /**
+     * A launcher in front of the game (Valheim on Steam, log 2026-12-10): CFBundleExecutable (Contents/MacOS/load, 81 KiB)
+     * only clears the quarantine flags of Contents/Game and execl()s Contents/Game/valheim.app/Contents/MacOS/Valheim.
+     * Returns that program: [launcher] is small, imports a call that starts programs and holds the path of one that
+     * exists in a bundle nested in [app]; null for anything else. Tools (a crash reporter) do not count. A launcher
+     * this does not see through still works: the runtime carries the exec out (game_runner.cpp).
+     */
+    private fun startedProgram(app: File, launcher: File): File? {
+        if (launcher.length() !in 1L..STUB_MAX_BYTES || MachO.arm64FileType(launcher) != MachO.MH_EXECUTE) return null
+        val text = runCatching { String(launcher.readBytes(), Charsets.ISO_8859_1) }.getOrNull() ?: return null
+        if (!STARTS_PROGRAM.containsMatchIn(text)) return null
+        val named = APP_PROGRAM.findAll(text).map { it.groupValues[1] to it.groupValues[2] }.distinct().toList()
+        if (named.isEmpty()) return null
+        val nested = nestedApps(app)
+        for ((appName, exeName) in named) {
+            val inner = nested.firstOrNull { appName.equals(it.name, ignoreCase = true) } ?: continue
+            val exe = if ('%' in exeName) inspect(inner)?.executable
+                else child(child(child(inner, "Contents"), "MacOS"), exeName)?.takeIf { it.isFile }
+            if (exe != null && HELPER_WORDS.none { exe.name.lowercase().contains(it) }) return exe
+        }
+        return null
+    }
+
+    /** The bundles inside [app], one or two folders below Contents (Contents/Game/valheim.app); their own are not searched. */
+    private fun nestedApps(app: File): List<File> {
+        val out = ArrayList<File>()
+        fun walk(dir: File, depth: Int) {
+            for (c in dir.listFiles()?.sortedBy { it.name.lowercase() } ?: return) {
+                if (!c.isDirectory || c.name.startsWith(".")) continue
+                if (isAppDir(c)) out += c else if (depth < 2) walk(c, depth + 1)
+            }
+        }
+        child(app, "Contents")?.let { walk(it, 0) }
+        return out
+    }
+
+    /** The executable Info.plist names when it only starts the game, a program of a bundle nested in [app]. */
+    private fun stubLauncher(app: File): File? {
+        val plist = infoPlist(app)?.let { runCatching { Plist.parseDict(it.readBytes()) }.getOrNull() } ?: return null
+        val name = (plist["CFBundleExecutable"] as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val launcher = child(child(child(app, "Contents"), "MacOS"), name)?.takeIf { it.isFile } ?: return null
+        return launcher.takeIf { startedProgram(app, it) != null }
+    }
+
     /** Reads one bundle. Null only when [app] has no readable Info.plist dictionary at all. */
     fun inspect(app: File): MacBundle? {
         val plistFile = infoPlist(app) ?: return null
@@ -419,7 +474,13 @@ object MacBundles {
         val launch = script?.let { runCatching { LaunchScript.parse(it) }.getOrNull() }
         val scriptExe = launch?.executable?.let { File(it) }?.let { e -> e.takeIf { it.isFile } ?: e.parentFile?.let { p -> child(p, e.name) }?.takeIf { it.isFile } }
         val guidePlay = if (script == null) gameGuidePlayExecutable(app, plist) else null
-        val exe = if (script != null) scriptExe else guidePlay ?: named
+        val started = if (script == null && guidePlay == null && named != null) startedProgram(app, named) else null
+        val exe = if (script != null) scriptExe else guidePlay ?: started ?: named
+        // The bundle that holds the game: the engine and the store show in its files, not in the launcher's around it.
+        val gameApp = started?.parentFile?.parentFile?.parentFile
+        val gameContents = if (gameApp != null) child(gameApp, "Contents") else contents
+        val gameInfo = if (gameApp == null) str("CFBundleGetInfoString") else infoPlist(gameApp)
+            ?.let { runCatching { Plist.parseDict(it.readBytes()) }.getOrNull() }?.get("CFBundleGetInfoString") as? String
         val arch = exe?.let { MachO.probe(it) } ?: MachO.Info(emptyList(), false)
         val resources = child(contents, "Resources")
         val icon = str("CFBundleIconFile")?.let { n ->
@@ -463,8 +524,10 @@ object MacBundles {
             executable = exe,
             arch = arch,
             iconFile = icon,
-            engine = detectEngine(app, contents, dataRoot, exe, str("CFBundleGetInfoString")),
-            store = detectStore(contents, dataRoot, str("CFBundleIdentifier") ?: ""),
+            engine = detectEngine(app, gameContents, dataRoot, exe, gameInfo),
+            store = detectStore(contents, dataRoot, str("CFBundleIdentifier") ?: "").ifEmpty {
+                if (gameApp != null) detectStore(gameContents, dataRoot, "") else ""
+            },
             dataRoot = dataRoot,
             problem = problem,
             wrapper = wrapper,
