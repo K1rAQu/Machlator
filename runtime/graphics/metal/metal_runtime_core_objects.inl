@@ -83,6 +83,7 @@ struct MlrMTLTexture : objc::ObjcObject {
     // Cube / cube-array textures (CUBE_COMPATIBLE image): cube-array view in bindless binding 4.
     // 3D textures use vk_img.view (VK_IMAGE_VIEW_TYPE_3D) in binding 3 and have no array_view.
     VkImageView cube_view = VK_NULL_HANDLE;
+    bool cube_compat = false;  // the image is CUBE_COMPATIBLE: views of it may be Cube / CubeArray
     // newTextureView...: first mip / layer of the parent image this texture starts at (0 for textures
     // owning their image). MTLRenderPass attachment level/slice are relative to these.
     uint32_t view_base_mip = 0;

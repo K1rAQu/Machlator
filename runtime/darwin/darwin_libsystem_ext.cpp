@@ -1117,6 +1117,7 @@ int mach_vm_remap_impl(uint32_t, uint64_t* address, uint64_t size, uint64_t mask
 // --- file calls -------------------------------------------------------------------------------------------------------
 int utimes_impl(const char* path, const DarwinTimeval* tv) {
     const std::string host = remap_darwin_path(path);
+    note_host_path_changed(host);
     timeval h[2];
     if (tv) {
         h[0] = tv_from_darwin(tv[0]);
@@ -1199,6 +1200,7 @@ int clonefile_impl(const char* src, const char* dst, uint32_t) {
     // A network game's file (runtime/vfs): the source is fetched whole, the copy lands in the overlay.
     const vfs::OpenPlan dplan = vfs::plan_open(remap_darwin_path(dst), O_WRONLY | O_CREAT | O_EXCL, true);
     const std::string& hd = dplan.path;
+    note_host_path_changed(hd);
     if (!vfs::ensure_file(hs) || dplan.err) {
         set_err(kDarwinEIO);
         return -1;
@@ -1236,6 +1238,7 @@ int copyfile_impl(const char* from, const char* to, void* state, uint32_t flags)
     // A network game's file (runtime/vfs): the source is fetched whole, the copy lands in the overlay.
     const vfs::OpenPlan tplan = vfs::plan_open(remap_darwin_path(to), oflags, true);
     const std::string& ht = tplan.path;
+    note_host_path_changed(ht);
     if (!vfs::ensure_file(hf) || tplan.err) {
         set_err(kDarwinEIO);
         return -1;

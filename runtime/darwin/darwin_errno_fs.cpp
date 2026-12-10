@@ -25,8 +25,10 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -60,15 +62,20 @@ const PathRoots& path_roots() {
     return r ? *r : kEmpty;
 }
 
-// --- Names the game's bundle does not have ---------------------------------------------------------------------------
-// The bundle is read-only for the game, and on the phone it is on shared storage (FUSE), where each lookup costs a
-// round trip. Civilization VI 1.4.6 probes ~55,000 paths there that do not exist while it loads a map (texture names
-// in every DLC folder, 0.2.89: minutes of a 2 fps load). A folder's names are read once (lowercase: shared storage
-// ignores case) and a path whose component is missing is answered ENOENT without asking the file system. Any create,
-// rename or removal by the game empties the table.
-std::mutex g_listing_mtx;
-std::unordered_map<std::string, std::shared_ptr<const std::unordered_set<std::string>>> g_listings;  // dir -> names
-std::atomic<uint64_t> g_absent_answers{0};
+// --- The game's bundle, as a table ------------------------------------------------------------------------------------
+// The bundle is read-only for the game, and on the phone it is on shared storage (FUSE), where every lookup, stat and
+// folder listing is a round trip to another process. Civilization VI 1.4.6 lists its 925 folders 3,500 times and stats
+// 27,000 files before its menu (0.2.96: 76 s without a frame), and while it loads a map it probes ~55,000 names that do
+// not exist (every texture in every DLC folder); each miss read a whole folder of thousands of names in
+// resolve_ci_path, so the loader threads did nothing else (the thread samples of 0.2.96). So:
+//  - a folder is listed once; names are found in the table whatever their letter case, and a missing one is ENOENT;
+//  - a file's stat is asked once, and after a game has asked for a few hundred, threads read the rest ahead.
+// What the game itself changes in the bundle goes past the table (bundle_changed).
+struct BundleEntry {
+    std::string name;
+    uint64_t ino = 0;
+    unsigned char type = DT_UNKNOWN;
+};
 
 std::string lower_ascii(std::string_view s) {
     std::string out(s);
@@ -76,30 +83,233 @@ std::string lower_ascii(std::string_view s) {
     return out;
 }
 
-// The names in dir; nullptr when it cannot be read (then nothing is assumed about it).
-std::shared_ptr<const std::unordered_set<std::string>> bundle_listing(const std::string& dir) {
-    {
-        std::lock_guard lock(g_listing_mtx);
-        auto it = g_listings.find(dir);
-        if (it != g_listings.end()) return it->second;
+struct BundleFolder {
+    std::vector<BundleEntry> entries;                     // as listed, "." and ".." included
+    std::unordered_map<std::string, uint32_t> by_lower;   // lowercase name -> entries
+    bool case_twins = false;                              // two names differ only in letter case
+
+    const BundleEntry* find(std::string_view name) const {
+        auto it = by_lower.find(lower_ascii(name));
+        if (it == by_lower.end()) return nullptr;
+        if (case_twins) {
+            for (const BundleEntry& e : entries) {
+                if (e.name == name) return &e;
+            }
+        }
+        return &entries[it->second];
     }
+};
+using BundleFolderPtr = std::shared_ptr<const BundleFolder>;
+
+struct BundleTable {
+    std::shared_mutex mtx;
+    std::unordered_map<std::string, BundleFolderPtr> folders;  // by the folder's host path
+    std::unordered_map<std::string, struct stat> stats;        // by the file's host path
+    std::unordered_set<std::string> written;                   // the game wrote these: never in `stats`
+    std::unordered_map<std::string, int64_t> changed;          // folder -> when the game last changed its names
+};
+BundleTable& bundle_table() {
+    static auto* t = new BundleTable();  // never destroyed: the read-ahead threads may outlive main
+    return *t;
+}
+constexpr size_t kMaxBundleFolders = 20000;
+constexpr size_t kMaxBundleStats = 120000;
+constexpr int64_t kBundleSettleNs = 2'000'000'000LL;  // a folder the game just changed is not put in the table yet
+std::atomic<uint64_t> g_absent_answers{0};
+
+int64_t bundle_now_ns() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1'000'000'000LL + ts.tv_nsec;
+}
+
+bool in_bundle(const std::string& host) {
+    const std::string& b = path_roots().bundle_dir;
+    return !b.empty() && host.size() > b.size() && host.compare(0, b.size(), b) == 0 && host[b.size()] == '/';
+}
+
+// The folder's table; nullptr when it cannot be listed or is being changed (then nothing is assumed about it).
+BundleFolderPtr bundle_folder(const std::string& dir) {
+    BundleTable& t = bundle_table();
+    {
+        std::shared_lock lock(t.mtx);
+        auto it = t.folders.find(dir);
+        if (it != t.folders.end()) return it->second;
+        auto ch = t.changed.find(dir);
+        if (ch != t.changed.end() && bundle_now_ns() - ch->second < kBundleSettleNs) return nullptr;
+    }
+    const int64_t from = bundle_now_ns();
     DIR* d = ::opendir(dir.c_str());
     if (!d) return nullptr;
-    auto names = std::make_shared<std::unordered_set<std::string>>();
-    while (dirent* e = ::readdir(d)) names->insert(lower_ascii(e->d_name));
+    auto folder = std::make_shared<BundleFolder>();
+    int err = 0;
+    for (;;) {
+        errno = 0;
+        dirent* e = ::readdir(d);
+        if (!e) {
+            err = errno;
+            break;
+        }
+        const auto index = static_cast<uint32_t>(folder->entries.size());
+        folder->entries.push_back({e->d_name, static_cast<uint64_t>(e->d_ino), e->d_type});
+        if (!folder->by_lower.emplace(lower_ascii(e->d_name), index).second) folder->case_twins = true;
+    }
     ::closedir(d);
-    std::lock_guard lock(g_listing_mtx);
-    if (g_listings.size() > 20000) g_listings.clear();  // a bound; a folder is read again when needed
-    return g_listings.emplace(dir, std::move(names)).first->second;
+    if (err != 0) return nullptr;  // cut short: a name that is not in it may still exist
+    std::unique_lock lock(t.mtx);
+    auto ch = t.changed.find(dir);
+    if (ch != t.changed.end() && from - ch->second < kBundleSettleNs) return nullptr;  // changed while it was read
+    if (t.folders.size() >= kMaxBundleFolders) t.folders.clear();  // a bound; a folder is read again when needed
+    return t.folders.emplace(dir, std::move(folder)).first->second;
 }
 
-void forget_bundle_listings() {
-    std::lock_guard lock(g_listing_mtx);
-    g_listings.clear();
+enum class InBundle { Unknown, Absent, Present };
+
+// Looks a path up in the table. `real`: its host path, absolute, with the letter case of the files, without "." and
+// "..". Unknown: outside the bundle, or only the file system can tell.
+InBundle bundle_lookup(const std::string& asked, std::string* real) {
+    if (asked.empty() || vfs::active()) return InBundle::Unknown;  // a network game: the PC has the files
+    const std::string& b = path_roots().bundle_dir;
+    if (b.empty()) return InBundle::Unknown;
+    std::string absolute;
+    if (asked[0] != '/') {  // Civilization VI names its files from its working folder ("../../../DLC/...")
+        char cwd[4096];
+        if (!::getcwd(cwd, sizeof(cwd))) return InBundle::Unknown;
+        absolute.assign(cwd).append("/").append(asked);
+    }
+    const std::string& path = absolute.empty() ? asked : absolute;
+    if (!in_bundle(path)) return InBundle::Unknown;
+    std::string dir = b;
+    size_t pos = b.size();
+    while (pos < path.size()) {
+        if (path[pos] == '/') {
+            ++pos;
+            continue;
+        }
+        const size_t start = pos;
+        pos = std::min(path.find('/', start), path.size());
+        const std::string_view name = std::string_view(path).substr(start, pos - start);
+        // Non-ASCII names: case folding and Unicode normalization are the file system's to judge.
+        if (std::any_of(name.begin(), name.end(), [](char c) { return static_cast<unsigned char>(c) >= 0x80; })) {
+            return InBundle::Unknown;
+        }
+        const BundleFolderPtr folder = bundle_folder(dir);
+        if (!folder) return InBundle::Unknown;  // not a folder, or not readable
+        if (name == ".") continue;
+        if (name == "..") {
+            if (dir.size() <= b.size()) return InBundle::Unknown;  // out of the bundle
+            dir.resize(dir.rfind('/'));
+            continue;
+        }
+        const BundleEntry* e = folder->find(name);
+        if (!e) {
+            if (real) real->assign(dir).append("/").append(path, start, std::string::npos);
+            return InBundle::Absent;
+        }
+        if (e->type == DT_LNK) return InBundle::Unknown;
+        dir.append("/").append(e->name);
+    }
+    if (path.back() == '/') dir.push_back('/');
+    if (real) *real = std::move(dir);
+    return InBundle::Present;
 }
 
-// True when a host path inside the bundle certainly does not exist (a folder on the way lacks the name).
-bool known_absent_in_bundle(const std::string& mapped);
+bool bundle_cached_stat(const std::string& host, struct stat& st) {
+    if (vfs::active() || !in_bundle(host)) return false;
+    BundleTable& t = bundle_table();
+    std::shared_lock lock(t.mtx);
+    auto it = t.stats.find(host);
+    if (it == t.stats.end()) return false;
+    st = it->second;
+    return true;
+}
+
+// Keeps a stat the file system gave. False when the table is full.
+bool bundle_keep_stat(const std::string& host, const struct stat& st) {
+    BundleTable& t = bundle_table();
+    std::unique_lock lock(t.mtx);
+    if (t.stats.size() >= kMaxBundleStats) return false;
+    if (t.written.count(host) == 0) t.stats.emplace(host, st);
+    return true;
+}
+
+// Lists the whole bundle and stats its files on three threads, so that the game's own walk finds them in the table.
+void bundle_read_ahead() {
+    struct Work {
+        std::mutex mtx;
+        std::vector<std::string> dirs;
+        int busy = 0;
+        bool full = false;
+        int running = 3;
+        uint64_t folders = 0, files = 0;
+        int64_t from = bundle_now_ns();
+    };
+    auto w = std::make_shared<Work>();
+    w->dirs.push_back(path_roots().bundle_dir);
+    for (int i = 0; i < 3; ++i) {
+        std::thread([w] {
+            pthread_setname_np(pthread_self(), "mlr-fs-ahead");
+            for (;;) {
+                std::string dir;
+                bool wait = false;
+                {
+                    std::lock_guard lock(w->mtx);
+                    if (w->full || (w->dirs.empty() && w->busy == 0)) break;
+                    if (w->dirs.empty()) {
+                        wait = true;
+                    } else {
+                        dir = std::move(w->dirs.back());
+                        w->dirs.pop_back();
+                        ++w->busy;
+                    }
+                }
+                if (wait) {
+                    ::usleep(1000);
+                    continue;
+                }
+                std::vector<std::string> below;
+                uint64_t files = 0;
+                bool full = false;
+                if (const BundleFolderPtr folder = bundle_folder(dir)) {
+                    for (const BundleEntry& e : folder->entries) {
+                        if (e.name == "." || e.name == ".." || e.type == DT_LNK) continue;
+                        std::string host = dir + "/" + e.name;
+                        struct stat st {};
+                        if (!bundle_cached_stat(host, st)) {
+                            if (::lstat(host.c_str(), &st) != 0 || S_ISLNK(st.st_mode)) continue;
+                            if (!bundle_keep_stat(host, st)) {
+                                full = true;
+                                break;
+                            }
+                        }
+                        ++files;
+                        if (S_ISDIR(st.st_mode)) below.push_back(std::move(host));
+                    }
+                }
+                std::lock_guard lock(w->mtx);
+                for (std::string& d : below) w->dirs.push_back(std::move(d));
+                w->files += files;
+                ++w->folders;
+                --w->busy;
+                if (full) w->full = true;
+            }
+            std::lock_guard lock(w->mtx);
+            if (--w->running == 0) {
+                MLR_LOGI(kTag, "Game folder read ahead: %llu entries in %llu folders, %.1f s on 3 threads%s",
+                         static_cast<unsigned long long>(w->files), static_cast<unsigned long long>(w->folders),
+                         static_cast<double>(bundle_now_ns() - w->from) * 1e-9, w->full ? " (the table is full)" : "");
+            }
+        }).detach();
+    }
+}
+
+// A stat of the game that the table did not have: kept, and the 200th one starts the read-ahead.
+void bundle_note_stat(const std::string& host, const struct stat& st) {
+    if (vfs::active() || !in_bundle(host)) return;
+    bundle_keep_stat(host, st);
+    static std::atomic<uint32_t> s_asked{0};
+    if (s_asked.fetch_add(1, std::memory_order_relaxed) + 1 == 200) bundle_read_ahead();
+}
 
 // Publishes a changed copy of the roots (caller holds g_path_mutex).
 template <typename Fn>
@@ -110,10 +320,30 @@ void update_roots_locked(Fn&& change) {
     g_roots.store(next, std::memory_order_release);  // `old` is never freed: a few strings, set a handful of times
 }
 
-// The game made, renamed or removed something: inside the bundle the folder table is read again.
-void bundle_changed(const std::string& mapped) {
-    const std::string& b = path_roots().bundle_dir;
-    if (!b.empty() && mapped.compare(0, b.size(), b) == 0) forget_bundle_listings();
+// The game is about to write, make, rename or remove something (call it before the operation). `names`: a name goes away
+// or moves, so the folders' tables are dropped even though the path exists now.
+void bundle_changed(const std::string& mapped, bool names = false) {
+    if (!in_bundle(mapped)) return;
+    std::string host = mapped;
+    while (host.size() > 1 && host.back() == '/') host.pop_back();
+    const bool present = bundle_lookup(host, nullptr) == InBundle::Present;
+    const std::string parent = host.substr(0, host.rfind('/'));
+    BundleTable& t = bundle_table();
+    std::unique_lock lock(t.mtx);
+    t.written.insert(host);
+    t.stats.erase(host);
+    if (present && !names) return;  // only its contents change
+    const int64_t now = bundle_now_ns();
+    t.changed[parent] = now;
+    t.changed[host] = now;
+    t.stats.erase(parent);
+    if (names) {
+        t.folders.clear();
+        t.stats.clear();
+    } else {
+        t.folders.erase(parent);
+        t.folders.erase(host);
+    }
 }
 
 // A lookup of a missing file: the first 300 are logged, then one line per 10,000 (up to 0.2.89 each was a line of its
@@ -131,32 +361,11 @@ void note_quiet_miss(const char* what, const char* path, const std::string& mapp
     }
 }
 
+// True when a host path inside the bundle certainly does not exist.
 bool known_absent_in_bundle(const std::string& mapped) {
-    if (vfs::active()) return false;  // a network game: the PC has the files
-    const std::string& b = path_roots().bundle_dir;
-    if (b.empty() || mapped.size() <= b.size() + 1 || mapped.compare(0, b.size(), b) != 0 || mapped[b.size()] != '/') {
-        return false;
-    }
-    std::string dir = b;
-    size_t pos = b.size();  // at the '/' before the next name
-    while (pos < mapped.size()) {
-        const size_t next = mapped.find('/', pos + 1);
-        const std::string_view name =
-            std::string_view(mapped).substr(pos + 1, next == std::string::npos ? std::string::npos : next - pos - 1);
-        if (name.empty() || name == "." || name == "..") return false;  // not a plain path: the file system decides
-        // Non-ASCII names: case folding and Unicode normalization are the file system's to judge.
-        if (std::any_of(name.begin(), name.end(), [](char c) { return static_cast<unsigned char>(c) >= 0x80; })) return false;
-        const auto names = bundle_listing(dir);
-        if (!names) return false;
-        if (names->count(lower_ascii(name)) == 0) {
-            g_absent_answers.fetch_add(1, std::memory_order_relaxed);
-            return true;
-        }
-        if (next == std::string::npos) return false;
-        dir.assign(mapped, 0, next);
-        pos = next;
-    }
-    return false;
+    if (bundle_lookup(mapped, nullptr) != InBundle::Absent) return false;
+    g_absent_answers.fetch_add(1, std::memory_order_relaxed);
+    return true;
 }
 
 // set_game_file_override: game path suffix -> host file in the runtime's data folder.
@@ -211,6 +420,11 @@ constexpr char kPlatformUserIni[] = "/engine/config/platform/mac/user.ini";
 
 struct DarwinDirWrapper {
     DIR* host_dir = nullptr;
+    // A folder of the game's bundle: its entries come from the table; host_dir is opened only for dirfd().
+    BundleFolderPtr table;
+    size_t table_pos = 0;
+    dirent table_entry{};
+    std::string host_path;
     DarwinDirent current{};
     // Virtual entry listed after the host entries (engine config override, see kPlatformUserIni).
     std::string extra_name;
@@ -751,8 +965,14 @@ std::string remap_darwin_path(const char* path) {
             return o.host_path;
         }
     }
+    // The game's bundle: answered from its table, without the file system (a missing file too).
+    if (std::string real; bundle_lookup(p, &real) != InBundle::Unknown) return real;
     // A network game (runtime/vfs): its overlay's copy of a file wins over the mirror of the PC's folder.
     return vfs::map_path(resolve_ci_path(p));
+}
+
+void note_host_path_changed(const std::string& host) {
+    bundle_changed(host);
 }
 
 extern "C" void darwin_note_opened_file(FILE* f, const char* host_path, const char* mode);  // darwin_crt.cpp
@@ -824,7 +1044,7 @@ extern "C" int darwin_open_mode(const char* path, int oflag, int mode_arg) {
         note_quiet_miss("open", path, mapped);
         return -1;
     }
-    if (oflag & kDarwinOCreat) bundle_changed(mapped);
+    if ((oflag & (kDarwinOCreat | kDarwinOTrunc)) || (oflag & kDarwinOAccmode) != kDarwinORdonly) bundle_changed(mapped);
     vfs::OpenPlan plan;
     if (net) {
         // A network game: writes go to the overlay; a PC file's blocks arrive per read (registered below).
@@ -874,7 +1094,7 @@ extern "C" FILE* darwin_fopen(const char* path, const char* mode) {
         note_quiet_miss("fopen", path, mapped);
         return nullptr;
     }
-    if (mode && mode[0] != 'r') bundle_changed(mapped);
+    if (mode && (mode[0] != 'r' || std::strchr(mode, '+'))) bundle_changed(mapped);
     if (vfs::active() && mode) {
         // stdio reads past the darwin layer: a PC file is fetched whole first; writes go to the overlay.
         const bool plus = std::strchr(mode, '+') != nullptr;
@@ -1199,13 +1419,23 @@ extern "C" int darwin_stat(const char* path, DarwinStat* out) {
         note_quiet_miss("stat", path, mapped);
         return -1;
     }
+    if (bundle_cached_stat(mapped, st)) {
+        convert_stat(st, out);
+        return 0;
+    }
     int r = ::stat(mapped.c_str(), &st);
     if (r < 0) {
         sync_darwin_errno_from_host();
         if (is_nonempty_path(path)) note_quiet_miss("stat", path, mapped);
         return r;
     }
-    if (log_first_time(("stat:" + mapped).c_str())) MLR_LOGI(kTag, "stat ok: '%s' (logged once per path)", mapped.c_str());
+    bundle_note_stat(mapped, st);
+    // Civilization VI stats 27,000 files before its menu: only the first ones are logged.
+    static std::atomic<uint32_t> s_logged{0};
+    if (s_logged.load(std::memory_order_relaxed) < 500 && log_first_time(("stat:" + mapped).c_str())) {
+        const bool last = s_logged.fetch_add(1, std::memory_order_relaxed) + 1 >= 500;
+        MLR_LOGI(kTag, "stat ok: '%s' (logged once per path)%s", mapped.c_str(), last ? " | further ones are not logged" : "");
+    }
     convert_stat(st, out);
     return 0;
 }
@@ -1285,6 +1515,7 @@ extern "C" int darwin_access(const char* path, int mode) {
         note_quiet_miss("access", path, mapped);
         return -1;
     }
+    if (mode == F_OK && bundle_lookup(mapped, nullptr) == InBundle::Present) return 0;
     int r = ::access(mapped.c_str(), mode);
     if (r < 0) {
         sync_darwin_errno_from_host();
@@ -1326,7 +1557,7 @@ bool net_fs_result(bool handled, int err, int& r) {
 extern "C" int darwin_unlink(const char* path) {
     std::string mapped = remap_darwin_path(path);
     int r = 0, err = 0;
-    bundle_changed(mapped);
+    bundle_changed(mapped, true);
     if (vfs::active() && net_fs_result(vfs::remove_path(mapped, false, err), err, r)) return r;
     r = ::unlink(mapped.c_str());
     if (r < 0) sync_darwin_errno_from_host();
@@ -1336,7 +1567,7 @@ extern "C" int darwin_unlink(const char* path) {
 extern "C" int darwin_rmdir(const char* path) {
     std::string mapped = remap_darwin_path(path);
     int r = 0, err = 0;
-    bundle_changed(mapped);
+    bundle_changed(mapped, true);
     if (vfs::active() && net_fs_result(vfs::remove_path(mapped, true, err), err, r)) return r;
     r = ::rmdir(mapped.c_str());
     if (r < 0) sync_darwin_errno_from_host();
@@ -1346,8 +1577,8 @@ extern "C" int darwin_rmdir(const char* path) {
 extern "C" int darwin_rename(const char* oldp, const char* newp) {
     std::string m1 = remap_darwin_path(oldp);
     std::string m2 = remap_darwin_path(newp);
-    bundle_changed(m1);
-    bundle_changed(m2);
+    bundle_changed(m1, true);
+    bundle_changed(m2, true);
     int r = 0, err = 0;
     if (vfs::active() && net_fs_result(vfs::rename_paths(m1, m2, err), err, r)) return r;
     r = ::rename(m1.c_str(), m2.c_str());
@@ -1358,6 +1589,7 @@ extern "C" int darwin_rename(const char* oldp, const char* newp) {
 extern "C" int darwin_chmod(const char* path, mode_t mode) {
     std::string mapped = remap_darwin_path(path);
     if (vfs::active()) mapped = vfs::writable_path(mapped);
+    bundle_changed(mapped);
     int r = ::chmod(mapped.c_str(), mode);
     if (r < 0) sync_darwin_errno_from_host();
     return r;
@@ -1378,6 +1610,7 @@ extern "C" int darwin_ftruncate(int fd, off_t length) {
 extern "C" int darwin_truncate(const char* path, off_t length) {
     std::string mapped = remap_darwin_path(path);
     if (vfs::active()) mapped = vfs::writable_path(mapped);
+    bundle_changed(mapped);
     int r = ::truncate(mapped.c_str(), length);
     if (r < 0) sync_darwin_errno_from_host();
     return r;
@@ -1919,17 +2152,27 @@ extern "C" void* darwin_opendir(const char* name) {
     vfs::DirPlan plan;
     const bool merged = vfs::active() && vfs::plan_dir(mapped, plan);
     if (merged) mapped = plan.primary;
-    DIR* d = ::opendir(mapped.c_str());
-    if (!d) {
+    BundleFolderPtr table;
+    if (!merged) {
+        std::string folder = mapped;
+        while (folder.size() > 1 && folder.back() == '/') folder.pop_back();
+        if (bundle_lookup(folder, nullptr) == InBundle::Present) table = bundle_folder(folder);
+    }
+    DIR* d = table ? nullptr : ::opendir(mapped.c_str());
+    if (!d && !table) {
         sync_darwin_errno_from_host();
         if (is_nonempty_path(name)) {
             MLR_LOGW(kTag, "opendir failed: '%s' -> '%s' (errno=%d)", name, mapped.c_str(), errno);
         }
         return nullptr;
     }
-    MLR_LOGI(kTag, "opendir ok: '%s'", mapped.c_str());
+    if (log_first_time(("opendir:" + mapped).c_str())) {
+        MLR_LOGI(kTag, "opendir ok: '%s' (logged once per path)", mapped.c_str());
+    }
     auto* wrap = new DarwinDirWrapper();
     wrap->host_dir = d;
+    wrap->table = std::move(table);
+    wrap->host_path = mapped;
     if (merged) {
         wrap->overlay_extras = std::move(plan.extras);
         wrap->hidden = std::move(plan.hidden);
@@ -1954,15 +2197,32 @@ extern "C" void* darwin_opendir(const char* name) {
     return wrap;
 }
 
+namespace {
+// The next entry of the folder itself: from the bundle's table, or from the file system.
+dirent* next_host_entry(DarwinDirWrapper* wrap) {
+    if (!wrap->table) return ::readdir(wrap->host_dir);
+    if (wrap->table_pos >= wrap->table->entries.size()) return nullptr;
+    const BundleEntry& e = wrap->table->entries[wrap->table_pos++];
+    dirent& out = wrap->table_entry;
+    out.d_ino = e.ino;
+    out.d_off = static_cast<decltype(out.d_off)>(wrap->table_pos);
+    out.d_type = e.type;
+    const size_t len = std::min(e.name.size(), sizeof(out.d_name) - 1);
+    std::memcpy(out.d_name, e.name.data(), len);
+    out.d_name[len] = '\0';
+    return &out;
+}
+}  // namespace
+
 extern "C" DarwinDirent* darwin_readdir(void* raw_dir) {
     auto* wrap = static_cast<DarwinDirWrapper*>(raw_dir);
-    if (!wrap || !wrap->host_dir) return nullptr;
+    if (!wrap || (!wrap->host_dir && !wrap->table)) return nullptr;
     errno = 0;
-    struct dirent* e = ::readdir(wrap->host_dir);
+    struct dirent* e = next_host_entry(wrap);
     while (e && !wrap->hidden.empty() &&
            std::find(wrap->hidden.begin(), wrap->hidden.end(), e->d_name) != wrap->hidden.end()) {
         errno = 0;
-        e = ::readdir(wrap->host_dir);
+        e = next_host_entry(wrap);
     }
     if (!e && errno == 0 && wrap->overlay_pos < wrap->overlay_extras.size()) {
         const auto& x = wrap->overlay_extras[wrap->overlay_pos++];
@@ -2028,7 +2288,7 @@ extern "C" int darwin_closedir(void* raw_dir) {
     auto* wrap = static_cast<DarwinDirWrapper*>(raw_dir);
     if (!wrap) return -1;
     if (wrap->record) log_dir_listing(*wrap);
-    int r = ::closedir(wrap->host_dir);
+    int r = wrap->host_dir ? ::closedir(wrap->host_dir) : 0;
     delete wrap;
     if (r < 0) sync_darwin_errno_from_host();
     return r;
@@ -2036,6 +2296,7 @@ extern "C" int darwin_closedir(void* raw_dir) {
 
 extern "C" int darwin_dirfd(void* raw_dir) {
     auto* wrap = static_cast<DarwinDirWrapper*>(raw_dir);
+    if (wrap && !wrap->host_dir && wrap->table) wrap->host_dir = ::opendir(wrap->host_path.c_str());
     if (!wrap || !wrap->host_dir) {
         g_darwin_errno = kDarwinEBADF;
         return -1;
@@ -2048,8 +2309,9 @@ extern "C" int darwin_dirfd(void* raw_dir) {
 // rewinddir: the listing starts again, the overlay entries and the virtual user.ini included.
 extern "C" void darwin_rewinddir(void* raw_dir) {
     auto* wrap = static_cast<DarwinDirWrapper*>(raw_dir);
-    if (!wrap || !wrap->host_dir) return;
-    ::rewinddir(wrap->host_dir);
+    if (!wrap || (!wrap->host_dir && !wrap->table)) return;
+    if (wrap->host_dir) ::rewinddir(wrap->host_dir);
+    wrap->table_pos = 0;
     wrap->overlay_pos = 0;
     wrap->saw_extra = false;
     wrap->names.clear();
@@ -2074,6 +2336,7 @@ extern "C" char* darwin_mkdtemp(char* tmpl) {
     }
     std::string host = remap_darwin_path(tmpl);
     vfs::prepare_create(host);
+    bundle_changed(host, true);
     if (!::mkdtemp(host.data())) {
         sync_darwin_errno_from_host();
         MLR_LOGW(kTag, "mkdtemp('%s' -> '%s') failed (errno=%d)", tmpl, host.c_str(), errno);

@@ -1177,41 +1177,22 @@ int darwin_iconv_close(void* cd) {
     return r;
 }
 
-// zlib: Android's libz.so (a public NDK library), opened on first use. z_stream has the same LP64 layout in both
-// (inflateInit2_ checks its size and the major version itself). Without libz.so: Z_VERSION_ERROR / Z_STREAM_ERROR.
-struct Zlib {
-    int (*inflate)(void*, int) = nullptr;
-    int (*inflate_init2)(void*, int, const char*, int) = nullptr;
-    int (*inflate_end)(void*) = nullptr;
-};
-const Zlib& zlib() {
-    static const Zlib s_z = [] {
-        Zlib z;
-        void* h = ::dlopen("libz.so", RTLD_NOW | RTLD_LOCAL);
-        if (h) {
-            z.inflate = reinterpret_cast<int (*)(void*, int)>(::dlsym(h, "inflate"));
-            z.inflate_init2 = reinterpret_cast<int (*)(void*, int, const char*, int)>(::dlsym(h, "inflateInit2_"));
-            z.inflate_end = reinterpret_cast<int (*)(void*)>(::dlsym(h, "inflateEnd"));
-        }
-        MLR_LOGI(kTag, "zlib for the game: %s (inflate %p)", h ? "Android's libz.so" : "libz.so not loadable",
-                 reinterpret_cast<void*>(z.inflate));
-        return z;
-    }();
-    return s_z;
-}
-int darwin_inflate_init2(void* strm, int window_bits, const char* version, int stream_size) {
-    const Zlib& z = zlib();
-    return z.inflate_init2 ? z.inflate_init2(strm, window_bits, version, stream_size) : -6 /* Z_VERSION_ERROR */;
-}
-int darwin_inflate(void* strm, int flush) {
-    const Zlib& z = zlib();
-    return z.inflate ? z.inflate(strm, flush) : -2 /* Z_STREAM_ERROR */;
-}
-int darwin_inflate_end(void* strm) {
-    const Zlib& z = zlib();
-    return z.inflate_end ? z.inflate_end(strm) : -2;
-}
-
+// zlib: Android's libz.so (a public NDK library). z_stream, uLong and z_off_t are the same in both LP64 systems, and no
+// function here takes a path, so a game's imports go straight to it; each init function checks the version and the
+// stream size itself. The whole stream and buffer API at once: up to 0.2.98 only inflate was here, and Civilization VI
+// 1.4.6, which writes its first save through deflate, spun in "deflate until avail_in is 0" with an unresolved deflate
+// answering 0 - 128 KiB of growth a turn, some gigabytes in seconds, until the system killed the game.
+// The gz* functions (files by path) are left out: they would need remap_darwin_path; a call to one is logged.
+constexpr const char* kZlibFunctions[] = {
+    "zlibVersion", "zlibCompileFlags", "zError", "get_crc_table",
+    "deflateInit_", "deflateInit2_", "deflate", "deflateEnd", "deflateReset", "deflateBound", "deflateCopy",
+    "deflateParams", "deflatePending", "deflatePrime", "deflateSetDictionary", "deflateGetDictionary",
+    "deflateSetHeader", "deflateTune",
+    "inflateInit_", "inflateInit2_", "inflate", "inflateEnd", "inflateReset", "inflateReset2", "inflateCopy",
+    "inflateSync", "inflateMark", "inflatePrime", "inflateSetDictionary", "inflateGetDictionary", "inflateGetHeader",
+    "inflateBackInit_", "inflateBack", "inflateBackEnd",
+    "compress", "compress2", "compressBound", "uncompress", "uncompress2",
+    "adler32", "adler32_z", "adler32_combine", "crc32", "crc32_z", "crc32_combine"};
 uintptr_t g_stack_chk_guard = 0x595A4D3244323037ULL;
 uint32_t g_mach_task_self = 0x103u;
 FILE* g_stdinp = nullptr;
@@ -2127,9 +2108,14 @@ void register_darwin_symbols(
     reg("_iconv", &darwin_iconv);
     reg("_iconv_close", &darwin_iconv_close);
     reg("_iconvctl", &darwin_iconvctl);  // Civilization VI 1.4.6 (unresolved until 0.2.89)
-    reg("_inflateInit2_", &darwin_inflate_init2);
-    reg("_inflate", &darwin_inflate);
-    reg("_inflateEnd", &darwin_inflate_end);
+    if (void* z = ::dlopen("libz.so", RTLD_NOW | RTLD_LOCAL)) {
+        for (const char* name : kZlibFunctions) {
+            if (void* fn = ::dlsym(z, name)) reg((std::string("_") + name).c_str(), fn);
+            else MLR_LOGW(kTag, "zlib: Android's libz.so has no %s", name);
+        }
+    } else {
+        MLR_LOGE(kTag, "zlib: Android's libz.so is not loadable (%s): the game's compression calls stay unresolved", ::dlerror());
+    }
     // Math: the same IEEE functions and ABI.
     reg("_acoshf", static_cast<float (*)(float)>(&::acoshf));
     reg("_asinhf", static_cast<float (*)(float)>(&::asinhf));

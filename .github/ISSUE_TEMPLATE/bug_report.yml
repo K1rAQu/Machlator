@@ -5,29 +5,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for testing Machlator. Please fill in every field and **attach the log** — without a log most problems
-        cannot be found. Never attach game files.
-  - type: input
-    id: version
-    attributes:
-      label: Machlator version
-      description: The first line of the log, e.g. "=== Machlator 0.2.27 launching ... ==="
-    validations:
-      required: true
-  - type: input
-    id: device
-    attributes:
-      label: Phone
-      description: Model, SoC / GPU, RAM, Android version (e.g. OPPO K13 Turbo Pro, Snapdragon 8s Gen 4 / Adreno 825, 12 GB, Android 16)
-    validations:
-      required: true
-  - type: input
-    id: driver
-    attributes:
-      label: GPU driver
-      description: Qualcomm (system) or Turnip — name and version of the package
-    validations:
-      required: true
+        Thanks for testing Machlator. Please **attach the log**: it already names the Machlator version, the phone, its
+        processor, GPU and driver, so you do not have to type them. Never attach game files.
   - type: input
     id: game
     attributes:
@@ -39,7 +18,10 @@ body:
     id: what
     attributes:
       label: What happened
-      description: What you did, what you expected, what happened instead. Screenshots are welcome.
+      description: |
+        What you did, what you expected, what happened instead. Screenshots are welcome.
+        If there is no log (the launcher itself fails, or a download or an install does), add the Machlator version
+        and the phone model here.
     validations:
       required: true
   - type: textarea

@@ -118,7 +118,9 @@ class GameSettingsPanel(
 
     private val sheetWidth: Int
         get() {
-            val screenPx = activity.resources.displayMetrics.widthPixels
+            // The longer side: the panel is built while the start's picture may still stand upright; it is used with
+            // the screen on its side.
+            val screenPx = activity.resources.displayMetrics.let { maxOf(it.widthPixels, it.heightPixels) }
             return (OverlayGesture.sheetWidthDp((screenPx / density).toInt()) * density).toInt().coerceAtMost(screenPx)
         }
 

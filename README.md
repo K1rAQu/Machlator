@@ -37,11 +37,12 @@ and changes between versions.
 | Cyberpunk 2077 (+ Phantom Liberty) | REDengine 4 | **Supported** | GOG macOS 2.5 build. Saves load, the world is playable. |
 | Lies of P | Unreal Engine 4 | **Supported** | |
 | Control | Northlight | **Supported** | |
+| Sid Meier's Civilization VI | Firaxis (Aspyr port) | **Supported** | Steam macOS build 1.4.6. Single player: a new world is created and runs at about 60 fps. Online multiplayer **does not work** (the 2K server refuses the sign-in). Long games are not tested yet; memory is tight on 12 GB. |
 | Stray | Unreal Engine 4 | Experimental | Starts, picture correct; still in testing. |
 | Palworld | Unreal Engine 5 | Experimental | Starts; nearby objects and the player are not drawn yet. Online play needs Game Center and **does not work**. |
 | Frostpunk 2 | Unreal Engine 5 | Experimental | Starts; only the interface is drawn, the world is black. |
 
-"Supported" means the game is played through on the test phone. "Experimental" means it starts but has known problems.
+"Supported" means the game is playable on the test phone, within the notes above. "Experimental" means it starts but has known problems.
 Other arm64 Mac games may or may not start: there is no general compatibility yet. Reports with logs are welcome.
 
 ## Features
@@ -106,10 +107,9 @@ launcher (the **Logs** tab) shows the latest log and can share it.
 
 To report a bug, open an [issue](../../issues/new/choose) and attach:
 
-- the phone model, Android version and GPU driver (Qualcomm or Turnip, with its version);
 - the game, its version and where it came from (store, `.dmg`, folder);
 - what you did and what happened;
-- **the log file** of that start. The first line of the log shows the Machlator version.
+- **the log file** of that start. It already names the Machlator version, the phone, its processor, GPU and driver.
 
 Never attach game files.
 
@@ -155,14 +155,15 @@ Machlator запускает **нативные macOS-игры для Apple sili
 часть macOS, которой игра реально пользуется: Darwin, Objective-C, нужные фреймворки и Metal поверх Vulkan со своим
 переводчиком шейдеров. Игры только под Intel не запустятся.
 
-- **Игры.** Поддерживаются Cyberpunk 2077, Lies of P и Control. Экспериментально: Stray (тестируется), Palworld (не
+- **Игры.** Поддерживаются Cyberpunk 2077, Lies of P, Control и Sid Meier's Civilization VI (версия Steam, одиночная
+  игра; сетевая пока не работает: сервер 2K отклоняет вход). Экспериментально: Stray (тестируется), Palworld (не
   рисуются ближние объекты; сетевая игра требует Game Center и не работает), Frostpunk 2 (виден только интерфейс).
 - **Требования.** Android 12+, Snapdragon с Adreno 7xx/8xx и Vulkan 1.3, root не нужен. Проверено на одном телефоне:
   OPPO K13 Turbo Pro (Snapdragon 8s Gen 4, Adreno 825, Android 16, 12 ГБ).
 - **Установка.** APK со страницы Releases, доступ ко всем файлам, игра из папки, образа `.dmg` или магазина (Steam,
   Epic, GOG — экспериментально). Обновление — новый APK поверх старого, игры и сохранения остаются.
-- **Ошибки.** Создайте issue: телефон, драйвер (Qualcomm или Turnip), игра и **файл лога** `machlator_<дата>.log` из
-  папки `logs` рядом с игрой.
+- **Ошибки.** Создайте issue: игра, что произошло и **файл лога** `machlator_<дата>.log` из папки `logs` рядом с
+  игрой. Версия приложения, телефон, процессор, GPU и драйвер в логе уже записаны.
 - **Игры должны быть ваши.** Файлов игр в проекте нет, защита от копирования и проверки владения не обходятся.
   Проект неофициальный и не связан с Apple, Valve, Epic, GOG и издателями игр.
 - **Как это сделано.** Большую часть кода пишет ИИ-ассистент (Claude от Anthropic) под руководством автора; каждая

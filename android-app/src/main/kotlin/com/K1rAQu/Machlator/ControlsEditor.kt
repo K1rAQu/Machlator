@@ -129,8 +129,15 @@ class ControlsEditor(private val activity: Activity, private val onDone: () -> U
 
     val isShown: Boolean get() = root.visibility == View.VISIBLE
 
+    /**
+     * The width of the screen lying on its side, whichever way it stands now: the game screen builds this editor while
+     * the start's picture may still stand upright (it turns when the game has a frame), and the editor is used only
+     * on its side.
+     */
+    private fun longSidePx(): Int = activity.resources.displayMetrics.let { maxOf(it.widthPixels, it.heightPixels) }
+
     private fun barParams(): FrameLayout.LayoutParams {
-        val screenW = activity.resources.displayMetrics.widthPixels
+        val screenW = longSidePx()
         return FrameLayout.LayoutParams(minOf(dp(860), (screenW * 0.94f).toInt()), FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.CENTER_HORIZONTAL or if (atTop) Gravity.TOP else Gravity.BOTTOM).apply {
             topMargin = dp(8)
@@ -139,7 +146,7 @@ class ControlsEditor(private val activity: Activity, private val onDone: () -> U
     }
 
     private fun cardParams(side: Int): FrameLayout.LayoutParams {
-        val screenW = activity.resources.displayMetrics.widthPixels
+        val screenW = longSidePx()
         return FrameLayout.LayoutParams(minOf(dp(400), (screenW * 0.46f).toInt()).coerceAtLeast(dp(260)),
             FrameLayout.LayoutParams.MATCH_PARENT, side)
     }

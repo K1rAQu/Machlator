@@ -273,6 +273,7 @@ bool AirLowering::call_sample_texture_3d_cube(const AirInst& inst, const std::st
         }
         // 3d: (.., float3, i1, int3 offset, i1 is_level, float, float min_lod, i32);
         // cube_array: (.., float3, layer, i1 is_level, float, float min_lod, i32); cube: no layer.
+        // cube_grad / cube_array_grad: (.., float3, [layer,] float3 dPdx, float3 dPdy, float min_lod, i32).
         // 3d_grad: (.., float3, float3 dPdx, float3 dPdy, float min_lod, i1, int3 offset, i32), like 2d_grad; the
         // form without min_lod (.., dPdy, i1, int3 offset, i32) is kept for an i1 right after dPdy. Until v0.1.71 the
         // min_lod form was read as the short one, so the i1 became a ConstOffset (invalid SPIR-V, Palworld global fs
@@ -285,7 +286,10 @@ bool AirLowering::call_sample_texture_3d_cube(const AirInst& inst, const std::st
             grad3d_min_lod = t5 < mod.types.size() && mod.types[t5].kind == AirType::Float;
         }
         const uint32_t lf = is_cube ? (is_cube_arr ? 4u : 3u) : 5u;
-        SampleLod sl = is_grad_3d ? (grad3d_min_lod ? sample_lod(inst, cname, ~0u, ~0u, 3u, 7u, 5u)
+        const bool is_grad_cube = is_cube && cname.rfind(is_cube_arr ? "air.sample_texture_cube_array_grad"
+                                                                     : "air.sample_texture_cube_grad", 0) == 0;
+        SampleLod sl = is_grad_cube ? sample_lod(inst, cname, ~0u, ~0u, lf, ~0u, lf + 2)
+                     : is_grad_3d ? (grad3d_min_lod ? sample_lod(inst, cname, ~0u, ~0u, 3u, 7u, 5u)
                                                     : sample_lod(inst, cname, ~0u, ~0u, 3u, 6u, ~0u))
                                   : sample_lod(inst, cname, lf, lf + 1, ~0u, is_cube ? ~0u : 4u, lf + 2);
         if (sl.min_lod) {
@@ -439,6 +443,68 @@ bool AirLowering::call_sample_compare_depth(const AirInst& inst, const std::stri
         fail_reason = "Unsupported sample_compare_depth argument layout: " + cname;
         return true;
     }
+    return true;
+}
+
+// air.gather_compare_depth_2d.f32, air.gather_compare_depth_2d_array.f32 (Civilization VI's MSL, HLSL gather4_c):
+// (depth tex, smp, [i32,] float2 coord, [uint layer,] float ref, i1, int2 offset, i32) -> float4, the comparison
+// results of the four texels in the gather order (the same in Metal and Vulkan). Depth=1 view of binding 6 and
+// compare sampler of binding 7, like the compare sample above.
+bool AirLowering::call_gather_compare_depth(const AirInst& inst, const std::string& cname) {
+    if (!(cname.rfind("air.gather_compare_depth_2d", 0) == 0 && var_tex_depth != 0 && inst.val_idx != ~0u)) return false;
+    const bool is_arr = cname.rfind("air.gather_compare_depth_2d_array", 0) == 0;
+    auto kind_of = [&](size_t a) -> int {
+        const uint32_t vt = a < inst.args.size() ? mod.values[inst.args[a]].type_id : ~0u;
+        return vt < mod.types.size() ? static_cast<int>(mod.types[vt].kind) : -1;
+    };
+    size_t ci = 2;
+    while (ci < inst.args.size() && kind_of(ci) != static_cast<int>(AirType::Vector)) ++ci;
+    const size_t ri = ci + (is_arr ? 2 : 1), oi = ri + 2;
+    if (kind_of(ri) != static_cast<int>(AirType::Float) || kind_of(oi) != static_cast<int>(AirType::Vector) ||
+        (is_arr && kind_of(ci + 1) != static_cast<int>(AirType::Int))) {
+        fail_reason = "Unsupported gather_compare_depth argument layout: " + cname;
+        return true;
+    }
+    const uint32_t tid32 = emit_slot32(get_val(inst.args[0]), kTexGpuIdBase);
+    spv.add_decorate(tid32, kSpvDecNonUniform);
+    const uint32_t sid32 = emit_slot32(get_val(inst.args[1]), kSmpGpuIdBase);
+    spv.add_decorate(sid32, kSpvDecNonUniform);
+    const uint32_t tex_ptr = spv.alloc_id();
+    spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, t_img2d_arr_depth), tex_ptr, var_tex_depth, tid32});
+    spv.add_decorate(tex_ptr, kSpvDecNonUniform);
+    const uint32_t tex_obj = spv.alloc_id();
+    spv.emit_op(61, {t_img2d_arr_depth, tex_obj, tex_ptr});
+    spv.add_decorate(tex_obj, kSpvDecNonUniform);
+    const uint32_t smp_ptr = spv.alloc_id();
+    spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, t_sampler), smp_ptr, var_cmp_samplers, sid32});
+    spv.add_decorate(smp_ptr, kSpvDecNonUniform);
+    const uint32_t smp_obj = spv.alloc_id();
+    spv.emit_op(61, {t_sampler, smp_obj, smp_ptr});
+    spv.add_decorate(smp_obj, kSpvDecNonUniform);
+    const uint32_t si = spv.alloc_id();
+    spv.emit_op(86 /* OpSampledImage */, {t_sampled_img_depth, si, tex_obj, smp_obj});
+    spv.add_decorate(si, kSpvDecNonUniform);
+    const uint32_t uv = get_val(inst.args[ci]);
+    const uint32_t u0 = spv.alloc_id(), v0 = spv.alloc_id();
+    spv.emit_op(81 /* OpCompositeExtract */, {t_f32, u0, uv, 0});
+    spv.emit_op(81, {t_f32, v0, uv, 1});
+    uint32_t w0 = spv.const_f32(0.0f);
+    if (is_arr) {
+        w0 = spv.alloc_id();
+        spv.emit_op(112 /* OpConvertUToF */, {t_f32, w0, get_val(inst.args[ci + 1])});
+    }
+    const uint32_t uvw = spv.alloc_id();
+    spv.emit_op(80 /* OpCompositeConstruct */, {t_v3f32, uvw, u0, v0, w0});
+    const uint32_t col = spv.alloc_id();
+    std::vector<uint32_t> op{t_v4f32, col, si, uvw, get_val(inst.args[ri])};
+    if (!const_is_zero(inst.args[oi])) {
+        const bool const_off = mod.values[inst.args[oi]].kind == AirValue::Const;
+        if (!const_off) spv.add_capability(25 /* ImageGatherExtended */);
+        op.push_back(const_off ? 0x8u /* ConstOffset */ : 0x10u /* Offset */);
+        op.push_back(get_val(inst.args[oi]));
+    }
+    spv.emit_op(97 /* OpImageDrefGather */, op);
+    pack_v4_result(inst, col);
     return true;
 }
 
@@ -1120,21 +1186,27 @@ bool AirLowering::call_texture_size_2d(const AirInst& inst, const std::string& c
     return true;
 }
 
-// air.get_width_texture_3d, air.get_height_texture_3d, air.get_depth_texture_3d
+// air.get_width_texture_3d, air.get_height_texture_3d, air.get_depth_texture_3d, and the cube forms
+// air.get_width_texture_cube, air.get_height_texture_cube, air.get_array_size_texture_cube_array (the cube-array view
+// of binding 4: width, height, number of cubes)
 bool AirLowering::call_texture_size_3d(const AirInst& inst, const std::string& cname) {
+    const bool is_cube = cname.find("_texture_cube") != std::string::npos;
+    const uint32_t img_t = is_cube ? t_imgcube : t_img3d, img_var = is_cube ? var_texcube : var_tex3d;
     if (!((cname.rfind("air.get_width_texture_3d", 0) == 0 || cname.rfind("air.get_height_texture_3d", 0) == 0 ||
-        cname.rfind("air.get_depth_texture_3d", 0) == 0) &&
-        !inst.args.empty() && inst.val_idx != ~0u && var_tex3d != 0)) {
+        cname.rfind("air.get_depth_texture_3d", 0) == 0 || cname.rfind("air.get_width_texture_cube", 0) == 0 ||
+        cname.rfind("air.get_height_texture_cube", 0) == 0 ||
+        cname.rfind("air.get_array_size_texture_cube_array", 0) == 0) &&
+        !inst.args.empty() && inst.val_idx != ~0u && img_var != 0)) {
         return false;
     }
     spv.add_capability(50 /* ImageQuery */);
     uint32_t tid32 = emit_slot32(get_val(inst.args[0]), kTexGpuIdBase);
     spv.add_decorate(tid32, kSpvDecNonUniform);
     uint32_t tex_ptr = spv.alloc_id();
-    spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, t_img3d), tex_ptr, var_tex3d, tid32});
+    spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, img_t), tex_ptr, img_var, tid32});
     spv.add_decorate(tex_ptr, kSpvDecNonUniform);
     uint32_t tex_obj = spv.alloc_id();
-    spv.emit_op(61, {t_img3d, tex_obj, tex_ptr});
+    spv.emit_op(61, {img_t, tex_obj, tex_ptr});
     spv.add_decorate(tex_obj, kSpvDecNonUniform);
     uint32_t lod = spv.const_u32(0);
     if (inst.args.size() > 1) {
@@ -1153,20 +1225,22 @@ bool AirLowering::call_texture_size_3d(const AirInst& inst, const std::string& c
     return true;
 }
 
-// air.get_num_mip_levels_texture_3d
+// air.get_num_mip_levels_texture_3d, air.get_num_mip_levels_texture_cube
 bool AirLowering::call_texture_levels_3d(const AirInst& inst, const std::string& cname) {
-    if (!(cname.rfind("air.get_num_mip_levels_texture_3d", 0) == 0 && !inst.args.empty() &&
-        inst.val_idx != ~0u && var_tex3d != 0)) {
+    const bool is_cube = cname.rfind("air.get_num_mip_levels_texture_cube", 0) == 0;
+    const uint32_t img_t = is_cube ? t_imgcube : t_img3d, img_var = is_cube ? var_texcube : var_tex3d;
+    if (!((is_cube || cname.rfind("air.get_num_mip_levels_texture_3d", 0) == 0) && !inst.args.empty() &&
+        inst.val_idx != ~0u && img_var != 0)) {
         return false;
     }
     spv.add_capability(50 /* ImageQuery */);
     uint32_t tid32 = emit_slot32(get_val(inst.args[0]), kTexGpuIdBase);
     spv.add_decorate(tid32, kSpvDecNonUniform);
     uint32_t tex_ptr = spv.alloc_id();
-    spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, t_img3d), tex_ptr, var_tex3d, tid32});
+    spv.emit_op(65, {spv.type_pointer(kSpvStorageUniformConstant, img_t), tex_ptr, img_var, tid32});
     spv.add_decorate(tex_ptr, kSpvDecNonUniform);
     uint32_t tex_obj = spv.alloc_id();
-    spv.emit_op(61, {t_img3d, tex_obj, tex_ptr});
+    spv.emit_op(61, {img_t, tex_obj, tex_ptr});
     spv.add_decorate(tex_obj, kSpvDecNonUniform);
     uint32_t res = spv.alloc_id();
     spv.emit_op(106 /* OpImageQueryLevels */, {t_u32, res, tex_obj});
@@ -1963,7 +2037,12 @@ void AirLowering::declare_images() {
                 n.rfind("air.get_height_texture_3d", 0) == 0 || n.rfind("air.get_depth_texture_3d", 0) == 0) {
                 want_3d = true;
             }
-            if (n.rfind("air.sample_texture_cube", 0) == 0 || n.rfind("air.sample_depth_cube", 0) == 0) want_cube = true;
+            if (n.rfind("air.sample_texture_cube", 0) == 0 || n.rfind("air.sample_depth_cube", 0) == 0 ||
+                n.rfind("air.get_width_texture_cube", 0) == 0 || n.rfind("air.get_height_texture_cube", 0) == 0 ||
+                n.rfind("air.get_array_size_texture_cube_array", 0) == 0 ||
+                n.rfind("air.get_num_mip_levels_texture_cube", 0) == 0) {
+                want_cube = true;
+            }
         }
         if (want_3d) {
             t_img3d = spv.type_image(t_f32, 2 /* Dim3D */, 0, 0, 0, 1 /* sampled */, 0 /* Unknown */);
@@ -1990,7 +2069,9 @@ void AirLowering::declare_images() {
         for (const auto& ins : mod.insts) {
             if (ins.rec_code != 34 /* CALL */ || ins.callee_val_idx >= mod.values.size()) continue;
             const std::string& n = mod.values[ins.callee_val_idx].name;
-            if (n.rfind("air.sample_compare_depth_2d", 0) == 0) want_cmp = true;
+            if (n.rfind("air.sample_compare_depth_2d", 0) == 0 || n.rfind("air.gather_compare_depth_2d", 0) == 0) {
+                want_cmp = true;
+            }
             if (n.rfind("air.sample_compare_depth_cube", 0) == 0) want_cmp_cube = true;
         }
         if (want_cmp) {

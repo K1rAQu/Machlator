@@ -1461,7 +1461,11 @@ void* dev_new_texture(MlrMTLDevice* dev, objc::SEL, MlrMTLTextureDescriptor* des
         // 0x2 ShaderWrite, 0x20 ShaderAtomic (image atomics also go through the storage descriptor).
         bool want_storage = (desc->usage & 0x22) && !is_depth && tex->sample_count <= 1 &&
                             format_supports_storage(storage_fmt);
-        VkImageCreateFlags img_flags = is_cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0u;
+        // A square 2D-array texture of 6n layers can be viewed as Cube / CubeArray too (newTextureViewWithPixelFormat:
+        // textureType:levels:slices:, the Direct3D way to make a cube map of an array): the same image flag.
+        tex->cube_compat = is_cube || (tex->texture_type == 3 && tex->width == tex->height && layers >= 6 &&
+                                       layers % 6 == 0 && tex->sample_count <= 1);
+        VkImageCreateFlags img_flags = tex->cube_compat ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0u;
         // 3D render targets (MTLTextureUsageRenderTarget: UE4's translucency lighting volumes, the color grading LUT):
         // 2D / 2D-array views of the depth slices are attachments (render_target_view). Until 0.1.40 passes into them
         // were skipped ("Render pass into 3D texture ... skipped").
@@ -1966,10 +1970,20 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
             }
             register_bindless_texture_id(v->gpu_id, v->array_view ? v->array_view : v->vk_img.view, home, v->storage_view);
             if (new_arr) register_bindless_depth_texture_id(v->gpu_id, new_arr, vk_fmt, aspect, home);
-            if (t->cube_view && (v->texture_type == 5 || v->texture_type == 6) && layers >= 6 && (layers % 6) == 0) {
+            const bool cube_type = v->texture_type == 5 || v->texture_type == 6;
+            if (cube_type && t->cube_compat && layers >= 6 && (layers % 6) == 0) {
                 v->cube_view = create_2d_array_view(t->vk_img.image, vk_fmt, aspect, mips, layers, base_mip, base_layer,
                                                     VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, vusage, false, swz);
                 if (v->cube_view) register_bindless_texture_id(v->gpu_id, v->cube_view, home, VK_NULL_HANDLE, 4);
+            }
+            if (cube_type && !v->cube_view) {
+                static std::atomic<uint32_t> s_cube_warn{0};
+                if (s_cube_warn.fetch_add(1, std::memory_order_relaxed) < 10) {
+                    MLR_LOGW(kTag, "Cube view (type %llu) of a texture of type %llu %llux%llu, %u layers from %u: not "
+                             "possible, cube sampling of it reads black", static_cast<unsigned long long>(v->texture_type),
+                             static_cast<unsigned long long>(t->texture_type), static_cast<unsigned long long>(t->width),
+                             static_cast<unsigned long long>(t->height), layers, base_layer);
+                }
             }
         }
         // Views created here belong to the shared image; duplicates of the parent's handles (fallbacks

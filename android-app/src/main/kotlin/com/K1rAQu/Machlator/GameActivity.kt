@@ -41,6 +41,15 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         @Volatile
         private var gameRunning = false
 
+        /** After the system reports the end of this screen's coming up (and of the turn): the last frames of it. */
+        private const val SCREEN_SETTLE_MS = 120L
+        /** The longest the start waits for that report, counted from the surface: about three turns' worth. */
+        private const val SCREEN_SETTLE_TIMEOUT_MS = 1500L
+        /** The system's animation of the screen turning on its side, after the new shape arrived (endTurn). */
+        private const val TURN_SETTLE_MS = 500L
+        /** The longest the loading picture waits for that turn. */
+        private const val TURN_TIMEOUT_MS = 2000L
+
         const val EXTRA_GAME_ROOT = "game_root"
         const val EXTRA_PROFILE_ID = "profile_id"
         const val EXTRA_GAME_ID = "game_id"                   // GameLibrary id: whose settings and data this run uses
@@ -309,38 +318,40 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         try {
             val am = getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
             val me = android.os.Process.myPid()
-            val prev = am.getHistoricalProcessExitReasons(packageName, 0, 16)
-                .firstOrNull { it.processName.endsWith(":game") && it.pid != me }
-            if (prev == null) {
-                MachlatorJni.nativeLogLine("Previous game process: no exit record kept by the system")
-                return
-            }
-            val reason = when (prev.reason) {
-                android.app.ApplicationExitInfo.REASON_EXIT_SELF -> "EXIT_SELF (the process called exit)"
-                android.app.ApplicationExitInfo.REASON_SIGNALED -> "SIGNALED (killed by a signal)"
-                android.app.ApplicationExitInfo.REASON_LOW_MEMORY -> "LOW_MEMORY (low memory killer)"
-                android.app.ApplicationExitInfo.REASON_CRASH -> "CRASH (Java)"
-                android.app.ApplicationExitInfo.REASON_CRASH_NATIVE -> "CRASH_NATIVE"
-                android.app.ApplicationExitInfo.REASON_ANR -> "ANR"
-                android.app.ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "INITIALIZATION_FAILURE"
-                android.app.ApplicationExitInfo.REASON_PERMISSION_CHANGE -> "PERMISSION_CHANGE"
-                android.app.ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "EXCESSIVE_RESOURCE_USAGE"
-                android.app.ApplicationExitInfo.REASON_USER_REQUESTED -> "USER_REQUESTED"
-                android.app.ApplicationExitInfo.REASON_USER_STOPPED -> "USER_STOPPED"
-                android.app.ApplicationExitInfo.REASON_DEPENDENCY_DIED -> "DEPENDENCY_DIED"
-                android.app.ApplicationExitInfo.REASON_OTHER -> "OTHER"
-                else -> "reason ${prev.reason}"
-            }
-            val at = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(java.util.Date(prev.timestamp))
+            val all = am.getHistoricalProcessExitReasons(packageName, 0, 16)
+            val prev = all.firstOrNull { it.processName.endsWith(":game") && it.pid != me }
             MachlatorJni.nativeLogLine(
-                "Previous game process (pid ${prev.pid}) ended at $at: $reason, status ${prev.status}" +
-                    " (for SIGNALED / CRASH_NATIVE the signal number), importance ${prev.importance}," +
-                    " rss ${prev.rss / 1024} MiB, pss ${prev.pss / 1024} MiB" +
-                    (prev.description?.let { " | $it" } ?: ""),
-            )
+                if (prev == null) "Previous game process: no exit record kept by the system" else "Previous game process ${exitRecord(prev)}")
+            // The Steam host's ends too: a game started with Steam ends when its host does (Valve's client asserts).
+            all.filter { it.processName.endsWith(":steam") }.take(4).forEach {
+                MachlatorJni.nativeLogLine("Earlier Steam host process ${exitRecord(it)}")
+            }
         } catch (e: Exception) {
             MachlatorJni.nativeLogLine("Previous game process: exit record not readable ($e)")
         }
+    }
+
+    private fun exitRecord(r: android.app.ApplicationExitInfo): String {
+        val reason = when (r.reason) {
+            android.app.ApplicationExitInfo.REASON_EXIT_SELF -> "EXIT_SELF (the process called exit)"
+            android.app.ApplicationExitInfo.REASON_SIGNALED -> "SIGNALED (killed by a signal)"
+            android.app.ApplicationExitInfo.REASON_LOW_MEMORY -> "LOW_MEMORY (low memory killer)"
+            android.app.ApplicationExitInfo.REASON_CRASH -> "CRASH (Java)"
+            android.app.ApplicationExitInfo.REASON_CRASH_NATIVE -> "CRASH_NATIVE"
+            android.app.ApplicationExitInfo.REASON_ANR -> "ANR"
+            android.app.ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "INITIALIZATION_FAILURE"
+            android.app.ApplicationExitInfo.REASON_PERMISSION_CHANGE -> "PERMISSION_CHANGE"
+            android.app.ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "EXCESSIVE_RESOURCE_USAGE"
+            android.app.ApplicationExitInfo.REASON_USER_REQUESTED -> "USER_REQUESTED"
+            android.app.ApplicationExitInfo.REASON_USER_STOPPED -> "USER_STOPPED"
+            android.app.ApplicationExitInfo.REASON_DEPENDENCY_DIED -> "DEPENDENCY_DIED"
+            android.app.ApplicationExitInfo.REASON_OTHER -> "OTHER"
+            else -> "reason ${r.reason}"
+        }
+        val at = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(java.util.Date(r.timestamp))
+        return "(pid ${r.pid}) ended at $at: $reason, status ${r.status}" +
+            " (for SIGNALED / CRASH_NATIVE the signal number), importance ${r.importance}," +
+            " rss ${r.rss / 1024} MiB, pss ${r.pss / 1024} MiB" + (r.description?.let { " | $it" } ?: "")
     }
 
     private fun readTempC(f: File): Double? = try {
@@ -534,6 +545,64 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private lateinit var loadingView: LoadingView
+
+    /**
+     * The game's start waits for the screen. This screen lies on its side and the launcher usually stands upright, so
+     * the system turns the picture as this screen comes up; the store's sign-in and the runtime's start (threads on
+     * every core) began at that very moment and the turn stuttered (user, 2026-12-10: give the start a pause). The
+     * start's thread waits here until the system says its animation of this screen coming up is over
+     * ([onEnterAnimationComplete], which covers the turn) and a moment more; a system that never says so is not waited
+     * for longer than [SCREEN_SETTLE_TIMEOUT_MS]. Until then the loading picture does not move either.
+     */
+    private val screenSettled = java.util.concurrent.CountDownLatch(1)
+    private var screenSettledBy = "nothing: the wait ran out"
+
+    private fun settleScreen(by: String) {
+        if (screenSettled.count == 0L) return
+        screenSettledBy = by
+        if (::loadingView.isInitialized) loadingView.still = false
+        if (launched) {
+            perfHandler.removeCallbacks(perfUpdater)
+            perfHandler.postDelayed(perfUpdater, 250L)
+        }
+        screenSettled.countDown()
+    }
+
+    override fun onEnterAnimationComplete() {
+        super.onEnterAnimationComplete()
+        perfHandler.postDelayed({ settleScreen("the system's animation ended") }, SCREEN_SETTLE_MS)
+    }
+
+    /** The start stood upright (onCreate): the screen turns on its side when the game presents its first frame. */
+    private var turnWhenReady = false
+    /** That turn is under way: the loading picture stays, unmoving, until the screen lies on its side. */
+    private var turning = false
+
+    private fun beginTurn() {
+        turnWhenReady = false
+        turning = true
+        loadingView.still = true
+        requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        // A system that does not turn the screen (it may ignore the request on some devices) is not waited for.
+        perfHandler.postDelayed({ endTurn("no turn within $TURN_TIMEOUT_MS ms") }, TURN_TIMEOUT_MS)
+    }
+
+    private fun endTurn(how: String) {
+        if (!turning) return
+        turning = false
+        if (!gameReturned) MachlatorJni.nativeLogLine("Start screen: stood upright while loading, turned on its side at the game's first frame ($how)")
+        loadingView.finish()
+        reportGameState(loading = false)
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // The new shape arrives when the system starts its animation of the turn: the picture goes after it.
+        if (turning && newConfig.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) {
+            perfHandler.postDelayed({ endTurn("turned") }, TURN_SETTLE_MS)
+        }
+    }
+
     /** The start screen shows the store's sign-in (before the runtime starts): its progress is not the runtime's. */
     @Volatile private var storeSigningIn = false
     /** "Start without Steam" pressed while the Steam host signs in. */
@@ -582,6 +651,12 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // The store's sign-in has the screen (and its own clock) until it is done.
         if (storeSigningIn) return
         if (frames > 0) {
+            // A start that stood upright: the screen turns on its side first, under this picture (beginTurn).
+            if (turnWhenReady) {
+                beginTurn()
+                return
+            }
+            if (turning) return
             loadingView.finish()
             reportGameState(loading = false)
             return
@@ -898,6 +973,14 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Which way the screen stands (the manifest fixes none). The launcher standing upright: the loading picture
+        // stays upright, as the launcher's own picture of the start was, and the screen turns on its side only when the
+        // game has a frame to show (user, 2026-12-10: turned at the start, in the middle of the heaviest work, it
+        // stuttered). The launcher on its side, or a game that already runs: on its side from the start.
+        turnWhenReady = !launched &&
+            resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT
+        requestedOrientation = if (turnWhenReady) android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LOCKED
+                               else android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         L10n.load(this)  // the ":game" process: the language the launcher had when the game was started
         // Which game: before any setting is read (live settings and the control layout are filed per game).
         GameLibrary.select(this, intent.getStringExtra(EXTRA_GAME_ID))
@@ -954,6 +1037,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // It opens on the store's sign-in when the game has one; the shaders and the game follow.
         loadingView = LoadingView(this, GameLibrary.current?.name ?: "", GameLibrary.current?.let { GameLibrary.iconFile(this, it.id) },
             store = launchStore())
+        // Nothing on it moves until the screen has turned and the start begins (settleScreen).
+        loadingView.still = screenSettled.count != 0L
         // The sign-in's buttons take touches over the on-screen controls until it is done (finishStoreStep).
         if (launchStore().isNotEmpty()) {
             storeSigningIn = true
@@ -1367,11 +1452,18 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // The game's controller rumble (CoreHaptics) on the phone's vibrator; none = the controller has no haptics.
         MachlatorJni.attachVibrator(this)
         if (!psoWarmupOnly) MachlatorJni.attachUrlOpener(this)
-        perfHandler.postDelayed(perfUpdater, 250L)
+        // The HUD's updater (it finds the temperature sensors on its first runs, on this thread) starts with the game's
+        // start, after the screen's turn (settleScreen), not in the middle of it.
+        if (screenSettled.count == 0L) perfHandler.postDelayed(perfUpdater, 250L)
         // Keeps the game process from being reclaimed first when another app comes to the front.
         if (!psoWarmupOnly) GameKeepAliveService.start(this, GameLibrary.current)
+        // The start waits for the screen's turn (screenSettled), but not for a system that never reports its end.
+        perfHandler.postDelayed({ settleScreen("no word from the system in $SCREEN_SETTLE_TIMEOUT_MS ms") }, SCREEN_SETTLE_TIMEOUT_MS)
 
         Thread({
+            val heldSince = SystemClock.elapsedRealtime()
+            runCatching { screenSettled.await(SCREEN_SETTLE_TIMEOUT_MS + 1000L, java.util.concurrent.TimeUnit.MILLISECONDS) }
+            android.util.Log.i("MLR_START", "the start waited ${SystemClock.elapsedRealtime() - heldSince} ms for the screen ($screenSettledBy)")
             // A game started through a launch script (launcher.sh / Launch.sh): what the library read from it, as data.
             GameLibrary.current?.takeIf { it.launchArgs.isNotEmpty() || it.launchEnv.isNotEmpty() || it.launchCwd.isNotEmpty() }?.let {
                 if (!psoWarmupOnly) MachlatorJni.nativeSetLaunchScript(it.launchArgs.toTypedArray(), it.launchEnv.toTypedArray(), it.launchCwd)
@@ -1642,6 +1734,11 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 val lib = SteamRuntime.libDir(this)?.absolutePath
                 if (lib != null) {
                     setSteamEnv(lib, app)
+                    val held = SteamHost.holdForGame(this) {
+                        MachlatorJni.nativeLogLine("Steam host process is gone while the game runs: Valve's client in the game ends the game on this")
+                    }
+                    MachlatorJni.nativeLogLine(if (held) "Steam host held at the game's own priority"
+                        else "Steam host could not be held at the game's priority: the system may end it when memory runs short")
                     MachlatorJni.nativeLogLine("Steam: signed in in ${(SystemClock.elapsedRealtime() - t0) / 1000} s, the game starts with Steam")
                     return true
                 }

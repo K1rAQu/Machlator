@@ -495,6 +495,9 @@ private:
     VkPresentModeKHR present_mode_ = VK_PRESENT_MODE_FIFO_KHR;
     std::atomic<bool> rotation_stale_{false};
     std::atomic<int64_t> last_transform_check_ns_{0};
+    // After a VK_SUBOPTIMAL_KHR from acquire or present: asks for a swapchain rebuild (rotation_stale_) when the
+    // display's orientation is no longer the one the swapchain was made for.
+    void note_suboptimal();
     std::vector<VkImage> swapchain_images_;
     std::vector<VkImageView> swapchain_views_;
 

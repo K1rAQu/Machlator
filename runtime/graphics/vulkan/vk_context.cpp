@@ -1429,28 +1429,32 @@ bool VkContext::acquire_next_image(uint32_t& out_image_idx, VkSemaphore signal_s
         if (!forever || r != VK_TIMEOUT) break;
     }
     if (out_result) *out_result = r;
-    if (r == VK_SUBOPTIMAL_KHR && prerotate_) {
-        // With pre-rotation the swapchain matches the display, so SUBOPTIMAL means the orientation changed (phone
-        // turned over: ROTATE_90 <-> ROTATE_270). The picture is still right (the compositor turns the rest) but
-        // composed on the GPU again: ask for a rebuild. Surface capabilities are read at most twice a second.
-        const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                std::chrono::steady_clock::now().time_since_epoch()).count();
-        if (now - last_transform_check_ns_.load(std::memory_order_relaxed) > 500'000'000LL) {
-            last_transform_check_ns_.store(now, std::memory_order_relaxed);
-            VkSurfaceCapabilitiesKHR caps{};
-            if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device_, surface_, &caps) == VK_SUCCESS &&
-                caps.currentTransform != swapchain_pre_transform_ &&
-                // A swapchain built while the display already had this orientation (pre-rotation not possible for
-                // it): rebuilding would give the same swapchain again.
-                caps.currentTransform != swapchain_created_for_ &&
-                !rotation_stale_.exchange(true, std::memory_order_acq_rel)) {
-                MLR_LOGI(kTag, "Display orientation changed (currentTransform 0x%x, swapchain preTransform 0x%x): "
-                         "swapchain rebuild requested", static_cast<unsigned>(caps.currentTransform),
-                         static_cast<unsigned>(swapchain_pre_transform_));
-            }
-        }
-    }
+    if (r == VK_SUBOPTIMAL_KHR) note_suboptimal();
     return r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
+}
+
+void VkContext::note_suboptimal() {
+    if (!prerotate_) return;
+    // With pre-rotation the swapchain matches the display, so SUBOPTIMAL means the orientation changed: the phone
+    // turned over (ROTATE_90 <-> ROTATE_270), or a start that stood upright turned on its side when the game had its
+    // first frame (IDENTITY -> ROTATE_90: the game screen of the launcher). The picture is still right (the
+    // compositor turns the rest) but composed on the GPU again: ask for a rebuild. Surface capabilities are read at
+    // most twice a second. Asked from acquire and from present: Android reports the mismatch at present.
+    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (now - last_transform_check_ns_.load(std::memory_order_relaxed) <= 500'000'000LL) return;
+    last_transform_check_ns_.store(now, std::memory_order_relaxed);
+    VkSurfaceCapabilitiesKHR caps{};
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device_, surface_, &caps) == VK_SUCCESS &&
+        caps.currentTransform != swapchain_pre_transform_ &&
+        // A swapchain built while the display already had this orientation (pre-rotation not possible for it):
+        // rebuilding would give the same swapchain again.
+        caps.currentTransform != swapchain_created_for_ &&
+        !rotation_stale_.exchange(true, std::memory_order_acq_rel)) {
+        MLR_LOGI(kTag, "Display orientation changed (currentTransform 0x%x, swapchain preTransform 0x%x): "
+                 "swapchain rebuild requested", static_cast<unsigned>(caps.currentTransform),
+                 static_cast<unsigned>(swapchain_pre_transform_));
+    }
 }
 
 bool VkContext::recreate_swapchain(uint32_t width, uint32_t height) {
@@ -1517,6 +1521,7 @@ bool VkContext::present(uint32_t image_idx, VkSemaphore wait_sem, VkResult* out_
     gpu_turbo_note_present();  // GPU Turbo MAX CLOCK holds the clock only while frames are shown
     if (out_result) *out_result = r;
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) log_swapchain_error("present", r);
+    if (r == VK_SUBOPTIMAL_KHR) note_suboptimal();
     if (has_display_timing_ && (ptime.presentID % 8) == 0) collect_display_timing_locked(call_ns);
     return r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
 }

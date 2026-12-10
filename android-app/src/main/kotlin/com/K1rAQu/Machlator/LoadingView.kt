@@ -23,8 +23,9 @@ import android.widget.TextView
  * The launcher shows the same view the moment "Start" or "Play" is pressed ([starting]), so the way into the game is
  * one still picture: the icon and the name stay where they are while the launcher's screen, the game's page and the
  * game's own process take over from one another (user, 2026-12-10: a grey screen for a couple of seconds came first).
- * For the same reason nothing here moves once it is shown: the icon and the name sit above the middle of the screen,
- * the lines below it, each with its room kept whether it has text or not.
+ * For the same reason nothing here moves once it is shown: the icon, the name and the stage lines stand as one block in
+ * the middle of the screen, each line with its room kept whether it has text or not, and until the game's own start
+ * begins the bar is an empty track ([still]).
  *
  * [store]: the name of the store signed in to first ("Steam", "Epic Games"), "" = none.
  */
@@ -44,6 +45,14 @@ class LoadingView(ctx: Context, gameName: String, iconFile: java.io.File?, store
                 invalidate()
             }
 
+        /** The empty track, nothing sliding: a picture that does not move cannot be seen to stall ([LoadingView.still]). */
+        var still = false
+            set(v) {
+                if (field == v) return
+                field = v
+                invalidate()
+            }
+
         override fun onDraw(canvas: Canvas) {
             val w = width.toFloat()
             val h = height.toFloat()
@@ -52,6 +61,7 @@ class LoadingView(ctx: Context, gameName: String, iconFile: java.io.File?, store
             rect.set(0f, 0f, w, h)
             canvas.drawRoundRect(rect, r, r, paint)
             paint.color = Ui.ACCENT
+            if (still && fraction < 0f) return
             if (fraction >= 0f) {
                 rect.set(0f, 0f, (w * fraction.coerceIn(0f, 1f)).coerceAtLeast(h), h)
                 canvas.drawRoundRect(rect, r, r, paint)
@@ -104,24 +114,31 @@ class LoadingView(ctx: Context, gameName: String, iconFile: java.io.File?, store
         visibility = GONE
     }
 
+    /** Empty room above [core]: its height is what puts the block in the middle of the screen ([onMeasure]). */
+    private val spacer = View(ctx)
+
+    /** What is always there, and what the eye takes for the picture: icon, name, stage, bar, the line under it. */
+    private val core = LinearLayout(ctx).apply {
+        orientation = VERTICAL
+        gravity = Gravity.CENTER_HORIZONTAL
+    }
+
+    /** What comes and goes (a hint, the buttons of a choice): it hangs under [core] and moves nothing above it. */
+    private val tail = LinearLayout(ctx).apply {
+        orientation = VERTICAL
+        gravity = Gravity.CENTER_HORIZONTAL
+    }
+
     init {
         orientation = VERTICAL
         setBackgroundColor(Ui.BG)
         isClickable = true  // touches do not reach the controls while the game is not on screen
-        // Two halves: the icon and the name stand on the line between them, the stage lines hang under it. What
-        // changes below (a hint, the buttons of a choice) cannot move what is above.
-        val top = LinearLayout(ctx).apply {
-            orientation = VERTICAL
-            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-        }
-        val bottom = LinearLayout(ctx).apply {
-            orientation = VERTICAL
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-        }
+        // The block of icon, name and stage lines stands in the middle of the screen, upright or on its side (user,
+        // 2026-12-10: on a screen lying on its side it sat above the middle). The hint and the buttons hang under it.
         val bmp = iconFile?.takeIf { it.isFile }?.let { runCatching { BitmapFactory.decodeFile(it.absolutePath) }.getOrNull() }
         val radius = dp(22).toFloat()
         if (bmp != null) {
-            top.addView(ImageView(ctx).apply {
+            core.addView(ImageView(ctx).apply {
                 setImageBitmap(bmp)
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 outlineProvider = object : ViewOutlineProvider() {
@@ -130,7 +147,7 @@ class LoadingView(ctx: Context, gameName: String, iconFile: java.io.File?, store
                 clipToOutline = true
             }, LayoutParams(dp(84), dp(84)))
         } else {
-            top.addView(TextView(ctx).apply {
+            core.addView(TextView(ctx).apply {
                 text = gameName.trim().take(1).uppercase()
                 setTextColor(Ui.ACCENT)
                 textSize = 38f
@@ -139,7 +156,7 @@ class LoadingView(ctx: Context, gameName: String, iconFile: java.io.File?, store
                 background = RoundDrawable(Ui.SURFACE_HI, 0, 0f, radius)
             }, LayoutParams(dp(84), dp(84)))
         }
-        top.addView(TextView(ctx).apply {
+        core.addView(TextView(ctx).apply {
             text = gameName
             setTextColor(Ui.TEXT)
             textSize = 22f
@@ -149,16 +166,46 @@ class LoadingView(ctx: Context, gameName: String, iconFile: java.io.File?, store
             ellipsize = android.text.TextUtils.TruncateAt.END
             setPadding(dp(24), dp(14), dp(24), dp(14))
         })
-        bottom.addView(stageText)
-        bottom.addView(bar, LayoutParams(dp(300), dp(6)).apply { topMargin = dp(12) })
-        bottom.addView(detailText)
-        bottom.addView(hintText)
-        bottom.addView(actions)
-        addView(top, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
-        addView(bottom, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1.2f))
+        core.addView(stageText)
+        core.addView(bar, LayoutParams(dp(300), dp(6)).apply { topMargin = dp(12) })
+        core.addView(detailText)
+        tail.addView(hintText)
+        tail.addView(actions)
+        addView(spacer, LayoutParams(LayoutParams.MATCH_PARENT, 0))
+        addView(core, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        addView(tail, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         set(0, 0, 0, 0)
         if (store.isNotEmpty()) signIn(signInTitle(store), "")
     }
+
+    /**
+     * [core] in the middle of the height. It stands higher only when what hangs under it would not fit otherwise: the
+     * buttons of a choice on a low screen (a sign-in that failed), by as much as they need.
+     */
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        // First with no room above: what hangs under is then measured at its full height, not at what an earlier
+        // pass left it.
+        val lp = spacer.layoutParams
+        lp.height = 0
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        val room = measuredHeight - core.measuredHeight
+        val above = minOf(room / 2, room - tail.measuredHeight).coerceAtLeast(0)
+        if (above != 0) {
+            lp.height = above
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        }
+    }
+
+    /**
+     * True: nothing on the screen moves (the bar is an empty track). For the stretch of a start when this process or
+     * the system is busy with something else and a moving bar would only show it stalling: the launcher building the
+     * game's page, the game's process coming up, the screen turning on its side.
+     */
+    var still: Boolean
+        get() = bar.still
+        set(v) {
+            bar.still = v
+        }
 
     /**
      * The store's sign-in, before the runtime starts: [stage] the line in large type, [detail] under it, [hint] the
@@ -243,8 +290,11 @@ class LoadingView(ctx: Context, gameName: String, iconFile: java.io.File?, store
         }
     }
 
-    /** The launcher's picture of a start that has just been asked for: the stage line and the running bar, no numbers. */
-    fun starting() = set(0, 0, 0, 0)
+    /** The launcher's picture of a start that has just been asked for: the stage line and the empty bar, nothing moving. */
+    fun starting() {
+        set(0, 0, 0, 0)
+        still = true
+    }
 
     /** The game has presented its first frame: fade out and stay gone. */
     fun finish() {

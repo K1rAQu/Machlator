@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.K1rAQu.Machlator"
-    android:versionCode="197"
-    android:versionName="0.2.96">
+    android:versionCode="203"
+    android:versionName="0.3.2">
 
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
@@ -62,14 +62,16 @@
 
         <!-- singleTop: a start that arrives while the game screen is already up (a second tap on "Start") goes to that
              screen instead of opening another one. Up to 0.2.92 each tap opened its own, and when the first game ended
-             the next screen in line started the game again. -->
+             the next screen in line started the game again.
+             No screenOrientation here: the screen sets it itself (GameActivity.onCreate). From a launcher standing
+             upright the loading picture stays upright and the screen turns on its side when the game has a frame; a
+             fixed "sensorLandscape" turned it at the very start, in the middle of the heaviest work. -->
         <activity
             android:name=".GameActivity"
             android:exported="false"
             android:process=":game"
             android:launchMode="singleTop"
             android:theme="@style/Theme.Machlator.Game"
-            android:screenOrientation="sensorLandscape"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize" />
 
         <service

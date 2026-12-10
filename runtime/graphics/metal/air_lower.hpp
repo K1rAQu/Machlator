@@ -821,6 +821,7 @@ private:
     bool call_sample_compare_depth(const AirInst& inst, const std::string& cname);
     bool call_sample_compare_depth_cube(const AirInst& inst, const std::string& cname);
     bool call_sample_depth_cube(const AirInst& inst, const std::string& cname);
+    bool call_gather_compare_depth(const AirInst& inst, const std::string& cname);
     bool call_llvm_memcpy(const AirInst& inst, const std::string& cname);
     bool call_sample_texture_2d(const AirInst& inst, const std::string& cname);
     bool call_read_texture_2d(const AirInst& inst, const std::string& cname);

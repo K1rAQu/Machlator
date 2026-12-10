@@ -141,7 +141,9 @@ object SteamHostJni {
 }
 
 class SteamHostService : Service() {
-    override fun onBind(intent: Intent?): IBinder? = null
+    /** Nothing is called through it: the game's binding is what keeps this process alive (SteamHost.holdForGame). */
+    private val binder = android.os.Binder()
+    override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == SteamHost.ACTION_STOP) {
@@ -329,6 +331,29 @@ object SteamHost {
             .putExtra(EXTRA_STEAM_ID, steamId).putExtra(EXTRA_APP_ID, appId).apply { logPath?.let { putExtra(EXTRA_LOG_PATH, it) } })
         Log.i("MLR_STEAM", "steam host: started for app $appId")
         return null
+    }
+
+    private var gameHold: android.content.ServiceConnection? = null
+
+    /**
+     * Called in the game's process once the host is ready: the host is then as important to the system as the game on
+     * screen. A host that is only a started service is among the first processes the system ends or freezes when memory
+     * runs short, and Valve's client inside the game answers a lost host by ending the game ("fatal stalled
+     * cross-thread pipe (pipe is disconnected)": Civilization VI, 0.2.97, 2026-12-10, while a map was loading).
+     * No BIND_AUTO_CREATE: a new host process could not take over the old one's pipe. [onLost] runs on the main thread.
+     */
+    @Synchronized
+    fun holdForGame(ctx: Context, onLost: () -> Unit): Boolean {
+        val app = ctx.applicationContext
+        gameHold?.let { old -> runCatching { app.unbindService(old) } }
+        val c = object : android.content.ServiceConnection {
+            override fun onServiceConnected(name: android.content.ComponentName?, service: IBinder?) {}
+            override fun onServiceDisconnected(name: android.content.ComponentName?) = onLost()
+        }
+        gameHold = c
+        return runCatching {
+            app.bindService(Intent(app, SteamHostService::class.java), c, Context.BIND_IMPORTANT or Context.BIND_ABOVE_CLIENT)
+        }.onFailure { Log.w("MLR_STEAM", "steam host: hold for the game: $it") }.getOrDefault(false)
     }
 
     fun stop(ctx: Context) {

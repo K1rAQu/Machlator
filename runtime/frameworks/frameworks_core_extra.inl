@@ -1012,6 +1012,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         const vfs::OpenPlan plan = vfs::plan_open(darwin::remap_darwin_path(cf_string_utf8(path).c_str()),
                                                   O_WRONLY | O_CREAT | O_TRUNC, false);
         if (plan.err) return false;
+        darwin::note_host_path_changed(plan.path);
         FILE* f = std::fopen(plan.path.c_str(), "wb");
         if (!f) return false;
         const std::string t = cf_string_utf8(self);
@@ -3076,6 +3077,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             if (sl != std::string::npos && sl > 0) make_dirs(d.substr(0, sl), true);
             std::FILE* in = std::fopen(s.c_str(), "rb");
             if (!in) { set_error_out(err, errno, "cannot open " + s); return false; }
+            darwin::note_host_path_changed(d);
             std::FILE* out = std::fopen(d.c_str(), "wb");
             if (!out) { const int e = errno; std::fclose(in); set_error_out(err, e, "cannot write " + d); return false; }
             char buf[32768];

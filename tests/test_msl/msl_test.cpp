@@ -498,6 +498,50 @@ fragment O f(sampler s [[ sampler(0) ]], texturecube<half, access::sample> C [[ 
     EXPECT_EQ(spirv("textures", src), "");
 }
 
+// The texture calls of Civilization VI's generated MSL (HLSL bytecode -> MSL): shadow gathers with an offset, cube map
+// arrays (the reflection probes) and the size of a cube map.
+TEST(MslCompile, GatherCompareCubeArraysAndCubeSizes) {
+    const std::string src = std::string(kPrelude) + R"(
+struct I { float4 uv [[ user(TEXCOORD0) ]]; };
+struct O { float4 c [[ color(0) ]]; };
+fragment O f(depth2d<float, access::sample> D [[ texture(0) ]], depth2d_array<float, access::sample> DA [[ texture(1) ]],
+             texturecube<float, access::sample> C [[ texture(2) ]], texturecube_array<float, access::sample> CA [[ texture(3) ]],
+             sampler s [[ sampler(0) ]], sampler sc [[ sampler(1) ]], I input [[ stage_in ]]) {
+    O o;
+    float4 r0 = input.uv, r1, r2;
+    r1.xyzw = D.gather_compare(sc, r0.xy, r0.z, int2(-1, 1)) + D.gather_compare(sc, r0.xy, r0.z);
+    r1.xyzw += DA.gather_compare(sc, r0.xy, uint(r0.w), r0.z, int2(1, -1));
+    r2.xyz = CA.sample(s, r0.xyz, uint(r0.w)).xyz;
+    r2.xyz += CA.sample(s, r0.xyz, uint(r0.w), level(r0.x)).xyz + CA.sample(s, r0.xyz, 1u, bias(0.5)).xyz;
+    r2.xyz += C.sample(s, r0.xyz, gradientcube(dfdx(r0.xyz), dfdy(r0.xyz))).xyz;
+    r2.xyz += CA.sample(s, r0.xyz, 2u, gradientcube(dfdx(r0.xyz), dfdy(r0.xyz))).xyz;
+    r2.zw = as_type<float2>(uint4(C.get_width(uint(uint(0x0u))), C.get_height(uint(uint(0x0u))), 0, C.get_num_mip_levels()).xy);
+    r2.w += float(CA.get_array_size() + CA.get_width() + CA.get_num_mip_levels());
+    r2.w += D.sample(s, r0.xy) + D.read(uint2(r0.xy)) + D.gather(s, r0.xy).x;
+    o.c = r1 + r2;
+    return o;
+}
+)";
+    std::vector<uint32_t> spv;
+    ASSERT_EQ(spirv("gather_compare_cubes", src, &spv), "");
+    // Three OpImageDrefGather with the reference; the two with an offset carry it as ConstOffset.
+    int gathers = 0, offsets = 0;
+    for (size_t i = 5; i < spv.size();) {
+        const uint32_t wc = spv[i] >> 16, op = spv[i] & 0xFFFF;
+        if (op == 97) {
+            ++gathers;
+            if (wc > 6 && (spv[i + 6] & 0x8)) ++offsets;
+        }
+        i += wc ? wc : 1;
+    }
+    EXPECT_EQ(gathers, 3);
+    EXPECT_EQ(offsets, 2);
+    EXPECT_NE(spirv("bad", std::string(kPrelude) +
+                               "fragment float4 f(texture2d<float> T [[texture(0)]], sampler s [[sampler(0)]]) {\n"
+                               "  return T.gather_compare(s, float2(0.5), 0.5); }\n")
+                  .find("gather_compare() on this texture type is not supported"),
+              std::string::npos);
+}
 TEST(MslCompile, InstanceIdAndBaseInstanceParameter) {
     const std::string src = std::string(kPrelude) + R"(
 struct O { float4 p [[ position ]]; uint id [[ user(SV_InstanceID0) ]] [[ flat ]]; };

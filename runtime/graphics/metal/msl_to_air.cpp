@@ -2418,7 +2418,7 @@ RVal Compiler::call_builtin(const std::string& name, const Expr& call, SrcLoc l,
     return {};
 }
 
-// Texture member functions: sample / sample_compare / gather / read.
+// Texture member functions: sample / sample_compare / gather / gather_compare / read / write and the size queries.
 RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr& call, SrcLoc l) {
     const MType tt = ty(tex.t);
     std::vector<const Expr*> args;
@@ -2441,7 +2441,6 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
                 continue;
             }
             if (on == "gradient2d" || on == "gradient3d" || on == "gradientcube") {
-                if (on == "gradientcube") fail(e->loc, "gradientcube is not supported");
                 if (e->kids.size() != 3) fail(e->loc, on + "() takes two arguments");
                 if (lod != Lod::Implicit) fail(e->loc, "two level-of-detail options");
                 lod = Lod::Grad;
@@ -2458,12 +2457,18 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
         plain.push_back(e);
     }
     const bool depth = tt.tex == TexKind::Depth2D || tt.tex == TexKind::Depth2DArray || tt.tex == TexKind::DepthCube;
-    const bool arrayed = tt.tex == TexKind::T2DArray || tt.tex == TexKind::Depth2DArray;
+    const bool cube = tt.tex == TexKind::Cube || tt.tex == TexKind::CubeArray || tt.tex == TexKind::DepthCube;
+    const bool arrayed = tt.tex == TexKind::T2DArray || tt.tex == TexKind::Depth2DArray || tt.tex == TexKind::CubeArray;
+    // The 2D forms of a depth texture's sample / gather / read: the same call on the colour view of the texture (every
+    // depth texture has one, with the depth in the red channel).
+    const bool flat = tt.tex == TexKind::T2D || tt.tex == TexKind::T2DArray || tt.tex == TexKind::Depth2D ||
+                      tt.tex == TexKind::Depth2DArray;
     const int f1 = t_scalar(SK::Float), u1 = t_scalar(SK::UInt);
     auto coord_t = [&]() -> int {
         switch (tt.tex) {
             case TexKind::T3D:
             case TexKind::Cube:
+            case TexKind::CubeArray:
             case TexKind::DepthCube: return t_vec(SK::Float, 3);
             default: return t_vec(SK::Float, 2);
         }
@@ -2473,7 +2478,7 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
     // trailing argument is the lod (until 2026-12-09 write(color, coord, lod) took it for an offset and failed).
     if (!plain.empty() && method != "read" && method != "write") {
         const Expr* last = plain.back();
-        const size_t first_opt = method == "sample_compare" ? 3u + (arrayed ? 1u : 0u) : 2u + (arrayed ? 1u : 0u);
+        const size_t first_opt = method == "sample_compare" || method == "gather_compare" ? 3u + (arrayed ? 1u : 0u) : 2u + (arrayed ? 1u : 0u);
         if (plain.size() > first_opt) {
             offset = convert(rv(*last), off_t, last->loc);
             has_offset = true;
@@ -2489,7 +2494,11 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
         return s.v;
     };
     if (method == "sample") {
-        if (depth) fail(l, "sample() on a depth texture is not supported (use sample_compare)");
+        // sample() of a depth texture returns the depth alone: the red channel of the colour sample.
+        auto result = [&](uint32_t v) -> RVal {
+            if (!depth) return {v, ret4};
+            return {i_extract(v, c_i32(0), a_scalar(tt.s)), t_scalar(tt.s)};
+        };
         if (tt.s != SK::Float && tt.s != SK::Half) fail(l, "sample() on an integer texture is not supported");
         const size_t want = arrayed ? 3u : 2u;
         if (plain.size() != want) fail(l, "sample() takes a sampler, the coordinate" + std::string(arrayed ? ", the array index" : "") + " and options");
@@ -2497,27 +2506,35 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
         const RVal coord = convert(rv(*plain[1]), coord_t(), plain[1]->loc);
         std::vector<uint32_t> av{tex.v, smp, coord.v};
         if (arrayed) av.push_back(convert(rv(*plain[2]), u1, plain[2]->loc).v);
-        if (tt.tex == TexKind::Cube && has_offset) fail(l, "an offset on a cube texture");
+        if (cube && has_offset) fail(l, "an offset on a cube texture");
         const uint32_t off = has_offset ? offset.v : zero_off;
         std::string fn;
         switch (tt.tex) {
             case TexKind::T2D:
-            case TexKind::T2DArray: fn = tt.tex == TexKind::T2D ? "air.sample_texture_2d" : "air.sample_texture_2d_array"; break;
+            case TexKind::Depth2D: fn = "air.sample_texture_2d"; break;
+            case TexKind::T2DArray:
+            case TexKind::Depth2DArray: fn = "air.sample_texture_2d_array"; break;
             case TexKind::T3D: fn = "air.sample_texture_3d"; break;
-            case TexKind::Cube: fn = "air.sample_texture_cube"; break;
+            case TexKind::Cube:
+            case TexKind::DepthCube: fn = "air.sample_texture_cube"; break;
+            case TexKind::CubeArray: fn = "air.sample_texture_cube_array"; break;
             default: fail(l, "sample() on this texture type is not supported");
         }
         if (lod == Lod::Grad) {
-            if (tt.tex == TexKind::Cube) fail(l, "gradient sampling of a cube texture is not supported");
             if (width(grad_x.t) != width(coord.t)) fail(l, "gradient width does not match the coordinate");
+            if (cube) {
+                // (tex, smp, float3, [layer,] dPdx, dPdy, float min_lod, i32)
+                av.insert(av.end(), {grad_x.v, grad_y.v, c_f32(0.0), c_i32(0)});
+                return result(i_call(fn + "_grad." + elem_sfx, air_t(ret4), av));
+            }
             // (.., dPdx, dPdy, float min_lod, i1, offset, i32)
             av.insert(av.end(), {grad_x.v, grad_y.v, c_f32(0.0), c_bool(has_offset), off, c_i32(0)});
-            return {i_call(fn + "_grad." + elem_sfx, air_t(ret4), av), ret4};
+            return result(i_call(fn + "_grad." + elem_sfx, air_t(ret4), av));
         }
         const bool is_level = lod == Lod::Level;
         const uint32_t val = lod == Lod::Implicit ? c_f32(0.0) : lod_v.v;
-        if (tt.tex == TexKind::Cube) {
-            // (tex, smp, float3, i1 is_level, float, float min_lod, i32)
+        if (cube) {
+            // (tex, smp, float3, [uint layer,] i1 is_level, float, float min_lod, i32)
             av.insert(av.end(), {c_bool(is_level), val, c_f32(0.0), c_i32(0)});
         } else {
             // (tex, smp, coord, [layer,] i1, offset, i1 is_level, float, float min_lod, i32)
@@ -2526,7 +2543,7 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
         if (stage_ != ShaderStage::Fragment && lod == Lod::Implicit) {
             fail(l, "sample() without level() outside a fragment function");
         }
-        return {i_call(fn + "." + elem_sfx, air_t(ret4), av), ret4};
+        return result(i_call(fn + "." + elem_sfx, air_t(ret4), av));
     }
     if (method == "sample_compare") {
         if (!depth) fail(l, "sample_compare() on a non-depth texture");
@@ -2562,7 +2579,8 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
                 rt};
     }
     if (method == "gather") {
-        if (tt.tex != TexKind::T2D && tt.tex != TexKind::T2DArray) fail(l, "gather() on this texture type is not supported");
+        if (!flat) fail(l, "gather() on this texture type is not supported");
+        if (depth && component != nullptr) fail(l, "gather() of a depth texture takes no component");
         if (lod != Lod::Implicit) fail(l, "gather() takes no level-of-detail option");
         const size_t want = arrayed ? 3u : 2u;
         if (plain.size() != want) fail(l, "gather() takes a sampler, the coordinate, [an offset, a component]");
@@ -2582,6 +2600,25 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
                        air_t(ret4), av),
                 ret4};
     }
+    // gather_compare(sampler, coord, [layer,] reference, int2 offset = 0): the four texels' comparison results
+    // (Civilization VI 1.4.6: HLSL's gather4_c / gather4_po_c, the shadow filter of its model and effect shaders).
+    if (method == "gather_compare") {
+        if (tt.tex != TexKind::Depth2D && tt.tex != TexKind::Depth2DArray) {
+            fail(l, "gather_compare() on this texture type is not supported");
+        }
+        if (lod != Lod::Implicit || component != nullptr) fail(l, "gather_compare() takes no options but an offset");
+        const size_t want = arrayed ? 4u : 3u;
+        if (plain.size() != want) fail(l, "gather_compare() takes a sampler, the coordinate, the reference, [an offset]");
+        const uint32_t smp = sampler_arg(plain[0]);
+        const RVal coord = convert(rv(*plain[1]), coord_t(), plain[1]->loc);
+        // (tex, smp, float2, [uint layer,] float ref, i1, int2 offset, i32)
+        std::vector<uint32_t> av{tex.v, smp, coord.v};
+        if (arrayed) av.push_back(convert(rv(*plain[2]), u1, plain[2]->loc).v);
+        av.push_back(convert(rv(*plain[want - 1]), f1, plain[want - 1]->loc).v);
+        av.insert(av.end(), {c_bool(has_offset), has_offset ? offset.v : zero_off, c_i32(0)});
+        return {i_call(arrayed ? "air.gather_compare_depth_2d_array.f32" : "air.gather_compare_depth_2d.f32", air_t(ret4), av),
+                ret4};
+    }
     if (method == "read") {
         if (lod != Lod::Implicit || component != nullptr) fail(l, "read() takes no options");
         if (tt.tex == TexKind::T2DMS || tt.tex == TexKind::T2DMSArray) {
@@ -2597,7 +2634,7 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
                            air_t(ret4), av),
                     ret4};
         }
-        if (tt.tex != TexKind::T2D && tt.tex != TexKind::T2DArray && tt.tex != TexKind::T3D) {
+        if (!flat && tt.tex != TexKind::T3D) {
             fail(l, "read() on this texture type is not supported");
         }
         const size_t base_n = arrayed ? 2u : 1u;
@@ -2609,7 +2646,9 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
         // (tex, uint2, [layer,] uint lod, i32 access) -- access 0: a sampled texture, not read_write
         av.insert(av.end(), {lodv, c_i32(0)});
         const char* fn = tt.tex == TexKind::T3D ? "air.read_texture_3d." : arrayed ? "air.read_texture_2d_array." : "air.read_texture_2d.";
-        return {i_call(fn + elem_sfx, air_t(ret4), av), ret4};
+        const uint32_t texel = i_call(fn + elem_sfx, air_t(ret4), av);
+        if (depth) return {i_extract(texel, c_i32(0), a_scalar(tt.s)), t_scalar(tt.s)};
+        return {texel, ret4};
     }
     if (method == "write") {
         if (lod != Lod::Implicit || component != nullptr || has_offset) fail(l, "write() takes no options");
@@ -2637,14 +2676,13 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
         method == "get_num_mip_levels") {
         if (lod != Lod::Implicit || component != nullptr || has_offset) fail(l, method + "() takes no options");
         const bool t3d = tt.tex == TexKind::T3D;
-        const bool t2d = tt.tex == TexKind::T2D || tt.tex == TexKind::T2DArray || tt.tex == TexKind::Depth2D ||
-                         tt.tex == TexKind::Depth2DArray;
-        if (!t3d && !t2d) fail(l, method + "() on this texture type is not supported");
+        if (!t3d && !flat && !cube) fail(l, method + "() on this texture type is not supported");
         if (method == "get_depth" && !t3d) fail(l, "get_depth() of a texture that is not 3D");
         if (method == "get_array_size" && !arrayed) fail(l, "get_array_size() of a texture that is not an array");
         const bool takes_lod = method == "get_width" || method == "get_height" || method == "get_depth";
         if (plain.size() > (takes_lod ? 1u : 0u)) fail(l, method + "() takes " + (takes_lod ? "at most a lod" : "no arguments"));
-        std::string fn = "air." + method + (t3d ? "_texture_3d" : method == "get_array_size" ? "_texture_2d_array" : "_texture_2d");
+        const std::string fn = "air." + method + (t3d ? "_texture_3d" : cube ? "_texture_cube" : "_texture_2d") +
+                               (method == "get_array_size" ? "_array" : "");
         std::vector<uint32_t> av{tex.v};
         if (takes_lod) av.push_back(plain.empty() ? c_i32(0) : convert(rv(*plain[0]), u1, plain[0]->loc).v);
         return {i_call(fn, air_t(u1), av), u1};

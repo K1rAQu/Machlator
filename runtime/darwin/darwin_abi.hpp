@@ -264,6 +264,9 @@ bool guest_fd_check_replace(int to, const void* caller);
 // Path remapping (macOS bundle / sandbox paths -> Android game/save paths)
 void set_path_mappings(const std::string& app_bundle_dir, const std::string& user_data_dir);
 std::string remap_darwin_path(const char* path);
+// A shim is about to write or make this host path past the darwin_* file calls: the table of the game's folder
+// (darwin_errno_fs.cpp) must not answer for it from before.
+void note_host_path_changed(const std::string& host);
 // A macOS install path of the game ("/Applications/<name>/") that the game opens by its full name: served from the
 // game folder (set_path_mappings' app_bundle_dir). Profiles name it; logged once.
 void add_game_path_alias(const std::string& macos_dir);
