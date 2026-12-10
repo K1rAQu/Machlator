@@ -4,6 +4,7 @@
 // Run by tests/test_library/run_launcher_logic_test.py. The script samples are written for this test in the shapes such
 // bootstraps take (a .NET / FNA one like ScourgeBringer's, a Unity-style one, a Godot-style one); no game file is used.
 
+import com.K1rAQu.Machlator.AppRelease
 import com.K1rAQu.Machlator.LaunchScript
 import com.K1rAQu.Machlator.StoreInstalls
 import com.K1rAQu.Machlator.RunningGameNotice
@@ -157,10 +158,35 @@ fun runningGameNoticeTests() {
     eq("notice: unicode name kept", RunningGameNotice.title("Киберпанк — «Ultimate» ✓"), "Киберпанк — «Ultimate» ✓")
 }
 
+fun appReleaseTests() {
+    check("update: 0.3.10 after 0.3.9", AppRelease.newer("0.3.10", "0.3.9"))
+    check("update: 0.4.0 after 0.3.99", AppRelease.newer("0.4.0", "0.3.99"))
+    check("update: the same version is not newer", !AppRelease.newer("v0.3.10", "0.3.10"))
+    check("update: an older release is not newer", !AppRelease.newer("0.3.10", "0.3.12"))
+    check("update: not a version", !AppRelease.newer("nightly", "0.3.10") && !AppRelease.newer("0.3.11", "?"))
+    val sha = "f4465e850ff64c273d4e1ba5ea6b8b1a996e1dbb5b543da7da602b9fa01eb892"
+    val base = "https://github.com/K1rAQu/Machlator/releases/download/v0.3.10/"
+    fun asset(name: String = "Machlator-0.3.10.apk", url: String = base + name, size: Long = 17471025, digest: String = "sha256:$sha") =
+        AppRelease.Asset(name, url, size, digest)
+    val r = AppRelease.of("v0.3.10", listOf(asset(name = "notes.txt"), asset()))
+    eq("update: version", r?.version, "0.3.10")
+    eq("update: checksum", r?.sha256, sha)
+    eq("update: address", r?.url, base + "Machlator-0.3.10.apk")
+    eq("update: page", r?.page, "https://github.com/K1rAQu/Machlator/releases/tag/v0.3.10")
+    check("update: no APK", AppRelease.of("v0.3.10", emptyList()) == null)
+    check("update: the APK of another version", AppRelease.of("v0.3.11", listOf(asset())) == null)
+    check("update: no checksum", AppRelease.of("v0.3.10", listOf(asset(digest = ""))) == null)
+    check("update: another site", AppRelease.of("v0.3.10", listOf(asset(url = "https://example.com/Machlator-0.3.10.apk"))) == null)
+    check("update: plain http", AppRelease.of("v0.3.10", listOf(asset(url = "http://github.com/K1rAQu/Machlator/releases/download/v0.3.10/Machlator-0.3.10.apk"))) == null)
+    check("update: absurd size", AppRelease.of("v0.3.10", listOf(asset(size = 1L shl 40))) == null)
+    check("update: tag without a version", AppRelease.of("latest", listOf(asset())) == null)
+}
+
 fun main() {
     launchScriptTests()
     storeInstallsTests()
     runningGameNoticeTests()
+    appReleaseTests()
     println("\n$checks checks, $failures failed")
     if (failures != 0) kotlin.system.exitProcess(1)
 }

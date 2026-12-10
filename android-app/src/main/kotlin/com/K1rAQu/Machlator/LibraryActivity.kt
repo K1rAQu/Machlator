@@ -236,6 +236,7 @@ class LibraryActivity : Activity() {
         storeTab.detach()
         downloads.detach()
         StoreJob.onLibraryChanged = null
+        AppUpdate.onChange = null
     }
 
     /** An installation from a disk image changed (several times a second while a game is unpacked): its card among the games. */
@@ -522,6 +523,7 @@ class LibraryActivity : Activity() {
         showGames()
         showComponents()
         showSettings()
+        AppUpdate.onChange = { runOnUiThread { if (!isFinishing && !isDestroyed) showUpdate() } }
         downloads.attach()
         storeTab.attach()
         intent.getIntExtra(EXTRA_STEAM_PARTS, 0).let { appId ->
@@ -564,6 +566,7 @@ class LibraryActivity : Activity() {
         tab = index.coerceIn(0, pages.size - 1)
         pages.forEachIndexed { i, v -> v.visibility = if (i == tab) View.VISIBLE else View.GONE }
         markTab(tab)
+        if (tab == TAB_SETTINGS) AppUpdate.checkIfStale(this)
     }
 
     private fun pageColumn(): LinearLayout = LinearLayout(this).apply {
@@ -1418,6 +1421,68 @@ class LibraryActivity : Activity() {
 
     // ---------------------------------------------------------------- settings
 
+    /** The inside of the "Version and updates" panel, filled again at each step of the update ([showUpdate]). */
+    private lateinit var updateBox: LinearLayout
+
+    private fun showUpdate() {
+        val box = updateBox
+        box.removeAllViews()
+        val u = AppUpdate
+        box.addView(ui.stat(tr("Installed", "Установлена", "Встановлено"), u.installed(this), Ui.TEXT))
+        if (!u.supported(this)) {
+            box.addView(ui.body(tr("This copy is built under another app name; releases cannot update it.",
+                "Эта копия собрана под другим именем приложения, релизы её не обновляют.",
+                "Цю копію зібрано під іншим ім'ям застосунку, релізи її не оновлюють."), Ui.MUTED, 12.5f))
+            return
+        }
+        val latest = u.latest
+        val fresh = u.available(this)
+        if (latest != null) box.addView(ui.stat(tr("Latest release", "Последний релиз", "Останній реліз"), latest.version, if (fresh) Ui.OK else Ui.TEXT))
+        val error = u.error
+        when {
+            u.state == AppUpdate.State.CHECKING -> tr("Asking GitHub…", "Спрашиваю GitHub…", "Питаю GitHub…")
+            u.state == AppUpdate.State.DOWNLOADING -> tr("Downloading", "Загрузка", "Завантаження") + " · ${(u.share * 100).toInt()}%"
+            u.state == AppUpdate.State.VERIFYING -> tr("Checking the file…", "Проверяю файл…", "Перевіряю файл…")
+            u.state == AppUpdate.State.INSTALLING -> tr("Handing it to Android…", "Передаю в Android…", "Передаю в Android…")
+            error != null -> null
+            latest == null -> null
+            fresh -> tr("A new version is out.", "Вышла новая версия.", "Вийшла нова версія.")
+            else -> tr("This is the newest version.", "У вас самая новая версия.", "У вас найновіша версія.")
+        }?.let { box.addView(ui.body(it, Ui.MUTED, 12.5f)) }
+        if (error != null) box.addView(ui.body(tr("Did not work: ", "Не получилось: ", "Не вийшло: ") + error, Ui.WARN, 12.5f))
+        if (u.state != AppUpdate.State.IDLE) return
+        if (latest != null && fresh) {
+            box.addView(ui.primary(
+                if (u.ready) tr("Install ${latest.version}", "Установить ${latest.version}", "Встановити ${latest.version}")
+                else tr("Update to ${latest.version}", "Обновить до ${latest.version}", "Оновити до ${latest.version}") + " · " + sizeText(latest.size)) {
+                if (u.ready) installUpdate() else u.download(this) {
+                    // Android's question can only be shown over a visible launcher: otherwise "Install" waits here.
+                    runOnUiThread { if (AppUpdate.onChange != null && !isFinishing && !isDestroyed) installUpdate() }
+                }
+            }, ui.full(View(this), 12))
+        }
+        box.addView(ui.row(
+            ui.ghost(tr("Check now", "Проверить", "Перевірити")) { u.check(this) },
+            ui.ghost(tr("What's new", "Что нового", "Що нового")) { openLink(latest?.page ?: AppUpdate.RELEASES_PAGE) },
+        ))
+    }
+
+    /** The installation closes the whole app: not under a running game or files being written. */
+    private fun installUpdate() {
+        val why = when {
+            gameRunning() -> tr("A game is running. Close it first.", "Запущена игра. Сначала закройте её.", "Запущено гру. Спочатку закрийте її.")
+            DmgInstallJob.running || StoreJob.active != null || GameRemoval.jobs.isNotEmpty() ->
+                tr("A game is being downloaded, installed or deleted. Wait for it or pause it, then install the update.",
+                    "Игра скачивается, устанавливается или удаляется. Дождитесь конца или поставьте на паузу, затем установите обновление.",
+                    "Гра завантажується, встановлюється або видаляється. Дочекайтеся кінця або поставте на паузу, потім встановіть оновлення.")
+            else -> null
+        }
+        if (why != null) {
+            Toast.makeText(this, why, Toast.LENGTH_LONG).show()
+            showUpdate()
+        } else AppUpdate.install(this)
+    }
+
     private fun showSettings() {
         val col = settingsBody
         col.removeAllViews()
@@ -1426,6 +1491,16 @@ class LibraryActivity : Activity() {
                 "Самого лаунчера; налаштування гри — на її екрані"),
             compact = ui.landscape))
         col.addView(spacer(if (ui.landscape) 10 else 18))
+
+        val update = ui.panel()
+        update.addView(ui.header("", tr("Version and updates", "Версия и обновления", "Версія та оновлення")))
+        updateBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        update.addView(updateBox)
+        update.addView(ui.body(tr("New versions come from the project's page on GitHub. Games, saves and settings stay.",
+            "Новые версии берутся со страницы проекта на GitHub. Игры, сохранения и настройки остаются.",
+            "Нові версії беруться зі сторінки проєкту на GitHub. Ігри, збереження та налаштування залишаються."), Ui.DIM, 12f))
+        showUpdate()
+        col.addView(update, ui.panelLp())
 
         val lang = ui.panel()
         lang.addView(ui.header("", tr("Language", "Язык", "Мова")))

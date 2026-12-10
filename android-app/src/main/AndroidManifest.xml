@@ -18,6 +18,8 @@
          launcher is in the background or the screen is off, and holds the processor and Wi-Fi awake for it. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- AppUpdate: the launcher hands a new release of itself to Android's package installer, which asks the player. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- Controller rumble of the game (CoreHaptics) on the phone's vibrator. -->
     <uses-permission android:name="android.permission.VIBRATE" />
 
@@ -84,6 +86,10 @@
             android:name=".DownloadService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <receiver
+            android:name=".AppUpdateReceiver"
+            android:exported="false" />
 
         <!-- Steam host: Valve's Android Steam client (downloaded by the player) signed in with the launcher's session. -->
         <service
