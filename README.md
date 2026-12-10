@@ -32,17 +32,24 @@ and changes between versions.
 
 ## Games
 
-| Game | Engine | Status | Notes |
-| --- | --- | --- | --- |
-| Cyberpunk 2077 (+ Phantom Liberty) | REDengine 4 | **Supported** | GOG macOS 2.5 build. Saves load, the world is playable. |
-| Lies of P | Unreal Engine 4 | **Supported** | |
-| Control | Northlight | **Supported** | |
-| Sid Meier's Civilization VI | Firaxis (Aspyr port) | **Supported** | Steam macOS build 1.4.6. Single player: a new world is created and runs at about 60 fps. Online multiplayer **does not work** (the 2K server refuses the sign-in). Long games are not tested yet; memory is tight on 12 GB. |
-| Stray | Unreal Engine 4 | Experimental | Starts, picture correct; still in testing. |
-| Palworld | Unreal Engine 5 | Experimental | Starts; nearby objects and the player are not drawn yet. Online play needs Game Center and **does not work**. |
-| Frostpunk 2 | Unreal Engine 5 | Experimental | Starts; only the interface is drawn, the world is black. |
+| Game | Engine | Status |
+| --- | --- | --- |
+| Cyberpunk 2077 (+ Phantom Liberty) | REDengine 4 | **Supported** |
+| Lies of P | Unreal Engine 4 | **Supported** |
+| Control | Northlight | **Supported** |
+| Sid Meier's Civilization VI | Firaxis (Aspyr port) | **Supported** |
+| Resident Evil Village | RE Engine | Experimental |
+| Stray | Unreal Engine 4 | Experimental |
+| Palworld | Unreal Engine 5 | Experimental |
+| Frostpunk 2 | Unreal Engine 5 | Experimental |
+| Unity games | Unity | Partial, needs testing |
 
-"Supported" means the game is playable on the test phone, within the notes above. "Experimental" means it starts but has known problems.
+"Supported" means the game is playable on the test phone; some features, such as online multiplayer, may not work.
+"Experimental" means it starts but has known problems.
+
+**Unity games** are partially supported since 0.3.10 and need testing: some may start, others may stop on something that
+is not implemented yet. If you try one, please report how it went and attach the log, even if the game works.
+
 Other arm64 Mac games may or may not start: there is no general compatibility yet. Reports with logs are welcome.
 
 ## Features
