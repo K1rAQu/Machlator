@@ -594,7 +594,12 @@ std::mutex g_main_q_mtx;
 std::deque<void*> g_main_q_tasks;
 // Set by frameworks (NSApp run waits on a wake-up instead of polling every 4 ms, audit 5 Ch6 in 0.1.192).
 std::atomic<void (*)()> g_main_q_waker{nullptr};
+std::atomic<uint64_t> g_main_q_blocks_run{0};
 }  // namespace
+
+// How many main-queue blocks have run so far. -[NSRunLoop runMode:beforeDate:] returns once one ran, as CoreFoundation
+// counts the main queue's port as a source it handled.
+extern "C" uint64_t darwin_dispatch_main_queue_blocks_run() { return g_main_q_blocks_run.load(std::memory_order_acquire); }
 
 extern "C" void darwin_dispatch_set_main_queue_waker(void (*waker)()) {
     g_main_q_waker.store(waker, std::memory_order_release);
@@ -613,6 +618,7 @@ extern "C" void darwin_dispatch_drain_main_queue() {
         void* inv = reinterpret_cast<void*>(static_cast<BlockLiteral*>(blk)->invoke);
         if (log) MLR_LOGI("MLR_GCD", "main queue: run block invoke=%p", inv);
         invoke_and_release_block(blk);
+        g_main_q_blocks_run.fetch_add(1, std::memory_order_acq_rel);
         if (log) MLR_LOGI("MLR_GCD", "main queue: block invoke=%p done", inv);
     }
 }

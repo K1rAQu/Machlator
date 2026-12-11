@@ -61,6 +61,7 @@ extern "C" void* darwin_Block_copy(void* blk);
 extern "C" void darwin_Block_release(void* blk);
 extern "C" void darwin_os_unfair_lock_lock_with_flags(uint32_t* lock, uint32_t options);
 extern "C" uint64_t darwin_mach_absolute_time();
+extern "C" uint64_t darwin_dispatch_main_queue_blocks_run();
 extern "C" void* darwin_dlopen(const char* path, int mode);
 extern "C" void* darwin_dlsym(void* handle, const char* symbol);
 
@@ -1614,9 +1615,15 @@ int32_t run_in_mode(const std::string& mode, double seconds, bool return_after_s
     for (;;) {
         int handled = 0;
         if (rl->is_main) {
+            // Main-queue blocks count as a handled source, as in CoreFoundation (its dispatch port). Until 0.3.24 they
+            // did not, and a wait with distantFuture never returned once nothing else came: Cyberpunk 2077's
+            // -[GameWindow toggleWindowFullscreen:] wait (GOG 0x10458dab8) checks its window between calls, so the Epic
+            // copy, which gets this run loop, stood on a black screen (issue 6, 0.3.23 log).
             const uint64_t before = g_main_handled.load(std::memory_order_relaxed);
+            const uint64_t blocks_before = darwin_dispatch_main_queue_blocks_run();
             main_run_loop_tick();  // its extra tick performs this mode's sources
-            handled = static_cast<int>(g_main_handled.load(std::memory_order_relaxed) - before);
+            handled = static_cast<int>(g_main_handled.load(std::memory_order_relaxed) - before) +
+                      static_cast<int>(darwin_dispatch_main_queue_blocks_run() - blocks_before);
         } else {
             handled = perform_signaled(rl, mode, return_after_source);
         }
