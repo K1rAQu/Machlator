@@ -1,10 +1,6 @@
 package com.K1rAQu.Machlator
 
 import android.content.Context
-import android.os.Build
-import android.os.VibrationEffect
-import android.os.Vibrator
-import android.os.VibratorManager
 import android.view.Surface
 
 object MachlatorJni {
@@ -12,46 +8,13 @@ object MachlatorJni {
         System.loadLibrary("machlator")
     }
 
-    // --- The phone's vibrator for the game's controller rumble (runtime/frameworks/core_haptics.cpp) ---
+    // --- The game's controller rumble (runtime/frameworks/core_haptics.cpp -> Rumble.kt) ---
 
-    @Volatile private var vibrator: Vibrator? = null
-    private var amplitudeControl = false
-
-    /** Before nativeRunGame: the runtime plays CoreHaptics patterns on this phone's vibrator, if it has one. */
-    fun attachVibrator(context: Context) {
-        val v = if (Build.VERSION.SDK_INT >= 31) {
-            (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
-        } else {
-            @Suppress("DEPRECATION")
-            context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
-        }
-        vibrator = v?.takeIf { it.hasVibrator() }
-        amplitudeControl = vibrator?.hasAmplitudeControl() == true
-        nativeSetVibrator(vibrator != null)
-    }
-
-    /** Called by the runtime's haptics mixer thread: amplitude 1..255 for durationMs, 0 = stop. */
+    /** Called by the runtime's haptics mixer thread: each handle's motor 0..255 for durationMs, both 0 = stop. */
     @JvmStatic
-    fun vibrate(amplitude: Int, durationMs: Int) {
-        val v = vibrator ?: return
-        try {
-            if (amplitude <= 0) {
-                v.cancel()
-            } else {
-                // Without amplitude control the motor runs at its one strength: weak rumble is left out instead.
-                if (!amplitudeControl && amplitude < 96) {
-                    v.cancel()
-                    return
-                }
-                val amp = if (amplitudeControl) amplitude.coerceIn(1, 255) else VibrationEffect.DEFAULT_AMPLITUDE
-                v.vibrate(VibrationEffect.createOneShot(durationMs.toLong().coerceAtLeast(1L), amp))
-            }
-        } catch (_: RuntimeException) {
-            // A vibrator the system took away (or a permission it refused): rumble is lost, the game goes on.
-        }
-    }
+    fun vibrate(left: Int, right: Int, durationMs: Int) = Rumble.play(left, right, durationMs)
 
-    // Whether the phone has a vibrator (attachVibrator): the runtime's CoreHaptics sink is set only then.
+    // Whether anything can vibrate (Rumble): the runtime's CoreHaptics sink is set only then.
     @JvmStatic
     external fun nativeSetVibrator(present: Boolean)
 

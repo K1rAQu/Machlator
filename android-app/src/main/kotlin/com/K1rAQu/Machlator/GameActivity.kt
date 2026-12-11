@@ -1398,6 +1398,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             lastControllerReport = report
             MachlatorJni.nativeLogLine(report)
         }
+        Rumble.devicesChanged()
         val names = PhysicalGamepad.connected()
         val now = names.isNotEmpty()
         val changed = now != physicalConnected || names != physicalNames
@@ -1516,8 +1517,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         if (live.cpuMask != 0L) MachlatorJni.nativeSetCpuAffinity(live.effectiveCpuMask())
         // The phone's SoC by name for the log and for the CPU name the game reads (one table: SocNames.kt).
         MachlatorJni.nativeSetSocName(SocNames.brand())
-        // The game's controller rumble (CoreHaptics) on the phone's vibrator; none = the controller has no haptics.
-        MachlatorJni.attachVibrator(this)
+        // The game's controller rumble (CoreHaptics): the real controller's motors, else the phone's vibrator.
+        Rumble.attach(this)
         if (!psoWarmupOnly) MachlatorJni.attachUrlOpener(this)
         // The HUD's updater (it finds the temperature sensors on its first runs, on this thread) starts with the game's
         // start, after the screen's turn (settleScreen), not in the middle of it.

@@ -94,10 +94,12 @@ void push_text(const std::string& utf8);
 enum CursorMode : int { kCursorUnknown = 0, kCursorFree = 1, kCursorLocked = 2 };
 int cursor_mode();
 
-// The phone's vibrator for CoreHaptics (core_haptics.cpp): vibrate at `amplitude` 1..255 for `duration_ms`, replacing
-// what runs; amplitude 0 = stop. Any thread (the haptics mixer's). Set by the Android side before the game starts;
-// nullptr = no vibrator, and the virtual controller then has no haptics (-[GCController haptics] nil).
-using HapticsSink = void (*)(int amplitude, int duration_ms);
+// The rumble motors for CoreHaptics (core_haptics.cpp): run the left and the right handle's motor at `left` / `right`
+// 0..255 for `duration_ms`, replacing what runs; both 0 = stop. The Android side picks the actuator: the motors of the
+// controller in use, or the phone's vibrator (the stronger side). Any thread (the haptics mixer's). Set by the Android
+// side before the game starts and when controllers come and go; nullptr = nothing can vibrate, and the virtual
+// controller then has no haptics (-[GCController haptics] nil).
+using HapticsSink = void (*)(int left, int right, int duration_ms);
 void set_haptics_sink(HapticsSink sink);
 // -[NSWorkspace openURL:] with an http / https link: the Android side opens it in the phone's browser (the game goes to
 // the background like any app the player leaves, and goes on when they come back). true = handed over. Any thread.

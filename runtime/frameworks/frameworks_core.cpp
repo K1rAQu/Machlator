@@ -3365,7 +3365,10 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             for (uint64_t i = 0; i < count; ++i) {
                 if (keys && vals && keys[i] && vals[i]) d->kv[cf_dictionary_key(keys[i])] = vals[i];
             }
-            return d->isa == g_cls_nsmutable_dict ? make_owning_dict(d) : d;
+            // A literal @{...} retains its values like any NSDictionary. Until 0.3.23 only the mutable class did: Control's
+            // GamepadHaptics::makeHapticPatternDict (input.dylib 0x4fe0) puts a new NSMutableArray into @{pattern key: arr}
+            // and releases its own reference (0x4ff4), so the array was freed before CoreHaptics read it (-4812).
+            return own_if_mutable(d);
         }));
     objc::register_method(g_cls_nsdict, "init", reinterpret_cast<objc::IMP>(&nsdict_init));
     objc::register_method(g_cls_nsdict, "count", reinterpret_cast<objc::IMP>(+[](CFDictObj* self, objc::SEL) -> uint64_t {

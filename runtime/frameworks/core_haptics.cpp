@@ -1,4 +1,4 @@
-// CoreHaptics on the virtual controller, played on the phone's vibrator.
+// CoreHaptics on the virtual controller, played on the real controller's rumble motors or the phone's vibrator.
 //
 // GameController gives a controller with rumble motors a GCDeviceHaptics (-[GCController haptics]); the game makes a
 // CHHapticEngine per locality with -createEngineWithLocality:, builds CHHapticPattern objects (from events or from a
@@ -6,13 +6,14 @@
 // makeHapticPatternTransient / Sustained / ADSR -> pattern dictionary -> -createPlayerWithPattern:error: ->
 // -startAtTime:error:, engines for GCHapticsLocalityLeftHandle and RightHandle) does exactly that.
 //
-// The phone has one actuator, so every engine and locality goes to it: a mixer thread evaluates every playing player
-// (its events, the intensity control of the pattern and of -sendParameters:atTime:error:) every 10 ms and gives the
-// strongest one to the vibrator through the sink the Android side set (frameworks::set_haptics_sink). Sharpness, the
-// audio event types and the envelope parameters have no equivalent on a vibrator and are not played.
+// A mixer thread evaluates every playing player (its events, the intensity control of the pattern and of
+// -sendParameters:atTime:error:) every 10 ms and gives the strongest one of each handle to the sink the Android side set
+// (frameworks::set_haptics_sink): an engine plays on the left handle, the right one or both, by its locality. Which
+// actuator that is (Rumble.kt: the motors of the controller in use, else the phone's vibrator) the runtime does not
+// know. Sharpness, the audio event types and the envelope parameters have no equivalent on a motor and are not played.
 //
 // Registered only with the compat shims (games without a profile): Cyberpunk 2077 keeps the controller without
-// haptics it was tested with. Without a sink (no vibrator) -haptics stays nil, as for a controller without motors.
+// haptics it was tested with. Without a sink (nothing that vibrates) -haptics stays nil, as for a controller without motors.
 
 #include <algorithm>
 #include <atomic>
@@ -108,8 +109,10 @@ double control_at(const std::vector<ControlPoint>& c, double t) {
 }
 
 // --- Players and the mixer ------------------------------------------------------------------------------------------
+constexpr int kLeftHandle = 1, kRightHandle = 2;
 struct EngineState {
     std::atomic<bool> running{false};
+    int handles = kLeftHandle | kRightHandle;  // from the locality, set once before the game gets the engine
 };
 struct PlayerState {
     std::shared_ptr<PatternData> pattern;
@@ -161,16 +164,20 @@ double player_level(PlayerState& p, double t) {
 
 void mixer_thread() {
     pthread_setname_np(pthread_self(), "mlr-haptics");
-    int last_amp = 0;
+    struct Amps {
+        int left = 0, right = 0;
+        bool operator==(const Amps&) const = default;
+    };
+    Amps last_amp;
     double last_send = 0.0;
     for (;;) {
-        int amp = 0;
+        Amps amp;
         std::vector<void*> done;
         {
             std::unique_lock lock(g_mix_mtx);
-            if (g_playing.empty() && last_amp == 0) g_mix_cv.wait(lock, [] { return !g_playing.empty(); });
+            if (g_playing.empty() && last_amp == Amps{}) g_mix_cv.wait(lock, [] { return !g_playing.empty(); });
             const double t = now_s();
-            double level = 0.0;
+            double left = 0.0, right = 0.0;
             for (auto it = g_playing.begin(); it != g_playing.end();) {
                 PlayerState& p = **it;
                 const double l = (p.engine && p.engine->running.load()) ? player_level(p, t) : -1.0;
@@ -183,16 +190,21 @@ void mixer_thread() {
                     it = g_playing.erase(it);
                     continue;
                 }
-                level = std::max(level, l);
+                if (p.engine->handles & kLeftHandle) left = std::max(left, l);
+                if (p.engine->handles & kRightHandle) right = std::max(right, l);
                 ++it;
             }
-            amp = static_cast<int>(std::lround(level * 255.0));
-            amp = amp < 4 ? 0 : std::min(255, (amp + 4) & ~7);  // 32 steps: fewer vibrator calls for smooth ramps
+            auto step = [](double level) {  // 32 steps: fewer vibrator calls for smooth ramps
+                const int a = static_cast<int>(std::lround(level * 255.0));
+                return a < 4 ? 0 : std::min(255, (a + 4) & ~7);
+            };
+            amp = {step(left), step(right)};
         }
         for (void* b : done) call_completion(b);
         const double t = now_s();
-        if (amp != last_amp || (amp > 0 && t - last_send > 0.08)) {
-            if (HapticsSink sink = g_sink.load(std::memory_order_acquire)) sink(amp, amp > 0 ? 120 : 0);
+        const bool on = amp != Amps{};
+        if (amp != last_amp || (on && t - last_send > 0.08)) {
+            if (HapticsSink sink = g_sink.load(std::memory_order_acquire)) sink(amp.left, amp.right, on ? 120 : 0);
             last_amp = amp;
             last_send = t;
         }
@@ -254,9 +266,17 @@ constexpr int64_t kErrInvalidPattern = -4812;
 
 std::shared_ptr<EngineState>& engine_state(EngineObj* e) { return *e->state; }
 
-objc::ObjcObject* new_engine() {
+// The handles a GCHapticsLocality names. The trigger motors are not reachable on Android: the handle on their side.
+int handles_of(const std::string& locality) {
+    if (is(locality, "GCHapticsLocalityLeftHandle") || is(locality, "GCHapticsLocalityLeftTrigger")) return kLeftHandle;
+    if (is(locality, "GCHapticsLocalityRightHandle") || is(locality, "GCHapticsLocalityRightTrigger")) return kRightHandle;
+    return kLeftHandle | kRightHandle;  // Default, All, Handles, Triggers
+}
+
+objc::ObjcObject* new_engine(int handles) {
     auto* e = static_cast<EngineObj*>(objc::alloc_object(g_cls_engine, sizeof(EngineObj)));
     e->state = new std::shared_ptr<EngineState>(std::make_shared<EngineState>());
+    (*e->state)->handles = handles;
     e->auto_shutdown = false;
     objc::set_object_dtor(e, +[](objc::ObjcObject* o) {
         auto* eo = static_cast<EngineObj*>(o);
@@ -413,16 +433,18 @@ void register_core_haptics(loader::SymbolResolver& resolver) {
     ObjcClass* cls_dev = objc::register_class("GCDeviceHaptics", nsobj, sizeof(ObjcObject));
     g_device_haptics = objc::alloc_object(cls_dev, sizeof(ObjcObject));
 
-    // -[GCController haptics]: the virtual controller has rumble when the phone has a vibrator.
+    // -[GCController haptics]: the virtual controller has rumble when a real one or the phone can vibrate.
     if (ObjcClass* gc = objc::lookup_class("GCController")) {
         M(gc, "haptics", +[](void*, SEL) -> void* {
             return g_sink.load(std::memory_order_acquire) ? g_device_haptics : nullptr;
         });
     }
     M(cls_dev, "createEngineWithLocality:", +[](void*, SEL, void* locality) -> void* {
-        MLR_LOGI(kTag, "GCDeviceHaptics: engine for locality %s (played on the phone's vibrator)",
-                 cf_string_utf8(locality).c_str());
-        return objc::autorelease_object(new_engine());
+        const std::string name = cf_string_utf8(locality);
+        const int handles = handles_of(name);
+        MLR_LOGI(kTag, "GCDeviceHaptics: engine for locality %s (%s)", name.c_str(),
+                 handles == kLeftHandle ? "left motor" : handles == kRightHandle ? "right motor" : "both motors");
+        return objc::autorelease_object(new_engine(handles));
     });
 
     // --- CHHapticEngine ---
@@ -658,8 +680,7 @@ void register_core_haptics(loader::SymbolResolver& resolver) {
     });
 #undef M
 #undef CM
-    MLR_LOGI(kTag, "CoreHaptics: engines on the virtual controller %s", g_sink.load() ? "play on the phone's vibrator"
-                                                                                      : "off (no vibrator)");
+    MLR_LOGI(kTag, "CoreHaptics: engines on the virtual controller %s", g_sink.load() ? "on" : "off (nothing can vibrate)");
 }
 
 }  // namespace machlator::frameworks

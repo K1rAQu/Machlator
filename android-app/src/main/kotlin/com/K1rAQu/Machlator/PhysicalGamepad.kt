@@ -65,10 +65,12 @@ class PhysicalGamepad(
         /** A device with a gamepad's buttons or a joystick's axes that is real hardware (not an on-screen source). */
         fun isController(d: InputDevice?): Boolean = d != null && hasPadSources(d) && rejectReason(d) == null
 
-        /** Names of the controllers connected right now. */
-        fun connected(): List<String> =
+        /** The controllers connected right now. */
+        fun devices(): List<InputDevice> =
             InputDevice.getDeviceIds().toList().mapNotNull { InputDevice.getDevice(it) }.filter { isController(it) }
-                .map { it.name ?: "controller" }
+
+        /** Names of the controllers connected right now. */
+        fun connected(): List<String> = devices().map { it.name ?: "controller" }
 
         /** Every device with gamepad / joystick sources and what was decided about it, for the log. */
         fun report(): String {
@@ -119,6 +121,7 @@ class PhysicalGamepad(
     /** True when the event came from a controller and was consumed. */
     fun onKey(event: KeyEvent): Boolean {
         if (!isController(event.device)) return false
+        Rumble.padUsed(event.deviceId)
         val down = when (event.action) {
             KeyEvent.ACTION_DOWN -> true
             KeyEvent.ACTION_UP -> false
@@ -170,6 +173,7 @@ class PhysicalGamepad(
             return true
         }
         if (ev.actionMasked != MotionEvent.ACTION_MOVE) return false
+        Rumble.padUsed(ev.deviceId)
         // Android: +y is down; the runtime's sticks are +y up.
         stick(axis(ev, MotionEvent.AXIS_X), axis(ev, MotionEvent.AXIS_Y)).let { (x, y) -> lx = x; ly = -y }
         // Right stick: Z / RZ on Xbox, DualShock / DualSense and most HID pads; RX / RY on the rest.

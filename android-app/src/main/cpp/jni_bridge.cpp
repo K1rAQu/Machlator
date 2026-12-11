@@ -46,7 +46,7 @@ bool g_discord_stub = true;
 // RunnerConfig::split_indexed_draws, 0 = Auto, 1 = Off, 2 = On.
 uint32_t g_split_indexed_draws = 0;
 
-// The phone's vibrator for CoreHaptics: MachlatorJni.vibrate(amplitude, durationMs), called from the runtime's haptics
+// The rumble motors for CoreHaptics: MachlatorJni.vibrate(left, right, durationMs), called from the runtime's haptics
 // mixer thread (attached to the VM once; that thread lives as long as the process).
 JavaVM* g_vm = nullptr;
 jclass g_jni_class = nullptr;
@@ -87,13 +87,14 @@ bool attach_until_thread_exit(JNIEnv** env) {
     return true;
 }
 
-void haptics_to_vibrator(int amplitude, int duration_ms) {
+void haptics_to_vibrator(int left, int right, int duration_ms) {
     if (!g_vm || !g_jni_class || !g_vibrate) return;
     JNIEnv* env = nullptr;
     if (g_vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
         if (!attach_until_thread_exit(&env)) return;
     }
-    env->CallStaticVoidMethod(g_jni_class, g_vibrate, static_cast<jint>(amplitude), static_cast<jint>(duration_ms));
+    env->CallStaticVoidMethod(g_jni_class, g_vibrate, static_cast<jint>(left), static_cast<jint>(right),
+                              static_cast<jint>(duration_ms));
     if (env->ExceptionCheck()) env->ExceptionClear();
 }
 
@@ -380,7 +381,7 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetVibrator(JNIEnv* env, jclass cla
     }
     if (!g_vm) env->GetJavaVM(&g_vm);
     if (!g_jni_class) g_jni_class = static_cast<jclass>(env->NewGlobalRef(clazz));
-    if (!g_vibrate) g_vibrate = env->GetStaticMethodID(g_jni_class, "vibrate", "(II)V");
+    if (!g_vibrate) g_vibrate = env->GetStaticMethodID(g_jni_class, "vibrate", "(III)V");
     if (env->ExceptionCheck()) env->ExceptionClear();
     machlator::frameworks::set_haptics_sink(g_vibrate ? &haptics_to_vibrator : nullptr);
 }

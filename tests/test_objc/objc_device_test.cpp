@@ -11,6 +11,25 @@
 #include "../../runtime/loader/symbol_resolver.hpp"
 #include "../../runtime/objc/objc_runtime.hpp"
 
+// A literal @{key: value} keeps its value after the maker released its own reference (Control's rumble patterns).
+static bool literal_dictionary_retains() {
+    namespace objc = machlator::objc;
+    namespace fw = machlator::frameworks;
+    auto send = [](void* obj, const char* sel, auto... args) {
+        using Fn = void* (*)(void*, objc::SEL, decltype(args)...);
+        return reinterpret_cast<Fn>(&objc::mlr_objc_msgSend)(obj, objc::register_selector(sel), args...);
+    };
+    void* arr = send(objc::lookup_class("NSMutableArray"), "array");
+    const int64_t before = objc::retain_count(static_cast<objc::ObjcObject*>(arr));
+    void* key = fw::cf_make_string("pattern");
+    void* dict = send(objc::lookup_class("NSDictionary"), "dictionaryWithObjects:forKeys:count:",
+                      static_cast<void* const*>(&arr), static_cast<void* const*>(&key), uint64_t{1});
+    if (objc::retain_count(static_cast<objc::ObjcObject*>(arr)) != before + 1) return false;
+    objc::release_object(static_cast<objc::ObjcObject*>(arr));
+    void* got = send(dict, "objectForKey:", key);
+    return got == arr && fw::cf_kind_of(got) == fw::CfKind::kArray;
+}
+
 int main(int argc, char** argv) {
     machlator::set_min_log_level(machlator::LogLevel::Info);
     if (argc < 2) {
@@ -28,6 +47,11 @@ int main(int argc, char** argv) {
     machlator::darwin::register_libcxx_symbols(resolver);
     machlator::objc::register_objc_runtime(resolver);
     machlator::frameworks::register_framework_shims(resolver);
+
+    if (!literal_dictionary_retains()) {
+        std::fprintf(stderr, "FAIL: a literal NSDictionary does not retain its values\n");
+        return 1;
+    }
 
     if (audit_only) {
         resolver.set_unresolved_handler([](const std::string&, const std::string&, machlator::loader::ImportUse) -> void* {
