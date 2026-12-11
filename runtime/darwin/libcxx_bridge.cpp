@@ -1305,6 +1305,18 @@ void dstr_grow_by_impl(void (*reserve_fn)(S*, size_t), S* self, size_t old_cap, 
     d[new_sz] = '\0';
 }
 
+// libc++'s __grow_by_and_replace: as __grow_by, with the gap filled from p_new and the size set here (the caller writes
+// nothing afterwards). REDGalaxy64 of Cyberpunk 2077's Epic copy calls it while it starts (0.3.21 log): it was
+// unresolved, so the string silently kept its old contents. p_new may lie in the string's own buffer, which is freed.
+template <typename S>
+void dstr_grow_by_and_replace_impl(void (*reserve_fn)(S*, size_t), S* self, size_t old_cap, size_t delta, size_t old_sz,
+                                   size_t n_copy, size_t n_del, size_t n_add, const char* p_new) {
+    if (!self) return;
+    const std::string added = (p_new && n_add) ? std::string(p_new, n_add) : std::string(n_add, '\0');
+    dstr_grow_by_impl(reserve_fn, self, old_cap, delta, old_sz, n_copy, n_del, n_add);
+    if (n_add) std::memcpy(reinterpret_cast<DarwinStrPod*>(self)->data_mut() + n_copy, added.data(), n_add);
+}
+
 DarwinStrPod d_locale_name(const void* /*loc*/) {
     DarwinStrPod out{};
     out.s.data[0] = 'C';
@@ -2244,6 +2256,11 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE9__grow_byEmmmmmm",
         +[](DStrPtr self, size_t old_cap, size_t delta, size_t old_sz, size_t n_copy, size_t n_del, size_t n_add) {
             dstr_grow_by_impl(&dstr_reserve, self, old_cap, delta, old_sz, n_copy, n_del, n_add);
+        });
+    reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE21__grow_by_and_replaceEmmmmmmPKc",
+        +[](DStrPtr self, size_t old_cap, size_t delta, size_t old_sz, size_t n_copy, size_t n_del, size_t n_add,
+            const char* p_new) {
+            dstr_grow_by_and_replace_impl(&dstr_reserve, self, old_cap, delta, old_sz, n_copy, n_del, n_add, p_new);
         });
     reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE5eraseEmm", &dstr_erase);
     reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmPKc", &dstr_insert_cstr);

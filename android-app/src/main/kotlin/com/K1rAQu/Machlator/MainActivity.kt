@@ -92,8 +92,8 @@ class MainActivity : Activity() {
     private lateinit var ui: UiKit
     /** The game this screen is for (set first thing in onCreate; the activity finishes when there is none). */
     private lateinit var game: GameEntry
-    /** Cyberpunk 2077's file list check (GameFiles) applies only to its profile. */
-    private val checksFiles: Boolean get() = game.profileId == MachlatorJni.PROFILE_CP2077
+    /** Cyberpunk 2077's file list check (GameFiles) applies only to the GOG copy, whose files are listed. */
+    private val checksFiles: Boolean get() = game.profileId == MachlatorJni.PROFILE_CP2077 && game.id == GameLibrary.CP2077_ID
     private fun gameExe(): File = File(game.exePath)
 
     /** The Discord SDK library the game bundles next to its executable or in its Frameworks, null when none. */

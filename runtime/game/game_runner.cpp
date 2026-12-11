@@ -838,14 +838,34 @@ void stall_sampler_main() {
     int64_t window_from = 0;
     uint64_t window_frames = 0;
     int64_t next_slow_ok = 0;
+    // A game that never shows a first frame is sampled as well (Cyberpunk 2077's Epic copy, 0.3.21: black screen for
+    // 12 minutes, the log stopped 3 s after the start and did not say what the threads waited for).
+    constexpr int64_t kNoFrameAtNs[] = {20'000'000'000LL, 60'000'000'000LL, 180'000'000'000LL};
+    constexpr int kNoFrameDumps = 3;
+    int no_frame_dumps = 0;
+    const int64_t started = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch())
+                                .count();
     while (dumps < kMaxStallDumps || in_stall || slow_dumps < 3) {
         usleep(250 * 1000);
         gfx::metal::MetalPerfStats ps;
         gfx::metal::get_perf_stats(ps);
-        if (ps.total_frames == 0 || ps.last_present_ns == 0) continue;
         const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 std::chrono::steady_clock::now().time_since_epoch())
                                 .count();
+        if (ps.total_frames == 0 || ps.last_present_ns == 0) {
+            if (no_frame_dumps < kNoFrameDumps && now - started >= kNoFrameAtNs[no_frame_dumps] && !ps.surface_lost) {
+                ++no_frame_dumps;
+                MLR_LOGW(kTag, "No first frame yet, %.0f s after the start -- what the threads are doing (sample %d of %d):",
+                         static_cast<double>(now - started) * 1e-9, no_frame_dumps, kNoFrameDumps);
+                dump_all_thread_stacks(static_cast<double>(now - started) * 1e-9, 0, ps.compiling_pipeline);
+            }
+            continue;
+        }
+        if (no_frame_dumps > 0) {
+            MLR_LOGI(kTag, "First frame shown about %.0f s after the start", static_cast<double>(ps.last_present_ns - started) * 1e-9);
+            no_frame_dumps = 0;
+        }
         if (window_from == 0) {
             window_from = now;
             window_frames = ps.total_frames;
@@ -2281,13 +2301,13 @@ int run_game(const RunnerConfig& cfg) {
         engine->register_host_symbols(resolver, dyld);
     } else {
         MLR_LOGI(kTag, "Engine module: none for this bundle");
-        if (!profile) {
+        if (!profile || profile->whole_core_set(cfg)) {
             // A game the runtime knows nothing about (Control, 0.1.67 log 174258): the core's whole set, the one the
             // UE module registers for its games, so it does not start with a smaller one than the engines get.
             objc::register_block_classes();
             frameworks::register_foundation_extras(resolver);
             frameworks::register_darwin_compat_shims(resolver, dyld);
-            MLR_LOGI(kTag, "No profile and no engine module: the core's full Foundation / libSystem set registered");
+            MLR_LOGI(kTag, "No engine module: the core's full Foundation / libSystem set registered");
         }
     }
     // HTTP, certificate checks and the keychain on the host's network (frameworks_net.inl): last, so they replace the
@@ -2306,7 +2326,7 @@ int run_game(const RunnerConfig& cfg) {
     // Placeholder classes and zeroed data slots for an engine module's game and for any game without a profile
     // (Control, 0.1.67 log 174258: no profile, no module, crashed on a constant bound to a stub address); Cyberpunk
     // keeps the binding it was tested with.
-    log_unresolved_imports(resolver, trampolines, engine != nullptr || profile == nullptr);
+    log_unresolved_imports(resolver, trampolines, engine != nullptr || profile == nullptr || profile->whole_core_set(cfg));
     if (profile) {
         resolver.set_export_interceptor(
             [profile](const std::string& image_basename, const std::string& name, void* addr) {

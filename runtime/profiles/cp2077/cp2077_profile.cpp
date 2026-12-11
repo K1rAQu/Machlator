@@ -1,4 +1,5 @@
-// The game profile of Cyberpunk 2077 (macOS ARM64, GOG 2.5.0): everything the runtime does for this game only.
+// The game profile of Cyberpunk 2077 (macOS ARM64): everything the runtime does for this game only. Addresses and words
+// are the GOG 2.5.0 build's; cp2077_build.hpp finds the same code in another store's build.
 // The core calls it through game/game_profile.hpp.
 
 #include <algorithm>
@@ -28,6 +29,7 @@
 #include "../../loader/dyld_compat.hpp"
 #include "../../vfs/net_vfs.hpp"
 #include "bink_trace.hpp"
+#include "cp2077_build.hpp"
 #include "cp2077_cvars.hpp"
 #include "cp2077_engine.hpp"
 #include "cp2077_memory_budget.hpp"
@@ -158,6 +160,16 @@ void prepare_fsr3_upscaler_option(const RunnerConfig& cfg) {
                        : "present: the game keeps the player's choice");
 }
 
+// apply_patch_group for patches written with the GOG build's offsets and words.
+bool apply_game_patches(uintptr_t base, const VerifiedInsnPatch* patches, size_t count, const char* group) {
+    std::vector<VerifiedInsnPatch> own(patches, patches + count);
+    for (VerifiedInsnPatch& p : own) {
+        p.expected = build::word(p.vm_off, p.expected);
+        p.vm_off = build::at(p.vm_off);
+    }
+    return apply_patch_group(base, own.data(), own.size(), group);
+}
+
 // ray_tracing: the Vulkan device has ray queries (docs/raytracing.md). MetalFX Frame Interpolation is always reported
 // as supported (docs/metalfx_frame_interpolation.md; the off marker of 0.1.182-0.1.197 is gone).
 void apply_cp2077_patches(loader::LoadedImage* main_img, bool ray_tracing) {
@@ -185,7 +197,7 @@ void apply_cp2077_patches(loader::LoadedImage* main_img, bool ray_tracing) {
         // becomes `mov w8, #1`; the denoiser flag next to it (+0xf, from the same version) stays 0, and the
         // reported OS version does not change (other paths depend on it). The neighbouring instructions are
         // compared first, so another build of the game is left alone.
-        const auto* w = reinterpret_cast<const uint32_t*>(base + 0x03a71dacULL);
+        const auto* w = reinterpret_cast<const uint32_t*>(base + build::at(0x03a71dacULL));
         if (w[0] == 0xf100691fu && w[3] == 0x39004308u) {
             patches.push_back({"metalfx_frame_interpolation_supported", 0x03a71db0ULL, 0x1a9fd7e8u, 0x52800028u});
         } else {
@@ -209,9 +221,9 @@ void apply_cp2077_patches(loader::LoadedImage* main_img, bool ray_tracing) {
         // (`cmp w21, #2`), like the MetalFX path does. MetalFX (5) and Off (0) still fail that check. The frame
         // generator gets its render sizes only from the FSR 3 upscaler (UpscalingType 3 runs the manager's Upscale).
         constexpr uint32_t kNop = 0xd503201fu;
-        if (*reinterpret_cast<const uint32_t*>(base + 0x0458c88cULL) == 0x9401e8f7u &&
-            *reinterpret_cast<const uint32_t*>(base + 0x0458c890ULL) == 0x7100081fu &&
-            *reinterpret_cast<const uint32_t*>(base + 0x0458c898ULL) == 0x71000abfu) {
+        if (build::word_is(0x0458c88cULL, 0x9401e8f7u) &&
+            build::word_is(0x0458c890ULL, 0x7100081fu) &&
+            build::word_is(0x0458c898ULL, 0x71000abfu)) {
             patches.push_back({"fsr3_fg_ignore_mode_at_start", 0x0458c894ULL, 0x54000221u, kNop});
             MLR_LOGI(kTag, "FSR 3 frame generation: offered in the Frame Generation list and follows the menu without "
                      "the start-up mode; it needs Graphics -> Resolution Scaling = AMD FSR 3");
@@ -235,8 +247,8 @@ void apply_cp2077_patches(loader::LoadedImage* main_img, bool ray_tracing) {
     std::vector<VerifiedInsnPatch> first_run_group;  // first-run defaults, only together with the upscaler group
     std::vector<VerifiedInsnPatch> preset_group;     // quick presets leave the upscaler alone, same condition
     if (g_fsr3_upscaler_listed.load(std::memory_order_relaxed)) {
-        if (*reinterpret_cast<const uint32_t*>(base + 0x047bd4d0ULL) == 0x7100091fu &&
-            *reinterpret_cast<const uint32_t*>(base + 0x047c03e4ULL) == 0x7100091fu) {
+        if (build::word_is(0x047bd4d0ULL, 0x7100091fu) &&
+            build::word_is(0x047c03e4ULL, 0x7100091fu)) {
             fsr3_upscaler_group = {
                 {"upscaler_pos_to_type_fsr3_1", 0x047bd4d4ULL, 0x1a889513u, 0x2a0803f3u},
                 {"upscaler_pos_to_type_fsr3_2", 0x047c03e8ULL, 0x1a889515u, 0x2a0803f5u},
@@ -278,15 +290,14 @@ void apply_cp2077_patches(loader::LoadedImage* main_img, bool ray_tracing) {
         // settings: FSR 3 from the start on 0.1.241-0.1.242). The words around each site are compared too: the
         // ResolutionScaling CName (movz/movk), the list lookup, the argument move and the setter call after the load;
         // the MapRenderingSettingsToInGameSettings call, argument moves and the notification around call 2.
-        const auto word = [base](uint64_t off) { return *reinterpret_cast<const uint32_t*>(base + off); };
         if (!fsr3_upscaler_group.empty()) {
-            const bool map_site = word(0x047d73d4ULL) == 0xd28b1308u && word(0x047d73e0ULL) == 0xf2f32248u &&
-                                  word(0x047d73e8ULL) == 0xaa1503e0u && word(0x047d73ecULL) == 0x972bb6f4u &&
-                                  word(0x047d73f4ULL) == 0xb9409c09u && word(0x047d740cULL) == 0xaa1403e2u &&
-                                  word(0x047d7410ULL) == 0x972bf073u && word(0x047d7414ULL) == 0x3940a2e8u;
-            const bool by_preset_site = word(0x047bf864ULL) == 0x94005a64u && word(0x047bf868ULL) == 0x910843e0u &&
-                                        word(0x047bf86cULL) == 0xaa1403e1u && word(0x047bf870ULL) == 0xaa1303e2u &&
-                                        word(0x047bf878ULL) == 0xaa1503e0u && word(0x047bf87cULL) == 0x528000c1u;
+            const bool map_site = build::word_is(0x047d73d4ULL, 0xd28b1308u) && build::word_is(0x047d73e0ULL, 0xf2f32248u) &&
+                                  build::word_is(0x047d73e8ULL, 0xaa1503e0u) && build::word_is(0x047d73ecULL, 0x972bb6f4u) &&
+                                  build::word_is(0x047d73f4ULL, 0xb9409c09u) && build::word_is(0x047d740cULL, 0xaa1403e2u) &&
+                                  build::word_is(0x047d7410ULL, 0x972bf073u) && build::word_is(0x047d7414ULL, 0x3940a2e8u);
+            const bool by_preset_site = build::word_is(0x047bf864ULL, 0x94005a64u) && build::word_is(0x047bf868ULL, 0x910843e0u) &&
+                                        build::word_is(0x047bf86cULL, 0xaa1403e1u) && build::word_is(0x047bf870ULL, 0xaa1303e2u) &&
+                                        build::word_is(0x047bf878ULL, 0xaa1503e0u) && build::word_is(0x047bf87cULL, 0x528000c1u);
             if (map_site && by_preset_site) {
                 preset_group = {
                     {"presets_upscaler_fsr3", 0x047d73f0ULL, 0x39467268u, 0x52800048u},
@@ -298,13 +309,13 @@ void apply_cp2077_patches(loader::LoadedImage* main_img, bool ray_tracing) {
                                   : "MapRenderingSettingsToInGameSettings at 0x1047d73d4..0x1047d7414");
             }
         }
-        const bool rs_site = word(0x047c2be0ULL) == 0xf2f32248u && word(0x047c2c08ULL) == 0xb9409e88u &&
-                             word(0x047c2c0cULL) == 0x7100051fu && word(0x047c2c10ULL) == 0x1a9fb508u;
-        const bool fg_site = word(0x047c2c6cULL) == 0xf2e359c8u && word(0x047c2c8cULL) == 0xb9409e88u &&
-                             word(0x047c2c90ULL) == 0x7100051fu && word(0x047c2c94ULL) == 0x1a9fb508u;
-        const bool q_site = word(0x047c2b48ULL) == 0xf9410ec1u && word(0x047c2b68ULL) == 0xf2e92828u &&
-                            word(0x047c2b7cULL) == 0xb9409ea8u && word(0x047c2b80ULL) == 0x7100051fu &&
-                            word(0x047c2b84ULL) == 0x1a9fb508u;
+        const bool rs_site = build::word_is(0x047c2be0ULL, 0xf2f32248u) && build::word_is(0x047c2c08ULL, 0xb9409e88u) &&
+                             build::word_is(0x047c2c0cULL, 0x7100051fu) && build::word_is(0x047c2c10ULL, 0x1a9fb508u);
+        const bool fg_site = build::word_is(0x047c2c6cULL, 0xf2e359c8u) && build::word_is(0x047c2c8cULL, 0xb9409e88u) &&
+                             build::word_is(0x047c2c90ULL, 0x7100051fu) && build::word_is(0x047c2c94ULL, 0x1a9fb508u);
+        const bool q_site = build::word_is(0x047c2b48ULL, 0xf9410ec1u) && build::word_is(0x047c2b68ULL, 0xf2e92828u) &&
+                            build::word_is(0x047c2b7cULL, 0xb9409ea8u) && build::word_is(0x047c2b80ULL, 0x7100051fu) &&
+                            build::word_is(0x047c2b84ULL, 0x1a9fb508u);
         if (!fsr3_upscaler_group.empty() && rs_site && fg_site) {
             first_run_group = {
                 {"first_run_upscaler_fsr3", 0x047c2c14ULL, 0x51000508u, 0x52800048u},
@@ -322,7 +333,7 @@ void apply_cp2077_patches(loader::LoadedImage* main_img, bool ray_tracing) {
         }
     }
     for (const auto& p : patches) {
-        apply_patch_group(base, &p, 1, p.name);
+        apply_game_patches(base, &p, 1, p.name);
     }
     // Telemetry removal result into a freed object (log 0.1.88, 2026-12-06, the game's first run from a PC folder):
     // REDGalaxy delivers ITelemetryRemovalListener failure (libREDGalaxy64 RequestTelemetryRemovalFailureFacadeEvent::Run
@@ -354,7 +365,7 @@ void apply_cp2077_patches(loader::LoadedImage* main_img, bool ray_tracing) {
             {"telemetry_cb_epi_2", 0x0160b778ULL, 0xa8c24ff4u, 0xa8c24ff4u},    // ldp x20, x19, [sp], #0x20
             {"telemetry_cb_epi_3", 0x0160b77cULL, 0xd65f03c0u, 0xd65f03c0u},    // ret
         };
-        if (apply_patch_group(base, telemetry_cb_group, sizeof(telemetry_cb_group) / sizeof(telemetry_cb_group[0]),
+        if (apply_game_patches(base, telemetry_cb_group, sizeof(telemetry_cb_group) / sizeof(telemetry_cb_group[0]),
                               "telemetry_removal_callback")) {
             MLR_LOGI(kTag, "Telemetry removal callback 0x10160b704: a freed target (vtable 0) is skipped instead of "
                      "called (first-run crash at 0x10160b740)");
@@ -362,7 +373,7 @@ void apply_cp2077_patches(loader::LoadedImage* main_img, bool ray_tracing) {
     }
     bool fsr3_upscaler_ok = false;
     if (!fsr3_upscaler_group.empty()) {
-        fsr3_upscaler_ok = apply_patch_group(base, fsr3_upscaler_group.data(), fsr3_upscaler_group.size(), "fsr3_upscaler");
+        fsr3_upscaler_ok = apply_game_patches(base, fsr3_upscaler_group.data(), fsr3_upscaler_group.size(), "fsr3_upscaler");
         if (fsr3_upscaler_ok) {
             MLR_LOGI(kTag, "Resolution Scaling: AMD FSR 3 added (position 2 -> UpscalingType 3, MetalFX position 3 -> 7)");
         } else {
@@ -372,7 +383,7 @@ void apply_cp2077_patches(loader::LoadedImage* main_img, bool ray_tracing) {
         }
     }
     if (fsr3_upscaler_ok && !first_run_group.empty()) {
-        if (apply_patch_group(base, first_run_group.data(), first_run_group.size(), "first_run_defaults")) {
+        if (apply_game_patches(base, first_run_group.data(), first_run_group.size(), "first_run_defaults")) {
             MLR_LOGI(kTag, "First-run defaults: Resolution Scaling = AMD FSR 3, %s, Frame Generation = Off (they apply "
                      "only when the game has no saved settings)",
                      first_run_group.size() == 3 ? "FSR 3 quality = Quality" : "FSR 3 quality = the game's");
@@ -381,7 +392,7 @@ void apply_cp2077_patches(loader::LoadedImage* main_img, bool ray_tracing) {
         }
     }
     if (fsr3_upscaler_ok && !preset_group.empty()) {
-        if (apply_patch_group(base, preset_group.data(), preset_group.size(), "presets_keep_upscaler")) {
+        if (apply_game_patches(base, preset_group.data(), preset_group.size(), "presets_keep_upscaler")) {
             MLR_LOGI(kTag, "Quick presets: Resolution Scaling from a preset is AMD FSR 3 (the Apple Silicon preset used to "
                      "set MetalFX twice, in MapRenderingSettingsToInGameSettings and SetResolutionScalingBasedOnPreset; "
                      "the first run applies a preset after its defaults)");
@@ -406,10 +417,9 @@ void apply_cp2077_patches(loader::LoadedImage* main_img, bool ray_tracing) {
 bool apply_texture_mip_floor(loader::LoadedImage* main_img, int floor) {
     if (floor <= 0) return true;
     const auto base = static_cast<uintptr_t>(main_img->base);
-    const auto word = [base](uint64_t off) { return *reinterpret_cast<const uint32_t*>(base + off); };
-    if (word(0x047d46bcULL) != 0x71000a7fu || word(0x047d46e4ULL) != 0x1400001du ||
-        word(0x047d4750ULL) != 0x9002aa4au || word(0x047d4754ULL) != 0x791b6149u ||
-        word(0x047d4794ULL) != 0x39004109u) {
+    if (!build::word_is(0x047d46bcULL, 0x71000a7fu) || !build::word_is(0x047d46e4ULL, 0x1400001du) ||
+        !build::word_is(0x047d4750ULL, 0x9002aa4au) || !build::word_is(0x047d4754ULL, 0x791b6149u) ||
+        !build::word_is(0x047d4794ULL, 0x39004109u)) {
         MLR_LOGW(kTag, "Texture mip floor: SelectTextureQualityLevel at 0x1047d46bc..0x1047d4794 is not the expected "
                  "code; not patched (the game's Texture Quality alone decides)");
         return false;
@@ -430,7 +440,7 @@ bool apply_texture_mip_floor(loader::LoadedImage* main_img, int floor) {
         group.push_back({"tex_mip_floor_low", 0x047d46fcULL, 0x52800049u, mov_w9(f)});
         group.push_back({"tex_mip_floor_auto_4gib", 0x047d4778ULL, 0x52800049u, mov_w9(f)});
     }
-    if (!apply_patch_group(base, group.data(), group.size(), "texture_mip_floor")) {
+    if (!apply_game_patches(base, group.data(), group.size(), "texture_mip_floor")) {
         MLR_LOGW(kTag, "Texture mip floor: patch refused (see above); the game's Texture Quality alone decides");
         return false;
     }
@@ -495,7 +505,7 @@ bool peek(uintptr_t addr, void* out, size_t len) {
 void on_mtlfx_temporal(uint32_t tex_w, uint32_t tex_h, uint32_t content_w, uint32_t content_h, uint32_t out_w,
                        uint32_t out_h) {
     std::lock_guard lk(g_mtx);
-    const auto renderer = *reinterpret_cast<const uintptr_t*>(g_base + 0x09d239a8ULL);
+    const auto renderer = *reinterpret_cast<const uintptr_t*>(g_base + build::at(0x09d239a8ULL));
     uintptr_t mgr = 0;
     if (!renderer || !peek(renderer + 0x7678, &mgr, sizeof(mgr)) || !mgr) return;
     uint8_t f[0x50] = {};  // manager + 0x190000 + 0x2a0 .. 0x2ef
@@ -540,8 +550,8 @@ bool install(uintptr_t base) {
     };
     for (const Word& w : kWords) {
         uint32_t v = 0;
-        std::memcpy(&v, reinterpret_cast<const void*>(base + w.off), 4);
-        if (v != w.word) {
+        std::memcpy(&v, reinterpret_cast<const void*>(base + build::at(w.off)), 4);
+        if (v != build::word(w.off, w.word)) {
             MLR_LOGW(kTag, "FSR 3 frame generation over MetalFX: the code at 0x%llx is 0x%08x, expected 0x%08x; the "
                      "generator sizes are not filled (its frames stay copies with the MetalFX upscaler)",
                      static_cast<unsigned long long>(0x100000000ULL + w.off), v, w.word);
@@ -602,13 +612,14 @@ void start_frame_generation_state_log(loader::LoadedImage* main_img) {
     static const uint32_t kAccessor[6] = {0xb002fda8u, 0xf940d508u, 0x529d7a49u, 0x72a021e9u, 0x38696900u, 0xd65f03c0u};
     constexpr uint64_t kAccessorOff = 0x03a73618ULL, kDevicePtrOff = 0x09a281a8ULL, kObjectOff = 0x10fea68ULL;
     const auto base = static_cast<uintptr_t>(main_img->base);
-    if (main_img->span_size < 0x09d239b0ULL ||
-        std::memcmp(reinterpret_cast<const void*>(base + kAccessorOff), kAccessor, sizeof(kAccessor)) != 0) {
+    bool accessor_known = main_img->span_size >= build::at(0x09d239a8ULL) + 8 && build::at(kDevicePtrOff) != 0;
+    for (size_t i = 0; accessor_known && i < 6; ++i) accessor_known = build::word_is(kAccessorOff + 4 * i, kAccessor[i]);
+    if (!accessor_known) {
         MLR_LOGW(kTag, "Game frame generation state: the accessor at 0x103a73618 is not the expected code, the state "
                  "is not logged");
         return;
     }
-    fsr3_fg_presenting::install(base + kDevicePtrOff, kObjectOff);  // the accessor above reads the same pointer
+    fsr3_fg_presenting::install(base + build::at(kDevicePtrOff), kObjectOff);  // the accessor above reads the same pointer
     // mov w8, #0x7d74 ; ldrb w0, [x0, x8] ; ret | adrp x23, 0x109d23000 ; add x23, x23, #0x9a8 |
     // ldr x20, [x0, #0x7678] | add x8, x0, #0x190000 ; ldrb w9, [x8, #0x2c1]
     struct Expect {
@@ -620,9 +631,9 @@ void start_frame_generation_state_log(loader::LoadedImage* main_img) {
                                     {0x0458c6b4ULL, {0xf002bcb7u, 0x9126a2f7u, 0}, 2},
                                     {0x0458c880ULL, {0xf97b3c14u, 0, 0}, 1},
                                     {0x043959f8ULL, {0x91464008u, 0x394b0509u, 0}, 2}};
-    bool upper_known = true;
+    bool upper_known = build::at(0x09d239a8ULL) != 0;
     for (const Expect& e : kUpper) {
-        upper_known = upper_known && std::memcmp(reinterpret_cast<const void*>(base + e.off), e.words, e.count * 4) == 0;
+        for (uint32_t i = 0; upper_known && i < e.count; ++i) upper_known = build::word_is(e.off + 4 * i, e.words[i]);
     }
     if (!upper_known) {
         MLR_LOGW(kTag, "Game frame generation state: the renderer's code is not the expected one, only the GPU layer's "
@@ -654,7 +665,7 @@ void start_frame_generation_state_log(loader::LoadedImage* main_img) {
             std::this_thread::sleep_for(std::chrono::milliseconds(tick < 600 ? 50 : 2000));
             uint32_t mode_on_start = 0xFF, mgr_state = 0;
             if (upper_known) {
-                const auto renderer = *reinterpret_cast<const uintptr_t*>(base + 0x09d239a8ULL);
+                const auto renderer = *reinterpret_cast<const uintptr_t*>(base + build::at(0x09d239a8ULL));
                 uint8_t mode = 0;
                 uintptr_t mgr = 0;
                 if (renderer && peek(renderer + 0x7d74, &mode, 1) && peek(renderer + 0x7678, &mgr, sizeof(mgr))) {
@@ -692,7 +703,7 @@ void start_frame_generation_state_log(loader::LoadedImage* main_img) {
                     }
                 }
             }
-            const auto dev = *reinterpret_cast<const uintptr_t*>(base + kDevicePtrOff);
+            const auto dev = *reinterpret_cast<const uintptr_t*>(base + build::at(kDevicePtrOff));
             // fg[x] = the GPU layer's object + x: only 0xe0..0x16f are read, in one read.
             uint8_t fg[0x170] = {};
             if (!dev || !peek(dev + kObjectOff + 0xe0, fg + 0xe0, 0x90)) continue;
@@ -738,6 +749,11 @@ class Cp2077Profile final : public GameProfile {
 public:
     const char* id() const override { return "cp2077"; }
     const char* bundle_id() const override { return "com.cdprojektred.cyberpunk.gog"; }
+    // The Epic Games copy is the same game linked in another order (cp2077_build.hpp).
+    bool is_bundle(const std::string& id) const override { return id == bundle_id() || id == "com.cdprojektred.cyberpunk.egs"; }
+    // Its Epic libraries (EOS SDK, GameServicesEpic) came up with the core's whole set in 0.3.21, where it ran without
+    // a profile.
+    bool whole_core_set(const RunnerConfig& cfg) const override { return !cfg.bundle_id.empty() && cfg.bundle_id != bundle_id(); }
     // The runtime has always told this game "com.cdprojektred.Cyberpunk2077": its cache folder under
     // ~/Library/Caches carries that name.
     const char* reported_bundle_id() const override { return "com.cdprojektred.Cyberpunk2077"; }
@@ -778,6 +794,18 @@ public:
     }
 
     void patch_image(const GameImage& img) override {
+        size_t text = 0;
+        for (const loader::MappedSegment& s : img.image->mapped_segments) {
+            if (s.segname == "__TEXT") text = s.size;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        build::detect(static_cast<uintptr_t>(img.image->base), text, img.image->span_size);
+        if (build::is_gog()) {
+            MLR_LOGI(kTag, "Game build: the one this profile was written for (GOG 2.5.0)");
+        } else {
+            MLR_LOGW(kTag, "Game build: another one than GOG 2.5.0; its code was searched in %.2f s: %s",
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), build::summary().c_str());
+        }
         apply_cp2077_patches(img.image, img.ray_tracing);
         // The launcher's "Memory for the game" as budgets (cp2077_memory_budget.hpp): the texture floor is a code
         // patch, before the entry point; the rest is a config variable, applied once the game registers it.

@@ -24,6 +24,7 @@
 #include "../../graphics/metal/metal_api.hpp"
 #include "../../loader/macho_mapper.hpp"
 #include "../../objc/objc_runtime.hpp"
+#include "cp2077_build.hpp"
 
 namespace machlator::game {
 namespace {
@@ -162,8 +163,9 @@ void apply_audio_output_mode(const loader::LoadedImage& main_img) {
     //   mov w9,#0 ; ...         <- spatial = 0: clears flag bits 1|2 at sink+0x93, then the non-spatial setup
     // The b.ne becomes a nop, so the sink always takes the non-spatial path. The words around it, the panning-rule
     // call included, are compared first; another build of the game is left as it is.
-    constexpr uint64_t kWindowVm = 0x100498ff4ULL;
-    constexpr uint64_t kBranchVm = 0x100499010ULL;
+    constexpr uint64_t kGogWindowVm = 0x100498ff4ULL, kGogBranchVm = 0x100499010ULL;
+    const uint64_t kWindowVm = 0x100000000ULL + build::at(kGogWindowVm - 0x100000000ULL);
+    const uint64_t kBranchVm = kWindowVm + (kGogBranchVm - kGogWindowVm);
     constexpr uint32_t kNop = 0xd503201fu;
     static constexpr std::array<uint32_t, 20> kExpected = {
         0xb9400689u, 0xf9400a68u, 0x3940210au, 0x7100055fu, 0x7a420ae0u, 0x5288202au, 0x7a4a0124u,
@@ -171,7 +173,7 @@ void apply_audio_output_mode(const loader::LoadedImage& main_img) {
         0x52800009u, 0x39424e6au, 0x121d754au, 0x2a09054au, 0x2a09014au, 0x39024e6au, 0x35000209u, 0x1400001cu,
         0xf9400660u, 0xf9400008u, 0xf9404d08u, 0xd63f0100u,
     };
-    constexpr size_t kBranchIdx = (kBranchVm - kWindowVm) / 4;
+    constexpr size_t kBranchIdx = (kGogBranchVm - kGogWindowVm) / 4;
     static_assert(kBranchIdx < kExpected.size());
 
     if (audio::legacy_spatial_output()) {
@@ -251,8 +253,9 @@ void apply_audio_output_mode(const loader::LoadedImage& main_img) {
 // command buffers and calls std::mutex::lock (the frames-in-flight counter): the checkpoint fires there. The words
 // around the call are compared first; a different game build leaves it disarmed.
 void arm_fg_present_checkpoint(const loader::LoadedImage& img) {
-    constexpr uint64_t kWindowVm = 0x103a969a8;
-    constexpr uint64_t kReturnVm = 0x103a969c0;  // after `bl std::mutex::lock` at 0x103a969bc
+    constexpr uint64_t kGogWindow = 0x03a969a8;
+    const uint64_t kWindowVm = 0x100000000ULL + build::at(kGogWindow);
+    const uint64_t kReturnVm = kWindowVm + 0x18;  // after `bl std::mutex::lock` at 0x103a969bc
     static constexpr uint32_t kExpected[] = {
         0xf9401be0,  // ldr  x0, [sp, #0x30]
         0xb4000400,  // cbz  x0, 0x103a96a2c
@@ -267,7 +270,9 @@ void arm_fg_present_checkpoint(const loader::LoadedImage& img) {
     };
     const auto* first = static_cast<const uint8_t*>(img.vm_to_host(kWindowVm));
     const auto* last = static_cast<const uint8_t*>(img.vm_to_host(kWindowVm + sizeof(kExpected) - 1));
-    if (!first || !last || std::memcmp(first, kExpected, sizeof(kExpected)) != 0) {
+    bool known = first && last;
+    for (size_t i = 0; known && i < sizeof(kExpected) / 4; ++i) known = build::word_is(kGogWindow + 4 * i, kExpected[i]);
+    if (!known) {
         MLR_LOGW(kTag, "Autorelease checkpoint NOT armed: the code at vm 0x%llx is not the frame-generation present "
                  "loop this runtime knows (different game build?). Its drawables / command buffers / blit encoders "
                  "will stay alive (the pool-less autorelease warning names that thread).",

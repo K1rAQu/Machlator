@@ -16,14 +16,15 @@
 #include <unordered_set>
 
 #include "../../core/logger.hpp"
+#include "cp2077_build.hpp"
 
 namespace machlator::game::cvars {
 namespace {
 
 constexpr const char* kTag = "MLR_CVAR";
 
-// Offsets from the image base (vmaddr - 0x100000000) in the game build this runtime targets. attach() compares
-// the constructor's instruction words first: another build gets no offsets at all.
+// Offsets from the image base (vmaddr - 0x100000000) in the GOG build; cp2077_build.hpp translates them.
+// attach() compares the constructor's instruction words first (another build: its places must have been found).
 constexpr uintptr_t kCtorOff = 0x12BE4A4;  // config variable base constructor (stores vtable, name, group, flags)
 constexpr uint32_t kCtorWords[7] = {0xD0032DE8, 0x91066108, 0xA9000808, 0xA901FC1F,
                                     0xF9000801, 0x3900A003, 0xD65F03C0};
@@ -86,7 +87,7 @@ uint32_t fnv1a(uint32_t h, const char* s) {
 // The config system object, or 0 while the game has not created it yet.
 uintptr_t config_system() {
     uintptr_t global = 0, sys = 0;
-    if (!peek(g_base + kSystemSlotOff, &global, sizeof(global)) || !in_image(global, sizeof(uintptr_t))) return 0;
+    if (!peek(g_base + build::at(kSystemSlotOff), &global, sizeof(global)) || !in_image(global, sizeof(uintptr_t))) return 0;
     if (!peek(global, &sys, sizeof(sys))) return 0;
     return sys;
 }
@@ -136,17 +137,23 @@ uintptr_t find_var(const char* group, const char* name, const char** why) {
     return 0;
 }
 
+// A setter's address in the running build; 1 (no function) when it was not found.
+uintptr_t own_setter(uintptr_t gog_off) {
+    const uint64_t off = build::at(gog_off);
+    return off ? g_base + off : 1;
+}
+
 Type detect_type(uintptr_t var, uintptr_t* vtable_off) {
     const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(var);
     *vtable_off = vt - g_base;
-    if (vt == g_base + kVtBool) return Type::Bool;
-    if (vt == g_base + kVtFloat) return Type::Float;
-    if (vt == g_base + kVtInt) return Type::Int;
+    if (build::is_gog() && vt == g_base + kVtBool) return Type::Bool;
+    if (build::is_gog() && vt == g_base + kVtFloat) return Type::Float;
+    if (build::is_gog() && vt == g_base + kVtInt) return Type::Int;
     if (!in_image(vt, 0x30)) return Type::Unknown;
     const uintptr_t setter = *reinterpret_cast<const uintptr_t*>(vt + 0x20);
-    if (setter == g_base + kSetBool) return Type::Bool;
-    if (setter == g_base + kSetFloat) return Type::Float;
-    if (setter == g_base + kSetInt) return Type::Int;
+    if (setter == own_setter(kSetBool)) return Type::Bool;
+    if (setter == own_setter(kSetFloat)) return Type::Float;
+    if (setter == own_setter(kSetInt)) return Type::Int;
     return Type::Unknown;
 }
 
@@ -347,12 +354,19 @@ void attach(uintptr_t image_base, size_t image_span, const char* command_file) {
     g_base = image_base;
     g_span = image_span;
     g_usable = false;
-    if (!in_image(image_base + kCtorOff, sizeof(kCtorWords)) || !in_image(image_base + kSystemSlotOff, 8)) {
+    if (!build::is_gog()) {
+        // The vtables are not known there: a variable's type comes from its setter.
+        g_usable = build::at(kSystemSlotOff) != 0 && build::at(kSetBool) != 0 && build::at(kSetFloat) != 0 &&
+                   build::at(kSetInt) != 0;
+        if (!g_usable) {
+            MLR_LOGW(kTag, "Config variables: their code was not found in this game build; in-game graphics presets are off");
+            return;
+        }
+    } else if (!in_image(image_base + kCtorOff, sizeof(kCtorWords)) || !in_image(image_base + kSystemSlotOff, 8)) {
         MLR_LOGW(kTag, "Config variables: the image (%p, span 0x%zx) does not reach the expected offsets; in-game "
                  "graphics presets are off", reinterpret_cast<void*>(image_base), image_span);
         return;
-    }
-    if (std::memcmp(reinterpret_cast<const void*>(image_base + kCtorOff), kCtorWords, sizeof(kCtorWords)) != 0) {
+    } else if (std::memcmp(reinterpret_cast<const void*>(image_base + kCtorOff), kCtorWords, sizeof(kCtorWords)) != 0) {
         const auto* w = reinterpret_cast<const uint32_t*>(image_base + kCtorOff);
         MLR_LOGW(kTag, "Config variables: the constructor at image+0x%llx is %08x %08x %08x ..., not the known game "
                  "build's; in-game graphics presets are off",

@@ -265,15 +265,16 @@ object GameLibrary {
 
     /**
      * Games the player confirmed playable on the phone (2026-12-07: Cyberpunk 2077, Lies of P, Control), by bundle id;
-     * Cyberpunk 2077 also by its profile (its bundle id differs between builds). Others are shown as experimental.
+     * Cyberpunk 2077 in its GOG copy. Others are shown as experimental.
      */
     val CONFIRMED: Set<String> = setOf(
         "com.cdprojektred.Cyberpunk2077",
+        CP2077_ID,
         "com.neowiz.game.lop",          // Lies of P
         "com.remedygames.control-ue",   // Control Ultimate Edition
     )
 
-    fun isConfirmed(e: GameEntry): Boolean = e.id in CONFIRMED || e.profileId == MachlatorJni.PROFILE_CP2077
+    fun isConfirmed(e: GameEntry): Boolean = e.id in CONFIRMED
 
     /** The runtime's profile id for a bundle id, "" for none (also when the native library cannot be loaded here). */
     fun profileFor(bundleId: String): String = try {

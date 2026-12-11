@@ -53,6 +53,13 @@ public:
     // --- Identity -------------------------------------------------------------------------------------------------
     virtual const char* id() const = 0;               // short name the launcher passes, e.g. "cp2077"
     virtual const char* bundle_id() const = 0;        // CFBundleIdentifier of the game's .app
+    // Every CFBundleIdentifier the profile is for: a game's copies from different stores may differ in it.
+    virtual bool is_bundle(const std::string& id) const { return id == bundle_id(); }
+    // The core registers its whole Foundation / libSystem set and placeholder classes, as for a game without a profile.
+    virtual bool whole_core_set(const RunnerConfig& cfg) const {
+        (void)cfg;
+        return false;
+    }
     // What -[NSBundle bundleIdentifier] answers to the game. The real id by default; a profile whose game was brought
     // up with another one (its caches and settings folders are named after it) keeps that.
     virtual const char* reported_bundle_id() const { return bundle_id(); }
@@ -125,7 +132,7 @@ struct ProfileRegistration {
     explicit ProfileRegistration(GameProfile* profile) { register_profile(profile); }
 };
 
-// By id() or by bundle_id(); null when no such profile is built in.
+// By id() or by a bundle id the profile is for (is_bundle); null when no such profile is built in.
 GameProfile* find_profile(const std::string& id_or_bundle_id);
 
 // Ids of the registered profiles, comma separated (for the log).

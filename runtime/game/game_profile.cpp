@@ -24,7 +24,7 @@ void register_profile(GameProfile* profile) {
 GameProfile* find_profile(const std::string& id_or_bundle_id) {
     if (id_or_bundle_id.empty()) return nullptr;
     for (GameProfile* p : registry()) {
-        if (id_or_bundle_id == p->id() || id_or_bundle_id == p->bundle_id()) return p;
+        if (id_or_bundle_id == p->id() || p->is_bundle(id_or_bundle_id)) return p;
     }
     return nullptr;
 }

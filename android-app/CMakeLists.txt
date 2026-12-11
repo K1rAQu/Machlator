@@ -103,6 +103,7 @@ add_library(machlator SHARED
 target_sources(machlator PRIVATE
     "${RUNTIME_DIR}/engines/ue4/ue4_module.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/cp2077_profile.cpp"
+    "${RUNTIME_DIR}/profiles/cp2077/cp2077_build.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/cp2077_cvars.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/cp2077_engine.cpp"
     "${RUNTIME_DIR}/profiles/cp2077/cp2077_memory_budget.cpp"
