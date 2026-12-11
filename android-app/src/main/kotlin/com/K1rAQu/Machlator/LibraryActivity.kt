@@ -1415,47 +1415,182 @@ class LibraryActivity : Activity() {
     /** The inside of the "Version and updates" panel, filled again at each step of the update ([showUpdate]). */
     private lateinit var updateBox: LinearLayout
 
+    /**
+     * The "Version and updates" panel: the installed version large with a state mark beside it; when a newer version
+     * is out, a card of it (version, test-build mark, size, date, the first lines of its notes) with the one action
+     * and the download's progress; the channel (releases only, or test builds too); "Check" and "All versions".
+     */
     private fun showUpdate() {
         val box = updateBox
         box.removeAllViews()
         val u = AppUpdate
-        box.addView(ui.stat(tr("Installed", "Установлена", "Встановлено"), u.installed(this), Ui.TEXT))
-        if (!u.supported(this)) {
+        val installed = u.installed(this)
+        val supported = u.supported(this)
+        val latest = u.latest
+        val fresh = supported && u.available(this)
+        val busy = u.state != AppUpdate.State.IDLE
+        val error = u.error
+        val tests = u.testBuilds(this)
+
+        // The installed version and what is known about it.
+        val (mark, markColor) = when {
+            !supported -> null to Ui.MUTED
+            u.state == AppUpdate.State.CHECKING -> tr("Checking…", "Проверка…", "Перевірка…") to Ui.MUTED
+            fresh -> tr("Update available", "Есть обновление", "Є оновлення") to Ui.ACCENT
+            error != null && latest == null -> tr("Not checked", "Не проверено", "Не перевірено") to Ui.WARN
+            latest == null -> null to Ui.MUTED
+            else -> tr("Up to date", "Актуальная", "Актуальна") to Ui.OK
+        }
+        box.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(LinearLayout(this@LibraryActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(TextView(this@LibraryActivity).apply {
+                    text = installed
+                    setTextColor(Ui.TEXT)
+                    textSize = 28f
+                    typeface = Ui.BOLD
+                })
+                addView(TextView(this@LibraryActivity).apply {
+                    text = tr("Installed version", "Установленная версия", "Встановлена версія")
+                    setTextColor(Ui.MUTED)
+                    textSize = 12.5f
+                })
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            if (mark != null) addView(ui.pill(mark, markColor))
+        })
+        if (!supported) {
             box.addView(ui.body(tr("This copy is built under another app name; releases cannot update it.",
                 "Эта копия собрана под другим именем приложения, релизы её не обновляют.",
                 "Цю копію зібрано під іншим ім'ям застосунку, релізи її не оновлюють."), Ui.MUTED, 12.5f))
             return
         }
-        val latest = u.latest
-        val fresh = u.available(this)
-        if (latest != null) box.addView(ui.stat(tr("Latest release", "Последний релиз", "Останній реліз"), latest.version, if (fresh) Ui.OK else Ui.TEXT))
-        val error = u.error
-        when {
-            u.state == AppUpdate.State.CHECKING -> tr("Asking GitHub…", "Спрашиваю GitHub…", "Питаю GitHub…")
-            u.state == AppUpdate.State.DOWNLOADING -> tr("Downloading", "Загрузка", "Завантаження") + " · ${(u.share * 100).toInt()}%"
-            u.state == AppUpdate.State.VERIFYING -> tr("Checking the file…", "Проверяю файл…", "Перевіряю файл…")
-            u.state == AppUpdate.State.INSTALLING -> tr("Handing it to Android…", "Передаю в Android…", "Передаю в Android…")
-            error != null -> null
-            latest == null -> null
-            fresh -> tr("A new version is out.", "Вышла новая версия.", "Вийшла нова версія.")
-            else -> tr("This is the newest version.", "У вас самая новая версия.", "У вас найновіша версія.")
-        }?.let { box.addView(ui.body(it, Ui.MUTED, 12.5f)) }
-        if (error != null) box.addView(ui.body(tr("Did not work: ", "Не получилось: ", "Не вийшло: ") + error, Ui.WARN, 12.5f))
-        if (u.state != AppUpdate.State.IDLE) return
-        if (latest != null && fresh) {
-            box.addView(ui.primary(
-                if (u.ready) tr("Install ${latest.version}", "Установить ${latest.version}", "Встановити ${latest.version}")
-                else tr("Update to ${latest.version}", "Обновить до ${latest.version}", "Оновити до ${latest.version}") + " · " + sizeText(latest.size)) {
+
+        if (latest != null && fresh) box.addView(updateCard(latest, busy), ui.full(View(this), 14))
+        else if (u.state == AppUpdate.State.CHECKING) {
+            box.addView(ui.body(tr("Asking GitHub…", "Спрашиваю GitHub…", "Питаю GitHub…"), Ui.MUTED, 12.5f), ui.full(View(this), 10))
+        } else if (latest != null) {
+            val line = when {
+                AppRelease.newer(installed, latest.version) && !tests -> tr(
+                    "This copy is a test build, newer than the latest release ${latest.version}. Turn on test builds below to get the next ones.",
+                    "Это тестовая сборка, новее последнего релиза ${latest.version}. Чтобы получать следующие, включите тестовые сборки ниже.",
+                    "Це тестова збірка, новіша за останній реліз ${latest.version}. Щоб отримувати наступні, увімкніть тестові збірки нижче.")
+                tests -> tr("No newer release or test build than this one.", "Новее этой версии нет ни релиза, ни тестовой сборки.",
+                    "Новішої за цю версію немає ні релізу, ні тестової збірки.")
+                else -> tr("No newer release than this one.", "Новее этой версии релизов нет.", "Новіших за цю версію релізів немає.")
+            }
+            box.addView(ui.body(line + checkedText(), Ui.MUTED, 12.5f), ui.full(View(this), 10))
+        }
+        if (error != null) box.addView(ui.body(tr("Did not work: ", "Не получилось: ", "Не вийшло: ") + error, Ui.WARN, 12.5f), ui.full(View(this), 8))
+
+        // The channel.
+        box.addView(ui.label(tr("What to offer", "Что предлагать", "Що пропонувати"), top = 16))
+        box.addView(ui.segmented(listOf(tr("Releases", "Релизы", "Релізи"), tr("Test builds too", "И тестовые сборки", "І тестові збірки")),
+            if (tests) 1 else 0) { i ->
+            if (!u.setTestBuilds(this, i == 1)) {
+                Toast.makeText(this, tr("Wait until the update in progress is done.", "Дождитесь конца текущего обновления.",
+                    "Дочекайтеся кінця поточного оновлення."), Toast.LENGTH_SHORT).show()
+            }
+            showUpdate()
+        }.first)
+        box.addView(ui.body(if (tests) tr(
+            "Test builds (GitHub's pre-releases) bring fixes earlier, but nobody has tried them on a phone yet. If one breaks a game, " +
+                "switch back to releases: the next release will update this copy as usual.",
+            "Тестовые сборки (pre-release на GitHub) приносят исправления раньше, но на телефоне их ещё никто не проверял. Если сборка " +
+                "что-то сломает, вернитесь к релизам: следующий релиз обновит эту копию как обычно.",
+            "Тестові збірки (pre-release на GitHub) приносять виправлення раніше, але на телефоні їх ще ніхто не перевіряв. Якщо збірка " +
+                "щось зламає, поверніться до релізів: наступний реліз оновить цю копію як зазвичай.")
+        else tr("Only releases: versions that were tried before they came out.",
+            "Только релизы: версии, проверенные перед выходом.",
+            "Лише релізи: версії, перевірені перед виходом."), Ui.DIM, 12f))
+
+        box.addView(ui.row(
+            ui.ghost(tr("Check now", "Проверить", "Перевірити")) { u.check(this) }.apply { isEnabled = !busy },
+            ui.ghost(tr("All versions", "Все версии", "Усі версії")) { openLink(AppUpdate.RELEASES_PAGE) },
+        ), ui.full(View(this), 6))
+    }
+
+    /** " · checked at 21:30" after the last answer from GitHub, empty before it. */
+    private fun checkedText(): String {
+        val t = AppUpdate.checkedWall
+        if (t == 0L) return ""
+        val time = android.text.format.DateFormat.getTimeFormat(this).format(java.util.Date(t))
+        return tr(" Checked at $time.", " Проверено в $time.", " Перевірено о $time.")
+    }
+
+    /** "11 Dec 2026" in the launcher's language, from GitHub's "published_at"; empty when there is none. */
+    private fun releaseDate(iso: String): String = runCatching {
+        java.time.Instant.parse(iso).atZone(java.time.ZoneId.systemDefault()).toLocalDate().format(
+            java.time.format.DateTimeFormatter.ofLocalizedDate(java.time.format.FormatStyle.MEDIUM)
+                .withLocale(java.util.Locale.forLanguageTag(L10n.language)))
+    }.getOrDefault("")
+
+    /** The card of a newer version: what it is, its notes, and the one action (or the progress of it). */
+    private fun updateCard(r: AppRelease, busy: Boolean): View {
+        val u = AppUpdate
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = RoundDrawable(Ui.SURFACE_HI, 0, 0f, dp(16).toFloat())
+            setPadding(dp(14), dp(12), dp(14), dp(14))
+        }
+        card.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(TextView(this@LibraryActivity).apply {
+                text = "Machlator ${r.version}"
+                setTextColor(Ui.TEXT)
+                textSize = 16f
+                typeface = Ui.BOLD
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            if (r.prerelease) addView(ui.pill(tr("Test build", "Тестовая сборка", "Тестова збірка"), Ui.WARN))
+        })
+        card.addView(ui.body(listOf(sizeText(r.size), releaseDate(r.published)).filter { it.isNotEmpty() }.joinToString(" · "), Ui.MUTED, 12.5f))
+        if (r.notes.isNotEmpty()) card.addView(ui.body(r.notes, Ui.TEXT, 13f).apply { setPadding(0, dp(8), 0, 0) })
+        card.addView(TextView(this).apply {
+            text = tr("All changes on GitHub ›", "Все изменения на GitHub ›", "Усі зміни на GitHub ›")
+            setTextColor(Ui.ACCENT2)
+            textSize = 12.5f
+            typeface = Ui.MEDIUM
+            setPadding(0, dp(8), 0, dp(4))
+            ui.once(this) { openLink(r.page) }
+        })
+
+        val step = when (u.state) {
+            AppUpdate.State.DOWNLOADING -> tr("Downloading", "Загрузка", "Завантаження") +
+                " · ${(u.share * 100).toInt()}% · ${sizeText((u.share * r.size).toLong())} / ${sizeText(r.size)}"
+            AppUpdate.State.VERIFYING -> tr("Checking the file…", "Проверяю файл…", "Перевіряю файл…")
+            AppUpdate.State.INSTALLING -> tr("Handing it to Android…", "Передаю в Android…", "Передаю в Android…")
+            else -> null
+        }
+        if (busy && step != null) {
+            card.addView(progressBar(if (u.state == AppUpdate.State.DOWNLOADING) u.share else 1f), ui.full(View(this), 12))
+            card.addView(ui.body(step, Ui.MUTED, 12.5f))
+        } else if (!busy) {
+            card.addView(ui.primary(
+                if (u.ready) tr("Install ${r.version}", "Установить ${r.version}", "Встановити ${r.version}")
+                else tr("Download and install", "Скачать и установить", "Завантажити й встановити")) {
                 if (u.ready) installUpdate() else u.download(this) {
                     // Android's question can only be shown over a visible launcher: otherwise "Install" waits here.
                     runOnUiThread { if (AppUpdate.onChange != null && !isFinishing && !isDestroyed) installUpdate() }
                 }
             }, ui.full(View(this), 12))
+            card.addView(ui.body(tr("Games, saves and settings stay.", "Игры, сохранения и настройки останутся.",
+                "Ігри, збереження та налаштування залишаться."), Ui.DIM, 12f).apply { gravity = Gravity.CENTER_HORIZONTAL })
         }
-        box.addView(ui.row(
-            ui.ghost(tr("Check now", "Проверить", "Перевірити")) { u.check(this) },
-            ui.ghost(tr("What's new", "Что нового", "Що нового")) { openLink(latest?.page ?: AppUpdate.RELEASES_PAGE) },
-        ))
+        return card
+    }
+
+    /** A thin bar filled to [share] (0..1) with the accent. */
+    private fun progressBar(share: Float): View {
+        val s = share.coerceIn(0f, 1f)
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = RoundDrawable(Ui.LINE, 0, 0f, dp(3).toFloat())
+            addView(View(this@LibraryActivity).apply { background = RoundDrawable(Ui.ACCENT, 0, 0f, dp(3).toFloat()) },
+                LinearLayout.LayoutParams(0, dp(6), s))
+            addView(View(this@LibraryActivity), LinearLayout.LayoutParams(0, dp(6), 1f - s))
+        }
     }
 
     /** The installation closes the whole app: not under a running game or files being written. */
@@ -1487,9 +1622,9 @@ class LibraryActivity : Activity() {
         update.addView(ui.header("", tr("Version and updates", "Версия и обновления", "Версія та оновлення")))
         updateBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         update.addView(updateBox)
-        update.addView(ui.body(tr("New versions come from the project's page on GitHub. Games, saves and settings stay.",
-            "Новые версии берутся со страницы проекта на GitHub. Игры, сохранения и настройки остаются.",
-            "Нові версії беруться зі сторінки проєкту на GitHub. Ігри, збереження та налаштування залишаються."), Ui.DIM, 12f))
+        update.addView(ui.body(tr("New versions come from the project's page on GitHub; each download is checked before Android installs it.",
+            "Новые версии берутся со страницы проекта на GitHub; каждая загрузка проверяется перед установкой.",
+            "Нові версії беруться зі сторінки проєкту на GitHub; кожне завантаження перевіряється перед встановленням."), Ui.DIM, 12f))
         showUpdate()
         col.addView(update, ui.panelLp())
 

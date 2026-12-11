@@ -162,7 +162,7 @@ class SteamDownload(private val session: SteamSession, private val log: (String)
             var last: Throwable? = null
             var got: DepotManifest? = null
             for (s in servers.take(3)) {
-                try { got = session.manifest(app, d.id, d.manifestId, key, s); break } catch (e: Exception) {
+                try { got = session.manifest(app, d.id, d.manifestId, key, s, branch = d.branch); break } catch (e: Exception) {
                     last = e; log("steam: file list of depot ${d.id} from ${s.host}: $e")
                 }
             }
@@ -227,7 +227,8 @@ class SteamDownload(private val session: SteamSession, private val log: (String)
         }
         val content = "steam ${game.appId} " + used.joinToString(",") { "${it.id}:${it.manifestId}" }
         val plan = StoreDownload.layOut(game.name, dest, journalDir, byPath.values, folders, linkItems, notes, content)
-        log("steam: plan for ${game.name}: ${plan.files.size} files, ${plan.bytes} bytes, $content; left out: $notes; " +
+        log("steam: plan for ${game.name}: ${plan.files.size} files, ${plan.bytes} bytes, $content" +
+            used.map { it.branch }.distinct().filter { it != "public" }.joinToString("") { ", branch $it (the build Machlator runs, not the newest)" } + "; left out: $notes; " +
             "${plan.links.size} links as copies, ${plan.skippedLinks.size} links left out")
         return Prepared(plan, session, keys, servers, apps, reconnect)
     }

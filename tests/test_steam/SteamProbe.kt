@@ -12,7 +12,7 @@ import kotlin.system.exitProcess
 
 fun show(g: SteamSession.Game) {
     println("${g.appId}  ${g.name}  [${g.type}]  oslist=${g.osList}  osextended=${g.osExtended.ifEmpty { "-" }}  mac=${g.hasMac} processor=${listOf("unknown", "Intel", "Apple silicon")[g.macProcessor]} macBytes=${g.macBytes / (1 shl 20)} MiB")
-    if (System.getenv("STEAM_PROBE_DEPOTS") != null) for (d in g.depots) println("      depot ${d.id}  os=${d.os.ifEmpty { "-" }} arch=${d.arch.ifEmpty { "-" }} lang=${d.language.ifEmpty { "-" }} manifest=${d.manifestId} dlc=${d.dlcAppId} ${d.bytes} bytes")
+    if (System.getenv("STEAM_PROBE_DEPOTS") != null) for (d in g.depots) println("      depot ${d.id}  os=${d.os.ifEmpty { "-" }} arch=${d.arch.ifEmpty { "-" }} lang=${d.language.ifEmpty { "-" }} manifest=${d.manifestId} branch=${d.branch} dlc=${d.dlcAppId} ${d.bytes} bytes")
 }
 
 fun main(args: Array<String>) {

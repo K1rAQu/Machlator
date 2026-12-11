@@ -9,24 +9,29 @@ import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.os.SystemClock
 import android.util.Log
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * The launcher's own update (Settings, "Version and updates"): asks GitHub for the latest release, downloads its APK,
- * checks it (GitHub's SHA-256, this app's package name and signing key, a newer version) and hands it to Android's
- * package installer, which asks the player. Nothing is downloaded or installed without a tap; the only request made
- * without one is the check when the settings are opened, at most once an hour.
+ * The launcher's own update (Settings, "Version and updates"): asks GitHub for the newest release of the chosen channel
+ * (releases only, or test builds too: GitHub's pre-releases), downloads its APK, checks it (GitHub's SHA-256, this
+ * app's package name and signing key, a newer version) and hands it to Android's package installer, which asks the
+ * player. Nothing is downloaded or installed without a tap; the only request made without one is the check when the
+ * settings are opened, at most once an hour.
  */
 object AppUpdate {
     private const val TAG = "MLR_Update"
     /** Releases are built under this name; a copy built under another one (build_apk.py --ludashi) cannot take them. */
     private const val RELEASE_PACKAGE = "com.K1rAQu.Machlator"
     private const val LATEST = "https://api.github.com/repos/${AppRelease.REPO}/releases/latest"
+    /** The newest releases of every kind (GitHub's /releases/latest never names a pre-release). */
+    private const val ALL = "https://api.github.com/repos/${AppRelease.REPO}/releases?per_page=30"
     const val RELEASES_PAGE = "https://github.com/${AppRelease.REPO}/releases"
     private const val STALE_MS = 3600_000L
+    private const val KEY_TEST_BUILDS = "update_test_builds"
 
     enum class State { IDLE, CHECKING, DOWNLOADING, VERIFYING, INSTALLING }
 
@@ -39,10 +44,36 @@ object AppUpdate {
     /** The checked APK of [latest], waiting for the installer. */
     @Volatile private var apk: File? = null
     @Volatile private var checkedAt = 0L
+    /** Wall-clock time of the last answer from GitHub (0 before the first), for "checked at" on the page. */
+    @Volatile var checkedWall = 0L; private set
     /** The settings page while it is on the screen; called on any thread. */
     @Volatile var onChange: (() -> Unit)? = null
 
     val ready: Boolean get() = apk != null
+
+    private fun prefs(ctx: Context) = ctx.getSharedPreferences(LogStorage.PREFS_NAME, Context.MODE_PRIVATE)
+
+    /** Whether test builds (GitHub's pre-releases) are offered too. Off by default. */
+    fun testBuilds(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_TEST_BUILDS, false)
+
+    /**
+     * Turns test builds on or off and asks GitHub again for the channel's newest release. False (nothing changed) while
+     * a check, a download or an installation is at work: what it works on belongs to the other channel.
+     */
+    @Synchronized
+    fun setTestBuilds(ctx: Context, on: Boolean): Boolean {
+        if (state != State.IDLE) return false
+        if (testBuilds(ctx) == on) return true
+        prefs(ctx).edit().putBoolean(KEY_TEST_BUILDS, on).apply()
+        Log.i(TAG, "test builds ${if (on) "on" else "off"}")
+        // The answer and any download were of the other channel; check() empties the folder of a release it no longer names.
+        latest = null
+        apk = null
+        error = null
+        checkedAt = 0L
+        check(ctx)
+        return true
+    }
 
     fun installed(ctx: Context): String =
         runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName }.getOrNull() ?: "?"
@@ -103,8 +134,9 @@ object AppUpdate {
 
     fun check(ctx: Context) {
         val app = ctx.applicationContext
+        val tests = testBuilds(app)
         work(State.CHECKING, "check") {
-            val c = open(LATEST)
+            val c = open(if (tests) ALL else LATEST)
             c.setRequestProperty("Accept", "application/vnd.github+json")
             val text = try {
                 when (val code = c.responseCode) {
@@ -116,14 +148,20 @@ object AppUpdate {
             } finally {
                 c.disconnect()
             }
-            val o = JSONObject(text)
-            val list = o.getJSONArray("assets")
-            val assets = (0 until list.length()).map { list.getJSONObject(it) }.map {
-                AppRelease.Asset(it.optString("name"), it.optString("browser_download_url"), it.optLong("size"), it.optString("digest"))
+            val objects = if (tests) JSONArray(text).let { a -> (0 until a.length()).map { a.getJSONObject(it) } }
+                else listOf(JSONObject(text))
+            val listed = objects.map { o ->
+                val list = o.optJSONArray("assets") ?: JSONArray()
+                val assets = (0 until list.length()).map { list.getJSONObject(it) }.map {
+                    AppRelease.Asset(it.optString("name"), it.optString("browser_download_url"), it.optLong("size"), it.optString("digest"))
+                }
+                AppRelease.Listed(o.optString("tag_name"), assets, o.optBoolean("prerelease"), o.optBoolean("draft"),
+                    o.optString("published_at"), o.optString("body"))
             }
-            val r = AppRelease.of(o.optString("tag_name"), assets) ?: throw IllegalStateException(
+            val r = AppRelease.pick(listed, tests) ?: throw IllegalStateException(
                 tr("the latest release has no APK this app can check", "в последнем релизе нет APK, который можно проверить",
                     "в останньому релізі немає APK, який можна перевірити"))
+            if (testBuilds(app) != tests) return@work  // the channel was changed while GitHub answered: its own check follows
             if (r.sha256 != latest?.sha256) {
                 // Another release than the one downloaded, or the first answer: what lies there is of an older update.
                 apk = null
@@ -131,7 +169,9 @@ object AppUpdate {
             }
             latest = r
             checkedAt = SystemClock.elapsedRealtime()
-            Log.i(TAG, "latest release ${r.version} (${r.size} bytes), installed ${installed(app)}")
+            checkedWall = System.currentTimeMillis()
+            Log.i(TAG, "latest ${if (r.prerelease) "test build" else "release"} ${r.version} (${r.size} bytes), " +
+                "test builds ${if (tests) "on" else "off"}, installed ${installed(app)}")
         }
     }
 

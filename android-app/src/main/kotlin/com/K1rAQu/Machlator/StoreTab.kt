@@ -359,7 +359,10 @@ class StoreTab(
         val host = listHost ?: return
         host.removeAllViews()
         val q = query.trim().lowercase()
-        val all = SteamStore.games.filter { listed(SteamStore.listingOf(it), SteamStore.wrapperOf(it)) && (q.isEmpty() || it.name.lowercase().contains(q)) }
+        // Beside the games that run here: a game the publisher marked for Apple silicon whose Mac files the account
+        // cannot have (not owned, nothing to run) is shown greyed with the reason, not left out without a word.
+        val all = SteamStore.games.filter { (listed(SteamStore.listingOf(it), SteamStore.wrapperOf(it)) || SteamStore.blockedReason(it) != null) &&
+            (q.isEmpty() || it.name.lowercase().contains(q)) }
         if (all.isEmpty()) {
             host.addView(ui.body(emptyText(SteamStore.archRunning), Ui.MUTED, 13f).apply { setPadding(0, dp(14), 0, dp(4)) })
             return
@@ -370,6 +373,13 @@ class StoreTab(
             // Every game listed runs here, so the line under the name says only what differs: the size, and the
             // add-ons the account has for it.
             val addOns = SteamStore.addOnsOf(g).size
+            val blocked = SteamStore.blockedReason(g)
+            if (blocked != null) {
+                host.addView(ui.divider(), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)).apply { topMargin = dp(10) })
+                host.addView(row("steam", g.appId.toString(), g.name, blockedText(blocked), false, listOfNotNull(g.pictureUrl),
+                    StoreJob.folderFor(installDir, g.name, "Steam ${g.appId}"), installed, greyed = true) {})
+                continue
+            }
             val sub = listOfNotNull(
                 if (g.macBytes > 0) gb(g.macBytes) else null,
                 if (addOns > 0) countText(addOns, "add-on", "add-ons", "дополнение", "дополнения", "дополнений", "доповнення", "доповнення", "доповнень") else null,
@@ -458,6 +468,17 @@ class StoreTab(
             "В игре есть файлы, чьи имена различаются только регистром букв; память телефона не может хранить оба.",
             "У грі є файли, чиї назви відрізняються лише регістром літер; пам'ять телефона не може зберігати обидва.") + "\n\n$why"
         else -> why
+    }
+
+    /** The line under a Steam game that is listed but cannot be installed ([SteamStore.blockedReason]). */
+    private fun blockedText(why: String): String = when {
+        why.contains("not owned") -> tr("The account has no licence for the Mac files of this game", "У аккаунта нет лицензии на файлы этой игры под Mac",
+            "В облікового запису немає ліцензії на файли цієї гри під Mac")
+        why.contains("two files differ only in case") -> tr("Files whose names differ only in case: cannot be installed here",
+            "Файлы, чьи имена различаются только регистром: здесь не установить", "Файли, чиї назви відрізняються лише регістром: тут не встановити")
+        why.contains("no macOS depot") || why.contains("no files to download") ->
+            tr("Steam gives no Mac files of this game", "Steam не даёт файлов этой игры под Mac", "Steam не дає файлів цієї гри під Mac")
+        else -> tr("No Mac program found in the game's files", "В файлах игры не найдена программа для Mac", "У файлах гри не знайдено програми для Mac")
     }
 
     private fun folderUsable(parent: File): Boolean {

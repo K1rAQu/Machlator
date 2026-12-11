@@ -180,6 +180,33 @@ fun appReleaseTests() {
     check("update: plain http", AppRelease.of("v0.3.10", listOf(asset(url = "http://github.com/K1rAQu/Machlator/releases/download/v0.3.10/Machlator-0.3.10.apk"))) == null)
     check("update: absurd size", AppRelease.of("v0.3.10", listOf(asset(size = 1L shl 40))) == null)
     check("update: tag without a version", AppRelease.of("latest", listOf(asset())) == null)
+
+    // Channels: releases only, or test builds (pre-releases) too.
+    fun listed(v: String, pre: Boolean = false, draft: Boolean = false, apk: Boolean = true) = AppRelease.Listed("v$v",
+        if (apk) listOf(asset(name = "Machlator-$v.apk", url = "https://github.com/K1rAQu/Machlator/releases/download/v$v/Machlator-$v.apk")) else emptyList(),
+        pre, draft, "2026-12-11T20:04:01Z", "**Fixes.** More.")
+    // GitHub's order: newest made first, a pre-release above the release.
+    val list = listOf(listed("0.3.25", pre = true), listed("0.3.23", pre = true), listed("0.3.21"), listed("0.3.20"))
+    eq("channel: releases skip test builds", AppRelease.pick(list, false)?.version, "0.3.21")
+    eq("channel: test builds take the newest", AppRelease.pick(list, true)?.version, "0.3.25")
+    check("channel: the pick says it is a test build", AppRelease.pick(list, true)?.prerelease == true)
+    eq("channel: a release newer than every test build wins",
+        AppRelease.pick(listOf(listed("0.3.25", pre = true), listed("0.3.30")), true)?.version, "0.3.30")
+    eq("channel: by version, not by list order", AppRelease.pick(listOf(listed("0.3.9"), listed("0.3.10")), false)?.version, "0.3.10")
+    eq("channel: never a draft", AppRelease.pick(listOf(listed("0.3.26", draft = true), listed("0.3.25", pre = true)), true)?.version, "0.3.25")
+    eq("channel: a test build without an APK is passed over",
+        AppRelease.pick(listOf(listed("0.3.26", pre = true, apk = false), listed("0.3.25", pre = true)), true)?.version, "0.3.25")
+    check("channel: nothing installable", AppRelease.pick(listOf(listed("0.3.25", pre = true)), false) == null)
+    eq("channel: date kept", AppRelease.pick(list, true)?.published, "2026-12-11T20:04:01Z")
+
+    // Notes: the first paragraph as plain text.
+    eq("notes: first paragraph, no emphasis", AppRelease.summary("**A test build** for `Cyberpunk`.\nSecond line.\n\n## Fixes\n- one"),
+        "A test build for Cyberpunk. Second line.")
+    eq("notes: heading skipped, link text kept", AppRelease.summary("# Machlator 0.3.25\r\n\r\nSee [issue 6](https://github.com/x/y/issues/6) now."),
+        "See issue 6 now.")
+    eq("notes: empty", AppRelease.summary(""), "")
+    val long = AppRelease.summary("word ".repeat(200))
+    check("notes: cut at a word with an ellipsis", long.length <= 281 && long.endsWith("…") && !long.contains("wor…"))
 }
 
 fun main() {

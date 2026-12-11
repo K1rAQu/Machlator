@@ -43,7 +43,9 @@ class SteamSession(private val log: (String) -> Unit = {}) {
     class Depot(val id: Int, val os: String, val arch: String, val bytes: Long, val language: String,
                 /** The id of the depot's current file list (branch "public"); 0 when Steam names none. */
                 val manifestId: Long = 0, /** Set when the depot belongs to an add-on (DLC) with an app id of its own. */ val dlcAppId: Int = 0,
-                /** Set when the depot is another app's, shared with this one (redistributables). */ val fromAppId: Int = 0)
+                /** Set when the depot is another app's, shared with this one (redistributables). */ val fromAppId: Int = 0,
+                /** The branch [manifestId] and [bytes] are of: "public", or the one of [TESTED_BRANCHES] for the app. */
+                val branch: String = "public")
 
     class Game(val appId: Int, val name: String, val type: String, val osList: String, val depots: List<Depot>,
                /** Steam's "osextended": what the publisher declared beyond the platform, e.g. "macos64,macosapplesilicon". */
@@ -281,11 +283,11 @@ class SteamSession(private val log: (String) -> Unit = {}) {
 
     /** A depot's list of files (names decrypted with [key]). Throws when Steam or the server refuses. */
     @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
-    fun manifest(appId: Int, depotId: Int, manifestId: Long, key: ByteArray, server: Server, timeoutSec: Long = 120): DepotManifest {
+    fun manifest(appId: Int, depotId: Int, manifestId: Long, key: ByteArray, server: Server, timeoutSec: Long = 120, branch: String = "public"): DepotManifest {
         val code = runBlocking {
-            withTimeout(timeoutSec * 1000) { content.getManifestRequestCode(depotId, appId, manifestId, "public", null, GlobalScope).await() }
+            withTimeout(timeoutSec * 1000) { content.getManifestRequestCode(depotId, appId, manifestId, branch, null, GlobalScope).await() }
         }
-        if (code == 0L) throw IllegalStateException("Steam gave no request code for manifest $manifestId of depot $depotId (no access)")
+        if (code == 0L) throw IllegalStateException("Steam gave no request code for manifest $manifestId of depot $depotId, branch $branch (no access)")
         return cdn.downloadManifestFuture(depotId, manifestId, code, server, key).get(timeoutSec, TimeUnit.SECONDS)
     }
 
@@ -318,18 +320,31 @@ class SteamSession(private val log: (String) -> Unit = {}) {
             return at?.value ?: ""
         }
 
+        /**
+         * Games whose newest build Machlator does not run, and the Steam branch of the build it does: app id -> branch.
+         * Cyberpunk 2077 (1091500): the runtime's patches and the launcher's file list (assets/game_files.tsv) are of
+         * patch 2.5; Steam's public branch is 2.51 since 2026-12 (GOG's 2.51 was refused by the file check, user,
+         * 2026-12-11). Steam keeps 2.5 as the branch "2_5_old" ("Patch 2.5", no password), with a file list for every
+         * macOS depot (appinfo read 2026-12-11).
+         */
+        val TESTED_BRANCHES: Map<Int, String> = mapOf(1091500 to "2_5_old")
+
         /** Reads Steam's description of an app ("appinfo"). Null when it has no name (not readable by this session). */
         fun game(appId: Int, kv: KeyValue): Game? {
             val name = text(kv, "common", "name")
             if (name.isEmpty()) return null
+            // A tested branch is taken only while Steam still names it; then every depot is of that branch (one with no
+            // file list there is left out, never mixed with files of the newest build).
+            val pinned = TESTED_BRANCHES[appId]?.takeIf { b -> child(child(kv, "depots"), "branches")?.let { child(it, b) } != null }
+            val branch = pinned ?: "public"
             val depots = ArrayList<Depot>()
             for (d in child(kv, "depots")?.children.orEmpty()) {
                 val id = d.name?.toIntOrNull() ?: continue  // other entries of this list are settings, not depots
                 if (child(d, "depotfromapp") != null && child(d, "manifests") == null) continue  // shared redistributables
                 depots += Depot(id, text(d, "config", "oslist"), text(d, "config", "osarch"),
-                    text(d, "manifests", "public", "size").toLongOrNull() ?: 0L, text(d, "config", "language"),
-                    text(d, "manifests", "public", "gid").toLongOrNull() ?: 0L, text(d, "dlcappid").toIntOrNull() ?: 0,
-                    text(d, "depotfromapp").toIntOrNull() ?: 0)
+                    text(d, "manifests", branch, "size").toLongOrNull() ?: 0L, text(d, "config", "language"),
+                    text(d, "manifests", branch, "gid").toLongOrNull() ?: 0L, text(d, "dlcappid").toIntOrNull() ?: 0,
+                    text(d, "depotfromapp").toIntOrNull() ?: 0, branch)
             }
             return Game(appId, name, text(kv, "common", "type"), text(kv, "common", "oslist"), depots, text(kv, "common", "osextended"),
                 text(kv, "common", "small_capsule", "english").takeIf { p -> p.isNotEmpty() && !p.contains("..") && p.all { it.isLetterOrDigit() || it in "/._-" } } ?: "",

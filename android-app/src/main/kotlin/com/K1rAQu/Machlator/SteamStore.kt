@@ -89,11 +89,14 @@ object SteamStore {
 
     private fun clean(s: String) = s.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ')
 
+    /** Version 4 keeps each depot's branch (SteamSession.TESTED_BRANCHES); an older list is read from Steam again. */
+    private const val LIBRARY_MAGIC = "machlator-steam-library 4"
+
     private fun writeLibrary(ctx: Context) {
-        val sb = StringBuilder("machlator-steam-library 3\t${clean(account ?: "")}\t$updatedAt\t$gamesOnAccount\n")
+        val sb = StringBuilder("$LIBRARY_MAGIC\t${clean(account ?: "")}\t$updatedAt\t$gamesOnAccount\n")
         for (g in games + addOns) {
             sb.append(g.appId).append('\t').append(clean(g.name)).append('\t').append(clean(g.osExtended)).append('\t').append(clean(g.osList)).append('\t')
-            sb.append(g.depots.joinToString(";") { d -> listOf(d.id, d.os, d.arch, d.bytes, d.language, d.manifestId, d.dlcAppId, d.fromAppId).joinToString("|") })
+            sb.append(g.depots.joinToString(";") { d -> listOf(d.id, d.os, d.arch, d.bytes, d.language, d.manifestId, d.dlcAppId, d.fromAppId, d.branch).joinToString("|") })
             sb.append('\t').append(clean(g.picture)).append('\t').append(clean(g.type)).append('\t').append(g.parent).append('\n')
         }
         val tmp = File(libraryFile(ctx).path + ".tmp")
@@ -107,14 +110,14 @@ object SteamStore {
             if (!f.isFile) return
             val lines = f.readLines()
             val head = lines.firstOrNull()?.split('\t') ?: return
-            if (head.size < 4 || head[0] != "machlator-steam-library 3" || head[1] != (account ?: "")) return
+            if (head.size < 4 || head[0] != LIBRARY_MAGIC || head[1] != (account ?: "")) return
             val list = ArrayList<SteamSession.Game>()
             for (line in lines.drop(1)) {
                 val p = line.split('\t')
                 if (p.size < 5) continue
                 val depots = p[4].split(';').filter { it.isNotEmpty() }.mapNotNull { d ->
                     val q = d.split('|')
-                    if (q.size < 8) null else SteamSession.Depot(q[0].toInt(), q[1], q[2], q[3].toLong(), q[4], q[5].toLong(), q[6].toInt(), q[7].toInt())
+                    if (q.size < 9) null else SteamSession.Depot(q[0].toInt(), q[1], q[2], q[3].toLong(), q[4], q[5].toLong(), q[6].toInt(), q[7].toInt(), q[8])
                 }
                 list += SteamSession.Game(p[0].toInt(), p[1], p.getOrNull(6) ?: "Game", p[3], depots, p[2], p.getOrNull(5) ?: "", p.getOrNull(7)?.toIntOrNull() ?: 0)
             }
@@ -465,8 +468,19 @@ object SteamStore {
         }
     }
 
-    private fun remember(ctx: Context, g: SteamSession.Game, result: Int, wrapper: WrapperCheck.Found?) {
-        verified[g.appId] = Checked(archKey(g), result, wrapper?.kind ?: "", clean(wrapper?.evidence?.joinToString("; ") ?: ""))
+    /**
+     * Why a game the publisher marked for Apple silicon has nothing to run here, as the check found it (e.g. "Steam gave
+     * no key (not owned)"); null for any other game. Such a game is listed greyed with this reason instead of vanishing:
+     * a player who owns it on Steam is told why it cannot be installed (issue of 2026-12-11, Cyberpunk 2077 not listed).
+     */
+    fun blockedReason(g: SteamSession.Game): String? {
+        if (g.macProcessor != SteamSession.MAC_ARM) return null
+        val c = checkedOf(g) ?: return null
+        return if (c.result == NO_EXECUTABLE && c.wrapper.isEmpty()) c.evidence.ifEmpty { "no executable found" } else null
+    }
+
+    private fun remember(ctx: Context, g: SteamSession.Game, result: Int, wrapper: WrapperCheck.Found?, reason: String = "") {
+        verified[g.appId] = Checked(archKey(g), result, wrapper?.kind ?: "", clean(wrapper?.evidence?.joinToString("; ") ?: reason))
         synchronized(verified) {
             runCatching {
                 val tmp = File(archFile(ctx).path + ".tmp")
@@ -524,12 +538,13 @@ object SteamStore {
                                     servers, cacheDir = manifestCache(app))
                                 val exe = StoreDownload(steam, ::log).mainExecutable(steam.plan)
                                 val wrapper = steam.plan.wrapper
-                                remember(app, g, resultOf(exe), wrapper)
+                                remember(app, g, resultOf(exe), wrapper,
+                                    if (exe == null) "no executable found; " + steam.plan.leftOut.filter { "not owned" in it }.joinToString("; ") else "")
                                 log("processor: ${g.appId} ${g.name}: ${exe?.info?.describe() ?: "no executable found"}" +
                                     (if (wrapper != null) "; a Windows game in a wrapper: ${wrapper.describe()}" else ""))
                             } catch (e: Throwable) {
                                 if (definitive(e)) {
-                                    remember(app, g, NO_EXECUTABLE, null)
+                                    remember(app, g, NO_EXECUTABLE, null, e.message ?: e.toString())
                                     log("processor: ${g.appId} ${g.name}: nothing to run: ${e.message ?: e}")
                                 } else {
                                     // A network error and the like: not kept, the game is looked at again next time.
