@@ -6,9 +6,67 @@
 // Arguments: <empty folder> <product id>...
 
 import com.K1rAQu.Machlator.GogSession
+import com.K1rAQu.Machlator.StoreDownload
 import java.io.File
+import java.security.MessageDigest
 import java.util.zip.Deflater
+import java.util.zip.DeflaterOutputStream
 import kotlin.system.exitProcess
+
+/**
+ * GOG's large chunks (20 MB, the largest of Cyberpunk 2077) in a heap as small as a phone's (the script gives 256 MB):
+ * served by a web server on this PC, downloaded by 8 workers. [held]: the source keeps each packed chunk in memory
+ * whole, as the launcher up to 0.3.20 did, and the limit is off: the memory does run out, and the download must go on.
+ */
+private fun largeChunks(work: File, held: Boolean, check: (String, Boolean, String) -> Unit) {
+    val size = 20 shl 20
+    val count = 24
+    val served = File(work, "served").apply { mkdirs() }
+    val data = ByteArray(size)
+    val ids = (0 until count).map { n ->
+        java.util.Random(n.toLong()).nextBytes(data)
+        val z = File(served, "$n")
+        if (!z.isFile) DeflaterOutputStream(z.outputStream(), Deflater(1), 1 shl 16).use { it.write(data) }
+        MessageDigest.getInstance("MD5").digest(data)
+    }
+    val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+    server.executor = java.util.concurrent.Executors.newCachedThreadPool { Thread(it).apply { isDaemon = true } }
+    server.createContext("/") { x ->
+        val f = File(served, x.requestURI.path.substring(1))
+        x.sendResponseHeaders(200, f.length())
+        runCatching { x.responseBody.use { out -> f.inputStream().use { it.copyTo(out, 1 shl 16) } } }
+    }
+    server.start()
+    val noMemory = java.util.concurrent.atomic.AtomicInteger(0)
+    val session = GogSession {}
+    val source = object : StoreDownload.Source {
+        override val hashAlgorithm = "MD5"
+        override val servers = 8
+        override fun serverName(server: Int) = "local"
+        override fun fetch(item: StoreDownload.Item, chunk: StoreDownload.Chunk, server: Int, dest: ByteArray): Int {
+            val url = "http://127.0.0.1:${largeChunksPort.get()}/${chunk.ref}"
+            return if (held) GogSession.inflate(session.http(url, null), dest) else session.chunk(url, dest)
+        }
+    }
+    largeChunksPort.set(server.address.port)
+    val name = if (held) "held" else "streamed"
+    val files = ids.chunked(6).mapIndexed { f, part ->
+        StoreDownload.Item("f$f.bin", part.size.toLong() * size, ByteArray(0), "1",
+            part.mapIndexed { i, id -> StoreDownload.Chunk(id, i.toLong() * size, size, f * 6 + i) }, false)
+    }
+    val plan = StoreDownload.layOut(name, File(work, name), File(work, "$name.journal"), files, emptyList(), emptyList(), emptyList(), name)
+    val down = StoreDownload(source) { if ("no memory" in it) noMemory.incrementAndGet() }
+    if (held) down.memory = Long.MAX_VALUE
+    val most = java.util.concurrent.atomic.AtomicLong(0)
+    val end = runCatching { down.run(plan, 8, { _, _, _ -> Runtime.getRuntime().let { r -> most.accumulateAndGet(r.totalMemory() - r.freeMemory(), ::maxOf) } }, { false }) }
+    server.stop(0)
+    check("large chunks, $name: downloaded and every file checked, heap of ${Runtime.getRuntime().maxMemory() shr 20} MB",
+        end.getOrNull() == StoreDownload.Outcome.DONE, "${end.exceptionOrNull() ?: end.getOrNull()}; out of memory $noMemory times; most in use ${most.get() shr 20} MB")
+    if (held) check("... after the memory did run out", noMemory.get() > 0, "$noMemory times")
+    else check("... without running out of memory", noMemory.get() == 0, "$noMemory times")
+    File(work, name).deleteRecursively()
+}
+private val largeChunksPort = java.util.concurrent.atomic.AtomicInteger(0)
 
 fun main(args: Array<String>) {
     var failures = 0
@@ -58,6 +116,19 @@ fun main(args: Array<String>) {
     check("a pack leads to its game's Mac build", gog.installable(pack, setOf(pack.id)).let { it.product == game.id && it.build != null })
     check("... but not when the game is listed itself", gog.installable(pack, setOf(pack.id, game.id)).build == null)
     check("a Windows-only game has no Mac build", gog.installable(GogSession.Game("1597316373", "REDmod", false, ""), emptySet()).build == null)
+    val all = gog.builds(game.id)
+    val tested = GogSession.TESTED.getValue(game.id)
+    check("Cyberpunk 2077: the build that runs here is chosen, not the newest", gog.chosenBuild(game.id, all)?.id == tested.id, "${tested.version}; newest ${gog.publicBuild(all)?.version}")
+    check("... also when GOG's list no longer names it", gog.chosenBuild(game.id, all.filter { it.id != tested.id })?.link == tested.link)
+    check("... and the kept link is the one GOG lists", all.none { it.id == tested.id } || all.any { it.id == tested.id && it.link == tested.link })
+    val sizes = gog.plan(game.id, "CP", File(work, "cp"), File(work, "cp.journal"), setOf("1256837418")) { throw IllegalStateException("no account") }
+        .plan.files.associate { it.path.lowercase() to it.size }
+    val listed = File("android-app/src/main/assets/game_files.tsv").readLines().filter { it.isNotBlank() && !it.startsWith("#") }.map { it.split('\t') }
+    val wrong = listed.filter { it[0] != "voice" && (sizes[it[3].lowercase()] == null || it[1] == "size" && sizes[it[3].lowercase()] != it[2].toLong()) }
+    check("... and its files are what the launcher's file check wants", wrong.isEmpty(), "${listed.size} listed, wrong ${wrong.map { it[3] }.take(5)}")
+    largeChunks(work, held = false) { a, b, c -> check(a, b, c) }
+    largeChunks(work, held = true) { a, b, c -> check(a, b, c) }
+    File(work, "served").deleteRecursively()
     val none = gog.builds("999999999999")
     check("a product GOG does not know gives no builds", none.isEmpty(), "${none.size}: ${none.firstOrNull()?.version}")
     println(if (failures == 0) "gog: OK" else "gog: FAILED $failures")

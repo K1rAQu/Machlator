@@ -44,6 +44,8 @@ class LibraryActivity : Activity() {
         const val EXTRA_DOWNLOADS = "downloads"
         /** Set by a Steam game's page: the add-ons and language window of that app id is opened (with [TAB_STORE]). */
         const val EXTRA_STEAM_PARTS = "steam_parts"
+        /** Set by a GOG game's page: the check and repair of that product's files is offered (with [TAB_STORE]). */
+        const val EXTRA_GOG_REPAIR = "gog_repair"
         const val TAB_GAMES = 0
         const val TAB_STORE = 1
         const val TAB_COMPONENTS = 2
@@ -531,6 +533,10 @@ class LibraryActivity : Activity() {
                 intent.removeExtra(EXTRA_STEAM_PARTS)
                 storeTab.openParts(appId)
             }
+        }
+        intent.getStringExtra(EXTRA_GOG_REPAIR)?.let { id ->
+            intent.removeExtra(EXTRA_GOG_REPAIR)
+            storeTab.openGogRepair(id)
         }
         // Downloads that made way for a game go on now that the player is back and the game is gone.
         if (!gameRunning()) StoreJob.resumeAfterGame(this)

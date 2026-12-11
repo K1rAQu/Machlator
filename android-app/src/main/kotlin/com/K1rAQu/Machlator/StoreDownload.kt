@@ -120,6 +120,36 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
 
     class Executable(val path: String, val info: MachO.Info)
 
+    /**
+     * Bytes of chunks held in memory at a time. GOG's chunks are up to 20 MB: up to 0.3.20 eight workers each held one
+     * packed (twice while it grew) and unpacked, more than the 256 MB heap of a phone has (user, 2026-12-11: the
+     * download stopped every few seconds with "Failed to allocate a 10337760 byte allocation").
+     */
+    @Volatile var memory: Long = Runtime.getRuntime().maxMemory() / 4
+
+    /** The share of [limit] the chunks under way take; one chunk is always let through, however large. */
+    private class Room(private var limit: Long) {
+        private val lock = java.util.concurrent.locks.ReentrantLock()
+        private val freed = lock.newCondition()
+        private var used = 0L
+
+        /** Waits until [n] bytes fit; false when [stop] said so first. */
+        fun take(n: Long, stop: () -> Boolean): Boolean {
+            lock.lock()
+            try {
+                while (used > 0 && used + n > limit) {
+                    if (stop()) return false
+                    freed.await(200, TimeUnit.MILLISECONDS)
+                }
+                used += n
+                return true
+            } finally { lock.unlock() }
+        }
+        fun give(n: Long) { lock.lock(); try { used -= n; freed.signalAll() } finally { lock.unlock() } }
+        /** The memory did run out: half of it from now on. */
+        fun shrink(): Long { lock.lock(); try { limit = (limit / 2).coerceAtLeast(1); return limit } finally { lock.unlock() } }
+    }
+
     /** UNREACHABLE: the servers gave nothing for [OUTAGE_MS]; what is on disk is kept, a later run continues. */
     enum class Outcome { DONE, PAUSED, UNREACHABLE }
 
@@ -224,8 +254,20 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         return left
     }
 
-    /** Free bytes the destination must have for the rest of the download: the missing data, the copies made for links, a margin. */
-    fun roomNeeded(plan: Plan, journal: Journal = readJournal(plan)): Long = remaining(plan, journal) + plan.linkBytes + MARGIN
+    /**
+     * Free bytes the destination must have for the rest of the download: the missing data, the copies made for links, a
+     * margin. Data written over what a file already holds (an installed game being repaired) takes no new room.
+     */
+    fun roomNeeded(plan: Plan, journal: Journal = readJournal(plan)): Long {
+        val there = plan.dest.isDirectory
+        var need = 0L
+        plan.files.forEachIndexed { fi, f ->
+            var missing = 0L
+            f.chunks.forEachIndexed { ci, c -> if (key(fi, ci) !in journal.chunks) missing += c.size }
+            if (missing > 0) need += if (there) minOf(missing, (f.size - File(plan.dest, f.path).length()).coerceAtLeast(0)) else missing
+        }
+        return need + plan.linkBytes + MARGIN
+    }
 
     /** Opens the journal for writing: a new one when there is none of this plan, a torn last line closed. */
     private fun openJournal(plan: Plan, journal: Journal): File {
@@ -243,10 +285,11 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
     }
 
     /**
-     * Takes back what the journal says of data that is no longer there: of files that are gone or longer than they
-     * should be, and of chunks behind the end of a file (the player deleted the folder or a file of it while the
+     * Takes back what the journal says of data that is no longer there: of files that are gone, and of chunks behind
+     * the end of a file (the player deleted the folder or a file of it while the
      * download was paused). A file not yet complete is shorter than it will be ([downloadMissing]): its chunks in front
-     * of its end stay. Without this [downloadMissing] would skip the recorded chunks and, where the file was also
+     * of its end stay. One that is longer (of another version of the game, not cut to its length yet) keeps its chunks
+     * and is checked again. Without this [downloadMissing] would skip the recorded chunks and, where the file was also
      * recorded as checked, never look at it again: the game would be installed with holes in its files. Written to the
      * journal before anything is created in the folder, so that a kill in between cannot bring the old records back.
      */
@@ -260,7 +303,7 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
             if (recorded.isEmpty() && !checked) continue
             val length = File(plan.dest, f.path).let { if (it.isFile) it.length() else -1L }
             if (length == f.size) continue
-            val lost = recorded.filter { length > f.size || f.chunks[it].offset + f.chunks[it].size > length }
+            val lost = recorded.filter { f.chunks[it].offset + f.chunks[it].size > length }
             if (lost.isEmpty() && !checked) continue
             files++
             for (ci in lost) { lines.append("x\t$fi\t$ci\n"); journal.chunks -= key(fi, ci) }
@@ -273,7 +316,7 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
 
     /**
      * Before a download, in its preparation: what the destination already holds of these files is looked at once
-     * (every chunk of a file not longer than it should be whose data matches its checksum is recorded as downloaded), so the
+     * (every chunk of a file whose data matches its checksum is recorded as downloaded), so the
      * download does not fetch it again and the room asked for is what is really missing. Nothing is looked at, and
      * nothing written, when the folder does not exist yet (a clean install) or this was done before. [progress] gets
      * (files looked at, files to look at). Returns the journal; false in [first] when [stop] said so (what was found
@@ -348,8 +391,8 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
     }
 
     /**
-     * Takes over what is already in the folder: every chunk not yet in the journal, of an existing file not longer than
-     * it should be (one whose download was not finished is shorter), whose data matches its checksum is recorded as downloaded. [progress] gets (files looked at, files to
+     * Takes over what is already in the folder: every chunk not yet in the journal, of an existing file (one whose
+     * download was not finished is shorter, one of another version of the game may be longer), whose data matches its checksum is recorded as downloaded. [progress] gets (files looked at, files to
      * look at). Ends with "a" in the journal; returns false when [stop] said so (what was found so far is kept).
      */
     private fun adopt(plan: Plan, journal: Journal, jf: File, progress: (Long, Long) -> Unit, stop: () -> Boolean): Boolean {
@@ -365,7 +408,7 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
                     progress(fi.toLong(), all)
                 }
                 if (f.size > 0 && f.chunks.indices.any { key(fi, it) !in journal.chunks } &&
-                    File(plan.dest, f.path).let { it.isFile && it.length() in 1..f.size }) present += IndexedValue(fi, f)
+                    File(plan.dest, f.path).let { it.isFile && it.length() >= 1 }) present += IndexedValue(fi, f)
             }
         }
         if (present.isNotEmpty()) {
@@ -480,6 +523,8 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         val inFlight = ConcurrentHashMap<Int, AtomicInteger>()
         val lastRecover = AtomicLong(0L)
         val recovering = Any()
+        val room = Room(memory)
+        val outOfMemory = AtomicInteger(0)   // in a row
         val unreachable = java.util.concurrent.atomic.AtomicBoolean(false)
 
         fun channel(fi: Int): FileChannel = channels.computeIfAbsent(fi) { RandomAccessFile(File(plan.dest, plan.files[fi].path), "rw").channel }
@@ -529,6 +574,105 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
             }
         }
 
+        /** No memory for a chunk: it is asked for again a little later, with fewer of them held at a time. */
+        fun memoryOut(t: Task, e: OutOfMemoryError) {
+            val n = outOfMemory.incrementAndGet()
+            if (n >= MEMORY_LIMIT) { failure.compareAndSet(null, e); return }
+            log("download: no memory for a chunk of ${plan.files[t.fi].chunks[t.ci].size} bytes ($n in a row): at most ${room.shrink()} bytes at a time now: ${e.message}")
+            t.at = System.nanoTime() + 1_000_000_000L
+            queue += t
+        }
+
+        /** One chunk: asked for, checked, written; or put back in the line. */
+        fun one(t: Task, sha: MessageDigest) {
+            val f = plan.files[t.fi]
+            val c = f.chunks[t.ci]
+            val server = pickServer()
+            val busy = inFlight.computeIfAbsent(server) { AtomicInteger() }
+            busy.incrementAndGet()
+            val buf: ByteArray
+            try {
+                buf = ByteArray(c.size)
+                val n = source.fetch(f, c, server, buf)
+                if (n != c.size) throw DamagedChunk("chunk of $n bytes, ${c.size} expected")
+                // An empty id: the store has no digest of this piece (Epic: a slice of a shared chunk the
+                // source checked whole); the file's own checksum is compared at the end.
+                if (c.id.isNotEmpty() && !sha.digest(buf).contentEquals(c.id)) throw DamagedChunk("chunk does not match its checksum")
+            } catch (e: Throwable) {
+                busy.decrementAndGet()
+                if (e is OutOfMemoryError) { memoryOut(t, e); return }
+                if (e is Error) { failure.compareAndSet(null, e); return }
+                // Stopped meanwhile (a cancelled download interrupts its chunks, see [hurry]): not a server's failure.
+                if (stop()) return
+                val why = trouble(e)
+                val streak = failStreak.incrementAndGet()
+                lastTrouble.set(why.reason)
+                val sf = serverFails.computeIfAbsent(server) { AtomicInteger() }.incrementAndGet()
+                val now = System.nanoTime()
+                log("download: chunk ${t.ci} of ${f.path} from ${source.serverName(server)}: $e " +
+                    "(temporary ${why.temporary}, chunk tries ${t.temporary + t.refused + t.damaged + 1}, failures in a row $streak)")
+                // The server rests a while, longer each time it failed in a row.
+                restUntil[server] = now + minOf(SERVER_REST_NS shl (sf - 1).coerceAtMost(5), SERVER_REST_MAX_NS)
+                val waitMs: Long = when {
+                    e is DamagedChunk -> {
+                        t.damaged++
+                        if (t.damaged >= DAMAGED_LIMIT) {
+                            failure.compareAndSet(null, IllegalStateException("${f.path}: chunk ${t.ci} did not match its checksum $DAMAGED_LIMIT times: $e"))
+                            return
+                        }
+                        1000L
+                    }
+                    why.temporary -> {
+                        t.temporary++
+                        // The first failure: another server at once; then 5 s, doubling, up to 3 min, with jitter.
+                        val base = if (t.temporary == 1) 1000L else minOf(BACKOFF_FIRST_MS shl (t.temporary - 2).coerceAtMost(6), BACKOFF_MAX_MS)
+                        maxOf(jitter(base), source.retryAfterMs(e).coerceAtMost(BACKOFF_MAX_MS * 2))
+                    }
+                    else -> {
+                        t.refused++
+                        if (t.refused == REFUSED_RECOVER) recover("chunk ${t.ci} of ${f.path} refused ${t.refused} times (${why.reason})")
+                        if (t.refused >= REFUSED_LIMIT) {
+                            failure.compareAndSet(null, IllegalStateException("${f.path}: a chunk the servers refuse (${why.reason}) also after their list was read again: $e"))
+                            return
+                        }
+                        jitter(minOf(BACKOFF_FIRST_MS shl (t.refused - 1).coerceAtMost(4), BACKOFF_MAX_MS))
+                    }
+                }
+                if (streak >= maxOf(8, source.servers) && streak % maxOf(8, source.servers) == 0) recover("$streak failures in a row")
+                t.at = System.nanoTime() + waitMs * 1_000_000L
+                queue += t
+                return
+            }
+            busy.decrementAndGet()
+            // Writing is not a server's failure: an error here (no room, storage gone) ends the run.
+            try {
+                val ch = channel(t.fi)
+                val bb = ByteBuffer.wrap(buf)
+                var at = c.offset
+                // In pieces: the system copies what one call is given into a buffer of that length, kept for the thread.
+                while (at < c.offset + c.size) {
+                    bb.limit(minOf(c.size, bb.position() + WRITE_PIECE))
+                    at += ch.write(bb, at)
+                }
+            } catch (e: OutOfMemoryError) {
+                memoryOut(t, e)
+                return
+            } catch (e: Throwable) {
+                failure.compareAndSet(null, IllegalStateException("${f.path} could not be written: $e", e))
+                return
+            }
+            onDisk.addAndGet(buf.size.toLong())
+            written.incrementAndGet()
+            lastSuccess.set(System.nanoTime())
+            failStreak.set(0)
+            outOfMemory.set(0)
+            serverFails[server]?.set(0)
+            synchronized(pending) {
+                pending += key(t.fi, t.ci)
+                if (leftInFile.getValue(t.fi).decrementAndGet() == 0) toClose += t.fi
+            }
+        }
+
         var hurried = false
         val pool = Executors.newFixedThreadPool(workers) { r -> Thread(r, "mlr-store-dl").apply { isDaemon = true } }
         val futures = (1..workers).map {
@@ -541,82 +685,9 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
                         if (System.nanoTime() - lastSuccess.get() > OUTAGE_NS && failStreak.get() > 0) unreachable.set(true)
                         continue
                     }
-                    val f = plan.files[t.fi]
-                    val c = f.chunks[t.ci]
-                    val server = pickServer()
-                    val busy = inFlight.computeIfAbsent(server) { AtomicInteger() }
-                    busy.incrementAndGet()
-                    val buf = ByteArray(c.size)
-                    try {
-                        val n = source.fetch(f, c, server, buf)
-                        if (n != c.size) throw DamagedChunk("chunk of $n bytes, ${c.size} expected")
-                        // An empty id: the store has no digest of this piece (Epic: a slice of a shared chunk the
-                        // source checked whole); the file's own checksum is compared at the end.
-                        if (c.id.isNotEmpty() && !sha.digest(buf).contentEquals(c.id)) throw DamagedChunk("chunk does not match its checksum")
-                    } catch (e: Throwable) {
-                        busy.decrementAndGet()
-                        if (e is Error) { failure.compareAndSet(null, e); continue }
-                        // Stopped meanwhile (a cancelled download interrupts its chunks, see [hurry]): not a server's failure.
-                        if (stop()) continue
-                        val why = trouble(e)
-                        val streak = failStreak.incrementAndGet()
-                        lastTrouble.set(why.reason)
-                        val sf = serverFails.computeIfAbsent(server) { AtomicInteger() }.incrementAndGet()
-                        val now = System.nanoTime()
-                        log("download: chunk ${t.ci} of ${f.path} from ${source.serverName(server)}: $e " +
-                            "(temporary ${why.temporary}, chunk tries ${t.temporary + t.refused + t.damaged + 1}, failures in a row $streak)")
-                        // The server rests a while, longer each time it failed in a row.
-                        restUntil[server] = now + minOf(SERVER_REST_NS shl (sf - 1).coerceAtMost(5), SERVER_REST_MAX_NS)
-                        val waitMs: Long = when {
-                            e is DamagedChunk -> {
-                                t.damaged++
-                                if (t.damaged >= DAMAGED_LIMIT) {
-                                    failure.compareAndSet(null, IllegalStateException("${f.path}: chunk ${t.ci} did not match its checksum $DAMAGED_LIMIT times: $e"))
-                                    continue
-                                }
-                                1000L
-                            }
-                            why.temporary -> {
-                                t.temporary++
-                                // The first failure: another server at once; then 5 s, doubling, up to 3 min, with jitter.
-                                val base = if (t.temporary == 1) 1000L else minOf(BACKOFF_FIRST_MS shl (t.temporary - 2).coerceAtMost(6), BACKOFF_MAX_MS)
-                                maxOf(jitter(base), source.retryAfterMs(e).coerceAtMost(BACKOFF_MAX_MS * 2))
-                            }
-                            else -> {
-                                t.refused++
-                                if (t.refused == REFUSED_RECOVER) recover("chunk ${t.ci} of ${f.path} refused ${t.refused} times (${why.reason})")
-                                if (t.refused >= REFUSED_LIMIT) {
-                                    failure.compareAndSet(null, IllegalStateException("${f.path}: a chunk the servers refuse (${why.reason}) also after their list was read again: $e"))
-                                    continue
-                                }
-                                jitter(minOf(BACKOFF_FIRST_MS shl (t.refused - 1).coerceAtMost(4), BACKOFF_MAX_MS))
-                            }
-                        }
-                        if (streak >= maxOf(8, source.servers) && streak % maxOf(8, source.servers) == 0) recover("$streak failures in a row")
-                        t.at = System.nanoTime() + waitMs * 1_000_000L
-                        queue += t
-                        continue
-                    }
-                    busy.decrementAndGet()
-                    // Writing is not a server's failure: an error here (no room, storage gone) ends the run.
-                    try {
-                        val ch = channel(t.fi)
-                        val bb = ByteBuffer.wrap(buf)
-                        var at = c.offset
-                        while (bb.hasRemaining()) at += ch.write(bb, at)
-                    } catch (e: Throwable) {
-                        failure.compareAndSet(null, IllegalStateException("${f.path} could not be written: $e", e))
-                        continue
-                    }
-                    onDisk.addAndGet(buf.size.toLong())
-                    written.incrementAndGet()
-                    lastSuccess.set(System.nanoTime())
-                    failStreak.set(0)
-                    serverFails[server]?.set(0)
-                    synchronized(pending) {
-                        pending += key(t.fi, t.ci)
-                        if (leftInFile.getValue(t.fi).decrementAndGet() == 0) toClose += t.fi
-                    }
+                    val size = plan.files[t.fi].chunks[t.ci].size.toLong()
+                    if (!room.take(size) { failure.get() != null || stop() || unreachable.get() }) continue
+                    try { one(t, sha) } finally { room.give(size) }
                 }
             }
         }
@@ -743,6 +814,9 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
         const val REFUSED_RECOVER = 3
         const val REFUSED_LIMIT = 8
         const val DAMAGED_LIMIT = 6
+        /** This many times in a row without memory for a chunk, one at a time by then: the run ends. */
+        const val MEMORY_LIMIT = 40
+        const val WRITE_PIECE = 256 * 1024
 
         fun key(file: Int, chunk: Int): Long = (file.toLong() shl 32) or (chunk.toLong() and 0xFFFFFFFFL)
 

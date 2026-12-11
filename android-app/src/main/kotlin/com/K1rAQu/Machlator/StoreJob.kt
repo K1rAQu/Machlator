@@ -124,7 +124,11 @@ object StoreJob {
         // A record whose folder holds a game that is in the library is of a download that has ended since (0.1.44 took
         // over a record 0.1.37 had left behind, of a game 0.1.41 then installed): it is dropped, the game is not touched.
         val installed = installedAppDirs(ctx)
-        val stale = list.filter { StoreDownload.holdsInstalled(it.dest, installed) }
+        // One whose journal has no "done" is under way: an installed game being repaired or getting its add-ons.
+        fun unfinished(j: Job) = runCatching {
+            File(journalDir(ctx, j.store, j.id), "journal.txt").let { it.isFile && it.readLines().lastOrNull() != "done" }
+        }.getOrDefault(false)
+        val stale = list.filter { StoreDownload.holdsInstalled(it.dest, installed) && !unfinished(it) }
         for (j in stale) {
             log("downloads: the record of ${j.store} ${j.id} is dropped, its folder holds an installed game: ${j.dest}")
             journalDir(ctx, j.store, j.id).deleteRecursively()
@@ -398,8 +402,11 @@ object StoreJob {
         val shop = storeName(job)
         return when {
             m.contains(StoragePaths.NOT_CONNECTED) -> driveAway()
-            m.contains("not enough room") -> tr("Not enough free space on the storage.", "Не хватает свободного места в памяти.",
+            m.contains("not enough room") || m.contains("ENOSPC") || m.contains("No space left") -> tr("Not enough free space on the storage.", "Не хватает свободного места в памяти.",
                 "Не вистачає вільного місця в пам'яті.")
+            e is OutOfMemoryError -> tr("The launcher ran out of memory. Close other apps and continue: what is downloaded stays.",
+                "Лаунчеру не хватило памяти. Закройте другие приложения и продолжите: скачанное останется.",
+                "Лаунчеру не вистачило пам'яті. Закрийте інші застосунки й продовжіть: завантажене залишиться.")
             m.contains("could not be written") -> tr("The game's folder could not be written to.", "Не удалось записать в папку игры.",
                 "Не вдалося записати в папку гри.")
             m.contains("refuse") -> tr("$shop's servers refuse part of the game's files, also after asking for them again. Try later or sign in again.",

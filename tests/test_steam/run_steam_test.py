@@ -61,7 +61,8 @@ def main() -> int:
         folder.mkdir()
         # Cyberpunk 2077, Hollow Knight, The Witcher: Enhanced Edition - public descriptions of their Mac builds.
         ids = args[1:] or ["1423049311", "1308320804", "1207658924"]
-        return subprocess.run([str(java), "-cp", f"{jar}{sep}{libs}", "GogTestKt", str(folder), *ids]).returncode
+        # The heap of a phone's app (growth limit 256 MB): GOG's chunks of 20 MB must get by with it.
+        return subprocess.run([str(java), "-Xmx256m", "-cp", f"{jar}{sep}{libs}", "GogTestKt", str(folder), *ids], cwd=ROOT).returncode
     if args[0] == "qr":
         args = ["qr", str(work / "qr.txt")]
     else:

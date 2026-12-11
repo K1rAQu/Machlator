@@ -2148,7 +2148,9 @@ class MainActivity : Activity() {
     /** The check's details: what is missing, what has a wrong size, what to do; the list can be copied. */
     private fun showFilesReport(r: GameFiles.Result) {
         if (isFinishing) return
-        val text = GameFiles.report(r)
+        // A game this launcher downloaded from GOG is repaired by it; any other is the player's copy.
+        val gogId = if (game.installedBy == "gog") game.storeAppId else ""
+        val text = GameFiles.report(r, repairable = gogId.isNotEmpty())
         val body = TextView(this).apply {
             this.text = text
             textSize = 11.5f  // the dialog theme's text colour (the other launcher dialogs use it too)
@@ -2168,6 +2170,15 @@ class MainActivity : Activity() {
                 val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("Machlator game files", text))
                 Toast.makeText(this, tr("Copied", "Скопировано", "Скопійовано"), Toast.LENGTH_SHORT).show()
+            }
+            .apply {
+                if (!r.ok && gogId.isNotEmpty()) setNegativeButton(tr("Repair", "Починить", "Полагодити")) { _, _ ->
+                    startActivity(Intent(this@MainActivity, LibraryActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        .putExtra(LibraryActivity.EXTRA_TAB, LibraryActivity.TAB_STORE)
+                        .putExtra(LibraryActivity.EXTRA_GOG_REPAIR, gogId))
+                    finish()
+                }
             }
             .show()
     }

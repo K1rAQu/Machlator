@@ -90,13 +90,13 @@ fun main(args: Array<String>) {
     check("every file matches", complete(p))
     check("the empty file and folder are there", File(p.dest, "d1/f1.bin").isFile && File(p.dest, "empty").isDirectory)
 
-    // Data that is gone while the journal knows it: a file deleted, one cut short, one too long.
+    // Data that is gone while the journal knows it: a file deleted, one cut short, one too long (cut back, its data is there).
     File(p.dest, "d4/f4.bin").delete()
     RandomAccessFile(File(p.dest, "d0/f0.bin"), "rw").use { it.setLength(10L * CHUNK + 7) }
     RandomAccessFile(File(p.dest, "d2/f2.bin"), "rw").use { it.setLength(999) }
     val shop3 = Shop()
     check("after files were spoiled it ends well", StoreDownload(shop3).run(p, 8, quiet, { false }) == StoreDownload.Outcome.DONE && complete(p))
-    check("only the lost chunks were fetched", shop3.fetched.get() == 1 + 31 + 1, shop3.fetched.get())
+    check("only the lost chunks were fetched", shop3.fetched.get() == 1 + 31, shop3.fetched.get())
 
     // The journal lost, a file unfinished: what is there is taken over.
     File(work, "journal").deleteRecursively()
@@ -109,6 +109,20 @@ fun main(args: Array<String>) {
     val q = plan(File(root, "c"))
     for (f in q.files) File(q.dest, f.path).let { it.parentFile.mkdirs(); RandomAccessFile(it, "rw").use { r -> r.setLength(f.size) } }
     check("files left at full length and empty are filled", StoreDownload(Shop()).run(q, 8, quiet, { false }) == StoreDownload.Outcome.DONE && complete(q))
+
+    // Another version of the game in the folder, no journal (an installed game repaired): what is the same stays, also in
+    // a file that is longer there; the room asked for is not that of data written over old data.
+    File(work, "journal").deleteRecursively()
+    RandomAccessFile(File(p.dest, "d3/f3.bin"), "rw").use { it.seek(59L * CHUNK); it.write(ByteArray(3 * CHUNK) { 7 }) }
+    RandomAccessFile(File(p.dest, "d0/f0.bin"), "rw").use { it.seek(2L * CHUNK); it.write(ByteArray(CHUNK) { 7 }) }
+    val shop5 = Shop(); val down5 = StoreDownload(shop5)
+    val before = File(p.dest, "d3/f3.bin").length()
+    val (_, journal5) = down5.adoptExisting(p)
+    check("a look at another version's files changes none of them", File(p.dest, "d3/f3.bin").length() == before && before > p.files[3].size)
+    check("... and finds what differs", down5.remaining(p, journal5) == 2L * CHUNK, down5.remaining(p, journal5))
+    check("... for which no new room is asked", down5.roomNeeded(p, journal5) == StoreDownload.MARGIN, down5.roomNeeded(p, journal5))
+    check("it is repaired", down5.run(p, 8, quiet, { false }) == StoreDownload.Outcome.DONE && complete(p))
+    check("... with only the differing chunks fetched", shop5.fetched.get() == 2, shop5.fetched.get())
 
     println(if (failures == 0) "store files: OK" else "store files: FAILED $failures")
     kotlin.system.exitProcess(if (failures == 0) 0 else 1)

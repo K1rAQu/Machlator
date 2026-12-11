@@ -140,8 +140,8 @@ object GameFiles {
         else -> "$b B"
     }
 
-    /** The details for the dialog: what is missing or damaged, and what to do. */
-    fun report(r: Result): String {
+    /** The details for the dialog: what is missing or damaged, and what to do. [repairable]: the launcher can download it again. */
+    fun report(r: Result, repairable: Boolean = false): String {
         val sb = StringBuilder()
         sb.append(tr("Game folder: ${r.root}\n", "Папка игры: ${r.root}\n", "Папка гри: ${r.root}\n"))
         if (r.noList) {
@@ -191,7 +191,11 @@ object GameFiles {
                     "  ${p.path}\n    зараз $a, має бути $e\n"))
             }
         }
-        if (!r.ok) {
+        if (!r.ok && repairable) {
+            sb.append(tr("\nTap Repair: the launcher compares the files with the supported version on GOG and downloads what differs.\n",
+                "\nНажмите «Починить»: лаунчер сравнит файлы с поддерживаемой версией в GOG и скачает то, что отличается.\n",
+                "\nНатисніть «Полагодити»: лаунчер порівняє файли з підтримуваною версією в GOG і завантажить те, що відрізняється.\n"))
+        } else if (!r.ok) {
             sb.append(tr("\nCopy the game folder again, completely: the paths above are inside the game folder " +
                 "(the one with Cyberpunk2077.app), e.g. ${r.root}/archive/mac/content/*.archive.\n",
                 "\nСкопируйте папку игры заново и целиком: пути выше — внутри папки игры (той, где " +
