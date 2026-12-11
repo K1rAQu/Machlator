@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.K1rAQu.Machlator"
-    android:versionCode="224"
-    android:versionName="0.3.23">
+    android:versionCode="226"
+    android:versionName="0.3.25">
 
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
@@ -20,7 +20,7 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- AppUpdate: the launcher hands a new release of itself to Android's package installer, which asks the player. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
-    <!-- Controller rumble of the game (CoreHaptics) on the phone's vibrator. -->
+    <!-- Controller rumble of the game (CoreHaptics) on the controller's motors or the phone's vibrator. -->
     <uses-permission android:name="android.permission.VIBRATE" />
 
     <uses-feature android:name="android.hardware.vulkan.level" android:version="1" android:required="false" />
