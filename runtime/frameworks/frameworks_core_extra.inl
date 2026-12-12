@@ -894,7 +894,7 @@ bool is_mutable_string(void* self) { return self && static_cast<objc::ObjcObject
 }  // namespace
 
 extern "C" void* ue4_fw_str_with_format_impl(void* cls, objc::SEL, void* fmt, const uint64_t* va) {
-    return make_string_of_class(cls, ns_format(cf_string_utf8(fmt).c_str(), va));
+    return convenience_string(make_string_of_class(cls, ns_format(cf_string_utf8(fmt).c_str(), va)));
 }
 // -[NSMutableString appendFormat:] (Project Zomboid's JavaAppLauncher builds the JVM's class path with it).
 extern "C" void ue4_fw_mstr_append_format(void*, objc::SEL, void*, ...);
@@ -1242,7 +1242,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     });
     M(s, "precomposedStringWithCanonicalMapping", +[](void* self, SEL) -> void* { return self; });
     CM(s, "string", +[](ObjcClass*, SEL) -> void* { return make_nsstring(""); });
-    CM(s, "stringWithString:", +[](ObjcClass*, SEL, void* o) -> void* { return make_nsstring(cf_string_utf8(o)); });
+    CM(s, "stringWithString:", +[](ObjcClass*, SEL, void* o) -> void* { return convenience_string(make_nsstring(cf_string_utf8(o))); });
     CM(s, "stringWithFormat:", &ue4_fw_str_with_format);
     // --- NSMutableString (Project Zomboid's JavaAppLauncher, 0.2.42: the class was unresolved and
     // +stringWithFormat: answered nil). Same storage as NSString (UTF-8 in CFStringObj); ranges and indexes are UTF-16
@@ -1250,13 +1250,13 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     if (!g_cls_nsmutablestring) {
         g_cls_nsmutablestring = objc::register_class("NSMutableString", s, sizeof(CFStringObj));
         ObjcClass* ms = g_cls_nsmutablestring;
-        CM(ms, "string", +[](ObjcClass* c, SEL) -> void* { return make_string_of_class(c, ""); });
-        CM(ms, "stringWithCapacity:", +[](ObjcClass* c, SEL, uint64_t) -> void* { return make_string_of_class(c, ""); });
+        CM(ms, "string", +[](ObjcClass* c, SEL) -> void* { return convenience_string(make_string_of_class(c, "")); });
+        CM(ms, "stringWithCapacity:", +[](ObjcClass* c, SEL, uint64_t) -> void* { return convenience_string(make_string_of_class(c, "")); });
         CM(ms, "stringWithString:", +[](ObjcClass* c, SEL, void* o) -> void* {
-            return make_string_of_class(c, cf_string_utf8(o));
+            return convenience_string(make_string_of_class(c, cf_string_utf8(o)));
         });
         CM(ms, "stringWithUTF8String:", +[](ObjcClass* c, SEL, const char* u) -> void* {
-            return u ? make_string_of_class(c, u) : nullptr;
+            return u ? convenience_string(make_string_of_class(c, u)) : nullptr;
         });
         M(ms, "initWithCapacity:", +[](void* self, SEL, uint64_t) -> void* { return str_init(self, ""); });
         M(ms, "appendString:", +[](void* self, SEL, void* o) {

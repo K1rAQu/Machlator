@@ -2259,10 +2259,12 @@ bool run_game_main(loader::LoadedImage* main_img, const std::string& exe_path, c
     // load or a shader was rejected, to ~/Library/Logs/<company>/<product>/Player.log: inside the app's private data,
     // out of the player's reach (DREDGE / Road Redemption / Death Must Die black screens, 0.2.17). Unity's documented
     // -logFile <path> puts it next to this log instead, as <log>_unity.log, unless the game was given its own -logFile.
+    const size_t macos = exe_path.rfind("/MacOS/");
+    const bool unity = macos != std::string::npos &&
+                       access((exe_path.substr(0, macos) + "/Frameworks/UnityPlayer.dylib").c_str(), F_OK) == 0;
+    // A Unity player's strings get Foundation's reference counting (frameworks_core.hpp; Haste leaked ~230 a frame).
+    if (unity) frameworks::set_nsstring_autorelease(true);
     if (!g_run_log_path.empty()) {
-        const size_t macos = exe_path.rfind("/MacOS/");
-        const bool unity = macos != std::string::npos &&
-                           access((exe_path.substr(0, macos) + "/Frameworks/UnityPlayer.dylib").c_str(), F_OK) == 0;
         bool has_log_arg = false;
         for (const std::string& a : args) has_log_arg |= a == "-logFile" || a == "-logfile";
         if (unity && !has_log_arg) {

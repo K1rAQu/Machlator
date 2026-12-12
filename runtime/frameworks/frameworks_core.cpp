@@ -1111,10 +1111,10 @@ void cf_release(void* obj) {
 
 // --- NSString / NSData / NSArray / NSProcessInfo / NSApplication / NSScreen / NSWindow ObjC IMPs ---
 void* nsstr_stringWithUTF8String(objc::ObjcClass*, objc::SEL, const char* s) {
-    return make_nsstring(s ? s : "");
+    return convenience_string(make_nsstring(s ? s : ""));
 }
 void* nsstr_stringWithCStringEncoding(objc::ObjcClass*, objc::SEL, const char* s, uint64_t /*enc*/) {
-    return make_nsstring(s ? s : "");
+    return convenience_string(make_nsstring(s ? s : ""));
 }
 void* nsstr_initWithUTF8String(objc::ObjcObject* self, objc::SEL, const char* s) {
     if (!self) return nullptr;
@@ -3035,6 +3035,22 @@ bool cf_number_value(const void* obj, CfNumberValue* out) {
         return true;
     }
     return false;
+}
+
+std::atomic<bool> g_nsstring_autorelease{false};
+
+void set_nsstring_autorelease(bool on) {
+    g_nsstring_autorelease.store(on, std::memory_order_release);
+    if (g_cls_nsstring) objc::set_pool_managed(g_cls_nsstring, on);
+    if (g_cls_nsmutablestring) objc::set_pool_managed(g_cls_nsmutablestring, on);
+    MLR_LOGI(kTag, "NSString reference counting: %s", on
+             ? "Foundation's (autoreleased strings are released with their pool; convenience constructors autorelease)"
+             : "strings handed to the game are never released (autorelease of a string is ignored)");
+}
+
+void* convenience_string(void* s) {
+    if (!s || !g_nsstring_autorelease.load(std::memory_order_acquire)) return s;
+    return objc::autorelease_object(static_cast<objc::ObjcObject*>(s));
 }
 
 void set_app_focused(bool focused) {

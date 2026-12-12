@@ -129,6 +129,16 @@ void* hid_service_properties();
 void register_cf_type_id(const void* cls, uint64_t type_id);
 uint64_t registered_cf_type_id(const void* obj);
 
+// NSString with Foundation's reference counting (2026-12-12, Unity players): NSString / NSMutableString become
+// pool-managed (an autoreleased string is released when its pool is popped) and the class convenience constructors
+// (+stringWithUTF8String:, +stringWithFormat:, +stringWithString:, +stringWithCString:encoding:, NSMutableString's
+// +string...) return their string autoreleased, as Foundation does. Off (the default): autorelease of a string is a
+// counted no-op and those constructors hand out a reference nobody releases, so every such string stays for ever
+// (Haste: ~230 strings a frame, a million after two minutes). Called once before the game runs.
+void set_nsstring_autorelease(bool on);
+// A string a class convenience constructor returns: autoreleased in that mode, unchanged otherwise.
+void* convenience_string(void* s);
+
 // --- CoreFoundation object helpers (also used by frameworks_ext.cpp) ---------------------------------------------
 // String objects are host NSStrings (UTF-8 inside) and constant CFStrings in Apple's layout (8-bit or UTF-16, the
 // game's __cfstring literals and the runtime's own constants). CFString counts lengths and ranges in UTF-16 units.
