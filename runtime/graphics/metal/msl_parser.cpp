@@ -905,8 +905,10 @@ private:
                 next();
                 return e;
             }
-            if ((t.text == "as_type" || t.text == "static_cast") && peek_is(1, "<")) {
-                // as_type<T>(x): bit reinterpretation; static_cast<T>(x): a conversion like T(x).
+            if ((t.text == "as_type" || t.text == "static_cast" || t.text == "reinterpret_cast") && peek_is(1, "<")) {
+                // as_type<T>(x): bit reinterpretation; static_cast<T>(x): a conversion like T(x);
+                // reinterpret_cast<T*>(p): a pointer cast like (T*)(p) (msl_to_air.cpp pointer_value; Unity's
+                // `atomic_fetch_add_explicit(reinterpret_cast<device atomic_int *>(&B[0].value[0]), ...)`).
                 auto e = make(Expr::Cast, t.loc);
                 e->name = t.text;
                 next();
@@ -925,7 +927,6 @@ private:
                 e->cast_type = parse_type();
                 return e;
             }
-            if (t.text == "reinterpret_cast" && peek_is(1, "<")) error("'" + t.text + "<...>' is not supported");
             if (t.text == "sizeof" || t.text == "this" || t.text == "new" || t.text == "delete") {
                 error("'" + t.text + "' is not supported");
             }

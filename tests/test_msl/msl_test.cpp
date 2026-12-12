@@ -279,6 +279,36 @@ kernel void cs_main_bad(device S* s [[ buffer(0) ]], uint tid [[ thread_position
 }
 
 // Civilization VI 1.4.6's texture-buffer emulation: a struct template holding one texture, with methods.
+// Unity's indirect-draw kernels bump an argument buffer's uint through an atomic_int pointer:
+// `atomic_fetch_add_explicit(reinterpret_cast<device atomic_int *>(&args[0].value[0]), 6, ...)` (Haste, 2026-12-12).
+// reinterpret_cast<T*> is the C-style pointer cast, and int* <-> uint* is allowed (one i32 in AIR).
+TEST(MslCompile, ReinterpretCastPointerToAtomic) {
+    const std::string src = std::string(kPrelude) + R"(
+struct Args_Type { uint value[4]; };
+kernel void cs_main_reinterpret(
+    device Args_Type *Args [[ buffer(0) ]],
+    device atomic_uint* Counter [[ buffer(1) ]],
+    uint tid [[ thread_position_in_grid ]])
+{
+    uint n = atomic_fetch_add_explicit(Counter, 1, memory_order::memory_order_relaxed);
+    if (n == 0u) {
+        atomic_fetch_add_explicit(reinterpret_cast<device atomic_int *>(&Args[int(0x0)].value[int(0x0) >> 2]), 0x6,
+                                  memory_order::memory_order_relaxed);
+        atomic_fetch_add_explicit((device atomic_uint *)(&Args[0].value[1]), tid, memory_order::memory_order_relaxed);
+    }
+    return;
+}
+)";
+    EXPECT_EQ(spirv("reinterpret_atomic", src), "");
+    const std::string bad = std::string(kPrelude) + R"(
+kernel void cs_main_reinterpret_value(device float* b [[ buffer(0) ]], uint tid [[ thread_position_in_grid ]]) {
+    b[tid] = reinterpret_cast<float>(tid);
+}
+)";
+    const std::string err = spirv("reinterpret_value", bad);
+    EXPECT_NE(err.find("reinterpret_cast"), std::string::npos) << err;
+}
+
 TEST(MslCompile, TextureWrapperTemplate) {
     const std::string src = std::string(kPrelude) + R"(
 namespace aspyr {

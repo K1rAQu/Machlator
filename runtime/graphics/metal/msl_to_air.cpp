@@ -1570,13 +1570,20 @@ void Compiler::collect_globals() {
 LV Compiler::pointer_value(const Expr& x, int want_elem, uint32_t want_as, SrcLoc l) {
     LV r;
     r.k = LV::BufPtr;
-    if (x.kind == Expr::Cast && x.cast_type.is_ptr && x.name.empty()) {
+    if (x.kind == Expr::Cast && x.cast_type.is_ptr && (x.name.empty() || x.name == "reinterpret_cast")) {
         const int pt = resolve_type(x.cast_type);
         r = pointer_value(*x.kids[0], -1, ty(pt).as, l);
         const int to = ty(pt).elem;
         const int from = r.view_t >= 0 ? r.view_t : r.t;
+        const auto int32_scalar = [&](int t) {
+            return is_num(t) && width(t) == 1 && (sk(t) == SK::Int || sk(t) == SK::UInt);
+        };
         if (to == r.t) {
             r.view_t = -1;
+        } else if (r.view_t < 0 && int32_scalar(to) && int32_scalar(r.t)) {
+            // int* <-> uint* (atomic_int / atomic_uint have the same storage): one i32 in AIR, only the signedness
+            // the pointer's users see changes (the atomic's .s / .u, loads and stores).
+            r.t = to;
         } else if (to != from) {
             if (!(is_num(to) && is_num(r.t) && width(r.t) == 1 && width(to) > 1 && sk(to) == sk(r.t))) {
                 fail(l, "pointer cast from " + type_str(from) + "* to " + type_str(to) + "* is not supported");
@@ -3281,6 +3288,13 @@ LV Compiler::eval(const Expr& e) {
         case Expr::InitList:
             fail(e.loc, "{ ... } is only allowed in an initializer");
         case Expr::Cast: {
+            if (e.cast_type.is_ptr) {
+                // A pointer cast as a value: `(device atomic_int *)(p)` / `reinterpret_cast<device atomic_int *>(&x)`
+                // as the pointer argument of an atomic.
+                const int pt = resolve_type(e.cast_type);
+                return pointer_value(e, -1, ty(pt).as, e.loc);
+            }
+            if (e.name == "reinterpret_cast") fail(e.loc, "reinterpret_cast<" + e.cast_type.name + "> to a non-pointer type is not supported");
             const int t = resolve_type(e.cast_type);
             if (e.kids[0]->kind == Expr::InitList) {
                 // Compound literal `(T){ ... }`: a temporary initialized like `T tmp = { ... };`.
