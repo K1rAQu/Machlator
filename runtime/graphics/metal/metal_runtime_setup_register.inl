@@ -1475,6 +1475,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     }));
     objc::register_method(g_cls_function, "vertexAttributes", reinterpret_cast<objc::IMP>(+[](MlrMTLFunction* f, objc::SEL) -> void* {
         if (!f || f->meta.stage != ShaderStage::Vertex) return nullptr;
+        // The function's own array (+0 to the caller, as a property), made once (MlrMTLFunction::vertex_attributes).
+        if (void* cached = f->vertex_attributes.load(std::memory_order_acquire)) return cached;
         auto* arr_cls = objc::lookup_class("NSMutableArray");
         if (!arr_cls) return nullptr;
         void* arr = objc::mlr_objc_msgSend(arr_cls, objc::register_selector("array"));
@@ -1486,6 +1488,12 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             a->index = loc;
             a->data_type = !(f->vertex_input_int_mask & bit) ? 6u : (f->vertex_input_sint_mask & bit) ? 32u : 36u;
             objc::mlr_objc_msgSend(arr, objc::register_selector("addObject:"), a);
+            objc::release_object(a);  // the array (an NSMutableArray retains what it holds) keeps it
+        }
+        void* expected = nullptr;
+        if (!f->vertex_attributes.compare_exchange_strong(expected, arr, std::memory_order_acq_rel)) {
+            objc::release_object(static_cast<objc::ObjcObject*>(arr));  // another thread made it first
+            return expected;
         }
         static std::atomic<uint32_t> s_logged{0};
         if (s_logged.fetch_add(1, std::memory_order_relaxed) < 6) {

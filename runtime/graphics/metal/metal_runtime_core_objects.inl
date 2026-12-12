@@ -161,8 +161,13 @@ struct MlrMTLFunction : objc::ObjcObject {
     uint32_t spirv_words = 0;
     uint32_t air_bytes = 0;
     std::string spv_cache_path;
+    // -vertexAttributes, made on the first call and kept (+1) for the function's life, as Metal keeps it: up to 0.3.30
+    // every call made a new NSMutableArray of new attribute objects that nobody released (Haste, 2026-12-12: two a
+    // frame, from Unity's pipeline-state setup).
+    std::atomic<void*> vertex_attributes{nullptr};
     ~MlrMTLFunction() {
         forget_fn_trace_tag(this);
+        if (void* a = vertex_attributes.load(std::memory_order_acquire)) objc::release_object(static_cast<objc::ObjcObject*>(a));
         // Pipelines built from the module keep working without it; nothing compiles from a function that has no
         // references left (every PSO holds its functions).
         if (module != VK_NULL_HANDLE && g_vk && g_vk->device() != VK_NULL_HANDLE) {
