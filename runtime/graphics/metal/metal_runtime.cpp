@@ -39,6 +39,7 @@
 #include <vector>
 
 #include <climits>
+#include <malloc.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>

@@ -101,16 +101,25 @@ void purge_malloc_heap(const char* why, long avail_mib) {
         };
         const long before = anon_kb();
         const int64_t t0 = vk::VkContext::now_ns();
+#ifdef __ANDROID__
         int rc = all ? mallopt(kPurgeAll, 0) : 0;
         const bool did_all = rc == 1;
         if (!did_all) rc = mallopt(kPurge, 0);
+        const char* how = did_all ? "M_PURGE_ALL" : "M_PURGE";
+#else
+        // glibc has no M_PURGE: malloc_trim gives back the free pages of every arena.
+        (void)kPurge;
+        (void)kPurgeAll;
+        const int rc = malloc_trim(0);
+        const char* how = "malloc_trim";
+#endif
         const int64_t ms = (vk::VkContext::now_ns() - t0) / 1'000'000;
         const long after = anon_kb();
         static std::atomic<uint32_t> s_logged{0};
         const uint32_t n = s_logged.fetch_add(1, std::memory_order_relaxed) + 1;
         if (n <= 16 || (n & (n - 1)) == 0 || ms >= 200) {
             MLR_LOGI(kTag, "Memory: malloc's free memory given back (%s, #%u; %s; MemAvailable %ld MiB): %lld ms, rc %d, "
-                     "anonymous resident %ld -> %ld MiB", why, n, did_all ? "M_PURGE_ALL" : "M_PURGE", avail_mib,
+                     "anonymous resident %ld -> %ld MiB", why, n, how, avail_mib,
                      static_cast<long long>(ms), rc, before >> 10, after >> 10);
         }
         s_busy.store(false, std::memory_order_release);

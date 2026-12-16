@@ -1,11 +1,12 @@
 #include "vk_context.hpp"
 
-#ifdef __ANDROID__
-#include <android/native_window.h>
-#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+
+#ifdef __ANDROID__
+#include <android/native_window.h>
+#include <dlfcn.h>
 
 #include "vk_driver_loader.hpp"
 #else
