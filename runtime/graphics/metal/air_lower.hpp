@@ -813,6 +813,10 @@ private:
     bool is_compute_builtin(const std::string& s);
     uint32_t load_u32_builtin(uint32_t var);
     uint32_t splat_x(uint32_t s);
+    // A 0 or 1 constant of the SPIR-V type `spv_t` whose AIR type is `air_tid`: bool, an integer of any width (the
+    // SPIR-V type's signedness is map_type's, so a constant of the width is built and bitcast when they differ), half,
+    // float, or a vector of those. `[[front_facing]]` is whatever the MSL source declared (No Man's Sky: float).
+    uint32_t scalar_const_of(uint32_t spv_t, uint32_t air_tid, bool one);
     uint32_t load_compute_builtin_u3(const std::string& s);
     uint32_t adapt_u3_to(uint32_t u3, uint32_t spv_t, uint32_t air_t);
     void emit_grid_clip();

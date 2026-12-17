@@ -4,7 +4,9 @@
 #include "air_module.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -173,6 +175,75 @@ void apply_function_constants(AirModule& mod, const std::string& fn_name) {
     }
 }
 
+// One value in words: what it is and its type, for a store the initializer cannot evaluate and for the trace below.
+std::string describe_value(const AirModule& mod, uint32_t id) {
+    if (id >= mod.values.size()) return "?";
+    const AirValue& v = mod.values[id];
+    const char* kind = v.kind == AirValue::Global  ? "global"
+                       : v.kind == AirValue::Param ? "param"
+                       : v.kind == AirValue::Inst  ? "instruction"
+                                                   : "const";
+    std::string ty = "?";
+    if (v.type_id < mod.types.size()) {
+        const AirType& t = mod.types[v.type_id];
+        ty = std::to_string(static_cast<int>(t.kind));
+        if (t.kind == AirType::Pointer && t.pointee < mod.types.size())
+            ty = "ptr to " + std::to_string(static_cast<int>(mod.types[t.pointee].kind));
+    }
+    char buf[112];
+    std::snprintf(buf, sizeof buf, "%s (type %s, const expr %d, %zu elems)", kind, ty.c_str(),
+                  static_cast<int>(v.ce_rec_code), v.elems.size());
+    return buf;
+}
+
+// A store the static initializer does not evaluate yet, in words: what the destination and the value are (an element
+// of an array global is an instruction, `getelementptr @table, 0, i`). Logged once per shader, so the support for
+// the next shape is written from what the game actually emits, not from a guess.
+std::string store_shape(const AirModule& mod, uint32_t dst_id, uint32_t val_id) {
+    return "a store to " + describe_value(mod, dst_id) + " of " + describe_value(mod, val_id);
+}
+
+// MACHLATOR_AIR_STATIC_INIT_TRACE=1: the instruction stream of the first static initializers that could not be
+// evaluated (record code, operation, explicit type and arguments, each argument described), so the shapes a game uses
+// are known before the interpreter grows support for them. 8 modules, 80 instructions each.
+bool static_init_trace_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("MACHLATOR_AIR_STATIC_INIT_TRACE");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+void trace_static_init(const AirModule& mod, const std::vector<AirInst>& insts, const std::vector<AirValue>& locals,
+                       uint32_t base, const std::string& why) {
+    static std::atomic<int> s_traced{0};
+    if (s_traced.fetch_add(1) >= 8) return;
+    MLR_LOGW("AIRTRACE", "static init not run (%s): %zu instruction(s), %zu value(s), base %u", why.c_str(), insts.size(),
+             locals.size(), base);
+    int n = 0;
+    for (const AirInst& in : insts) {
+        if (++n > 80) {
+            MLR_LOGW("AIRTRACE", "  ... (%zu more)", insts.size() - 80);
+            break;
+        }
+        std::string args;
+        for (uint32_t a : in.args) {
+            if (!args.empty()) args += ", ";
+            std::string d;
+            if (a >= base && a - base < locals.size()) {
+                const AirValue& lv = locals[a - base];
+                d = "value #" + std::to_string(a - base) + " (type " + std::to_string(lv.type_id) + ")";
+            } else {
+                d = describe_value(mod, a);
+            }
+            args += std::to_string(a) + "(" + d + ")";
+        }
+        MLR_LOGW("AIRTRACE", "  rec %d op %d val %d type %d args %zu: %s", static_cast<int>(in.rec_code),
+                 static_cast<int>(in.op_kind), static_cast<int>(in.val_idx), static_cast<int>(in.explicit_type),
+                 in.args.size(), args.c_str());
+    }
+}
+
 // Evaluates the static initializer (straight-line scalar code: loads of globals, air.is_function_constant_defined,
 // integer / float arithmetic, compares, casts, selects, stores to globals). Its stores become the globals'
 // initializers. Anything else leaves every global as declared (logged).
@@ -236,21 +307,41 @@ void run_static_init(AirModule& mod, const std::string& fn_name, const std::vect
         return true;
     };
     std::string why;
+    int skipped_stores = 0;  // stores through pointers the evaluator does not resolve (see the STORE case)
     for (const AirInst& in : insts) {
         Val a, b, c, r;
         const uint32_t rt = in.val_idx != ~0u ? type_of(in.val_idx) : ~0u;
         const ScalarKind rk = scalar_kind(mod, rt);
         switch (in.rec_code) {
             case 20: /* LOAD */
-                if (in.args.empty() || !get(in.args[0], a) || a.global == ~0u || !rk.ok || !load_global(a.global, r)) {
-                    why = "a load that is not of a scalar global";
-                }
+                // A load that cannot be evaluated leaves its value unknown (ok = false): only a store that needs it
+                // fails then. A load through a pointer the interpreter does not resolve (a local, one of the
+                // initializer's parameters) reading nothing a global is made of must not discard the initializer.
+                if (!in.args.empty() && get(in.args[0], a) && a.global != ~0u && rk.ok) load_global(a.global, r);
                 break;
             case 24:
             case 44: /* STORE */
-                if (in.args.size() < 2 || !get(in.args[0], a) || a.global == ~0u || !get(in.args[1], b) ||
-                    b.global != ~0u || !scalar_kind(mod, mod.values[a.global].type_id).ok) {
-                    why = "a store that is not of a scalar to a global";
+                if (in.args.size() < 2) {
+                    why = "a store with " + std::to_string(in.args.size()) + " argument(s)";
+                    break;
+                }
+                if (const bool got_dst = get(in.args[0], a); !got_dst || a.global == ~0u) {
+                    // A store through a pointer the interpreter does not resolve: a local, an alloca, or one of the
+                    // initializer's own parameters (Metal passes the module's internal tables that way). It cannot
+                    // change a global the evaluator models, so it is skipped instead of dropping the whole
+                    // initializer — No Man's Sky's stageMain has 4 such stores around the one that fills its table.
+                    ++skipped_stores;
+                } else if (const bool got_val = get(in.args[1], b); !got_val) {
+                    why = "a store to " + describe_value(mod, in.args[0]) + " of " +
+                          describe_value(mod, in.args[1]) + " (value: no value)";
+                } else if (a.global != ~0u && b.global != ~0u &&
+                           type_of(a.global) == type_of(b.global)) {
+                    // A whole global copied over another (`store @table, @table2`, the aggregate tables Metal fills at
+                    // creation): the destination's initializer is the source's. Its value is resolved at lowering.
+                    mod.global_init_alias[a.global] = b.global;
+                } else if (a.global == ~0u || b.global != ~0u ||
+                           !scalar_kind(mod, mod.values[a.global].type_id).ok) {
+                    why = store_shape(mod, in.args[0], in.args[1]);
                 } else {
                     stores[a.global] = b.bits;
                 }
@@ -396,20 +487,27 @@ void run_static_init(AirModule& mod, const std::string& fn_name, const std::vect
         if (!why.empty()) break;
         if (in.val_idx != ~0u && in.val_idx >= base && in.val_idx - base < lv.size()) {
             if (!r.ok) {
-                why = "a value it cannot compute (record " + std::to_string(in.rec_code) + ")";
-                break;
+                // An uncomputed value is only fatal where a global is filled from it: a load the evaluator cannot
+                // follow (through a pointer it does not resolve) is left unknown, and a store that needs it fails.
+                if (in.rec_code != 20 /* LOAD */) {
+                    why = "a value it cannot compute (record " + std::to_string(in.rec_code) + ")";
+                    break;
+                }
+            } else {
+                lv[in.val_idx - base] = r;
             }
-            lv[in.val_idx - base] = r;
         }
         if (in.rec_code == 10) break;
     }
     if (!why.empty()) {
         MLR_LOGW("AIR2SPV", "%s: the static initializer (air.static_init) has %s: not run, the globals keep their "
                  "declared initializers", fn_name.c_str(), why.c_str());
+        if (static_init_trace_enabled()) trace_static_init(mod, insts, locals, base, why);
         return;
     }
     for (const auto& [g, bits] : stores) mod.global_init_words[g] = {bits};
-    MLR_LOGI("AIR2SPV", "%s: static initializer run: %zu global(s) set", fn_name.c_str(), stores.size());
+    MLR_LOGI("AIR2SPV", "%s: static initializer run: %zu global(s) set, %zu copied, %d store(s) through pointers skipped",
+             fn_name.c_str(), stores.size(), mod.global_init_alias.size(), skipped_stores);
 }
 
 }  // namespace

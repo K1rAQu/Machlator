@@ -96,6 +96,37 @@ uint32_t AirLowering::load_compute_builtin_u3(const std::string& s) {
     return id;
 }
 
+// A 0 or 1 constant of the SPIR-V type `spv_t` (declared [[front_facing]] parameter): see air_lower.hpp.
+uint32_t AirLowering::scalar_const_of(uint32_t spv_t, uint32_t air_tid, bool one) {
+    const AirType& t = air_tid < mod.types.size() ? mod.types[air_tid] : AirType{};
+    auto scalar = [&](uint32_t st, const AirType& sat) -> uint32_t {
+        if (st == t_bool) return one ? spv.const_bool(true) : spv.const_bool(false);
+        if (sat.kind == AirType::Half) {
+            spv.add_capability(kSpvCapFloat16);
+            return spv.const_f16_bits(one ? 0x3C00 : 0x0000);
+        }
+        if (sat.kind == AirType::Float) return spv.const_f32(one ? 1.0f : 0.0f);
+        // An integer: a constant of the declared width, bitcast when the SPIR-V type's signedness is the other one
+        // (map_type gives 8 bits unsigned, 16 signed, 32 and 64 unsigned).
+        uint32_t bits = sat.bits ? sat.bits : 32;
+        uint32_t c = bits <= 8    ? spv.const_u8(static_cast<uint8_t>(one ? 1 : 0))
+                     : bits <= 16 ? spv.const_u16(static_cast<uint16_t>(one ? 1 : 0))
+                     : bits <= 32 ? spv.const_u32(one ? 1u : 0u)
+                                  : spv.const_u64(one ? 1ull : 0ull);
+        if (st == spv.type_int(std::min(bits, 64u), 0)) return c;
+        uint32_t b = spv.alloc_id();
+        spv.emit_op(124 /* OpBitcast */, {st, b, c});
+        return b;
+    };
+    if (t.kind == AirType::Vector) {
+        const AirType et = (!t.elems.empty() && t.elems[0] < mod.types.size()) ? mod.types[t.elems[0]] : AirType{};
+        const uint32_t s = scalar(map_type(t.elems.empty() ? air_tid : t.elems[0]), et);
+        std::vector<uint32_t> cs(std::max(2u, t.count), s);
+        return spv.const_composite(spv_t, cs);
+    }
+    return scalar(spv_t, t);
+}
+
 // uint3 -> declared parameter type (uint/ushort scalar, 2- or 3-vectors).
 uint32_t AirLowering::adapt_u3_to(uint32_t u3, uint32_t spv_t, uint32_t air_t) {
     if (spv_t == t_v3u32) return u3;
@@ -1534,15 +1565,11 @@ void AirLowering::bind_parameters() {
         } else if (pm.semantic == "air.front_facing" && in_front_facing != 0) {
             uint32_t b = spv.alloc_id();
             spv.emit_op(61 /* OpLoad */, {t_bool, b, in_front_facing});
-            if (spv_t == t_bool) {
-                v.spv_id = b;
-            } else if (spv_t == t_u32) {
-                v.spv_id = spv.alloc_id();
-                spv.emit_op(169 /* OpSelect */, {spv_t, v.spv_id, b, spv.const_u32(1), spv.const_u32(0)});
-            } else {
-                MLR_LOGW("AIR2SPV", "%s: front_facing parameter of unexpected type: reads as 0", fn.name.c_str());
-                v.spv_id = spv.const_null(spv_t);
-            }
+            // The declared type is whatever the MSL source said (No Man's Sky: float; others bool, uint, short, half).
+            v.spv_id = spv.alloc_id();
+            spv.emit_op(169 /* OpSelect */,
+                        {spv_t, v.spv_id, b, scalar_const_of(spv_t, v.type_id, true),
+                         scalar_const_of(spv_t, v.type_id, false)});
         } else if (pm.semantic == "air.stage_in" && fn.stage == ShaderStage::Compute && !pm.unused &&
                    pm.location_idx < kStageInLocations) {
             v.spv_id = fetch_stage_in(pm.location_idx, v.type_id);
