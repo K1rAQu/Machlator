@@ -39,8 +39,12 @@ void* lookup_offline_playfab_symbol(const char* sym) {
 }  // namespace
 
 void install_offline_playfab_party() {
+    // Two builds of the SDK go by these names: the Unity bundle (PlayFabPartyMacOS) and the Apple-silicon framework
+    // (PlayFabPartyMac, which No Man's Sky 4.70 loads).
+    set_dlsym_override("PlayFabPartyMac", &lookup_offline_playfab_symbol);
     set_dlsym_override("PlayFabPartyMacOS", &lookup_offline_playfab_symbol);
-    MLR_LOGI(kTag, "PlayFab Party stubbed offline (PlayFabPartyMacOS): Party* calls are no-ops if the game loads it");
+    MLR_LOGI(kTag, "PlayFab Party stubbed offline (PlayFabPartyMac / PlayFabPartyMacOS): Party* calls are no-ops if the "
+             "game loads it");
 }
 
 }  // namespace machlator::darwin
