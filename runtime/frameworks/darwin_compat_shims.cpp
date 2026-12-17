@@ -3442,6 +3442,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg_str("Foundation", "_NSFilePosixPermissions", "NSFilePosixPermissions");
     reg_str("Foundation", "_NSFileModificationDate", "NSFileModificationDate");
     reg_str("Foundation", "_NSFileCreationDate", "NSFileCreationDate");
+    reg_str("Foundation", "_NSFileSystemSize", "NSFileSystemSize");
     reg_str("Foundation", "_NSFileSystemFreeSize", "NSFileSystemFreeSize");
     reg_str("Foundation", "_NSKeyValueChangeNewKey", "new");
     reg_str("Foundation", "_NSURLAuthenticationMethodServerTrust", "NSURLAuthenticationMethodServerTrust");
