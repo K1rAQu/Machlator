@@ -778,7 +778,16 @@ uint64_t dev_rw_tex_tier(MlrMTLDevice*, objc::SEL) { return 1; }
 bool dev_supports_sample_count(MlrMTLDevice*, objc::SEL, uint64_t sc) {
     return sc == 1 || sc == 2 || sc == 4;
 }
-bool dev_supports_feature_set(MlrMTLDevice*, objc::SEL, uint64_t) { return true; }
+// MTLFeatureSet answers like a Mac's own device: every set up to the highest one that exists - macOS GPU family 2,
+// version 1 (10005). MTLDevice.h numbers the macOS sets macOS_GPUFamily1_v1..v4 = 10000, 10001, 10003, 10004 with
+// macOS_ReadWriteTextureTier2 = 10002 between v2 and v3; macOS_GPUFamily2_v1 = 10005 is the highest - there is no
+// GPUFamily2_v2..v4. Everything above 10005 answers NO, as Apple's -supportsFeatureSet: does (it compares against
+// the highest set the device supports, it is not a lookup) - and a game may walk upwards until the answer turns NO:
+// The Forge's mtl_initRenderer does exactly that ("while ([device supportsFeatureSet:++i]) ;", No Man's Sky 4.70),
+// and with a YES for every id that walk never ends - one core at 100% for ever and no first frame
+// (mac-experiment/recon/03-boot-log.md).
+constexpr uint64_t kMtLMaxFeatureSet = 10005;  // MTLFeatureSet_macOS_GPUFamily2_v1: the highest macOS set that exists
+bool dev_supports_feature_set(MlrMTLDevice*, objc::SEL, uint64_t set) { return set <= kMtLMaxFeatureSet; }
 // macOS 13 shader-compilation hint (Lies of P sets it right after MTLCreateSystemDefaultDevice). Pipelines are
 // compiled by the Vulkan driver here, so the hint only changes what the getter reports.
 std::atomic<bool> g_dev_max_concurrent_compile{false};
