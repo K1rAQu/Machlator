@@ -362,6 +362,15 @@ void AirLowering::declare_types() {
 
 // Module-level variables: Private globals and threadgroup (Workgroup) memory.
 void AirLowering::declare_globals() {
+    // Globals the body names, as an operand of any instruction: a global no instruction names is dead, and the shape
+    // of its initializer does not matter (its "not materialized" warning would be noise: No Man's Sky's stageMain has
+    // one [1 x struct] table like that in every variant).
+    std::vector<uint8_t> global_used(mod.values.size(), 0);
+    for (const AirInst& ins : mod.insts) {
+        for (uint32_t a : ins.args) {
+            if (a < global_used.size()) global_used[a] = 1;
+        }
+    }
     if (fn.stage == ShaderStage::Compute) {
         std::vector<int32_t> def(mod.values.size(), -1);
         std::vector<uint32_t> atomic_ptrs;
@@ -418,7 +427,8 @@ void AirLowering::declare_globals() {
         if (gv.kind != AirValue::Global) continue;
         if (gv.name == "llvm.used" || gv.name == "llvm.compiler.used") continue;
         if (gv.type_id >= mod.types.size() || mod.types[gv.type_id].kind == AirType::Function) continue;
-        if (gv.init_id == 0 || gv.init_id - 1 >= mod.values.size()) continue;
+        const bool copied = mod.global_init_alias.count(gidx) != 0;
+        if ((gv.init_id == 0 || gv.init_id - 1 >= mod.values.size()) && !copied) continue;
         if (gv.addrspace == 2 && gv.name.rfind("__air_sampler_state", 0) == 0) {
             // A constexpr sampler (MSL `constexpr sampler s(...)`): a constant i64 that packs the sampler's settings,
             // handed to air.sample_* as the sampler argument (listed in !air.sampler_states). First seen: Stray 1.5,
@@ -446,10 +456,25 @@ void AirLowering::declare_globals() {
             mod.values[gidx].spv_id = spv.const_u64(slot ? kSmpGpuIdBase + slot : 0);
             continue;
         }
-        const auto& init_v = mod.values[gv.init_id - 1];
+        // A whole-global copy in the static initializer (`store @table, @table2`): the destination takes the source
+        // global's initializer (and its words, if the source got those from a function constant).
+        uint32_t init_gidx = gidx;
+        if (auto al = mod.global_init_alias.find(gidx); al != mod.global_init_alias.end()) {
+            const uint32_t src = al->second;
+            if (src < mod.values.size() && mod.values[src].kind == AirValue::Global &&
+                mod.values[src].type_id == gv.type_id && mod.values[src].init_id != 0 &&
+                mod.values[src].init_id - 1 < mod.values.size()) {
+                init_gidx = src;
+            }
+        }
+        const auto& init_gv = mod.values[init_gidx];
+        if (init_gv.init_id == 0 || init_gv.init_id - 1 >= mod.values.size()) continue;
+        const auto& init_v = mod.values[init_gv.init_id - 1];
         uint32_t spv_elem_ty = map_type(gv.type_id);
         uint32_t spv_init = 0;
-        if (auto ow = mod.global_init_words.find(gidx); ow != mod.global_init_words.end()) {
+        auto ow = mod.global_init_words.find(gidx);
+        if (ow == mod.global_init_words.end()) ow = mod.global_init_words.find(init_gidx);
+        if (ow != mod.global_init_words.end()) {
             // A function constant (its specialised value, or 0) or a global the static initializer sets
             // (air_decode.cpp: apply_function_constants / run_static_init).
             spv_init = const_from_scalar_words(gv.type_id, ow->second);
@@ -459,7 +484,7 @@ void AirLowering::declare_globals() {
             }
         } else if (!init_v.data_words.empty()) {
             spv_init = const_from_data_words(gv.type_id, init_v.data_words);
-            if (spv_init == 0) {
+            if (spv_init == 0 && global_used[gidx]) {
                 MLR_LOGW("AIR2SPV", "%s: global %u initializer (data, type kind %d) not materialized: left uninitialized",
                          fn.name.c_str(), gidx, gv.type_id < mod.types.size() ? static_cast<int>(mod.types[gv.type_id].kind) : -1);
             }
@@ -473,14 +498,45 @@ void AirLowering::declare_globals() {
             // (frame probes f866 / f935): fs 8e29bf860e32 (a 5-tap blur with a vignette and a fade) read its weights
             // and offsets from two such tables and wrote 0 over the whole 1280x720 target (pass#105), from a
             // tonemapped input with mean 0.14 (pass#104): the black world.
-            const uint32_t init_vid = gv.init_id - 1;
-            if (init_v.type_id == gv.type_id && init_v.ce_rec_code == 0 && plain_const_tree(init_vid, 0)) {
-                spv_init = get_val(init_vid);
+            const uint32_t init_vid = init_gv.init_id - 1;
+            uint32_t use_vid = init_vid;
+            // SPIRV-Cross wraps a constant array in a one-member struct (`struct { T m[N]; }`), so a global of an array
+            // type can be initialized by a nest of one-element aggregates around it. Until 2026-12-17 only an
+            // initializer of the global's own type was taken: No Man's Sky's stageMain tables (2331 variants a run,
+            // "aggregate of 1, type kind 7") were left uninitialized and read as zeros.
+            for (int depth = 0; depth < 4; ++depth) {
+                if (use_vid >= mod.values.size()) break;
+                const AirValue& iv = mod.values[use_vid];
+                if (iv.type_id == gv.type_id) break;
+                if (iv.kind != AirValue::Const || iv.ce_rec_code != 0 || iv.elems.size() != 1 ||
+                    iv.elems[0] >= mod.values.size()) {
+                    break;
+                }
+                use_vid = iv.elems[0];
             }
-            if (spv_init == 0) {
+            const AirValue& uv = mod.values[use_vid];
+            if (uv.type_id == gv.type_id && uv.ce_rec_code == 0 && plain_const_tree(use_vid, 0)) {
+                spv_init = get_val(use_vid);
+            }
+            if (spv_init == 0 && global_used[gidx]) {
+                // The initializer's nest, in type kinds and element counts (d = it carries data words), so the shape
+                // that still cannot be materialized is visible in one log line.
+                std::string chain;
+                uint32_t cv_id = init_vid;
+                for (int d = 0; d < 6 && cv_id < mod.values.size(); ++d) {
+                    const AirValue& cv = mod.values[cv_id];
+                    chain += std::to_string(cv.type_id < mod.types.size()
+                                               ? static_cast<int>(mod.types[cv.type_id].kind)
+                                               : -1);
+                    chain += "(" + std::to_string(cv.elems.size()) + (cv.data_words.empty() ? "" : "d") + ")";
+                    if (cv.elems.size() != 1) break;
+                    chain += ">";
+                    cv_id = cv.elems[0];
+                }
                 MLR_LOGW("AIR2SPV", "%s: global %u initializer (aggregate of %zu, type kind %d) not materialized: left "
-                         "uninitialized", fn.name.c_str(), gidx, init_v.elems.size(),
-                         gv.type_id < mod.types.size() ? static_cast<int>(mod.types[gv.type_id].kind) : -1);
+                         "uninitialized (chain %s)", fn.name.c_str(), gidx, init_v.elems.size(),
+                         gv.type_id < mod.types.size() ? static_cast<int>(mod.types[gv.type_id].kind) : -1,
+                         chain.c_str());
             }
         }
         if (gv.addrspace == 3 /* threadgroup */ && fn.stage == ShaderStage::Compute) {

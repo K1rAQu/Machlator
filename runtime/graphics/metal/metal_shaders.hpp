@@ -492,6 +492,10 @@ bool translate_linked_vertex_to_spirv(
 //      arrays of textures as parameters, [[texture(64..127)]], varyings without [[user()]] linked by name.
 // v69 (2026-12-17, No Man's Sky): air.fmin3 / air.fmax3 (their .f16 and .v4f16 forms: the game's stageMain fragment
 //      shaders failed to translate and drew nothing, a black screen) and a wider value stored into a 16-bit local.
+//      (2026-12-17, No Man's Sky, still v69): a global's initializer wrapped in one-member aggregates (SPIRV-Cross's
+//      constant arrays: "aggregate of 1, type kind 7"), a static initializer's whole-global copies and its stores/
+//      loads through pointers it does not resolve, [[front_facing]] of any declared type, and no warning for a global
+//      the body never names.
 constexpr uint32_t kShaderCacheVersion = 69;
 
 // Compute [[stage_in]] (a kernel fetching through the MTLStageInputOutputDescriptor of its pipeline: UE4's and
