@@ -4061,6 +4061,48 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     }));
     objc::register_method(g_cls_nsdict, "objectForKey:", reinterpret_cast<objc::IMP>(&nsdict_objectForKey));
     objc::register_method(g_cls_nsdict, "objectForKeyedSubscript:", reinterpret_cast<objc::IMP>(&nsdict_objectForKey));
+    // +[NSDictionary dictionaryWithContentsOfFile:]: the file's top-level <key>/<string> pairs, XML or binary (the
+    // reader Info.plist uses). No game asked for one until No Man's Sky 4.70, and it crashed there: PlayFab Party reads
+    // /System/Library/CoreServices/SystemVersion.plist for "ProductVersion" and builds a std::string from
+    // [[dictionary objectForKey:@"ProductVersion"] UTF8String] with no nil check, so an unimplemented selector (nil
+    // dictionary -> nil string -> a null c_str) was a strlen(NULL) in Party's event tracer ~16 s into the game
+    // (mac-experiment/recon/03-boot-log.md, standalone: the framework was linked, so the offline-Party dlsym stub could
+    // not answer it). Every Mac has that file and the runtime has no /System, so the standard contents - the version
+    // the rest of the runtime reports (kern.osproductversion "15.5", kern.osversion "24F74",
+    // -[NSProcessInfo operatingSystemVersion]) - are answered for it when the disk has no copy.
+    static constexpr char kSystemVersionPlist[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\">\n<dict>\n"
+        "  <key>ProductBuildVersion</key><string>24F74</string>\n"
+        "  <key>ProductCopyright</key><string>1983-2025 Apple Inc.</string>\n"
+        "  <key>ProductName</key><string>macOS</string>\n"
+        "  <key>ProductUserVisibleVersion</key><string>15.5</string>\n"
+        "  <key>ProductVersion</key><string>15.5</string>\n"
+        "</dict>\n</plist>\n";
+    objc::register_class_method(g_cls_nsdict, "dictionaryWithContentsOfFile:",
+        reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* cls, objc::SEL, void* path) -> void* {
+            if (!path) return nullptr;
+            const std::string t = cf_string_utf8(path);
+            if (t.empty()) return nullptr;
+            const bool standard = t == "/System/Library/CoreServices/SystemVersion.plist";
+            bool synthetic = false;
+            std::string bytes = read_file_bytes(darwin::remap_darwin_path(t.c_str()));
+            if (bytes.empty() && standard) {
+                bytes = kSystemVersionPlist;
+                synthetic = true;
+            }
+            if (bytes.empty()) {
+                MLR_LOGW(kTag, "+[NSDictionary dictionaryWithContentsOfFile:'%s']: not readable, nil", t.c_str());
+                return nullptr;
+            }
+            auto* d = static_cast<CFDictObj*>(nsdict_cls_dict(cls, nullptr));
+            for (const auto& [k, v] : plist_top_strings(bytes)) d->kv[k] = make_nsstring(v);
+            MLR_LOGI(kTag, "+[NSDictionary dictionaryWithContentsOfFile:'%s']: %zu string key(s)%s", t.c_str(),
+                     d->kv.size(),
+                     synthetic ? " (the standard macOS SystemVersion.plist; the runtime has no /System)" : "");
+            return d;
+        }));
     // @{...} of constants (-fobjc-constant-literals): {isa, options, count, keys, objects}. Rewritten in place to the
     // dictionary every function here reads; like a constant array, it is never changed or freed.
     resolver.register_host_symbol("_OBJC_CLASS_$_NSConstantDictionary",
