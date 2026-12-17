@@ -1076,6 +1076,32 @@ std::atomic<bool> g_window_occluded{false};
 // The window the player saw was closed (-[NSWindow close]) at g_window_closed_ms; a window made or shown since clears it.
 std::atomic<int64_t> g_window_closed_ms{0};
 
+// A window AppKit shows holds a reference of its own while it is on screen: a game that releases its last reference right
+// after -makeKeyAndOrderFront: / -orderFront: still finds its window through [NSApp mainWindow], as on a Mac. The Forge's
+// openWindow in No Man's Sky 4.70 releases its window at once; without this the runtime freed it, its memory was reused
+// and the next message to it found no class (mac-experiment/recon/02-fault-2026-12-17.md). -close and a window made
+// invisible drop the reference again.
+std::mutex g_shown_windows_mtx;
+std::unordered_set<void*> g_shown_windows;
+
+void window_hold_reference(void* w) {
+    if (!w) return;
+    {
+        std::lock_guard lock(g_shown_windows_mtx);
+        if (!g_shown_windows.insert(w).second) return;
+    }
+    objc::retain_object(static_cast<objc::ObjcObject*>(w));
+}
+
+void window_drop_reference(void* w) {
+    if (!w) return;
+    {
+        std::lock_guard lock(g_shown_windows_mtx);
+        if (g_shown_windows.erase(w) == 0) return;
+    }
+    objc::release_object(static_cast<objc::ObjcObject*>(w));
+}
+
 // The window key events belong to (-[NSEvent window]): the key window, else the one about to become key, else the
 // main window, else `fallback` (the last window created).
 void* event_window(void* fallback) {
@@ -4334,6 +4360,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         wake_main_run_loop();
         MLR_LOGI(kTag, "NSWindow makeKeyAndOrderFront: window=%p (becomes key on next run loop tick)", w);
         window_shown(w);
+        window_hold_reference(w);
     }));
     // NSWindowOcclusionStateVisible = 1 << 1.
     objc::register_method(g_cls_nswindow, "occlusionState", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> uint64_t {
@@ -4359,15 +4386,21 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::register_method(g_cls_nswindow, "orderFront:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL, void*) {
         g_window_closed_ms.store(0, std::memory_order_release);
         window_shown(w);
+        window_hold_reference(w);
     }));
     objc::register_method(g_cls_nswindow, "orderFrontRegardless", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) {
         g_window_closed_ms.store(0, std::memory_order_release);
         window_shown(w);
+        window_hold_reference(w);
+    }));
+    objc::register_method(g_cls_nswindow, "orderOut:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL, void*) {
+        window_drop_reference(w);
     }));
     // A closed window is no longer key or main (a splash window closed and released must not stay the window of the
     // key events).
     objc::register_method(g_cls_nswindow, "close", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) {
         if (!w) return;
+        window_drop_reference(w);
         void* expected = w;
         g_key_window_pending.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
         expected = w;
@@ -4392,6 +4425,9 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         if (v) {
             g_window_closed_ms.store(0, std::memory_order_release);
             window_shown(w);
+            window_hold_reference(w);
+        } else {
+            window_drop_reference(w);
         }
     }));
     objc::register_method(g_cls_nswindow, "isVisible", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* w, objc::SEL) -> bool {
