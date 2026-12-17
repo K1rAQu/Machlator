@@ -380,8 +380,13 @@ void* darwin_aligned_alloc(size_t alignment, size_t size) {
     if (n >= kDarwinLargeMallocBytes) {
         g_large_malloc_count.fetch_add(1, std::memory_order_relaxed);
         g_large_malloc_bytes.fetch_add(n, std::memory_order_relaxed);
-        std::memset(p, 0, n);
     }
+    // Zero aligned_alloc blocks: on macOS libmalloc's fresh small/nano blocks are zeroed, whereas glibc hands back
+    // recycled tcache chunks containing safe-linked mangled next pointers at +0. No Man's Sky's
+    // addTemporalUpscalingEffect allocates a 16-byte struct with aligned_alloc(16, 16) without zeroing it and then
+    // assigns an ARC strong pointer at +0 (which calls objc_release on the stale word -> SIGSEGV on the unmapped
+    // safe-linked pointer).
+    std::memset(p, 0, n);
     return p;
 }
 
