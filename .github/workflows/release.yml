@@ -1,0 +1,148 @@
+# One release from one commit: the three signed APKs and the Linux Steam compatibility tool.
+#
+# Commit the release version first (AndroidManifest.xml and build.gradle.kts, as tools/build_apk.py writes them after
+# the build you tested), then run this workflow on that commit (Actions → Release → Run workflow). It builds the APKs
+# with --keep-version, signed with the key in the secret MACHLATOR_KEYSTORE (base64 of work/debug.keystore), checks that
+# the key is the one of the latest release, builds the Linux tool, and makes release v<version> with all of them
+# attached: a draft to write the notes into and publish, or published at once with the standard notes.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish at once with the standard notes (otherwise: a draft to finish by hand)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version of this commit
+        id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' android-app/src/main/AndroidManifest.xml)
+          grep -q "versionName = \"$version\"" android-app/build.gradle.kts \
+            || { echo "::error::build.gradle.kts does not have versionName $version"; exit 1; }
+          if gh release view "v$version" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::v$version is already released: commit the next version first"; exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Releasing $version from $GITHUB_SHA"
+
+  linux:
+    needs: version
+    uses: ./.github/workflows/linux-steam-tool.yml
+
+  apk:
+    needs: version
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain cache (JDK, Kotlin, Android SDK / NDK)
+        uses: actions/cache@v4
+        with:
+          path: .deps
+          key: apk-toolchain-${{ hashFiles('tools/toolchain.py') }}
+
+      - name: Signing key
+        env:
+          KEYSTORE: ${{ secrets.MACHLATOR_KEYSTORE }}
+        run: |
+          # Never let build_apk.py make a new key: Android refuses an update signed with another one.
+          [ -n "$KEYSTORE" ] || { echo "::error::The secret MACHLATOR_KEYSTORE (base64 of work/debug.keystore) is not set"; exit 1; }
+          mkdir -p work
+          printf '%s' "$KEYSTORE" | base64 -d > work/debug.keystore
+
+      - name: Build the three APKs
+        env:
+          MACHLATOR_FULL_SPEED: "1"
+        run: python3 tools/build_apk.py --keep-version --ludashi --pubg --accept-licenses
+
+      - name: Same key as the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          apksigner=$(find .deps "${ANDROID_HOME:-/nonexistent}" -path '*build-tools*' -name apksigner -type f 2>/dev/null | sort | tail -1)
+          cert() { "$apksigner" verify --print-certs "$1" | sed -n 's/.*certificate SHA-256 digest: //p' | head -1; }
+          new=$(cert work/Machlator.apk)
+          echo "signed with $new"
+          prev=$(gh release view -R "$GITHUB_REPOSITORY" --json assets \
+                   --jq '[.assets[].name | select(test("^Machlator-[0-9.]+\\.apk$"))][0] // empty' 2>/dev/null || true)
+          if [ -z "$prev" ]; then echo "::warning::no earlier release APK to compare the key with"; exit 0; fi
+          gh release download -R "$GITHUB_REPOSITORY" --pattern "$prev" --dir prev
+          old=$(cert "prev/$prev")
+          [ "$new" = "$old" ] || { echo "::error::signed with $new, but $prev with $old"; exit 1; }
+          echo "same key as $prev"
+
+      - name: Name the APKs as releases do
+        run: |
+          mkdir -p out
+          cp work/Machlator.apk "out/Machlator-$VERSION.apk"
+          cp work/Machlator-ludashi.apk "out/Machlator-$VERSION-ludashi.apk"
+          cp work/Machlator-pubg.apk "out/Machlator-$VERSION-pubg.apk"
+          sha256sum out/*.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: machlator-apks
+          path: out/*.apk
+          if-no-files-found: error
+
+  publish:
+    needs: [version, linux, apk]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: machlator-*
+          path: dist
+          merge-multiple: true
+
+      - name: Release v${{ needs.version.outputs.version }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          ls -l dist
+          cat > notes.md <<EOF
+          ### Three APKs
+          | File | Package name | Name on the phone |
+          |---|---|---|
+          | \`Machlator-$VERSION.apk\` | \`com.K1rAQu.Machlator\` | Machlator |
+          | \`Machlator-$VERSION-ludashi.apk\` | \`com.ludashi.benchmark\` | Machlator LD |
+          | \`Machlator-$VERSION-pubg.apk\` | \`com.tencent.ig\` | Machlator PG |
+
+          Take the normal APK unless your phone holds games back. The two others are the same Machlator under the package names of the Ludashi benchmark and PUBG Mobile, because some phones lift their limits for apps they know by name. They contain nothing of those apps, and Machlator is not affiliated with them. Each has its own library, settings and saves.
+
+          ### Linux
+          \`machlator-linux-arm64.tar.gz\` is the same runtime as a Steam compatibility tool for arm64 Linux (glibc 2.38+, Adreno 7xx/8xx with Turnip): extract it into Steam's \`compatibilitytools.d\` and choose **Machlator (macOS arm64)** under a game's Properties → Compatibility.
+
+          ### Licence
+          This APK contains the GPL-3.0 LSFG library and is distributed, as a whole, under the terms of the GPL-3.0; source: this repository at tag v$VERSION. Machlator's own code is MIT.
+          EOF
+          draft=--draft
+          [ "$PUBLISH" = true ] && draft=
+          gh release create "v$VERSION" dist/* -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Machlator $VERSION" --notes-file notes.md $draft

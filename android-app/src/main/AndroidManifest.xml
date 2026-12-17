@@ -1,0 +1,124 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.K1rAQu.Machlator"
+    android:versionCode="354"
+    android:versionName="0.4.53">
+
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+    <!-- GameKeepAliveService: keeps the game process out of the "cached" class while another app is in front. -->
+    <!-- EXPERIMENTAL (branch experimental/steam): the Steam screen talks to the Steam network. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- EXPERIMENTAL (branch experimental/steam): DownloadService keeps a download from a store going while the
+         launcher is in the background or the screen is off, and holds the processor and Wi-Fi awake for it. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- AppUpdate: the launcher hands a new release of itself to Android's package installer, which asks the player. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- Controller rumble of the game (CoreHaptics) on the controller's motors or the phone's vibrator. -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <uses-feature android:name="android.hardware.vulkan.level" android:version="1" android:required="false" />
+    <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="false" />
+
+    <!-- appCategory="game": the system and the vendor's game mode treat the app as a game (performance profile,
+         game tools) without the user adding it by hand. -->
+    <!-- usesCleartextTraffic: a game's own http:// requests (libcurl, NSURLConnection) work as on a Mac. The launcher's are
+         all https. -->
+    <application
+        android:label="Machlator"
+        android:usesCleartextTraffic="true"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:appCategory="game"
+        android:isGame="true"
+        android:allowBackup="false"
+        android:extractNativeLibs="true"
+        android:requestLegacyExternalStorage="true"
+        android:theme="@style/Theme.Machlator">
+
+        <!-- Android Game Mode: performance / battery modes for the system's game dashboard (GameActivity.reportGameState). -->
+        <meta-data
+            android:name="android.game_mode_config"
+            android:resource="@xml/game_mode_config" />
+
+        <!-- The library of games: the app's first screen. -->
+        <activity
+            android:name=".LibraryActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- The screen of one game of the library (start, settings, logs). singleTop: a second tap on a game's card
+             while the screen is opening does not open it twice. -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:windowSoftInputMode="stateHidden" />
+
+        <!-- singleTop: a start that arrives while the game screen is already up (a second tap on "Start") goes to that
+             screen instead of opening another one. Up to 0.2.92 each tap opened its own, and when the first game ended
+             the next screen in line started the game again.
+             No screenOrientation here: the screen sets it itself (GameActivity.onCreate). From a launcher standing
+             upright the loading picture stays upright and the screen turns on its side when the game has a frame; a
+             fixed "sensorLandscape" turned it at the very start, in the middle of the heaviest work. -->
+        <activity
+            android:name=".GameActivity"
+            android:exported="false"
+            android:process=":game"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.Machlator.Game"
+            android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|touchscreen|smallestScreenSize|uiMode|density|fontScale|locale|layoutDirection|colorMode" />
+
+        <service
+            android:name=".GameKeepAliveService"
+            android:exported="false"
+            android:process=":game"
+            android:foregroundServiceType="mediaPlayback" />
+
+        <service
+            android:name=".DownloadService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <receiver
+            android:name=".AppUpdateReceiver"
+            android:exported="false" />
+
+        <!-- Steam host: Valve's Android Steam client (downloaded by the player) signed in with the launcher's session. -->
+        <service
+            android:name=".SteamHostService"
+            android:exported="false"
+            android:process=":steam" />
+
+        <!-- authorities = "<package>.logs" (LogFileProvider.authority): tools/build_apk.py rewrites it for the variant
+             built under another package name. -->
+        <provider
+            android:name=".LogFileProvider"
+            android:authorities="com.K1rAQu.Machlator.logs"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
+        <!-- The games' saves in the system's Files app (SavesDocumentsProvider). authorities = "<package>.saves",
+             rewritten by tools/build_apk.py like the one above. -->
+        <provider
+            android:name=".SavesDocumentsProvider"
+            android:authorities="com.K1rAQu.Machlator.saves"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+        </provider>
+    </application>
+</manifest>

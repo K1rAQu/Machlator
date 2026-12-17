@@ -1,0 +1,50 @@
+# The Linux (glibc, aarch64) runtime as a Steam compatibility tool. Pull requests and main build it so a runtime
+# change that breaks the Linux host shows up before a release. The tool is kept as the workflow artifact
+# machlator-linux-arm64; release.yml calls this workflow and attaches that artifact to the release.
+name: Linux Steam compatibility tool
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-steam-tool-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Steam Cloud sync between two devices (stand-in Steam client)
+        run: sh linux/tests/cloud_test.sh
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Cross image (libc++ in the NDK's namespace; cached between runs)
+        uses: docker/build-push-action@v6
+        with:
+          context: linux/docker
+          tags: machlator-linux-cross:3
+          load: true
+          cache-from: type=gha,scope=machlator-linux-cross
+          cache-to: type=gha,mode=max,scope=machlator-linux-cross
+
+      - name: Build and package
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src machlator-linux-cross:3 \
+            python3 linux/build_linux.py --package -j "$(nproc)"
+          tar -tzvf linux/out/machlator-linux-arm64.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: machlator-linux-arm64
+          path: linux/out/machlator-linux-arm64.tar.gz
+          if-no-files-found: error

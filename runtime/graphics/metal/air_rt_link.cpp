@@ -1,0 +1,1443 @@
+// Ray tracing at the AIR level (air_module.hpp: rt_link).
+//
+// The game's ray-generation kernels (rgs_*, Metal Shader Converter output) trace with one intrinsic,
+// air.intersect.instancing.triangle_data.world_space_data, and reach their miss / closest-hit / any-hit functions
+// through function pointers taken from a visible function table. Vulkan on the target phones has ray queries only
+// and SPIR-V has no function pointers, so before lowering the kernel is rewritten into one plain function:
+//   1. the modules of the pipeline's linked functions are merged into the kernel's (types, module-level values);
+//   2. air.intersect becomes a loop of mlr.rq.* pseudo-calls, which the lowering turns into OpRayQuery* one to one;
+//      a candidate triangle runs the intersection function its instance names in the intersection function table;
+//   3. an indirect call becomes a switch over the function's id with a direct call per candidate of that signature;
+//   4. every direct call to a linked function is replaced by a copy of its body.
+// The ray's payload is a pointer to a local of the kernel, so an inlined body works on it through the ordinary
+// local-pointer lowering. Evidence for every assumption below: docs/raytracing.md, section 5.
+// Split out of air_to_spirv.cpp in 0.1.231 (docs/runtime-audit.md, phase 5, S16).
+
+#include "air_module.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "../../core/logger.hpp"
+
+namespace machlator::gfx::metal::air {
+
+namespace {
+
+struct RtCallable {
+    std::string name;
+    bool is_intersection = false;        // !air.intersection: Metal calls it per candidate, not through a pointer
+    AirModule mod;                       // as decoded, in its own numbering
+    std::vector<uint32_t> type_map;      // its type ids -> the kernel's
+    std::vector<uint32_t> value_map;     // its module-level value ids -> the kernel's
+    uint32_t first_local = 0;            // its first function-local value: parameter 0
+    uint32_t fn_val = 0;                 // the function as a value of the kernel's module
+    uint32_t ret_type = 0;               // kernel type ids
+    std::vector<uint32_t> param_types;
+    std::vector<std::string> param_sem;  // intersection functions: the air.* semantic of each parameter
+    // Per parameter: the struct types (kernel ids) the function addresses that pointer as, i.e. the source types of
+    // its GEPs on it. For the payload this is { header, the function's own Payload struct }.
+    std::vector<std::vector<uint32_t>> param_views;
+};
+
+uint32_t rt_merge_type(AirModule& dst, const AirModule& src, uint32_t tid, std::vector<uint32_t>& map) {
+    if (tid >= src.types.size()) return 0;
+    if (map[tid] != UINT32_MAX) return map[tid];
+    AirType t = src.types[tid];
+    for (uint32_t& e : t.elems) e = rt_merge_type(dst, src, e, map);
+    if (t.kind == AirType::Pointer && !t.is_opaque_ptr) t.pointee = rt_merge_type(dst, src, t.pointee, map);
+    // Struct names do not take part: the lowering never looks at them, and the same payload struct carries a
+    // different name in the kernel's module and in a hit function's.
+    for (uint32_t i = 0; i < dst.types.size(); ++i) {
+        const AirType& o = dst.types[i];
+        if (o.kind == t.kind && o.bits == t.bits && o.count == t.count && o.addrspace == t.addrspace &&
+            o.is_opaque_ptr == t.is_opaque_ptr && o.packed == t.packed && o.elems == t.elems &&
+            (t.kind != AirType::Pointer || t.is_opaque_ptr || o.pointee == t.pointee)) {
+            return map[tid] = i;
+        }
+    }
+    dst.types.push_back(std::move(t));
+    return map[tid] = static_cast<uint32_t>(dst.types.size() - 1);
+}
+
+// A non-pointer type of m itself (its element ids are already m's): found or appended.
+uint32_t rt_type(AirModule& m, const AirType& want) {
+    for (uint32_t i = 0; i < m.types.size(); ++i) {
+        const AirType& o = m.types[i];
+        if (o.kind == want.kind && o.bits == want.bits && o.count == want.count && o.addrspace == want.addrspace &&
+            o.is_opaque_ptr == want.is_opaque_ptr && o.packed == want.packed && o.elems == want.elems) {
+            return i;
+        }
+    }
+    m.types.push_back(want);
+    return static_cast<uint32_t>(m.types.size() - 1);
+}
+
+uint32_t rt_scalar(AirModule& m, AirType::Kind kind, uint32_t bits) {
+    AirType t;
+    t.kind = kind;
+    t.bits = bits;
+    return rt_type(m, t);
+}
+
+uint32_t rt_fn_type(AirModule& m, uint32_t ret, const std::vector<uint32_t>& params) {
+    AirType t;
+    t.kind = AirType::Function;
+    t.elems.push_back(ret);
+    t.elems.insert(t.elems.end(), params.begin(), params.end());
+    return rt_type(m, t);
+}
+
+// The air.* semantic of each parameter of an intersection function (!air.intersection = !{fn, outputs, inputs, ...},
+// an input = !{i32 index, !"air.<semantic>", ...}).
+std::vector<std::string> rt_intersection_semantics(const AirModule& m, size_t params) {
+    std::vector<std::string> out(params);
+    const auto it = m.named_md.find("air.intersection");
+    if (it == m.named_md.end() || it->second.empty() || it->second[0] >= m.md_nodes.size()) return out;
+    const AirMdNode& root = m.md_nodes[it->second[0]];
+    if (root.elems.size() < 3 || root.elems[2] == 0 || root.elems[2] > m.md_nodes.size()) return out;
+    for (uint32_t e : m.md_nodes[root.elems[2] - 1].elems) {
+        if (e == 0 || e > m.md_nodes.size()) continue;
+        const AirMdNode& arg = m.md_nodes[e - 1];
+        if (arg.elems.size() < 2 || arg.elems[0] == 0 || arg.elems[0] > m.md_nodes.size() || arg.elems[1] == 0 ||
+            arg.elems[1] > m.md_nodes.size()) {
+            continue;
+        }
+        const AirMdNode& idx = m.md_nodes[arg.elems[0] - 1];
+        if (!idx.is_val || idx.val_idx >= m.values.size()) continue;
+        const uint64_t i = m.values[idx.val_idx].u_val;
+        if (i < params) out[i] = m.md_nodes[arg.elems[1] - 1].str;
+    }
+    return out;
+}
+
+// Two types of m with the same layout (struct names aside: a module may hold two such structs under two ids).
+bool rt_same_type(const AirModule& m, uint32_t a, uint32_t b, int depth = 0) {
+    if (a == b) return true;
+    if (a >= m.types.size() || b >= m.types.size() || depth > 16) return false;
+    const AirType& x = m.types[a];
+    const AirType& y = m.types[b];
+    if (x.kind != y.kind || x.bits != y.bits || x.count != y.count || x.addrspace != y.addrspace ||
+        x.is_opaque_ptr != y.is_opaque_ptr || x.packed != y.packed || x.elems.size() != y.elems.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < x.elems.size(); ++i) {
+        if (!rt_same_type(m, x.elems[i], y.elems[i], depth + 1)) return false;
+    }
+    return x.kind != AirType::Pointer || x.is_opaque_ptr || rt_same_type(m, x.pointee, y.pointee, depth + 1);
+}
+
+bool rt_is_function(const AirModule& m, const AirValue& v) {
+    return v.kind == AirValue::Global && v.type_id < m.types.size() && m.types[v.type_id].kind == AirType::Function;
+}
+
+// Decodes a linked function and brings its types and module-level values into the kernel's module `k`.
+// `decls`: the function declarations of k by name (kept up to date here).
+bool rt_import(AirModule& k, const MetallibFunction& fn, RtCallable& c,
+               std::unordered_map<std::string, uint32_t>& decls, std::string& err) {
+    if (!decode_air_module(fn, c.mod, err)) {
+        err = "linked function " + fn.name + ": " + err;
+        return false;
+    }
+    const AirModule& s = c.mod;
+    c.name = fn.name;
+    c.is_intersection = s.named_md.count("air.intersection") != 0;
+    c.first_local = s.first_local_value;
+    c.type_map.assign(s.types.size(), UINT32_MAX);
+    for (uint32_t t = 0; t < s.types.size(); ++t) rt_merge_type(k, s, t, c.type_map);
+
+    c.value_map.assign(c.first_local, 0);
+    std::vector<uint32_t> appended;
+    for (uint32_t v = 0; v < c.first_local; ++v) {
+        const AirValue& sv = s.values[v];
+        // A declaration (an air.* intrinsic) is the kernel's declaration of that name. A defined function is always
+        // new: two linked variants may carry the same name.
+        const bool is_decl = rt_is_function(s, sv) && sv.init_id != 0;
+        if (is_decl) {
+            if (const auto it = decls.find(sv.name); it != decls.end()) {
+                c.value_map[v] = it->second;
+                continue;
+            }
+            decls[sv.name] = static_cast<uint32_t>(k.values.size());
+        }
+        AirValue nv = sv;
+        nv.type_id = c.type_map[sv.type_id];
+        c.value_map[v] = static_cast<uint32_t>(k.values.size());
+        appended.push_back(v);
+        k.values.push_back(std::move(nv));
+    }
+    for (uint32_t v : appended) {  // operands of constants and initializers, now that every value has its place
+        AirValue& nv = k.values[c.value_map[v]];
+        const AirValue& sv = s.values[v];
+        for (uint32_t& e : nv.elems) {
+            if (e < c.first_local) e = c.value_map[e];
+        }
+        if (nv.ce_src_elem_ty != UINT32_MAX && nv.ce_src_elem_ty < c.type_map.size()) {
+            nv.ce_src_elem_ty = c.type_map[nv.ce_src_elem_ty];
+        }
+        if (sv.kind == AirValue::Global && !rt_is_function(s, sv) && sv.init_id != 0 && sv.init_id - 1 < c.first_local) {
+            nv.init_id = c.value_map[sv.init_id - 1] + 1;
+        }
+    }
+    if (s.entry_fn_val_idx >= c.first_local) {
+        err = "linked function " + fn.name + ": no function value";
+        return false;
+    }
+    c.fn_val = c.value_map[s.entry_fn_val_idx];
+    const AirType& ft = s.types[s.values[s.entry_fn_val_idx].type_id];
+    c.ret_type = c.type_map[ft.elems[0]];
+    for (size_t p = 1; p < ft.elems.size(); ++p) c.param_types.push_back(c.type_map[ft.elems[p]]);
+    if (c.is_intersection) c.param_sem = rt_intersection_semantics(s, c.param_types.size());
+    c.param_views.resize(c.param_types.size());
+    std::unordered_map<uint32_t, uint32_t> alias;  // pointer cast -> the parameter it is a cast of
+    for (const AirInst& in : s.insts) {
+        if (in.args.empty() || (in.rec_code != 3 /* CAST */ && in.rec_code != 43 /* GEP */)) continue;
+        uint32_t src = in.args[0];
+        if (const auto it = alias.find(src); it != alias.end()) src = it->second;
+        if (src < c.first_local || src - c.first_local >= c.param_types.size()) continue;
+        const uint32_t p = src - c.first_local;
+        if (in.rec_code == 3) {
+            if (in.val_idx != ~0u) alias[in.val_idx] = src;
+        } else if (in.explicit_type < s.types.size() && s.types[in.explicit_type].kind == AirType::Struct) {
+            const uint32_t view = c.type_map[in.explicit_type];
+            if (std::find(c.param_views[p].begin(), c.param_views[p].end(), view) == c.param_views[p].end()) {
+                c.param_views[p].push_back(view);
+            }
+        }
+    }
+    return true;
+}
+
+// The kernel's function as editable blocks. While editing, every block reference (branch and switch targets, phi
+// predecessors) is a key into `blocks`; commit() lays the blocks out in `order` and renumbers.
+struct RtEditor {
+    AirModule& m;
+    std::vector<std::vector<AirInst>> blocks;
+    std::vector<uint32_t> order;
+
+    explicit RtEditor(AirModule& mod) : m(mod) {
+        blocks.resize(m.num_bbs);
+        for (AirInst& in : m.insts) {
+            if (in.bb_idx >= blocks.size()) blocks.resize(in.bb_idx + 1);
+            blocks[in.bb_idx].push_back(std::move(in));
+        }
+        for (uint32_t b = 0; b < blocks.size(); ++b) order.push_back(b);
+        m.insts.clear();
+    }
+    uint32_t add_block(uint32_t after) {
+        blocks.emplace_back();
+        const uint32_t key = static_cast<uint32_t>(blocks.size() - 1);
+        order.insert(std::find(order.begin(), order.end(), after) + 1, key);
+        return key;
+    }
+    // Moves the instructions from `pos` on into a new block right after `key`. The terminator goes with them, so
+    // the successors' phis now come from the new block.
+    uint32_t split(uint32_t key, size_t pos) {
+        const uint32_t tail = add_block(key);
+        auto& src = blocks[key];
+        blocks[tail].assign(std::make_move_iterator(src.begin() + static_cast<std::ptrdiff_t>(pos)),
+                            std::make_move_iterator(src.end()));
+        src.erase(src.begin() + static_cast<std::ptrdiff_t>(pos), src.end());
+        for (auto& b : blocks) {
+            for (AirInst& in : b) {
+                if (in.rec_code != 16 /* PHI */) continue;
+                for (auto& inc : in.phi_incoming) {
+                    if (inc.second == key) inc.second = tail;
+                }
+            }
+        }
+        return tail;
+    }
+    void commit() {
+        std::vector<uint32_t> pos(blocks.size(), 0);
+        for (uint32_t i = 0; i < order.size(); ++i) pos[order[i]] = i;
+        for (uint32_t key : order) {
+            for (AirInst& in : blocks[key]) {
+                in.bb_idx = pos[key];
+                if (in.rec_code == 11 /* BR: [target] or [if true, if false, condition] */) {
+                    if (!in.args.empty()) in.args[0] = pos[in.args[0]];
+                    if (in.args.size() >= 3) in.args[1] = pos[in.args[1]];
+                } else if (in.rec_code == 12 /* SWITCH */) {
+                    if (in.args.size() >= 2) in.args[1] = pos[in.args[1]];
+                    for (auto& c : in.switch_cases) c.second = pos[c.second];
+                } else if (in.rec_code == 16 /* PHI */) {
+                    for (auto& inc : in.phi_incoming) inc.second = pos[inc.second];
+                }
+                m.insts.push_back(std::move(in));
+            }
+        }
+        m.num_bbs = static_cast<uint32_t>(order.size());
+    }
+};
+
+struct RtCtx {
+    AirModule& m;
+    RtEditor& ed;
+    const std::vector<RtCallable>& fns;
+    std::unordered_map<std::string, uint32_t>& decls;  // function declarations of m by name
+    uint32_t t_void, t_i1, t_i32, t_f32;
+    // What the rewrite did (logged once per kernel).
+    uint32_t n_traces = 0, n_indirect = 0, n_orphan = 0, n_inlined = 0;
+    std::vector<uint32_t> use_count;  // per linked function: copies of its body
+
+    uint32_t new_value(uint32_t type) {
+        AirValue v;
+        v.kind = AirValue::Inst;
+        v.type_id = type;
+        m.values.push_back(std::move(v));
+        return static_cast<uint32_t>(m.values.size() - 1);
+    }
+    uint32_t constant(uint32_t type, uint64_t value, bool null = false) {
+        AirValue v;
+        v.kind = AirValue::Const;
+        v.type_id = type;
+        v.u_val = value;
+        v.i_val = static_cast<int64_t>(value);
+        v.is_null = null;
+        m.values.push_back(std::move(v));
+        return static_cast<uint32_t>(m.values.size() - 1);
+    }
+    // The declaration of a pseudo-function the lowering knows by name.
+    uint32_t pseudo(const char* name, uint32_t ret, const std::vector<uint32_t>& params) {
+        if (const auto it = decls.find(name); it != decls.end()) return it->second;
+        decls[name] = static_cast<uint32_t>(m.values.size());
+        AirValue v;
+        v.kind = AirValue::Global;
+        v.name = name;
+        v.type_id = rt_fn_type(m, ret, params);
+        v.init_id = 1;  // a declaration
+        m.values.push_back(std::move(v));
+        return static_cast<uint32_t>(m.values.size() - 1);
+    }
+    AirInst call(uint32_t fn, std::vector<uint32_t> args, uint32_t ret) {
+        AirInst in;
+        in.rec_code = 34;
+        in.callee_val_idx = fn;
+        in.args = std::move(args);
+        in.explicit_type = ret;
+        in.val_idx = ret == t_void ? ~0u : new_value(ret);
+        return in;
+    }
+    AirInst call(const char* name, std::vector<uint32_t> args, uint32_t ret) {
+        std::vector<uint32_t> pt;
+        for (uint32_t a : args) pt.push_back(m.values[a].type_id);
+        return call(pseudo(name, ret, pt), std::move(args), ret);
+    }
+    static AirInst br(uint32_t target) {
+        AirInst in;
+        in.rec_code = 11;
+        in.val_idx = ~0u;
+        in.args = {target};
+        return in;
+    }
+    static AirInst br(uint32_t cond, uint32_t if_true, uint32_t if_false) {
+        AirInst in;
+        in.rec_code = 11;
+        in.val_idx = ~0u;
+        in.args = {if_true, if_false, cond};
+        return in;
+    }
+    AirInst phi(uint32_t type, std::vector<std::pair<int64_t, uint32_t>> incoming, uint32_t val_idx) {
+        AirInst in;
+        in.rec_code = 16;
+        in.explicit_type = type;
+        in.phi_incoming = std::move(incoming);
+        in.val_idx = val_idx;
+        return in;
+    }
+    AirInst extract(uint32_t agg, uint32_t index, uint32_t type) {
+        AirInst in;
+        in.rec_code = 26;
+        in.args = {agg};
+        in.indices = {index};
+        in.explicit_type = type;
+        in.val_idx = new_value(type);
+        return in;
+    }
+    bool same_or_pointers(uint32_t a, uint32_t b) const {
+        return a == b || (m.types[a].kind == AirType::Pointer && m.types[b].kind == AirType::Pointer);
+    }
+    // Can `value` be the argument of a parameter of type `param`? A pointer parameter takes anything: the type an
+    // AirValue carries says nothing for pointers (an alloca's is the type of its size operand, a GEP's is its
+    // source element type). The game's function kinds differ in their parameter counts anyway (2, 19, 20, 21).
+    bool fits_param(uint32_t param, uint32_t value) const {
+        return m.types[param].kind == AirType::Pointer || param == m.values[value].type_id;
+    }
+    // Pointer casts seen so far (value -> its operand), to find the alloca behind a pointer argument.
+    std::unordered_map<uint32_t, uint32_t> cast_of;
+    void note(const AirInst& in) {
+        if (in.rec_code == 3 /* CAST */ && in.val_idx != ~0u && !in.args.empty()) cast_of[in.val_idx] = in.args[0];
+    }
+    // Does the function address its pointer parameters the way the arguments are laid out? Every function has its
+    // own payload struct ({ float } for a shadow ray, { float3, float, int } for a diffuse one, ...), and a miss
+    // function of another payload has the very same signature (ptr, i32): what tells them apart is the struct the
+    // function's GEPs name against the struct the kernel allocated. Both are { header, payload }; they agree when
+    // the payload structs are the same type, or the function's is empty (an intersection wrapper: header only).
+    bool payload_fits(const RtCallable& c, const std::vector<uint32_t>& args) const {
+        for (size_t p = 0; p < args.size() && p < c.param_views.size(); ++p) {
+            uint32_t v = args[p];
+            for (int hops = 0; hops < 8; ++hops) {
+                const auto it = cast_of.find(v);
+                if (it == cast_of.end()) break;
+                v = it->second;
+            }
+            const uint32_t local = m.values[v].local_alloca_elem_air_type;
+            if (local == 0 || local >= m.types.size()) continue;  // not a local of the kernel: nothing to compare
+            const AirType& have = m.types[local];
+            if (have.kind != AirType::Struct || have.elems.size() != 2) continue;
+            for (uint32_t view : c.param_views[p]) {
+                const AirType& want = m.types[view];
+                if (want.elems.size() != 2) continue;
+                const AirType& wp = m.types[want.elems[1]];
+                if (want.elems[1] != have.elems[1] && !(wp.kind == AirType::Struct && wp.elems.empty())) return false;
+            }
+        }
+        return true;
+    }
+};
+
+// Replaces the direct call at blocks[key][pos] by a copy of the callee's body.
+// single_ret (optional): a callee with one return gets no phi; the call's value is entered there as a name of the
+// returned one (a phi would hide what a returned pointer points to).
+bool rt_inline(RtCtx& x, uint32_t key, size_t pos, const RtCallable& c, std::string& err,
+               std::unordered_map<uint32_t, uint32_t>* single_ret = nullptr) {
+    AirInst call = std::move(x.ed.blocks[key][pos]);
+    x.ed.blocks[key].erase(x.ed.blocks[key].begin() + static_cast<std::ptrdiff_t>(pos));
+    const uint32_t cont = x.ed.split(key, pos);
+    const AirModule& s = c.mod;
+    if (call.args.size() != c.param_types.size()) {
+        err = "call of linked function " + c.name + " with " + std::to_string(call.args.size()) + " arguments";
+        return false;
+    }
+    const uint32_t local0 = c.first_local + static_cast<uint32_t>(c.param_types.size());
+    const uint32_t base = static_cast<uint32_t>(x.m.values.size());
+    auto xv = [&](uint32_t id) -> uint32_t {
+        if (id < c.first_local) return c.value_map[id];
+        if (id < local0) return call.args[id - c.first_local];
+        return base + (id - local0);
+    };
+    auto xt = [&](uint32_t t) -> uint32_t { return t < c.type_map.size() ? c.type_map[t] : t; };
+    for (uint32_t id = local0; id < s.values.size(); ++id) {  // the callee's own constants and instruction values
+        AirValue v = s.values[id];
+        v.type_id = xt(v.type_id);
+        if (v.local_alloca_elem_air_type != 0) v.local_alloca_elem_air_type = xt(v.local_alloca_elem_air_type);
+        for (uint32_t& e : v.elems) e = xv(e);
+        if (v.ce_src_elem_ty != UINT32_MAX) v.ce_src_elem_ty = xt(v.ce_src_elem_ty);
+        x.m.values.push_back(std::move(v));
+    }
+    if (s.has_fwd_ref) {
+        x.m.has_fwd_ref = true;
+        for (const auto& [id, ty] : s.fwd_ref_types) x.m.fwd_ref_types[xv(id)] = xt(ty);
+    }
+
+    std::vector<uint32_t> bk(std::max<uint32_t>(s.num_bbs, 1));
+    uint32_t anchor = key;
+    for (uint32_t& b : bk) anchor = b = x.ed.add_block(anchor);
+    std::vector<std::pair<int64_t, uint32_t>> rets;
+    for (const AirInst& si : s.insts) {
+        AirInst in = si;
+        const uint32_t b = bk[si.bb_idx];
+        in.explicit_type = xt(si.explicit_type);
+        if (si.rec_code == 19 /* ALLOCA */ && si.op_kind != 0) in.op_kind = xt(si.op_kind);
+        if (si.val_idx != ~0u) in.val_idx = xv(si.val_idx);
+        if (si.callee_val_idx != ~0u) in.callee_val_idx = xv(si.callee_val_idx);
+        switch (si.rec_code) {
+            case 10: /* RET */
+                rets.emplace_back(si.args.empty() ? -1 : static_cast<int64_t>(xv(si.args[0])), b);
+                in = RtCtx::br(cont);
+                break;
+            case 11: /* BR */
+                if (in.args.size() == 1) {
+                    in.args[0] = bk[si.args[0]];
+                } else if (in.args.size() >= 3) {
+                    in.args = {bk[si.args[0]], bk[si.args[1]], xv(si.args[2])};
+                }
+                break;
+            case 12: /* SWITCH */
+                if (in.args.size() >= 2) in.args = {xv(si.args[0]), bk[si.args[1]]};
+                for (auto& sc : in.switch_cases) sc.second = bk[sc.second];
+                break;
+            case 16: /* PHI */
+                for (auto& inc : in.phi_incoming) {
+                    if (inc.first >= 0) inc.first = xv(static_cast<uint32_t>(inc.first));
+                    inc.second = bk[inc.second];
+                }
+                break;
+            default:
+                for (uint32_t& a : in.args) a = xv(a);
+                break;
+        }
+        x.note(in);
+        x.ed.blocks[b].push_back(std::move(in));
+    }
+    x.ed.blocks[key].push_back(RtCtx::br(bk[0]));
+    if (call.val_idx != ~0u) {
+        if (rets.empty()) {
+            err = "linked function " + c.name + " never returns";
+            return false;
+        }
+        if (single_ret && rets.size() == 1 && rets[0].first >= 0) {
+            (*single_ret)[call.val_idx] = static_cast<uint32_t>(rets[0].first);
+            return true;
+        }
+        auto& cb = x.ed.blocks[cont];
+        cb.insert(cb.begin(), x.phi(call.explicit_type, std::move(rets), call.val_idx));
+    }
+    return true;
+}
+
+// `call %pointer(args)`: a switch over the function's id with a direct call of every linked visible function whose
+// signature fits. The pointer is what air.get_function_pointer_visible_function_table returned.
+void rt_expand_indirect(RtCtx& x, uint32_t key, size_t pos) {
+    AirInst call = std::move(x.ed.blocks[key][pos]);
+    x.ed.blocks[key].erase(x.ed.blocks[key].begin() + static_cast<std::ptrdiff_t>(pos));
+    const uint32_t cont = x.ed.split(key, pos);
+    AirInst sel = x.call("mlr.rt.fn_id", {call.callee_val_idx}, x.t_i32);
+    AirInst sw;
+    sw.rec_code = 12;
+    sw.val_idx = ~0u;
+    sw.explicit_type = x.t_i32;
+    sw.args = {sel.val_idx, cont};
+    std::vector<std::pair<int64_t, uint32_t>> results;
+    uint32_t anchor = key;
+    for (size_t i = 0; i < x.fns.size(); ++i) {
+        const RtCallable& c = x.fns[i];
+        bool fits = !c.is_intersection && c.param_types.size() == call.args.size() &&
+                    x.same_or_pointers(c.ret_type, call.explicit_type);
+        for (size_t p = 0; fits && p < call.args.size(); ++p) fits = x.fits_param(c.param_types[p], call.args[p]);
+        if (!fits || !x.payload_fits(c, call.args)) continue;
+        const uint32_t blk = anchor = x.ed.add_block(anchor);
+        AirInst direct = x.call(c.fn_val, call.args, call.explicit_type);
+        if (direct.val_idx != ~0u) results.emplace_back(direct.val_idx, blk);
+        x.ed.blocks[blk].push_back(std::move(direct));
+        x.ed.blocks[blk].push_back(RtCtx::br(cont));
+        sw.switch_cases.emplace_back(i + 1, blk);
+    }
+    ++x.n_indirect;
+    if (sw.switch_cases.empty()) {
+        ++x.n_orphan;
+        // Why nothing fits, for the linked functions of the same arity (the likely intended targets).
+        bool same_arity = false;
+        for (const RtCallable& c : x.fns) same_arity = same_arity || (!c.is_intersection && c.param_types.size() == call.args.size());
+        if (!same_arity) {
+            MLR_LOGD("AIR2SPV", "indirect call with %zu arguments (returns type kind %d): no linked function takes "
+                     "that many", call.args.size(), static_cast<int>(x.m.types[call.explicit_type].kind));
+        }
+        for (const RtCallable& c : x.fns) {
+            if (c.is_intersection || c.param_types.size() != call.args.size()) continue;
+            int bad = x.same_or_pointers(c.ret_type, call.explicit_type) ? -2 : -1;
+            for (size_t p = 0; bad == -2 && p < call.args.size(); ++p) {
+                if (!x.fits_param(c.param_types[p], call.args[p])) bad = static_cast<int>(p);
+            }
+            MLR_LOGD("AIR2SPV", "indirect call with %zu arguments: %s does not fit at %d (-1 = return type): "
+                     "parameter type %u (kind %d), argument type %u (kind %d)", call.args.size(), c.name.c_str(), bad,
+                     bad >= 0 ? c.param_types[bad] : c.ret_type,
+                     static_cast<int>(x.m.types[bad >= 0 ? c.param_types[bad] : c.ret_type].kind),
+                     bad >= 0 ? x.m.values[call.args[bad]].type_id : call.explicit_type,
+                     static_cast<int>(x.m.types[bad >= 0 ? x.m.values[call.args[bad]].type_id : call.explicit_type].kind));
+        }
+    }
+    x.ed.blocks[key].push_back(std::move(sel));
+    x.ed.blocks[key].push_back(std::move(sw));
+    if (call.val_idx != ~0u) {
+        results.emplace_back(x.constant(call.explicit_type, 0, true), key);  // no function of that id
+        auto& cb = x.ed.blocks[cont];
+        cb.insert(cb.begin(), x.phi(call.explicit_type, std::move(results), call.val_idx));
+    }
+}
+
+// The air.intersect call at blocks[key][pos] becomes
+//     init ; loop { if (!proceed) break; <candidate triangle: intersection function or accept> } ; result
+bool rt_expand_intersect(RtCtx& x, uint32_t key, size_t pos, std::string& err) {
+    AirInst call = std::move(x.ed.blocks[key][pos]);
+    x.ed.blocks[key].erase(x.ed.blocks[key].begin() + static_cast<std::ptrdiff_t>(pos));
+    // (origin, direction, min, max, accel, mask, intersection function table, payload, i64 payload size,
+    //  i32 x9 options, i1 x2 options). Of the options the game varies three; the rest must be what all 338 calls
+    // in the static cache pass, since their meaning was not established.
+    if (call.args.size() != 20) {
+        err = "air.intersect with " + std::to_string(call.args.size()) + " arguments";
+        return false;
+    }
+    const auto& a = call.args;
+    auto is_const = [&](uint32_t v, uint64_t want) {
+        const AirValue& cv = x.m.values[v];
+        return cv.kind == AirValue::Const && !cv.is_undef && (cv.is_null ? 0 : cv.u_val) == want;
+    };
+    static const struct {
+        uint32_t arg;
+        uint64_t value;
+    } kFixed[] = {{9, 0}, {11, 2}, {12, 0}, {14, 3}, {15, 0}, {16, 0}, {17, 0}, {18, 0}};
+    for (const auto& f : kFixed) {
+        if (!is_const(a[f.arg], f.value)) {
+            err = "air.intersect option " + std::to_string(f.arg) + " is not " + std::to_string(f.value);
+            return false;
+        }
+    }
+    for (uint32_t opt : {10u, 13u}) {  // triangle cull mode, forced opacity: constants 0..2
+        if (!is_const(a[opt], 0) && !is_const(a[opt], 1) && !is_const(a[opt], 2)) {
+            err = "air.intersect option " + std::to_string(opt) + " is not a constant 0..2";
+            return false;
+        }
+    }
+
+    const uint32_t done = x.ed.split(key, pos);
+    const uint32_t loop = x.ed.add_block(key);
+    const uint32_t cand = x.ed.add_block(loop);
+    uint32_t anchor = cand;
+    auto next_block = [&]() { return anchor = x.ed.add_block(anchor); };
+    auto push = [&](uint32_t blk, AirInst in) -> uint32_t {
+        const uint32_t v = in.val_idx;
+        x.ed.blocks[blk].push_back(std::move(in));
+        return v;
+    };
+
+    push(key, x.call("mlr.rq.init", {a[4], a[5], a[0], a[2], a[1], a[3], a[10], a[13], a[19]}, x.t_void));
+    push(key, RtCtx::br(loop));
+
+    std::vector<size_t> wrappers;
+    for (size_t i = 0; i < x.fns.size(); ++i) {
+        if (x.fns[i].is_intersection) wrappers.push_back(i);
+    }
+    uint32_t latch = 0;
+    if (wrappers.empty()) {  // nothing linked to ask: a candidate is a hit
+        push(cand, x.call("mlr.rq.confirm", {}, x.t_void));
+        latch = next_block();
+        push(cand, RtCtx::br(latch));
+    } else {
+        const uint32_t fn_id = push(cand, x.call("mlr.rq.cand_fn", {a[6]}, x.t_i32));
+        AirInst sw;
+        sw.rec_code = 12;
+        sw.val_idx = ~0u;
+        sw.explicit_type = x.t_i32;
+        std::vector<std::pair<int64_t, uint32_t>> verdicts;
+        const uint32_t t_verdict = x.fns[wrappers[0]].ret_type;  // { accept_intersection, continue_search }
+        std::vector<uint32_t> wblocks;
+        for (size_t wi : wrappers) {
+            const RtCallable& c = x.fns[wi];
+            if (c.ret_type != t_verdict || x.m.types[t_verdict].elems.size() != 2) {
+                err = "intersection function " + c.name + " does not return { bool, bool }";
+                return false;
+            }
+            const uint32_t blk = next_block();
+            std::vector<uint32_t> args;
+            for (size_t p = 0; p < c.param_types.size(); ++p) {
+                const std::string& sem = c.param_sem[p];
+                const uint32_t pt = c.param_types[p];
+                static const std::pair<const char*, const char*> kGetters[] = {
+                    {"air.origin", "mlr.rq.cand.obj_origin"},       {"air.direction", "mlr.rq.cand.obj_direction"},
+                    {"air.geometry_id", "mlr.rq.cand.geometry"},    {"air.primitive_id", "mlr.rq.cand.primitive"},
+                    {"air.instance_id", "mlr.rq.cand.instance"},    {"air.user_instance_id", "mlr.rq.cand.user_instance"},
+                    {"air.instance_intersection_function_table_offset", "mlr.rq.cand.table_offset"},
+                    {"air.barycentric_coord", "mlr.rq.cand.barycentrics"},
+                    {"air.front_facing", "mlr.rq.cand.front_facing"}, {"air.distance", "mlr.rq.cand.distance"}};
+                const char* getter = nullptr;
+                for (const auto& g : kGetters) {
+                    if (sem == g.first) getter = g.second;
+                }
+                if (getter) {
+                    args.push_back(push(blk, x.call(getter, {}, pt)));
+                } else if (sem == "air.min_distance") {
+                    args.push_back(a[2]);
+                } else if (sem == "air.max_distance") {
+                    args.push_back(a[3]);
+                } else if (sem == "air.world_space_origin") {
+                    args.push_back(a[0]);
+                } else if (sem == "air.world_space_direction") {
+                    args.push_back(a[1]);
+                } else if (sem == "air.payload") {
+                    args.push_back(a[7]);
+                } else if (sem == "air.geometry_intersection_function_table_offset") {
+                    args.push_back(x.constant(pt, 0));  // the game never sets a per-geometry offset
+                } else if (sem == "air.world_to_object_transform" || sem == "air.object_to_world_transform") {
+                    // A pointer to a float4x3. No any-hit function of the game reads it (the wrappers only pass it
+                    // on); one that does fails in the lowering as a load through a non-local pointer.
+                    args.push_back(x.constant(pt, 0, true));
+                } else {
+                    err = "intersection function " + c.name + ": parameter " + std::to_string(p) + " is '" + sem + "'";
+                    return false;
+                }
+            }
+            verdicts.emplace_back(push(blk, x.call(c.fn_val, std::move(args), t_verdict)), blk);
+            wblocks.push_back(blk);
+            sw.switch_cases.emplace_back(wi + 1, blk);
+        }
+        const uint32_t accept = next_block(), join = next_block(), confirm = next_block();
+        const uint32_t check = next_block(), terminate = next_block();
+        latch = next_block();
+        sw.args = {fn_id, accept};
+        push(cand, std::move(sw));
+        for (uint32_t blk : wblocks) push(blk, RtCtx::br(join));
+        push(accept, x.call("mlr.rq.confirm", {}, x.t_void));  // the table names no function: the triangle is opaque
+        push(accept, RtCtx::br(latch));
+        const uint32_t verdict = push(join, x.phi(t_verdict, std::move(verdicts), x.new_value(t_verdict)));
+        const uint32_t t_flag = x.m.types[t_verdict].elems[0];
+        const uint32_t accepted = push(join, x.extract(verdict, 0, t_flag));
+        const uint32_t go_on = push(join, x.extract(verdict, 1, t_flag));
+        push(join, RtCtx::br(accepted, confirm, check));
+        push(confirm, x.call("mlr.rq.confirm", {}, x.t_void));
+        push(confirm, RtCtx::br(check));
+        push(check, RtCtx::br(go_on, latch, terminate));
+        push(terminate, x.call("mlr.rq.terminate", {}, x.t_void));
+        push(terminate, RtCtx::br(latch));
+    }
+    push(latch, RtCtx::br(loop));
+    const uint32_t exit = x.ed.add_block(latch);
+    const uint32_t hit = x.ed.add_block(exit);
+    const uint32_t more = push(loop, x.call("mlr.rq.proceed", {}, x.t_i1));
+    push(loop, RtCtx::br(more, cand, exit));
+    // Reading a committed intersection that does not exist is undefined: the result is read only after a hit.
+    const uint32_t did_hit = push(exit, x.call("mlr.rq.hit", {}, x.t_i1));
+    push(exit, RtCtx::br(did_hit, hit, done));
+    const uint32_t result = push(hit, x.call("mlr.rq.result", {}, call.explicit_type));
+    push(hit, RtCtx::br(done));
+    auto& db = x.ed.blocks[done];
+    db.insert(db.begin(), x.phi(call.explicit_type,
+                                {{result, hit}, {x.constant(call.explicit_type, 0, true), exit}}, call.val_idx));
+    return true;
+}
+
+}  // namespace
+
+namespace {
+
+// Every use of a value named in `renamed` becomes a use of the value it names.
+void rename_values(AirModule& m, const std::unordered_map<uint32_t, uint32_t>& renamed) {
+    if (renamed.empty()) return;
+    auto name_of = [&](uint32_t id) {
+        for (auto it = renamed.find(id); it != renamed.end(); it = renamed.find(id)) id = it->second;
+        return id;
+    };
+    for (AirInst& in : m.insts) {
+        if (in.rec_code == 11 /* BR: blocks, then the condition */) {
+            if (in.args.size() >= 3) in.args[2] = name_of(in.args[2]);
+        } else if (in.rec_code == 12 /* SWITCH: the value, then a block */) {
+            if (!in.args.empty()) in.args[0] = name_of(in.args[0]);
+        } else if (in.rec_code == 16 /* PHI */) {
+            for (auto& inc : in.phi_incoming) {
+                if (inc.first >= 0) inc.first = name_of(static_cast<uint32_t>(inc.first));
+            }
+        } else {
+            for (uint32_t& a : in.args) a = name_of(a);
+        }
+    }
+}
+
+// Dominance between the instructions of a module (by index into m.insts).
+struct RtDominance {
+    const AirModule& m;
+    std::vector<uint32_t> idom, rpo_no;
+    explicit RtDominance(const AirModule& mod) : m(mod) {
+        const uint32_t n = std::max<uint32_t>(m.num_bbs, 1);
+        std::vector<std::vector<uint32_t>> succ(n), pred(n);
+        auto edge = [&](uint32_t a, uint32_t b) {
+            if (a < n && b < n) { succ[a].push_back(b); pred[b].push_back(a); }
+        };
+        for (const AirInst& in : m.insts) {
+            if (in.rec_code == 11) {
+                if (!in.args.empty()) edge(in.bb_idx, in.args[0]);
+                if (in.args.size() >= 3) edge(in.bb_idx, in.args[1]);
+            } else if (in.rec_code == 12) {
+                if (in.args.size() >= 2) edge(in.bb_idx, in.args[1]);
+                for (const auto& c : in.switch_cases) edge(in.bb_idx, c.second);
+            }
+        }
+        std::vector<uint32_t> post;
+        std::vector<uint8_t> seen(n, 0);
+        std::vector<std::pair<uint32_t, size_t>> st{{0u, size_t{0}}};
+        seen[0] = 1;
+        while (!st.empty()) {
+            auto& [b, i] = st.back();
+            if (i < succ[b].size()) {
+                const uint32_t s = succ[b][i++];
+                if (!seen[s]) { seen[s] = 1; st.emplace_back(s, size_t{0}); }
+            } else {
+                post.push_back(b);
+                st.pop_back();
+            }
+        }
+        rpo_no.assign(n, ~0u);
+        for (size_t i = 0; i < post.size(); ++i) rpo_no[post[i]] = static_cast<uint32_t>(post.size() - 1 - i);
+        idom.assign(n, ~0u);
+        idom[0] = 0;
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (size_t i = post.size(); i-- > 0;) {
+                const uint32_t b = post[i];
+                if (b == 0) continue;
+                uint32_t d = ~0u;
+                for (uint32_t p : pred[b]) {
+                    if (idom[p] == ~0u) continue;
+                    if (d == ~0u) { d = p; continue; }
+                    uint32_t x = p;
+                    while (x != d) {
+                        while (rpo_no[x] > rpo_no[d]) x = idom[x];
+                        while (rpo_no[d] > rpo_no[x]) d = idom[d];
+                    }
+                }
+                if (d != idom[b]) { idom[b] = d; changed = true; }
+            }
+        }
+    }
+    bool before(uint32_t a, uint32_t b) const {  // does instruction a dominate instruction b?
+        const uint32_t ba = m.insts[a].bb_idx;
+        uint32_t bb = m.insts[b].bb_idx;
+        if (ba == bb) return a < b;
+        if (ba >= idom.size() || bb >= idom.size() || idom[ba] == ~0u || idom[bb] == ~0u) return false;
+        while (bb != 0 && bb != ba) bb = idom[bb];
+        return bb == ba;
+    }
+};
+
+// A pointer read back from a local struct becomes the pointer stored there. Baldur's Gate 3 passes its resources to
+// its functions in such a struct (LocalRsrc: textures, buffers and `threadgroup` arrays); with the functions inlined
+// the struct stays a local, and a Workgroup pointer cannot be stored in one in SPIR-V. A read is replaced when the
+// last write of the field is certain: it dominates the read, and every other write of the field dominates it.
+// A pointer store no read is left for goes away.
+void forward_local_pointers(AirModule& m) {
+    // An address in the local `root`: at off (span 0), or somewhere in [off, off + span) (an index that is not a
+    // constant, into an array of the struct).
+    struct Loc { uint32_t root; int64_t off, span; };
+    struct Access { uint32_t inst; int64_t off, size; };
+    constexpr int64_t kAll = int64_t{1} << 40;
+    std::unordered_map<uint32_t, Loc> loc;
+    std::unordered_map<uint32_t, uint32_t> def_rec;
+    for (const AirInst& in : m.insts) {
+        if (in.val_idx != ~0u) def_rec[in.val_idx] = in.rec_code;
+    }
+    auto const_int = [&](uint32_t v, int64_t& out) {
+        if (v >= m.values.size()) return false;
+        const AirValue& c = m.values[v];
+        if (c.kind != AirValue::Const || c.is_undef || c.ce_rec_code != 0 || c.type_id >= m.types.size() ||
+            m.types[c.type_id].kind != AirType::Int) {
+            return false;
+        }
+        out = c.is_null ? 0 : c.i_val;
+        return true;
+    };
+    auto is_pointer_type = [&](uint32_t t) { return t < m.types.size() && m.types[t].kind == AirType::Pointer; };
+    auto is_pointer = [&](uint32_t v) {  // (an alloca's or a GEP's value does not carry a pointer type)
+        if (v >= m.values.size()) return false;
+        if (m.values[v].kind == AirValue::Global) return true;
+        if (const auto it = def_rec.find(v); it != def_rec.end() && (it->second == 19 || it->second == 43)) return true;
+        return is_pointer_type(m.values[v].type_id);
+    };
+    auto gep_offset = [&](const AirInst& in, int64_t& off, int64_t& span) {
+        uint32_t t = in.explicit_type;
+        for (size_t i = 1; i < in.args.size(); ++i) {
+            int64_t c = 0;
+            if (!const_int(in.args[i], c)) {
+                if (i == 1 || t >= m.types.size() || m.types[t].kind != AirType::Array) return false;
+                span = static_cast<int64_t>(air_type_byte_size(m, t));
+                return true;  // the indices after it stay inside the element
+            }
+            if (i == 1) {
+                off += c * static_cast<int64_t>(air_type_byte_size(m, t));
+                continue;
+            }
+            if (t >= m.types.size()) return false;
+            const AirType& ty = m.types[t];
+            if (ty.kind == AirType::Struct) {
+                if (c < 0 || static_cast<size_t>(c) >= ty.elems.size()) return false;
+                off += static_cast<int64_t>(air_struct_field_offset(m, t, static_cast<uint32_t>(c)));
+                t = ty.elems[static_cast<size_t>(c)];
+            } else if ((ty.kind == AirType::Array || ty.kind == AirType::Vector) && !ty.elems.empty()) {
+                t = ty.elems[0];
+                off += c * static_cast<int64_t>(air_type_byte_size(m, t));
+            } else {
+                return false;
+            }
+        }
+        return true;
+    };
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (const AirInst& in : m.insts) {
+            if (in.val_idx == ~0u || loc.count(in.val_idx)) continue;
+            if (in.rec_code == 19 /* ALLOCA */) {
+                loc[in.val_idx] = {in.val_idx, 0, 0};
+                changed = true;
+            } else if (!in.args.empty() && ((in.rec_code == 3 && in.op_kind == 11 /* BITCAST */) || in.rec_code == 43)) {
+                const auto it = loc.find(in.args[0]);
+                if (it == loc.end()) continue;
+                Loc l = it->second;
+                int64_t c = 0;
+                if (in.rec_code == 43 && l.span == 0) {
+                    if (!gep_offset(in, l.off, l.span)) l = {l.root, -kAll, 2 * kAll};
+                } else if (in.rec_code == 43 && !(in.args.size() > 1 && const_int(in.args[1], c) && c == 0)) {
+                    l = {l.root, -kAll, 2 * kAll};
+                }
+                loc[in.val_idx] = l;
+                changed = true;
+            }
+        }
+    }
+    if (loc.empty()) return;
+
+    // metal::array_ref<texture> steps over a local [N x ptr] as objects { ptr }: the same addresses as steps of ptr,
+    // which the lowering can index.
+    for (AirInst& in : m.insts) {
+        if (in.rec_code != 43 || in.args.size() < 3) continue;
+        const auto it = loc.find(in.args[0]);
+        if (it == loc.end()) continue;
+        const uint32_t lt = m.values[it->second.root].local_alloca_elem_air_type;
+        if (lt >= m.types.size() || m.types[lt].kind != AirType::Array || m.types[lt].elems.empty() ||
+            !is_pointer_type(m.types[lt].elems[0]) || is_pointer_type(in.explicit_type)) {
+            continue;
+        }
+        uint32_t t = in.explicit_type;
+        size_t used = 2;
+        int64_t c = 0;
+        while (t < m.types.size() && m.types[t].kind == AirType::Struct && m.types[t].elems.size() == 1 &&
+               used < in.args.size() && const_int(in.args[used], c) && c == 0) {
+            t = m.types[t].elems[0];
+            ++used;
+        }
+        if (used != in.args.size() || !is_pointer_type(t)) continue;
+        in.explicit_type = t;
+        in.args.resize(2);
+    }
+
+    std::unordered_map<uint32_t, std::vector<Access>> reads, writes;  // by local
+    std::unordered_set<uint32_t> escaped;
+    auto access = [&](std::unordered_map<uint32_t, std::vector<Access>>& to, uint32_t inst, const Loc& l, int64_t size) {
+        to[l.root].push_back(size < 0    ? Access{inst, -kAll, 2 * kAll}
+                             : l.span == 0 ? Access{inst, l.off, size}
+                                           : Access{inst, l.off, l.span});
+    };
+    bool any = false;
+    for (uint32_t i = 0; i < m.insts.size(); ++i) {
+        const AirInst& in = m.insts[i];
+        if (in.rec_code == 11 || in.rec_code == 12) continue;
+        for (const auto& inc : in.phi_incoming) {
+            if (inc.first < 0) continue;
+            if (const auto it = loc.find(static_cast<uint32_t>(inc.first)); it != loc.end()) escaped.insert(it->second.root);
+        }
+        const std::string* name = in.rec_code == 34 && in.callee_val_idx < m.values.size() ? &m.values[in.callee_val_idx].name : nullptr;
+        for (size_t a = 0; a < in.args.size(); ++a) {
+            const auto it = loc.find(in.args[a]);
+            if (it == loc.end() || in.rec_code == 19) continue;
+            const Loc& l = it->second;
+            if (in.val_idx != ~0u && loc.count(in.val_idx) && a == 0) continue;  // a cast or GEP of it
+            if (in.rec_code == 20 && a == 0) {
+                access(reads, i, l, static_cast<int64_t>(air_type_byte_size(m, in.explicit_type)));
+                any = any || is_pointer_type(in.explicit_type);
+            } else if ((in.rec_code == 44 || in.rec_code == 24) && a == 0) {
+                access(writes, i, l, is_pointer(in.args[1]) ? 8 : static_cast<int64_t>(air_type_byte_size(m, m.values[in.args[1]].type_id)));
+            } else if (name && (name->rfind("llvm.lifetime.", 0) == 0 || name->rfind("llvm.dbg.", 0) == 0)) {
+                // no access
+            } else if (name && a < 2 && (name->rfind("llvm.memcpy.", 0) == 0 || (a == 0 && name->rfind("llvm.memset.", 0) == 0))) {
+                int64_t n = -1;
+                if (in.args.size() < 3 || !const_int(in.args[2], n)) n = -1;
+                access(a == 0 ? writes : reads, i, l, n);
+            } else {
+                escaped.insert(l.root);
+            }
+        }
+    }
+    if (!any) return;
+
+    const RtDominance dom(m);
+    auto overlaps = [](const Access& x, int64_t off, int64_t size) { return x.off < off + size && off < x.off + x.size; };
+    auto is_memcpy = [&](const AirInst& in) {
+        return in.rec_code == 34 && in.callee_val_idx < m.values.size() && m.values[in.callee_val_idx].name.rfind("llvm.memcpy.", 0) == 0;
+    };
+    // The pointer in the 8 bytes at (root, off) when instruction `at` runs; ~0u = not certain.
+    auto resolve = [&](auto&& self, uint32_t root, int64_t off, uint32_t at, int depth) -> uint32_t {
+        if (escaped.count(root) || depth > 8) return ~0u;
+        const auto wit = writes.find(root);
+        if (wit == writes.end()) return ~0u;
+        const Access* last = nullptr;
+        for (const Access& w : wit->second) {
+            if (!overlaps(w, off, 8)) continue;
+            if (!last || dom.before(last->inst, w.inst)) last = &w;
+        }
+        if (!last || !dom.before(last->inst, at)) return ~0u;
+        for (const Access& w : wit->second) {
+            if (&w != last && overlaps(w, off, 8) && !dom.before(w.inst, last->inst)) return ~0u;
+        }
+        const AirInst& w = m.insts[last->inst];
+        if (w.rec_code == 44 || w.rec_code == 24) {
+            const auto to = loc.find(w.args[0]);
+            return to->second.span == 0 && last->off == off && last->size == 8 && is_pointer(w.args[1]) ? w.args[1] : ~0u;
+        }
+        if (!is_memcpy(w) || last->size >= kAll || last->off > off || last->off + last->size < off + 8) return ~0u;
+        const auto src = loc.find(w.args[1]), to = loc.find(w.args[0]);
+        if (src == loc.end() || src->second.span != 0 || to->second.span != 0) return ~0u;
+        return self(self, src->second.root, src->second.off + (off - last->off), last->inst, depth + 1);
+    };
+    std::unordered_map<uint32_t, uint32_t> renamed;
+    std::vector<uint8_t> gone(m.insts.size(), 0);
+    for (uint32_t i = 0; i < m.insts.size(); ++i) {
+        const AirInst& in = m.insts[i];
+        if (in.rec_code != 20 || in.args.empty() || !is_pointer_type(in.explicit_type)) continue;
+        const auto it = loc.find(in.args[0]);
+        if (it == loc.end() || it->second.span != 0) continue;
+        const uint32_t v = resolve(resolve, it->second.root, it->second.off, i, 0);
+        if (v == ~0u || v == in.val_idx) continue;
+        renamed[in.val_idx] = v;
+        gone[i] = 1;
+    }
+    if (renamed.empty()) return;
+    auto still_read = [&](auto&& self, uint32_t root, int64_t off, int depth) -> bool {
+        if (escaped.count(root) || depth > 8) return true;
+        const auto rit = reads.find(root);
+        if (rit == reads.end()) return false;
+        for (const Access& r : rit->second) {
+            if (gone[r.inst] || !overlaps(r, off, 8)) continue;
+            const AirInst& in = m.insts[r.inst];
+            const auto dst = is_memcpy(in) ? loc.find(in.args[0]) : loc.end();
+            if (dst == loc.end() || dst->second.span != 0 || r.size >= kAll || loc.find(in.args[1])->second.span != 0) return true;
+            if (self(self, dst->second.root, dst->second.off + (off - r.off), depth + 1)) return true;
+        }
+        return false;
+    };
+    for (const auto& [root, list] : writes) {
+        for (const Access& w : list) {
+            const AirInst& in = m.insts[w.inst];
+            if ((in.rec_code == 44 || in.rec_code == 24) && w.size == 8 && is_pointer(in.args[1]) &&
+                !still_read(still_read, root, w.off, 0)) {
+                gone[w.inst] = 1;
+            }
+        }
+    }
+    size_t n = 0;
+    for (size_t i = 0; i < m.insts.size(); ++i) {
+        if (gone[i]) continue;
+        if (n != i) m.insts[n] = std::move(m.insts[i]);
+        ++n;
+    }
+    m.insts.resize(n);
+    rename_values(m, renamed);
+    // Addresses nothing uses any more.
+    for (bool changed = true; changed;) {
+        changed = false;
+        std::unordered_set<uint32_t> used;
+        for (const AirInst& in : m.insts) {
+            used.insert(in.args.begin(), in.args.end());  // (a branch's block numbers only keep more)
+            for (const auto& inc : in.phi_incoming) {
+                if (inc.first >= 0) used.insert(static_cast<uint32_t>(inc.first));
+            }
+        }
+        const size_t before = m.insts.size();
+        m.insts.erase(std::remove_if(m.insts.begin(), m.insts.end(), [&](const AirInst& in) {
+            return (in.rec_code == 43 || (in.rec_code == 3 && in.op_kind == 11)) && loc.count(in.val_idx) && !used.count(in.val_idx);
+        }), m.insts.end());
+        changed = m.insts.size() != before;
+    }
+}
+
+}  // namespace
+
+bool inline_module_functions(AirModule& k, const MetallibFunction& fn, std::string& err) {
+    const uint32_t first_local = k.first_local_value;
+    auto is_own_call = [&](const AirInst& in) {
+        if (in.rec_code != 34 /* CALL */ || in.callee_val_idx >= first_local) return false;
+        const AirValue& cv = k.values[in.callee_val_idx];
+        // irconverter_discard has a lowering of its own (call_irconverter_discard).
+        return rt_is_function(k, cv) && cv.init_id == 0 && in.callee_val_idx != k.entry_fn_val_idx &&
+               cv.name != "irconverter_discard";
+    };
+    if (std::none_of(k.insts.begin(), k.insts.end(), is_own_call)) return true;
+
+    constexpr size_t kMaxValues = 1u << 20;  // a module that inlines without end (a function that calls itself)
+    std::unordered_map<uint32_t, RtCallable> bodies;  // by function value
+    std::unordered_map<uint32_t, uint32_t> renamed;   // value of an inlined call -> the value it returned
+    const std::vector<RtCallable> no_linked;
+    std::unordered_map<std::string, uint32_t> no_decls;
+    uint32_t n_inlined = 0;
+    RtEditor ed(k);
+    RtCtx x{k, ed, no_linked, no_decls, 0, 0, 0, 0};
+    // The copied blocks and the rest of the split block follow the call's block, so one walk in block order also
+    // meets the calls a copied body brings.
+    for (size_t oi = 0; oi < ed.order.size(); ++oi) {
+        const uint32_t key = ed.order[oi];
+        for (size_t pos = 0; pos < ed.blocks[key].size(); ++pos) {
+            if (!is_own_call(ed.blocks[key][pos])) continue;
+            const uint32_t callee = ed.blocks[key][pos].callee_val_idx;
+            auto it = bodies.find(callee);
+            if (it == bodies.end()) {
+                RtCallable c;
+                c.name = k.values[callee].name;
+                if (!decode_air_module(fn, c.mod, err, callee)) {
+                    err = "function " + c.name + ": " + err;
+                    return false;
+                }
+                // The same module read again: the module-level ids are the caller's.
+                if (c.mod.first_local_value != first_local || c.mod.types.size() > k.types.size()) {
+                    err = "function " + c.name + ": its module-level values differ from the entry function's";
+                    return false;
+                }
+                c.first_local = first_local;
+                c.type_map.resize(c.mod.types.size());
+                for (uint32_t t = 0; t < c.type_map.size(); ++t) c.type_map[t] = t;
+                c.value_map.resize(first_local);
+                for (uint32_t v = 0; v < first_local; ++v) c.value_map[v] = v;
+                c.fn_val = callee;
+                const AirType& ft = k.types[k.values[callee].type_id];
+                c.ret_type = ft.elems[0];
+                c.param_types.assign(ft.elems.begin() + 1, ft.elems.end());
+                it = bodies.emplace(callee, std::move(c)).first;
+            }
+            if (!rt_inline(x, key, pos, it->second, err, &renamed)) return false;
+            ++n_inlined;
+            if (k.values.size() > kMaxValues) {
+                err = "inlining the module's own functions does not end (" + it->second.name + ")";
+                return false;
+            }
+            break;  // the rest of this block is in a block of its own now
+        }
+    }
+    ed.commit();
+    rename_values(k, renamed);
+    forward_local_pointers(k);
+    MLR_LOGD("AIR2SPV", "%s: %u calls of %zu functions of the module inlined, %zu instructions", fn.name.c_str(),
+             n_inlined, bodies.size(), k.insts.size());
+    return true;
+}
+
+void split_resource_array_params(AirModule& m) {
+    std::vector<AirInst> head;
+    std::unordered_map<uint32_t, uint32_t> renamed;
+    uint32_t next_arg = 0;
+    for (const AirParamMeta& pm : m.param_meta) next_arg = std::max(next_arg, pm.arg_idx + 1);
+    for (const AirValue& v : m.values) {
+        if (v.kind == AirValue::Param) next_arg = std::max(next_arg, v.param_idx + 1);
+    }
+    const size_t n_meta = m.param_meta.size();
+    for (size_t i = 0; i < n_meta; ++i) {
+        const AirParamMeta pm = m.param_meta[i];
+        const bool tex = pm.semantic == "air.texture";
+        if ((!tex && pm.semantic != "air.sampler") || pm.location_count > 128) continue;
+        uint32_t param = ~0u;
+        for (uint32_t v = m.first_local_value; v < m.values.size() && param == ~0u; ++v) {
+            if (m.values[v].kind == AirValue::Param && m.values[v].param_idx == pm.arg_idx) param = v;
+        }
+        // A single texture or sampler is a pointer in addrspace(1) / (2); the array is passed by a thread pointer.
+        if (param == ~0u || m.values[param].type_id >= m.types.size() ||
+            m.types[m.values[param].type_id].kind != AirType::Pointer || m.types[m.values[param].type_id].addrspace != 0) {
+            continue;
+        }
+        AirType handle;
+        handle.kind = AirType::Pointer;
+        handle.is_opaque_ptr = true;
+        handle.addrspace = tex ? 1 : 2;
+        const uint32_t t_handle = rt_type(m, handle);
+        AirType list;
+        list.kind = AirType::Array;
+        list.count = pm.location_count;
+        list.elems = {t_handle};
+        uint32_t t_list = rt_type(m, list);
+        const uint32_t t_i32 = rt_scalar(m, AirType::Int, 32);
+        // The type the function indexes it as ({ [N x { ptr }] } for metal::array<texture2d<...>, N>), when it is one
+        // array of N handles under structs of one member. `steps`: per level, is it the array?
+        auto shape_of = [&](uint32_t t, std::vector<bool>& steps) {
+            bool seen = false;
+            while (t < m.types.size() && steps.size() < 8) {
+                const AirType& ty = m.types[t];
+                if (ty.kind == AirType::Pointer) return seen;
+                if (ty.kind == AirType::Array && !seen && ty.count == pm.location_count && !ty.elems.empty()) {
+                    seen = true;
+                    steps.push_back(true);
+                } else if (ty.kind == AirType::Struct && ty.elems.size() == 1) {
+                    steps.push_back(false);
+                } else {
+                    return false;
+                }
+                t = ty.elems[0];
+            }
+            return false;
+        };
+        std::vector<bool> steps;
+        shape_of(t_list, steps);
+        std::unordered_set<uint32_t> same{param};
+        for (const AirInst& in : m.insts) {
+            if (in.args.empty() || !same.count(in.args[0])) continue;
+            if (in.rec_code == 3 && in.op_kind == 11 /* BITCAST */) same.insert(in.val_idx);
+            if (in.rec_code != 43 /* GEP */) continue;
+            std::vector<bool> s;
+            if (shape_of(in.explicit_type, s)) {
+                t_list = in.explicit_type;
+                steps = std::move(s);
+                break;
+            }
+        }
+        auto add = [&](AirValue::Kind kind, uint32_t type) {
+            AirValue v;
+            v.kind = kind;
+            v.type_id = type;
+            m.values.push_back(std::move(v));
+            return static_cast<uint32_t>(m.values.size() - 1);
+        };
+        AirInst local;
+        local.rec_code = 19 /* ALLOCA */;
+        local.op_kind = t_list;
+        local.explicit_type = t_i32;
+        local.val_idx = add(AirValue::Inst, t_i32);
+        m.values[local.val_idx].local_alloca_elem_air_type = t_list;
+        renamed[param] = local.val_idx;
+        const uint32_t zero = add(AirValue::Const, t_i32);
+        head.push_back(local);
+        for (uint32_t k = 0; k < pm.location_count; ++k) {
+            AirParamMeta one = pm;
+            one.arg_idx = next_arg++;
+            one.location_idx = pm.location_idx + k;
+            one.location_count = 1;
+            const uint32_t pv = add(AirValue::Param, t_handle);
+            m.values[pv].param_idx = one.arg_idx;
+            m.param_meta.push_back(std::move(one));
+            const uint32_t index = add(AirValue::Const, t_i32);
+            m.values[index].u_val = k;
+            m.values[index].i_val = k;
+            AirInst at, put;
+            at.rec_code = 43 /* GEP */;
+            at.op_kind = 1;
+            at.explicit_type = t_list;
+            at.args = {local.val_idx, zero};
+            for (const bool is_array : steps) at.args.push_back(is_array ? index : zero);
+            at.val_idx = add(AirValue::Inst, t_list);
+            put.rec_code = 44 /* STORE */;
+            put.val_idx = ~0u;
+            put.args = {at.val_idx, pv};
+            put.align = 8;
+            head.push_back(std::move(at));
+            head.push_back(std::move(put));
+        }
+    }
+    if (head.empty()) return;
+    rename_values(m, renamed);
+    m.insts.insert(m.insts.begin(), std::make_move_iterator(head.begin()), std::make_move_iterator(head.end()));
+}
+
+void canonical_calls(AirModule& m) {
+    static const std::pair<const char*, const char*> kNames[] = {
+        {"air.sample_depth_2d.f32", "air.sample_texture_2d.v4f32"},
+        {"air.sample_depth_2d_array.f32", "air.sample_texture_2d_array.v4f32"},
+        {"air.gather_depth_2d.v4f32", "air.gather_texture_2d.v4f32"},
+        {"air.gather_depth_2d_array.v4f32", "air.gather_texture_2d_array.v4f32"},
+        {"air.read_depth_2d.f32", "air.read_texture_2d.v4f32"},
+        {"air.read_depth_2d_array.f32", "air.read_texture_2d_array.v4f32"}};
+    std::unordered_map<uint32_t, uint32_t> colour;  // declaration -> the colour function's
+    const size_t n_values = m.values.size();
+    for (uint32_t v = 0; v < n_values; ++v) {
+        if (!rt_is_function(m, m.values[v]) || m.values[v].init_id == 0) continue;
+        for (const auto& [depth, col] : kNames) {
+            if (m.values[v].name != depth) continue;
+            AirValue d = m.values[v];
+            d.name = col;
+            colour[v] = static_cast<uint32_t>(m.values.size());
+            m.values.push_back(std::move(d));
+            break;
+        }
+    }
+    static const std::string kBroadcast = "air.simd_broadcast.";  // (not simd_broadcast_first)
+    for (uint32_t v = 0; v < n_values; ++v) {
+        AirValue& d = m.values[v];
+        if (d.name.rfind(kBroadcast, 0) == 0 && rt_is_function(m, d) && d.init_id != 0) {
+            d.name = "air.simd_shuffle." + d.name.substr(kBroadcast.size());
+        }
+    }
+    if (colour.empty()) return;
+    for (AirInst& in : m.insts) {
+        if (in.rec_code != 34 /* CALL */) continue;
+        const auto it = colour.find(in.callee_val_idx);
+        if (it == colour.end()) continue;
+        // (texture, sampler, i32 1, coordinate, ...); a read has no sampler.
+        const size_t at = m.values[in.callee_val_idx].name.rfind("air.read_", 0) == 0 ? 1 : 2;
+        if (in.args.size() < at + 4 || in.args[at] >= m.values.size()) continue;
+        const AirValue& one = m.values[in.args[at]];  // 1 in every call seen; another value is left to fail
+        if (one.kind != AirValue::Const || one.is_null || one.is_undef || one.u_val != 1) continue;
+        // A gather's last argument (0) lands where the colour gather names its component: red.
+        in.args.erase(in.args.begin() + static_cast<std::ptrdiff_t>(at));
+        in.callee_val_idx = it->second;
+    }
+}
+
+// Rewrites a kernel that traces rays or calls through function pointers (see the top of this file).
+// Returns false with `err` set when something it meets is outside what the game's shaders were seen to do.
+// `uses` (optional): per linked function, how many copies of its body the kernel got (0 = no call reaches it).
+bool rt_link(AirModule& k, const std::vector<const MetallibFunction*>& linked, std::string& err,
+             std::vector<uint32_t>* uses) {
+    if (uses) uses->assign(linked.size(), 0);
+    auto kind_of = [&](const AirInst& in) -> int {  // 1 intersect, 2 indirect call, 0 neither
+        if (in.rec_code != 34 /* CALL */ || in.callee_val_idx >= k.values.size()) return 0;
+        const AirValue& cv = k.values[in.callee_val_idx];
+        if (cv.kind == AirValue::Inst) return 2;  // the callee is a computed value: a function pointer
+        return cv.kind == AirValue::Global && cv.name.rfind("air.intersect.", 0) == 0 ? 1 : 0;
+    };
+    bool needed = false;
+    for (const AirInst& in : k.insts) needed = needed || kind_of(in) != 0;
+    if (!needed) return true;
+
+    std::unordered_map<std::string, uint32_t> decls;
+    for (uint32_t i = 0; i < k.values.size(); ++i) {
+        if (rt_is_function(k, k.values[i]) && k.values[i].init_id != 0) decls.emplace(k.values[i].name, i);
+    }
+    std::vector<RtCallable> fns(linked.size());
+    for (size_t i = 0; i < linked.size(); ++i) {
+        if (!rt_import(k, *linked[i], fns[i], decls, err)) return false;
+    }
+    RtEditor ed(k);
+    RtCtx x{k, ed, fns, decls, rt_scalar(k, AirType::Void, 0), rt_scalar(k, AirType::Int, 1),
+            rt_scalar(k, AirType::Int, 32), rt_scalar(k, AirType::Float, 32)};
+    x.use_count.assign(fns.size(), 0);
+    for (const auto& b : ed.blocks) {
+        for (const AirInst& in : b) x.note(in);
+    }
+
+    // One rewrite per pass, then look again: a rewrite moves instructions between blocks, and an inlined body
+    // brings calls of its own (an intersection function calls the any-hit function through a pointer).
+    for (int pass = 0; pass < 100000; ++pass) {
+        bool changed = false;
+        for (size_t oi = 0; oi < ed.order.size() && !changed; ++oi) {
+            const uint32_t key = ed.order[oi];
+            for (size_t pos = 0; pos < ed.blocks[key].size() && !changed; ++pos) {
+                const AirInst& in = ed.blocks[key][pos];
+                const int kind = kind_of(in);
+                if (kind == 1) {
+                    if (!rt_expand_intersect(x, key, pos, err)) return false;
+                    ++x.n_traces;
+                    changed = true;
+                } else if (kind == 2) {
+                    rt_expand_indirect(x, key, pos);
+                    changed = true;
+                } else if (in.rec_code == 34) {
+                    for (size_t i = 0; i < fns.size(); ++i) {
+                        if (fns[i].fn_val != in.callee_val_idx) continue;
+                        if (!rt_inline(x, key, pos, fns[i], err)) return false;
+                        ++x.n_inlined;
+                        ++x.use_count[i];
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!changed) {
+            ed.commit();
+            if (uses) *uses = x.use_count;
+            uint32_t unused = 0;
+            for (uint32_t n : x.use_count) unused += n == 0;
+            // An indirect call that no linked function fits does nothing, and a linked function no call reaches
+            // is dead weight: neither is an error by itself, both are worth seeing.
+            MLR_LOGI("AIR2SPV", "ray tracing rewrite: %u traces, %u indirect calls (%u with no linked function of "
+                     "that signature), %u bodies inlined, %zu functions linked (%u never called), %zu instructions",
+                     x.n_traces, x.n_indirect, x.n_orphan, x.n_inlined, fns.size(), unused, k.insts.size());
+            return true;
+        }
+    }
+    err = "ray tracing rewrite does not terminate (a linked function calls itself?)";
+    return false;
+}
+
+// Metal Shader Converter vertex functions with a stage-in function (RoboCop: Rogue City, UE5): the vertex function
+// does not read [[stage_in]] attributes itself; it calls
+//   %struct.stageInResultStruct @<name>.MTL_VISIBLE_FN_REF(ptr addrspace(2) vertex buffer table, i32 vertex id,
+//                                                          i32 instance id - base instance, i32 base instance)
+// a declaration in section "air.externally_defined" that !air.visible_function_references names <name>. The game makes
+// that function at run time from its vertex layout (IRMetalLibSynthesizeStageInFunction) and gives it to the pipeline
+// with -[MTLRenderPipelineDescriptor setVertexLinkedFunctions:]. Each call gets a copy of its body, as rt_link does for
+// the ray tracing functions; the body reads the attributes from the buffers the table names.
+bool stage_in_link(AirModule& k, const std::vector<const MetallibFunction*>& linked, std::string& err,
+                   std::vector<uint32_t>* uses) {
+    if (uses) uses->assign(linked.size(), 0);
+    static constexpr char kRef[] = ".MTL_VISIBLE_FN_REF";
+    constexpr size_t kRefLen = sizeof(kRef) - 1;
+    // The <name> a call reaches through an external visible function reference; "" = not such a call.
+    auto ref_of = [&](const AirInst& in) -> std::string {
+        if (in.rec_code != 34 /* CALL */ || in.callee_val_idx >= k.values.size()) return {};
+        const AirValue& cv = k.values[in.callee_val_idx];
+        if (!rt_is_function(k, cv) || cv.name.size() <= kRefLen ||
+            cv.name.compare(cv.name.size() - kRefLen, kRefLen, kRef) != 0) {
+            return {};
+        }
+        return cv.name.substr(0, cv.name.size() - kRefLen);
+    };
+    bool needed = false;
+    for (const AirInst& in : k.insts) {
+        if (!ref_of(in).empty()) {
+            needed = true;
+            break;
+        }
+    }
+    if (!needed || linked.empty()) return true;  // nothing to link, or nothing linked: the call stays (unsupported)
+
+    std::unordered_map<std::string, uint32_t> decls;
+    for (uint32_t i = 0; i < k.values.size(); ++i) {
+        if (rt_is_function(k, k.values[i]) && k.values[i].init_id != 0) decls.emplace(k.values[i].name, i);
+    }
+    std::vector<RtCallable> fns(linked.size());
+    for (size_t i = 0; i < linked.size(); ++i) {
+        if (!rt_import(k, *linked[i], fns[i], decls, err)) return false;
+    }
+    // The function a reference names: by the library's function name, else by the name of the function in its own
+    // module, else the only linked function (Metal itself matches by name; the converter's libraries hold one function).
+    auto pick = [&](const std::string& want) -> size_t {
+        for (size_t i = 0; i < fns.size(); ++i) {
+            if (fns[i].name == want) return i;
+        }
+        for (size_t i = 0; i < fns.size(); ++i) {
+            const AirModule& s = fns[i].mod;
+            if (s.entry_fn_val_idx < s.values.size() && s.values[s.entry_fn_val_idx].name == want) return i;
+        }
+        return fns.size() == 1 ? 0 : fns.size();
+    };
+    RtEditor ed(k);
+    RtCtx x{k, ed, fns, decls, rt_scalar(k, AirType::Void, 0), rt_scalar(k, AirType::Int, 1),
+            rt_scalar(k, AirType::Int, 32), rt_scalar(k, AirType::Float, 32)};
+    x.use_count.assign(fns.size(), 0);
+    std::string names;  // "<reference> -> <linked function>" of each name met, for the log
+    for (int pass = 0; pass < 10000; ++pass) {
+        bool changed = false;
+        for (size_t oi = 0; oi < ed.order.size() && !changed; ++oi) {
+            const uint32_t key = ed.order[oi];
+            for (size_t pos = 0; pos < ed.blocks[key].size() && !changed; ++pos) {
+                const AirInst& in = ed.blocks[key][pos];
+                const std::string want = ref_of(in);
+                if (want.empty()) continue;
+                const size_t i = pick(want);
+                if (i == fns.size()) {
+                    err = "stage-in: the vertex function calls " + want + ", none of the " +
+                          std::to_string(fns.size()) + " linked functions has that name";
+                    return false;
+                }
+                const RtCallable& c = fns[i];
+                if (in.val_idx != ~0u && !rt_same_type(k, in.explicit_type, c.ret_type)) {
+                    err = "stage-in: " + c.name + " returns type " + std::to_string(c.ret_type) +
+                          ", the vertex function's call of " + want + " expects type " +
+                          std::to_string(in.explicit_type);
+                    return false;
+                }
+                for (size_t p = 0; p < in.args.size() && p < c.param_types.size(); ++p) {
+                    if (in.args[p] >= k.values.size() || !x.fits_param(c.param_types[p], in.args[p])) {
+                        err = "stage-in: argument " + std::to_string(p) + " of the call of " + want +
+                              " does not fit parameter " + std::to_string(p) + " of " + c.name;
+                        return false;
+                    }
+                }
+                if (x.use_count[i] == 0) names += (names.empty() ? "" : ", ") + want + " -> " + c.name;
+                if (!rt_inline(x, key, pos, c, err)) return false;
+                ++x.n_inlined;
+                ++x.use_count[i];
+                changed = true;
+            }
+        }
+        if (!changed) {
+            ed.commit();
+            if (uses) *uses = x.use_count;
+            MLR_LOGI("AIR2SPV", "stage-in link: %u calls replaced by the body of %s (%zu functions linked), %zu "
+                     "instructions", x.n_inlined, names.c_str(), fns.size(), k.insts.size());
+            return true;
+        }
+    }
+    err = "stage-in link does not terminate (the stage-in function calls itself?)";
+    return false;
+}
+
+}  // namespace machlator::gfx::metal::air

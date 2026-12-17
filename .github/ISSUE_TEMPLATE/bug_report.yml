@@ -1,0 +1,40 @@
+name: Bug report
+description: A game does not start, crashes, or draws wrongly
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing Machlator. Please **attach the log**: it already names the Machlator version, the phone, its
+        processor, GPU and driver, so you do not have to type them. Never attach game files.
+  - type: input
+    id: game
+    attributes:
+      label: Game
+      description: Title, version, and where it came from (Steam / Epic / GOG download, .dmg, copied folder)
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: |
+        What you did, what you expected, what happened instead. Screenshots are welcome.
+        If there is no log (the launcher itself fails, or a download or an install does), add the Machlator version
+        and the phone model here.
+    validations:
+      required: true
+  - type: textarea
+    id: settings
+    attributes:
+      label: Settings changed from the defaults
+      description: Upscaler, frame generation, resolution, memory, CPU cores, debug options...
+  - type: textarea
+    id: log
+    attributes:
+      label: Log file
+      description: |
+        Attach machlator_<date>.log from the "logs" folder next to the game (the game's screen in the launcher can
+        share it). Drag the file here; do not paste it as text.
+    validations:
+      required: true

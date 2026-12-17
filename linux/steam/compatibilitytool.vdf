@@ -1,0 +1,13 @@
+"compatibilitytools"
+{
+	"compat_tools"
+	{
+		"machlator"
+		{
+			"install_path" "."
+			"display_name" "Machlator (macOS arm64)"
+			"from_oslist" "macos"
+			"to_oslist" "linux"
+		}
+	}
+}
