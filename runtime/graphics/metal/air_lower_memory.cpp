@@ -2248,6 +2248,96 @@ void AirLowering::lower_store(const AirInst& inst) {
                     !guarded_wg_store(pvi, std::vector<uint32_t>(leaf_depth, 0u), dst_et, bytes[0])) {
                     spv.emit_op(62 /* OpStore */, {dst_ptr, bytes[0]});
                 }
+            } else if (db == 16 && (vb == 32 || vb == 64)) {
+                // A wider value (e.g. <4 x half> = 64 bits or <2 x half> / u32 = 32 bits) stored into a 16-bit local
+                // element or vector/array of 16-bit elements (e.g. `store <4 x half> %v, ptr %alloca_v3f16`, where
+                // Metal's 3-component half3 occupies 8 bytes in memory and LLVM stores it as a 4-lane vector). Split
+                // into 16-bit lanes and write every lane that fits the local array/vector, matching the byte-split
+                // path above — writing only lane 0 left y/z uninitialized in No Man's Sky's terrain/PBR shaders.
+                std::vector<uint32_t> words32;
+                if (vb == 64) {
+                    uint32_t u64v = val_id;
+                    if (val_spv_t != t_u64) {
+                        u64v = spv.alloc_id();
+                        spv.emit_op(124 /* OpBitcast */, {t_u64, u64v, val_id});
+                    }
+                    uint32_t lo = 0, hi = 0;
+                    split_u64(u64v, lo, hi);
+                    words32.push_back(lo);
+                    words32.push_back(hi);
+                } else {
+                    uint32_t u32v = val_id;
+                    if (val_spv_t != t_u32) {
+                        u32v = spv.alloc_id();
+                        spv.emit_op(124 /* OpBitcast */, {t_u32, u32v, val_id});
+                    }
+                    words32.push_back(u32v);
+                }
+                const uint32_t u16_t = spv.type_int(16, 0);
+                const uint32_t half_cnt = vb / 16;
+                std::vector<uint32_t> lanes(half_cnt);
+                for (uint32_t k = 0; k < half_cnt; ++k) {
+                    const uint32_t ex = spv.alloc_id();
+                    spv.emit_op(203 /* OpBitFieldUExtract */,
+                                {t_u32, ex, words32[k / 2], spv.const_u32((k % 2) * 16), spv.const_u32(16)});
+                    const uint32_t h16 = spv.alloc_id();
+                    spv.emit_op(113 /* OpUConvert */, {u16_t, h16, ex});
+                    uint32_t lane = h16;
+                    if (dst_et != u16_t) {
+                        lane = spv.alloc_id();
+                        spv.emit_op(124 /* OpBitcast */, {dst_et, lane, h16});
+                    }
+                    lanes[k] = lane;
+                }
+                bool wrote_multi = false;
+                if (auto pit = local_paths.find(pvi); pit != local_paths.end()) {
+                    LocalPtrPath bp = pit->second;
+                    uint32_t cur_air = local_ptrs[pvi].elem_air_type;
+                    for (uint32_t d = 0; d < leaf_depth && cur_air < mod.types.size(); ++d) {
+                        const auto& t = mod.types[cur_air];
+                        if (t.elems.empty()) break;
+                        bp.idxs.push_back(spv.const_u32(0));
+                        bp.idx_types.push_back(t_u32);
+                        bp.last_count = (t.kind == AirType::Array || t.kind == AirType::Vector) ? t.count : 0;
+                        bp.last_struct = t.kind == AirType::Struct ? cur_air : UINT32_MAX;
+                        bp.last_field = 0;
+                        cur_air = t.elems[0];
+                    }
+                    if (bp.last_count > 1 && !bp.idxs.empty()) {
+                        wrote_multi = true;
+                        const uint32_t base_i = index_u32(bp.idxs.back(), bp.idx_types.back());
+                        const uint32_t pt = spv.type_pointer(local_ptrs[pvi].storage, dst_et);
+                        const uint32_t write_cnt = std::min(half_cnt, bp.last_count);
+                        for (uint32_t k = 0; k < write_cnt; ++k) {
+                            if (k == 0) {
+                                if (!guarded_wg_store(pvi, std::vector<uint32_t>(leaf_depth, 0u), dst_et, lanes[0])) {
+                                    spv.emit_op(62 /* OpStore */, {dst_ptr, lanes[0]});
+                                }
+                                continue;
+                            }
+                            const uint32_t sum = spv.alloc_id();
+                            spv.emit_op(128 /* OpIAdd */, {t_u32, sum, base_i, spv.const_u32(k)});
+                            const uint32_t idx_k = spv.alloc_id();
+                            spv.emit_op(12 /* OpExtInst */,
+                                        {t_u32, idx_k, glsl_ext, 38 /* UMin */, sum,
+                                         spv.const_u32(bp.last_count - 1)});
+                            std::vector<uint32_t> path_k = bp.idxs;
+                            path_k.back() = idx_k;
+                            std::vector<uint32_t> types_k = bp.idx_types;
+                            types_k.back() = t_u32;
+                            if (guarded_wg_store_path(pvi, bp.root, path_k, types_k, {}, dst_et, lanes[k])) continue;
+                            const uint32_t sp_k = spv.alloc_id();
+                            std::vector<uint32_t> ops{pt, sp_k, bp.root};
+                            ops.insert(ops.end(), path_k.begin(), path_k.end());
+                            spv.emit_op(65 /* OpAccessChain */, ops);
+                            spv.emit_op(62 /* OpStore */, {sp_k, lanes[k]});
+                        }
+                    }
+                }
+                if (!wrote_multi &&
+                    !guarded_wg_store(pvi, std::vector<uint32_t>(leaf_depth, 0u), dst_et, lanes[0])) {
+                    spv.emit_op(62 /* OpStore */, {dst_ptr, lanes[0]});
+                }
             } else {
                 fail_reason = "Mismatched local alloca OpStore type (dst " + std::to_string(db) + " bits, value " +
                               std::to_string(vb) + " bits)";
