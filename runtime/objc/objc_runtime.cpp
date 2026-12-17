@@ -194,36 +194,41 @@ void raw_map_put(RawMap* m, uintptr_t key, ObjcClass* value) {
     }
 }
 
+// Caller holds the map's write lock (the map and its `count` are written only there).
+void raw_map_grow_put(std::atomic<RawMap*>& slot, std::vector<RawMap*>& retired, uintptr_t key, ObjcClass* value) {
+    RawMap* m = slot.load(std::memory_order_relaxed);
+    if (m && (m->count + 1) * 2 <= m->mask + 1) {
+        raw_map_put(m, key, value);
+        return;
+    }
+    // Grow (or create) at load factor 1/2, so a probe always meets an empty slot quickly.
+    const uint64_t cap = m ? (m->mask + 1) * 2 : kRawMapMinCapacity;
+    uint32_t bits = 0;
+    while ((1ULL << bits) < cap) ++bits;
+    auto* n = static_cast<RawMap*>(std::calloc(1, offsetof(RawMap, entries) + sizeof(RawMapEntry) * (1ULL << bits)));
+    if (!n) {
+        // A missing entry would silently turn a guest class into a bogus host class: stop here, as alloc_object does.
+        MLR_LOGE(kTag, "calloc failed for a class map (%llu slots)", static_cast<unsigned long long>(cap));
+        std::abort();
+    }
+    n->mask = (1ULL << bits) - 1;
+    n->shift = 64 - bits;
+    if (m) {
+        for (uint64_t i = 0; i <= m->mask; ++i) {
+            const uintptr_t k = m->entries[i].key.load(std::memory_order_relaxed);
+            if (k) raw_map_put(n, k, m->entries[i].value.load(std::memory_order_relaxed));
+        }
+        retired.push_back(m);
+    }
+    slot.store(n, std::memory_order_release);
+    raw_map_put(n, key, value);
+}
+
 // Caller holds g_raw_mtx exclusively (and writes g_raw_class_map in the same critical section).
 void raw_map_set_locked(const void* raw, ObjcClass* host) {
     const auto key = reinterpret_cast<uintptr_t>(raw);
     if (key == 0) return;
-    RawMap* m = g_raw_map.load(std::memory_order_relaxed);
-    if (!m || (m->count + 1) * 2 > m->mask + 1) {
-        // Grow (or create) at load factor 1/2, so a probe always meets an empty slot quickly.
-        const uint64_t cap = m ? (m->mask + 1) * 2 : kRawMapMinCapacity;
-        uint32_t bits = 0;
-        while ((1ULL << bits) < cap) ++bits;
-        auto* n = static_cast<RawMap*>(
-            std::calloc(1, offsetof(RawMap, entries) + sizeof(RawMapEntry) * (1ULL << bits)));
-        if (!n) {
-            // A missing entry would silently turn a guest class into a bogus host class: stop here, as alloc_object does.
-            MLR_LOGE(kTag, "calloc failed for the raw class map (%llu slots)", static_cast<unsigned long long>(cap));
-            std::abort();
-        }
-        n->mask = (1ULL << bits) - 1;
-        n->shift = 64 - bits;
-        if (m) {
-            for (uint64_t i = 0; i <= m->mask; ++i) {
-                const uintptr_t k = m->entries[i].key.load(std::memory_order_relaxed);
-                if (k) raw_map_put(n, k, m->entries[i].value.load(std::memory_order_relaxed));
-            }
-            g_raw_map_retired.push_back(m);
-        }
-        g_raw_map.store(n, std::memory_order_release);
-        m = n;
-    }
-    raw_map_put(m, key, host);
+    raw_map_grow_put(g_raw_map, g_raw_map_retired, key, host);
 }
 
 // Host class of a raw guest class / metaclass pointer; nullptr when `p` is none (a host class, an object, nil).
@@ -250,6 +255,91 @@ ObjcClass* normalize_class(void* ptr) {
     if (it != g_raw_class_map.end()) return it->second;
     return static_cast<ObjcClass*>(ptr);
 }
+
+// --- The runtime's own classes ---------------------------------------------------------------------------------------
+// normalize_class() hands back a pointer it does not know unchanged: a raw class object of a guest image that was never
+// registered, or a stale value. The class-chain walks are the only code that dereferences a class pointer, so each step
+// asks this table first: reading `cur->methods` out of foreign bytes is a wrong answer at best, and an unmapped page is
+// how No Man's Sky 4.70 died in its first second - `mlr_objc_lookup_imp`, `cur->methods.find("level")`, with cur =
+// 0xaaab3f800000 (mac-experiment/recon/02-fault-2026-12-17.md). Classes are created at start-up and by
+// objc_allocateClassPair, never freed, so readers probe without a lock (like the raw-class map) and writers grow the
+// table under their own mutex.
+std::atomic<RawMap*> g_host_class_map{nullptr};
+std::vector<RawMap*> g_host_class_map_retired;  // replaced tables, kept alive for readers (written under the mutex)
+std::mutex g_host_class_mtx;
+
+void register_host_class(ObjcClass* cls) {
+    if (!cls) return;
+    std::lock_guard lock(g_host_class_mtx);
+    raw_map_grow_put(g_host_class_map, g_host_class_map_retired, reinterpret_cast<uintptr_t>(cls), cls);
+}
+
+namespace {
+// A chain step the runtime cannot take: `cur` is not one of its classes (raw guest metadata that never got normalized, a
+// stale pointer). The walk stops and the selector answers "not implemented"; logged once per (pointer, selector), up to
+// 64 per run - a game's first second is what matters. Called without g_objc_mtx held (it builds a string).
+void log_foreign_class(const void* self, const void* isa, const void* cur, const char* where, const char* op, int depth) {
+    static std::mutex s_mtx;
+    static std::unordered_set<std::string> s_seen;
+    char key[64];
+    std::snprintf(key, sizeof(key), "%p|%s", cur, op ? op : "?");
+    {
+        std::lock_guard lock(s_mtx);
+        if (s_seen.size() >= 64 || !s_seen.emplace(key).second) return;
+    }
+    MLR_LOGW(kTag, "ObjC lookup: '%s' on %p: %s is %p at depth %d, not a class the runtime created (isa %p) - the chain "
+             "stops there and the selector answers \"not implemented\"", op ? op : "?", self, where, cur, depth, isa);
+}
+
+// dispatch_class_of() could not name a receiver's class at all: it is not a host object of the runtime (no header in
+// front, so there is nothing to fall back on) or the header's class is not one of ours. Once per object.
+void log_no_host_class(const void* obj, const void* isa) {
+    static std::mutex s_mtx;
+    static std::unordered_set<const void*> s_seen;
+    {
+        std::lock_guard lock(s_mtx);
+        if (s_seen.size() >= 16 || !s_seen.insert(obj).second) return;
+    }
+    MLR_LOGW(kTag, "ObjC: receiver %p holds %p as its isa, which is no class of the runtime, and it has no header of "
+             "the runtime's either - messages to it answer \"not implemented\"", obj, isa);
+}
+
+// --- The isa the runtime wrote into memory of the game's own ---------------------------------------------------------
+// objc_constructInstance / object_setClass put an isa into memory the runtime did not allocate, so such an object has no
+// header to heal from when the game writes over that isa - which No Man's Sky 4.70 does: 1.0f over the low half of its
+// window's isa (mac-experiment/recon/02-fault-2026-12-17.md). The class each of those objects was given is remembered
+// here, and dispatch_class_of() puts it back. Bounded: a game with thousands of such objects keeps what it has.
+std::mutex g_guest_isa_mtx;
+std::unordered_map<const void*, ObjcClass*> g_guest_isa;
+constexpr size_t kGuestIsaMax = 4096;
+
+void remember_guest_isa(void* obj, ObjcClass* cls) {
+    if (!obj || !cls) return;
+    std::lock_guard lock(g_guest_isa_mtx);
+    if (g_guest_isa.size() >= kGuestIsaMax) return;
+    g_guest_isa[obj] = cls;
+}
+
+ObjcClass* guest_isa_of(const void* obj) {
+    std::lock_guard lock(g_guest_isa_mtx);
+    const auto it = g_guest_isa.find(obj);
+    return it == g_guest_isa.end() ? nullptr : it->second;
+}
+
+// The game wrote over a host object's isa slot; dispatch_class_of() put back the class the object was allocated with.
+// Once per object: a game that writes into an object's first bytes does it to one or two objects, not every message.
+void log_isa_repair(const void* obj, const void* isa, const void* cls) {
+    static std::mutex s_mtx;
+    static std::unordered_set<const void*> s_seen;
+    {
+        std::lock_guard lock(s_mtx);
+        if (s_seen.size() >= 16 || !s_seen.insert(obj).second) return;
+    }
+    const auto* const c = static_cast<const ObjcClass*>(cls);
+    MLR_LOGW(kTag, "ObjC: the game wrote over the isa of object %p (it holds %p, not a class); the class the object was "
+             "allocated with is back in place (%p, %s)", obj, isa, cls, (c && c->name) ? c->name : "?");
+}
+}  // namespace
 
 // Superclass link read without g_objc_mtx (isKindOfClass on the new paths). The links are written only while an
 // image's metadata is registered (register_macho_objc_metadata stores them with release), never torn on AArch64.
@@ -509,6 +599,21 @@ IMP unimplemented_imp() { return reinterpret_cast<IMP>(&mlr_objc_unimplemented_s
 
 }  // namespace
 
+// True for a class object the runtime created itself (register_class, the NSObject roots, objc_allocateClassPair).
+// normalize_class() hands back a pointer it does not know unchanged (a raw class object of a guest image, a stale
+// value); the class-chain walks ask this before they read `cls->methods`, so foreign memory is never read as a class.
+bool is_host_class(const void* p) {
+    const RawMap* m = g_host_class_map.load(std::memory_order_acquire);
+    if (!m || !p) return false;
+    const auto key = reinterpret_cast<uintptr_t>(p);
+    for (uint64_t i = raw_map_slot(m, key);; i = (i + 1) & m->mask) {
+        const RawMapEntry& e = m->entries[i];
+        const uintptr_t k = e.key.load(std::memory_order_acquire);
+        if (k == key) return true;
+        if (k == 0) return false;
+    }
+}
+
 ImpCacheStats imp_cache_stats() {
     ImpCacheStats s;
     s.slow_lookups = g_imp_slow_lookups.load(std::memory_order_relaxed);
@@ -543,6 +648,7 @@ ObjcClass* register_class(const char* name, ObjcClass* superclass, size_t instan
     meta->isa = g_ns_object_meta ? g_ns_object_meta : meta;
     meta->instance_size = sizeof(ObjcClass);
     meta->stats_index = g_next_stats_index.fetch_add(1, std::memory_order_relaxed);
+    register_host_class(meta);
 
     auto* cls = new ObjcClass();
     cls->name = meta->name;
@@ -550,6 +656,7 @@ ObjcClass* register_class(const char* name, ObjcClass* superclass, size_t instan
     cls->superclass = superclass;
     cls->instance_size = instance_size;
     cls->stats_index = g_next_stats_index.fetch_add(1, std::memory_order_relaxed);
+    register_host_class(cls);
 
     g_classes.emplace(cls->name, cls);
     return cls;
@@ -743,6 +850,11 @@ HostObjHeader* header_of(ObjcObject* obj) {
 // branches to the IMP, so the stub's LR is the instruction after the caller's bl) and the thread. Runs on every such
 // message, so the "already logged" check stays cheap (pointer pair, no string building). The receiver is checked
 // before its isa is read: the slow path also hands this IMP to receivers that are no heap object at all.
+namespace {
+// The class a method lookup starts from (heals an isa the game wrote over); defined with the object helpers below.
+ObjcClass* dispatch_class_of(ObjcObject* obj);
+}  // namespace
+
 extern "C" void mlr_objc_log_unimplemented(void* self, SEL op, void* caller) {
     struct PairHash {
         size_t operator()(const std::pair<const void*, const void*>& p) const noexcept {
@@ -753,8 +865,9 @@ extern "C" void mlr_objc_log_unimplemented(void* self, SEL op, void* caller) {
     static std::unordered_set<std::pair<const void*, const void*>, PairHash> s_warned;
     const bool valid = is_valid_heap_objc_ptr(self);
     const ObjcObject* obj = static_cast<const ObjcObject*>(self);
-    const ObjcClass* cls = (valid && is_valid_heap_objc_ptr(obj->isa)) ? normalize_class(obj->isa) : nullptr;
-    if (!is_valid_heap_objc_ptr(cls)) cls = nullptr;
+    // dispatch_class_of, not `normalize_class(obj->isa)` with a shape check: an isa the game wrote over passed the
+    // shape check and `cls->name` below then faulted on it (0.4.53, No Man's Sky 4.70). It also heals such an isa.
+    const ObjcClass* cls = valid ? dispatch_class_of(const_cast<ObjcObject*>(obj)) : nullptr;
     // Invalid receivers share one key per selector (their "class" would be whatever the pointer points at).
     const void* key_cls = valid ? static_cast<const void*>(cls) : reinterpret_cast<const void*>(1);
     // The pairs this thread already took to the table below: a game may send an unimplemented selector on a hot path
@@ -863,6 +976,44 @@ std::atomic<uint32_t> g_weak_objects{0};  // fast path: no lock in release_objec
 bool host_object(ObjcObject* obj) {
     return is_valid_heap_objc_ptr(obj) && header_of(obj)->magic == kHostObjMagic;
 }
+
+// The class a method lookup starts from, or nullptr when the pointer is not a host object the runtime knows. Two things
+// make this more than `normalize_class(obj->isa)`:
+//  - a raw guest class object as isa is normalized to the runtime's class (as everywhere);
+//  - the isa slot itself may have been written over by the game. No Man's Sky 4.70 stores 1.0f into the low half of
+//    its window's isa between two messages to it (0xaaaad090b540 became 0xaaaa3f800000), and every later message to
+//    that window then found no class. The header in front of the object still holds the class alloc_object gave it -
+//    the runtime's own record, kept out of the object's reach - so the isa is healed from it and the repair is logged
+//    once per object (mac-experiment/recon/02-fault-2026-12-17.md).
+ObjcClass* dispatch_class_of(ObjcObject* obj) {
+    if (!obj || !is_valid_heap_objc_ptr(obj)) return nullptr;
+    ObjcClass* const isa = normalize_class(obj->isa);
+    if (is_host_class(isa)) return isa;
+    if (!host_object(obj)) {  // an object of the game's own memory (objc_constructInstance): no header in front
+        ObjcClass* const remembered = guest_isa_of(obj);  // the isa the runtime wrote into it
+        if (is_host_class(remembered)) {
+            log_isa_repair(obj, obj->isa, remembered);
+            obj->isa = remembered;
+            return remembered;
+        }
+        log_no_host_class(obj, obj->isa);
+        return nullptr;
+    }
+    ObjcClass* const at_alloc = header_of(obj)->cls;
+    if (!is_host_class(at_alloc)) {
+        log_no_host_class(obj, obj->isa);
+        return nullptr;
+    }
+    log_isa_repair(obj, obj->isa, at_alloc);
+    obj->isa = at_alloc;  // the runtime's record wins: the fast path and the caches see a class again
+    return at_alloc;
+}
+
+// The class name for a log line, without reading an isa the runtime does not know.
+const char* class_name_of(ObjcObject* obj) {
+    const ObjcClass* cls = dispatch_class_of(obj);
+    return (cls && cls->name) ? cls->name : nullptr;
+}
 void weak_unregister_locked(ObjcObject* obj, void** slot) {
     auto it = g_weak_table.find(obj);
     if (it == g_weak_table.end()) return;
@@ -939,7 +1090,20 @@ void release_object(ObjcObject* obj) {
             }
             if (hdr->flags.load(std::memory_order_acquire) & kHdrAssoc) drop_associations(obj);
             if (hdr->dtor) hdr->dtor(obj);
-            if (hdr->cls) count_object_freed(hdr->cls);
+            if (hdr->cls) {
+                // A guest class's instance freed by its last release, at Debug level (the launcher's --debug): the first
+                // few, with the caller, so a run can tell whether an object a game still uses went away
+                // (mac-experiment/recon/02: No Man's Sky 4.70's window is freed between two messages to it).
+                if (min_log_level() <= LogLevel::Debug && hdr->cls->from_game) {
+                    static std::atomic<uint32_t> s_guest_frees{0};
+                    if (s_guest_frees.fetch_add(1, std::memory_order_relaxed) < 16) {
+                        MLR_LOGD(kTag, "ObjC: freed the last reference of a %s instance (%p), caller %p",
+                                 hdr->cls->name ? hdr->cls->name : "?", static_cast<void*>(obj),
+                                 __builtin_return_address(0));
+                    }
+                }
+                count_object_freed(hdr->cls);
+            }
             hdr->magic = 0;  // a stale extra release of freed memory must not run the dtor twice
             std::free(hdr);
         }
@@ -1634,6 +1798,10 @@ void run_initialize(ObjcClass* cls) {
     ObjcClass* chain[64];
     int n = 0;
     for (ObjcClass* c = cls; c && n < 64; c = normalize_class(c->superclass)) {
+        if (!is_host_class(c)) {  // a link the runtime did not create: the +initialize chain ends there
+            log_foreign_class(cls, nullptr, c, "a superclass link", "initialize", n);
+            break;
+        }
         if (c->needs_initialize.load(std::memory_order_acquire)) chain[n++] = c;
     }
     if (n == 0) return;
@@ -1670,39 +1838,44 @@ extern "C" IMP mlr_objc_lookup_imp(ObjcObject* self, SEL op) {
     }
     // The cache is keyed by the receiver's isa, so a result is cacheable only when it follows from the isa alone. A
     // raw guest class receiver qualifies when its raw metaclass maps to the same host metaclass.
-    const ObjcClass* isa_cls = is_valid_heap_objc_ptr(self->isa) ? normalize_class(self->isa) : nullptr;
-    if (!is_valid_heap_objc_ptr(isa_cls)) isa_cls = nullptr;
+    // class_of also heals an isa the game wrote over (from the object's header), so a message to such an object still
+    // finds its method.
+    ObjcClass* const isa_cls = dispatch_class_of(self);
     bool cacheable = isa_cls != nullptr && (!cls || cls == isa_cls);
-    if (!cls) cls = const_cast<ObjcClass*>(isa_cls);
-    if (!is_valid_heap_objc_ptr(cls)) {
+    if (!cls) cls = isa_cls;
+    // Not one of the runtime's classes: a raw guest class object that never got normalized, or a stale pointer. Reading
+    // cur->methods out of it is how No Man's Sky 4.70 died (normalize_class hands unknown pointers back unchanged).
+    if (!cls) return unimplemented_imp();
+    if (!is_host_class(cls)) {
         static std::atomic<uint32_t> s_bad_cls{0};
         if (s_bad_cls.fetch_add(1, std::memory_order_relaxed) < 16) {
-            MLR_LOGW(kTag, "ObjC lookup: invalid class %p (self=%p, isa=%p) for selector '%s'",
-                     static_cast<const void*>(cls), static_cast<const void*>(self), self->isa, op);
+            MLR_LOGW(kTag, "ObjC lookup: class %p of receiver %p (isa %p) is not a class the runtime created, for "
+                     "selector '%s' - answering \"not implemented\"", static_cast<const void*>(cls),
+                     static_cast<const void*>(self), self->isa, op);
         }
         return unimplemented_imp();
     }
     if (g_any_initialize.load(std::memory_order_acquire)) {
         if (cls->is_metaclass) {  // a class method: the class is the receiver itself
             ObjcClass* raw_self_cls = normalize_class(self);
-            if (is_valid_heap_objc_ptr(raw_self_cls)) run_initialize(raw_self_cls);
+            if (is_host_class(raw_self_cls)) run_initialize(raw_self_cls);
         } else {
             run_initialize(cls);
         }
     }
     IMP found = unimplemented_imp();
+    const void* foreign = nullptr;  // a chain step the runtime cannot take (logged once the lock is released)
+    const char* foreign_where = nullptr;
+    int foreign_depth = 0;
     {
         std::lock_guard lock(g_objc_mtx);
         int depth = 0;
         for (ObjcClass* cur = cls; cur != nullptr && depth < 64; ++depth) {
-            if (!is_valid_heap_objc_ptr(cur)) {
-                static std::atomic<uint32_t> s_bad_super{0};
-                if (s_bad_super.fetch_add(1, std::memory_order_relaxed) < 16) {
-                    MLR_LOGW(kTag, "ObjC lookup: invalid superclass %p at depth %d (self=%p, isa=%p, cls=%p) for '%s'",
-                             static_cast<const void*>(cur), depth, static_cast<const void*>(self), self->isa,
-                             static_cast<const void*>(cls), op);
-                }
+            if (!is_host_class(cur)) {
                 cacheable = false;
+                foreign = cur;
+                foreign_where = depth == 0 ? "the receiver's class" : "a superclass link";
+                foreign_depth = depth;
                 break;
             }
             if (auto it = cur->methods.find(std::string_view(op)); it != cur->methods.end()) {
@@ -1712,6 +1885,7 @@ extern "C" IMP mlr_objc_lookup_imp(ObjcObject* self, SEL op) {
             cur = normalize_class(cur->superclass);
         }
     }
+    if (foreign) log_foreign_class(self, self->isa, foreign, foreign_where, op, foreign_depth);
     if (cacheable) {
         imp_cache_insert(reinterpret_cast<uintptr_t>(self->isa), reinterpret_cast<uintptr_t>(op),
                          reinterpret_cast<uintptr_t>(found), epoch);
@@ -1729,6 +1903,11 @@ IMP super_lookup_locked(ObjcSuper* sup, SEL op) {
     int depth = 0;
     for (ObjcClass* cur = start; cur != nullptr && depth < 64;
          cur = normalize_class(cur->superclass), ++depth) {
+        if (!is_host_class(cur)) {
+            log_foreign_class(sup->receiver, current, cur, depth == 0 ? "the superclass" : "a superclass link", op,
+                              depth);
+            return unimplemented_imp();
+        }
         if (auto it = cur->methods.find(std::string_view(op)); it != cur->methods.end()) {
             return it->second;
         }
@@ -1770,6 +1949,10 @@ extern "C" IMP mlr_objc_lookup_super1_imp(ObjcSuper* sup, SEL op) {
     std::lock_guard lock(g_objc_mtx);
     int depth = 0;
     for (ObjcClass* cur = start; cur != nullptr && depth < 64; cur = normalize_class(cur->superclass), ++depth) {
+        if (!is_host_class(cur)) {
+            log_foreign_class(sup->receiver, start, cur, "the superclass", op, depth);
+            return unimplemented_imp();
+        }
         if (auto it = cur->methods.find(std::string_view(op)); it != cur->methods.end()) return it->second;
     }
     return unimplemented_imp();
@@ -2073,15 +2256,17 @@ bool ns_is_kind_of(ObjcObject* self, SEL, ObjcClass* cls) {
         if (!self || !is_valid_heap_objc_ptr(self)) return false;
         const ObjcClass* target = normalize_class(cls);
         int depth = 0;
-        for (const ObjcClass* c = normalize_class(self->isa); c != nullptr && depth < 64;
+        for (const ObjcClass* c = dispatch_class_of(self); c != nullptr && depth < 64;
              c = normalize_class(superclass_of(c)), ++depth) {
+            if (!is_host_class(c)) break;  // a chain link the runtime did not create: no match, nothing to read
             if (c == target) return true;
         }
         return false;
     }
     std::lock_guard lock(g_objc_mtx);
     ObjcClass* target = normalize_class(cls);
-    for (ObjcClass* c = self ? normalize_class(self->isa) : nullptr; c; c = normalize_class(c->superclass)) {
+    for (ObjcClass* c = self ? dispatch_class_of(self) : nullptr; c; c = normalize_class(c->superclass)) {
+        if (!is_host_class(c)) break;
         if (c == target) return true;
     }
     return false;
@@ -2089,7 +2274,8 @@ bool ns_is_kind_of(ObjcObject* self, SEL, ObjcClass* cls) {
 bool ns_responds_to(ObjcObject* self, SEL, SEL target) {
     if (!self || !target) return false;
     std::lock_guard lock(g_objc_mtx);
-    for (ObjcClass* c = normalize_class(self->isa); c; c = normalize_class(c->superclass)) {
+    for (ObjcClass* c = dispatch_class_of(self); c; c = normalize_class(c->superclass)) {
+        if (!is_host_class(c)) break;
         if (c->methods.count(target)) return true;
     }
     return false;
@@ -2100,7 +2286,9 @@ bool ns_responds_to(ObjcObject* self, SEL, SEL target) {
 // class + selector, because the caller will then treat the method as missing.
 void* ns_method_signature(ObjcObject* self, SEL, SEL target) {
     const bool responds = ns_responds_to(self, nullptr, target);
-    const char* cls_name = (self && self->isa && self->isa->name) ? self->isa->name : "<nil>";
+    // not self->isa->name: an isa the game wrote over must not fault here (0.4.53, No Man's Sky 4.70)
+    const char* const name = class_name_of(self);
+    const char* cls_name = name ? name : "<nil>";
     static std::mutex s_mtx;
     static std::unordered_set<std::string> s_logged;
     const std::string key = std::string(cls_name) + "::" + (target ? target : "<null>");
@@ -2197,6 +2385,10 @@ IMP rt_class_getMethodImplementation(ObjcClass* cls, SEL sel) {
     if (!c || !sel) return unimplemented_imp();
     std::lock_guard lock(g_objc_mtx);
     for (int depth = 0; c != nullptr && depth < 64; c = normalize_class(c->superclass), ++depth) {
+        if (!is_host_class(c)) {
+            log_foreign_class(cls, nullptr, c, depth == 0 ? "the class" : "a superclass link", sel, depth);
+            return unimplemented_imp();
+        }
         if (auto it = c->methods.find(std::string_view(sel)); it != c->methods.end()) return it->second;
     }
     return unimplemented_imp();
@@ -2245,6 +2437,7 @@ size_t rt_class_getInstanceSize(ObjcClass* cls) {
 void* rt_objc_constructInstance(ObjcClass* cls, void* bytes) {
     if (!cls || !bytes) return nullptr;
     static_cast<ObjcObject*>(bytes)->isa = cls;
+    remember_guest_isa(bytes, cls);  // the game owns this memory: no header, so keep the class it was given
     return bytes;
 }
 void* rt_objc_destructInstance(void* obj) { return obj; }
@@ -2256,6 +2449,7 @@ ObjcClass* rt_object_setClass(void* obj, ObjcClass* cls) {
     if (!obj || !is_valid_heap_objc_ptr(obj)) return nullptr;
     ObjcClass* old = static_cast<ObjcObject*>(obj)->isa;
     static_cast<ObjcObject*>(obj)->isa = cls;
+    remember_guest_isa(obj, cls);
     imp_cache_invalidate();  // the cache is keyed by isa: an isa swap to a class with other methods must not hit
     return old;
 }
@@ -2741,6 +2935,8 @@ void register_objc_runtime(loader::SymbolResolver& resolver) {
         g_ns_object_meta->superclass = g_ns_object_class;
         g_ns_object_meta->stats_index = g_next_stats_index.fetch_add(1, std::memory_order_relaxed);
         g_ns_object_class->stats_index = g_next_stats_index.fetch_add(1, std::memory_order_relaxed);
+        register_host_class(g_ns_object_meta);
+        register_host_class(g_ns_object_class);
 
         {
             std::lock_guard lock(g_objc_mtx);

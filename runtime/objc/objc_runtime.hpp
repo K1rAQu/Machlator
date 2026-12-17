@@ -106,6 +106,12 @@ ObjcClass* register_class(
 void register_method(ObjcClass* cls, const char* sel_name, IMP imp);
 void register_class_method(ObjcClass* cls, const char* sel_name, IMP imp);
 
+// True when `cls` is a class object the runtime created itself (register_class, the NSObject roots,
+// objc_allocateClassPair). normalize_class() hands back a pointer it does not know unchanged (a raw class object of a
+// guest image, a stale value); the class-chain walks ask this before they read `cls->methods`, so foreign memory is
+// never read as a class. No Man's Sky 4.70 died exactly there (mac-experiment/recon/02-fault-2026-12-17.md).
+bool is_host_class(const void* cls);
+
 ObjcClass* lookup_class(const char* name);
 // Classes of the game's images whose own instance methods include `sel` (not inherited), in name order.
 std::vector<ObjcClass*> game_classes_implementing(const char* sel);
