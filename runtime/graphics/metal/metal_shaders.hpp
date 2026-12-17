@@ -496,6 +496,9 @@ bool translate_linked_vertex_to_spirv(
 //      constant arrays: "aggregate of 1, type kind 7"), a static initializer's whole-global copies and its stores/
 //      loads through pointers it does not resolve, [[front_facing]] of any declared type, and no warning for a global
 //      the body never names.
+//      (2026-12-17, No Man's Sky, still v69): unknown varying names take the full 0..30 Location pool (linear probing
+//      on collision) when a stage has no known varying names: 0 duplicate Locations and 0 VS/FS mismatches over NMS's
+//      285 vertex/fragment pairs.
 constexpr uint32_t kShaderCacheVersion = 69;
 
 // Compute [[stage_in]] (a kernel fetching through the MTLStageInputOutputDescriptor of its pipeline: UE4's and
