@@ -1599,8 +1599,10 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                                     pm.arg_members.push_back(std::move(m));
                                 }
                             }
+                        } else if (s == "air.arg_name" && k + 1 < inode.elems.size()) {
+                            pm.arg_name = get_md_str(inode.elems[++k]);
                         } else if (s == "air.arg_type_name" && k + 1 < inode.elems.size()) {
-                            pm.type_name = get_md_str(inode.elems[k + 1]);
+                            pm.type_name = get_md_str(inode.elems[++k]);
                         } else if (s.size() > 6 && s.rfind("user(", 0) == 0 && s.back() == ')') {
                             pm.user_name = s.substr(5, s.size() - 6);
                         } else if (pm.semantic == "air.fragment_input" && s.rfind("generated(", 0) == 0) {
@@ -1635,6 +1637,19 @@ bool air_argument_buffer_layout(const MetallibFunction& fn, uint32_t buffer_inde
     }
     err = "no argument buffer at this buffer index";
     return false;
+}
+
+bool air_vertex_attributes(const MetallibFunction& fn, std::vector<AirVertexAttrInfo>& out) {
+    out.clear();
+    AirModule mod;
+    std::string err;
+    if (!decode_air_module(fn, mod, err)) return false;
+    for (const AirParamMeta& pm : mod.param_meta) {
+        if (pm.semantic == "air.vertex_input" && !pm.unused && pm.location_idx < 32) {
+            out.push_back({pm.location_idx, pm.arg_name, pm.type_name});
+        }
+    }
+    return true;
 }
 
 }  // namespace machlator::gfx::metal::air
