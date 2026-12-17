@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -159,6 +160,208 @@ void probe_client_state(void* steam_client) {
     }).detach();
 }
 
+// --- Steam Input handheld controller type & origin translation (Steam Deck / Neptune -> XboxOne) --------------------
+// On ARM64 Linux handhelds running Steam Game Mode (e.g. Odin 3 / SteamOS), built-in ABXY controls reach Steam Input
+// as Steam Deck / Neptune (type 14, origins 333..405). Games whose macOS build lacks Steam Deck glyph atlases (or
+// cannot decode Steam's runtime PNG glyph files, e.g. No Man's Sky) show "unknown controller" icons for every prompt.
+// Wrap every ISteamClient* (distinct versions like 017/020 have distinct pointers and vtables) to intercept
+// ISteamInput006 (slots 12/34) and translate Steam Deck type (slot 37) and digital/analog origins (slots 18/22 via
+// TranslateActionOrigin slot 43) to XboxOne (3). MACHLATOR_CONTROLLER_TYPE=none|auto|xbox360|xboxone|ps4|ps5 overrides.
+enum SteamInputType { kInUnknown = 0, kInXbox360 = 2, kInXboxOne = 3, kInPs4 = 5, kInPs5 = 13, kInDeck = 14 };
+
+std::atomic<int> g_pad_type_mode{-1};  // -1 = auto (Deck -> XboxOne), 0 = pass through, >0 = forced ESteamInputType
+std::once_flag g_pad_env_once;
+int pad_type_override() {
+    std::call_once(g_pad_env_once, [] {
+        const char* v = std::getenv("MACHLATOR_CONTROLLER_TYPE");
+        if (!v || !*v) return;
+        if (!std::strcmp(v, "none") || !std::strcmp(v, "off")) g_pad_type_mode.store(0);
+        else if (!std::strcmp(v, "auto")) g_pad_type_mode.store(-1);
+        else if (!std::strcmp(v, "xbox360")) g_pad_type_mode.store(kInXbox360);
+        else if (!std::strcmp(v, "xboxone")) g_pad_type_mode.store(kInXboxOne);
+        else if (!std::strcmp(v, "ps4")) g_pad_type_mode.store(kInPs4);
+        else if (!std::strcmp(v, "ps5")) g_pad_type_mode.store(kInPs5);
+        MLR_LOGI(kTag, "Steam: MACHLATOR_CONTROLLER_TYPE=%s", v);
+    });
+    return g_pad_type_mode.load(std::memory_order_relaxed);
+}
+
+using GetInterfaceFn = void* (*)(void*, int32_t, int32_t, const char*);
+using GetActionOriginsFn = int (*)(void*, uint64_t, uint64_t, uint64_t, int*);
+using InputTypeFn = int (*)(void*, uint64_t);
+using TranslateOriginFn = int (*)(void*, int, int);
+
+struct WrappedInput {
+    void* obj = nullptr;
+    void* vtable[64] = {};
+    void* orig[64] = {};
+};
+std::mutex g_input_wrap_mtx;
+std::vector<std::unique_ptr<WrappedInput>> g_wrapped_inputs;
+
+WrappedInput* find_wrapped_input(void* self) {
+    void** cur = self ? *static_cast<void***>(self) : nullptr;
+    std::lock_guard<std::mutex> lock(g_input_wrap_mtx);
+    for (auto& w : g_wrapped_inputs) {
+        if (w->obj == self || cur == w->vtable) return w.get();
+    }
+    return nullptr;
+}
+
+int target_input_type(int real) {
+    const int mode = pad_type_override();
+    if (mode > 0) return mode;
+    if (mode < 0 && real == kInDeck) return kInXboxOne;
+    return real;
+}
+
+int wrapped_get_input_type(void* self, uint64_t handle) {
+    WrappedInput* w = find_wrapped_input(self);
+    auto orig = w ? reinterpret_cast<InputTypeFn>(w->orig[37]) : nullptr;
+    const int real = orig ? orig(self, handle) : kInUnknown;
+    const int answer = target_input_type(real);
+    static std::once_flag once;
+    std::call_once(once, [real, answer] {
+        MLR_LOGI(kTag, "Steam: ISteamInput::GetInputTypeForHandle: Steam says %d%s -> game sees %d", real,
+                 real == kInDeck ? " (Steam Deck / Neptune)" : "", answer);
+    });
+    return answer;
+}
+
+int translate_origins(void* self, uint64_t handle, int count, int* origins) {
+    if (count <= 0 || !origins) return count;
+    WrappedInput* w = find_wrapped_input(self);
+    if (!w) return count;
+    auto orig_type = reinterpret_cast<InputTypeFn>(w->orig[37]);
+    auto orig_translate = reinterpret_cast<TranslateOriginFn>(w->orig[43]);
+    if (!orig_type || !orig_translate) return count;
+    const int real = orig_type(self, handle);
+    int target = target_input_type(real);
+    // Even if Steam reports the virtual controller's type as XboxOne/Generic (e.g. handle 0 or InputPlumber),
+    // Steam Input can still return Steam Deck origins (333..405) for a Steam Deck layout! Translate any
+    // Steam Deck origin (333..405) to XboxOne (or the user-selected override) so games without a Deck DDS
+    // glyph atlas (or without a runtime PNG loader) use their built-in XboxOne/PS/Switch glyphs instead of
+    // falling back to Steam's PNG path.
+    constexpr int kDeckOriginFirst = 333;
+    constexpr int kDeckOriginLast = 405;
+    int translated_count = 0, first_before = 0, first_after = 0;
+    for (int i = 0; i < count; ++i) {
+        const int before = origins[i];
+        if (before <= 0) continue;
+        int dst = target;
+        if (dst == real && pad_type_override() < 0 && before >= kDeckOriginFirst && before <= kDeckOriginLast) {
+            dst = kInXboxOne;
+        }
+        if (dst == real && !(before >= kDeckOriginFirst && before <= kDeckOriginLast)) continue;
+        const int after = orig_translate(self, dst, before);
+        if (after > 0 && after != before) {
+            if (!translated_count) { first_before = before; first_after = after; }
+            origins[i] = after;
+            ++translated_count;
+        }
+    }
+    if (translated_count > 0) {
+        static std::once_flag once;
+        std::call_once(once, [real, target, first_before, first_after] {
+            MLR_LOGI(kTag, "Steam: ISteamInput origins translated (handle type %d, target %d: e.g. origin %d -> %d)",
+                     real, target, first_before, first_after);
+        });
+    }
+    return count;
+}
+
+int wrapped_get_digital_origins(void* self, uint64_t handle, uint64_t set, uint64_t action, int* origins) {
+    WrappedInput* w = find_wrapped_input(self);
+    auto orig = w ? reinterpret_cast<GetActionOriginsFn>(w->orig[18]) : nullptr;
+    return translate_origins(self, handle, orig ? orig(self, handle, set, action, origins) : 0, origins);
+}
+
+int wrapped_get_analog_origins(void* self, uint64_t handle, uint64_t set, uint64_t action, int* origins) {
+    WrappedInput* w = find_wrapped_input(self);
+    auto orig = w ? reinterpret_cast<GetActionOriginsFn>(w->orig[22]) : nullptr;
+    return translate_origins(self, handle, orig ? orig(self, handle, set, action, origins) : 0, origins);
+}
+
+void wrap_input_interface(void* in, const char* version) {
+    if (!in || pad_type_override() == 0) return;
+    // ISteamInput006 has 48 virtuals (slot 18 GetDigitalActionOrigins, 22 GetAnalogActionOrigins,
+    // 37 GetInputTypeForHandle, 43 TranslateActionOrigin). Older versions have different slot indices.
+    if (!version || std::strcmp(version, "SteamInput006") != 0) return;
+    std::lock_guard<std::mutex> lock(g_input_wrap_mtx);
+    for (auto& w : g_wrapped_inputs) {
+        if (w->obj == in) return;
+    }
+    void** vt = *static_cast<void***>(in);
+    if (!vt) return;
+    auto w = std::make_unique<WrappedInput>();
+    w->obj = in;
+    for (int i = 0; i < 48; ++i) {
+        w->vtable[i] = vt[i];
+        w->orig[i] = vt[i];
+    }
+    w->vtable[18] = reinterpret_cast<void*>(&wrapped_get_digital_origins);
+    w->vtable[22] = reinterpret_cast<void*>(&wrapped_get_analog_origins);
+    w->vtable[37] = reinterpret_cast<void*>(&wrapped_get_input_type);
+    *reinterpret_cast<void***>(in) = w->vtable;
+    g_wrapped_inputs.push_back(std::move(w));
+    MLR_LOGI(kTag, "Steam: wrapped %s (%p) for handheld controller type/origin translation", version, in);
+}
+
+struct WrappedClient {
+    void* obj = nullptr;
+    void* vtable[40] = {};
+    void* orig[40] = {};
+};
+std::mutex g_client_wrap_mtx;
+std::vector<std::unique_ptr<WrappedClient>> g_wrapped_clients;
+
+WrappedClient* find_wrapped_client(void* self) {
+    void** cur = self ? *static_cast<void***>(self) : nullptr;
+    std::lock_guard<std::mutex> lock(g_client_wrap_mtx);
+    for (auto& w : g_wrapped_clients) {
+        if (w->obj == self || cur == w->vtable) return w.get();
+    }
+    return nullptr;
+}
+
+template <int Slot>
+void* client_get_interface_thunk(void* self, int32_t user, int32_t pipe, const char* version) {
+    WrappedClient* w = find_wrapped_client(self);
+    auto orig = w ? reinterpret_cast<GetInterfaceFn>(w->orig[Slot]) : nullptr;
+    void* out = orig ? orig(self, user, pipe, version) : nullptr;
+    if (out && version && std::strncmp(version, "SteamInput", 10) == 0) {
+        wrap_input_interface(out, version);
+    }
+    return out;
+}
+
+void wrap_client_vtable(void* client, const char* version) {
+    if (!client || pad_type_override() == 0) return;
+    std::lock_guard<std::mutex> lock(g_client_wrap_mtx);
+    for (auto& w : g_wrapped_clients) {
+        if (w->obj == client) return;
+    }
+    void** vt = *static_cast<void***>(client);
+    if (!vt) return;
+    // ISteamClient017+ all have GetISteamGenericInterface at slot 12; ISteamClient018+ have GetISteamInput at slot 34.
+    const int ver_num = (version && std::strncmp(version, "SteamClient", 11) == 0) ? std::atoi(version + 11) : 0;
+    if (ver_num < 17) return;
+    const int nslots = ver_num >= 20 ? 38 : (ver_num >= 18 ? 37 : 34);
+    auto w = std::make_unique<WrappedClient>();
+    w->obj = client;
+    for (int i = 0; i < nslots; ++i) {
+        w->vtable[i] = vt[i];
+        w->orig[i] = vt[i];
+    }
+    w->vtable[12] = reinterpret_cast<void*>(&client_get_interface_thunk<12>);
+    if (ver_num >= 18) {
+        w->vtable[34] = reinterpret_cast<void*>(&client_get_interface_thunk<34>);
+    }
+    *reinterpret_cast<void***>(client) = w->vtable;
+    g_wrapped_clients.push_back(std::move(w));
+    MLR_LOGI(kTag, "Steam: wrapped %s (%p) to intercept ISteamInput", version, client);
+}
+
 // --- steamclient.dylib's exports ------------------------------------------------------------------------------------
 void* sc_create_interface(const char* version, int* rc) {
     load_client();
@@ -167,6 +370,7 @@ void* sc_create_interface(const char* version, int* rc) {
     MLR_LOGI(kTag, "Steam: CreateInterface(%s) -> %p", version ? version : "<null>", out);
     if (out && version && std::strncmp(version, "SteamClient", 11) == 0) {
         std::call_once(g_probe_once, [out] { probe_client_state(out); });
+        wrap_client_vtable(out, version);
     }
     if (!out && rc) *rc = 1;
     return out;
