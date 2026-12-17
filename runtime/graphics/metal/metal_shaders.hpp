@@ -490,7 +490,9 @@ bool translate_linked_vertex_to_spirv(
 //      hull kernels fetch the mesh's own vertex streams.
 // v68 (2026-12-16, Baldur's Gate 3): the module's own functions are inlined, float to bool conversions are comparisons,
 //      arrays of textures as parameters, [[texture(64..127)]], varyings without [[user()]] linked by name.
-constexpr uint32_t kShaderCacheVersion = 68;
+// v69 (2026-12-17, No Man's Sky): air.fmin3 / air.fmax3 (their .f16 and .v4f16 forms: the game's stageMain fragment
+//      shaders failed to translate and drew nothing, a black screen) and a wider value stored into a 16-bit local.
+constexpr uint32_t kShaderCacheVersion = 69;
 
 // Compute [[stage_in]] (a kernel fetching through the MTLStageInputOutputDescriptor of its pipeline: UE4's and
 // Unity's hull kernels). The descriptor is pipeline state: specialization constants SpecId kStageInSpecBase +

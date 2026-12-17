@@ -1927,6 +1927,15 @@ bool AirLowering::call_generic_math(const AirInst& inst, const std::string& cnam
             return finish(op3(169 /* OpSelect */, rt, {y0, one, r}));
         }
     }
+    // air.fmin3 / air.fmax3 (the three-operand forms; suffix .f16, .v4f16, .f32 ...): GLSL.std.450 has only the
+    // two-operand NMin / NMax, so the third operand goes through a second one — the same NaN rule as fmin / fmax above
+    // (an NaN operand answers the other one), which the shaders that use these rely on. No Man's Sky's stageMain calls
+    // air.fmin3.f16 and air.fmin3.v4f16, and until 2026-12-17 the whole fragment shader failed to translate.
+    if (!is_llvm && inst.args.size() >= 3 && (base == "fmin3" || base == "fmax3")) {
+        const uint16_t glsl = base == "fmin3" ? 79 /* NMin */ : 80 /* NMax */;
+        const uint32_t ab = ext(glsl, {get_val(inst.args[0]), get_val(inst.args[1])});
+        return finish(ext(glsl, {ab, get_val(inst.args[2])}));
+    }
     const Op* table = is_llvm ? kLlvm : kAir;
     const size_t n = is_llvm ? std::size(kLlvm) : std::size(kAir);
     for (size_t i = 0; i < n; ++i) {
