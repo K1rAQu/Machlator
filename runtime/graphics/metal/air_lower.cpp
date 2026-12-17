@@ -12,7 +12,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
-
 #include "../../core/logger.hpp"
 #include "constexpr_sampler.hpp"
 #include "spirv_undef.hpp"
