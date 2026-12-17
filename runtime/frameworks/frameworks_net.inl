@@ -760,26 +760,42 @@ const std::vector<SecCertObj*>& system_roots() {
     if (g_roots_loaded) return g_roots;
     g_roots_loaded = true;
     // Android 14+: the Conscrypt APEX carries the updatable store; older: /system/etc/security/cacerts.
+    // Linux: system CA bundles (Debian/Ubuntu/SteamOS, Fedora/Armada/RHEL, Alpine/generic).
     const char* dirs[] = {"/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"};
     const char* used = nullptr;
+    auto add_pem_file = [&](const std::string& path) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) return;
+        const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        for (auto& der : net::pem_certificates(text)) {
+            if (!net::certificate_key(der.data(), der.size())) continue;
+            auto* c = objc::make_object<SecCertObj>(g_cls_sec_cert);
+            c->der = std::move(der);
+            g_roots.push_back(c);
+        }
+    };
     for (const char* d : dirs) {
         DIR* dir = opendir(d);
         if (!dir) continue;
         while (dirent* e = readdir(dir)) {
             if (e->d_name[0] == '.') continue;
-            std::ifstream f(std::string(d) + "/" + e->d_name, std::ios::binary);
-            const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-            for (auto& der : net::pem_certificates(text)) {
-                if (!net::certificate_key(der.data(), der.size())) continue;
-                auto* c = objc::make_object<SecCertObj>(g_cls_sec_cert);
-                c->der = std::move(der);
-                g_roots.push_back(c);
-            }
+            add_pem_file(std::string(d) + "/" + e->d_name);
         }
         closedir(dir);
         if (!g_roots.empty()) {
             used = d;
             break;
+        }
+    }
+    if (g_roots.empty()) {
+        const char* bundles[] = {"/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/certs/ca-bundle.crt",
+                                 "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"};
+        for (const char* b : bundles) {
+            add_pem_file(b);
+            if (!g_roots.empty()) {
+                used = b;
+                break;
+            }
         }
     }
     MLR_LOGI(kNetTag, "System root certificates: %zu from %s", g_roots.size(), used ? used : "nowhere (none readable)");

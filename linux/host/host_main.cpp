@@ -31,6 +31,7 @@
 #include "game/game_runner.hpp"
 #include "host_cloud.hpp"
 #include "host_input.hpp"
+#include "host_net.hpp"
 #include "host_plist.hpp"
 
 namespace fs = std::filesystem;
@@ -309,6 +310,7 @@ int main(int argc, char** argv) {
 
     window.start_input_thread();
     start_gamepad_thread();
+    machlator::linux_host::init_host_net();
     machlator::linux_host::cloud_pull(data_dir);
     machlator::game::set_game_end_hook(&machlator::linux_host::cloud_push);
     const int rc = machlator::game::run_game(cfg);
