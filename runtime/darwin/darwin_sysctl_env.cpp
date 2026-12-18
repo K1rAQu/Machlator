@@ -704,6 +704,7 @@ bool is_system_libc_dylib(const char* path) {
 bool is_system_framework_binary(const char* path) {
     constexpr const char kDir[] = "/System/Library/Frameworks/";
     constexpr const char kSub[] = "Frameworks/";
+    constexpr const char kLib[] = "Libraries/";
     if (std::strncmp(path, kDir, sizeof(kDir) - 1) != 0) return false;
     std::string rest = path + sizeof(kDir) - 1;
     for (int depth = 0; depth < 4; ++depth) {
@@ -718,6 +719,12 @@ bool is_system_framework_binary(const char* path) {
             tail = tail.substr(s + 1);
         }
         if (tail == name) return true;
+        // A library the framework keeps beside its binary, <N>.framework/[Versions/<v>/]Libraries/<lib>.dylib:
+        // OpenGL.framework/Libraries/libGL.dylib, which SDL 2 opens for its GL functions (Into the Breach).
+        if (tail.rfind(kLib, 0) == 0 && tail.find('/', sizeof(kLib) - 1) == std::string::npos &&
+            tail.size() > sizeof(kLib) - 1 + 6 && tail.compare(tail.size() - 6, 6, ".dylib") == 0) {
+            return true;
+        }
         if (tail.rfind(kSub, 0) != 0) return false;
         rest = tail.substr(sizeof(kSub) - 1);
     }

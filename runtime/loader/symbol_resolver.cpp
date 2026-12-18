@@ -203,6 +203,9 @@ void* SymbolResolver::resolve(const std::string& lib_name, const std::string& sy
                               ImportUse use) {
     std::string base = dylib_basename(lib_name);
     if (void* found = nullptr; lookup_tables(base, sym_name, found)) return found;
+    if (const LazyProvider lazy = lazy_provider_.load(std::memory_order_acquire)) {
+        if (void* found = lazy(base, sym_name)) return found;
+    }
 
     if (weak_import) {
         // Visible on purpose: a weak import nobody provides is null, and code that calls it unchecked jumps to 0.

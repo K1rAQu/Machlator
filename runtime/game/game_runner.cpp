@@ -63,6 +63,7 @@
 #include "../frameworks/frameworks_ext.hpp"
 #include "../frameworks/host_net.hpp"
 #include "../frameworks/steam_cloud.hpp"
+#include "../graphics/gl/gl_api.hpp"
 #include "../graphics/metal/metal_api.hpp"
 #include "../graphics/metal/metal_runtime_particles.hpp"
 #include "../graphics/metal/metal_shaders.hpp"
@@ -2082,6 +2083,7 @@ void register_host_symbols(loader::SymbolResolver& resolver, loader::DyldRuntime
     frameworks::register_discord_stub(resolver, dyld, discord_stub);
     audio::register_audio_shims(resolver);
     gfx::metal::register_metal_framework(resolver, &vk_ctx);
+    gfx::gl::register_opengl_framework(resolver, &vk_ctx);
 }
 
 // Android (targetSdk 30+) gives every malloc() pointer a tag in the top byte (0xb4..., "tagged pointers", TBI); on

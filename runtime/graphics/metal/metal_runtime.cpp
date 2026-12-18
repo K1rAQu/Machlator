@@ -210,6 +210,9 @@ vk::VkContext* g_vk = nullptr;
 }  // namespace
 
 PFN_vkVoidFunction vk_direct_function(std::string_view name) { return vk_direct::function(name); }
+bool vk_direct_dmabuf(VkSwapchainKHR sc, uint32_t index, vk::VkContext::DmaBuf& out) {
+    return vk_direct::dmabuf_of(sc, index, out);
+}
 void note_direct_pipelines(uint32_t n, int64_t ns) {
     g_pipelines_created.fetch_add(n, std::memory_order_relaxed);
     (ns < kHudCachedNs * n ? g_hud_done_cached : g_hud_done_compiled).fetch_add(n, std::memory_order_relaxed);

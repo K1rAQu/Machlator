@@ -2,6 +2,7 @@
 
 #include <pthread.h>
 
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -34,6 +35,10 @@ enum class ImportUse : uint8_t { kUnknown, kCall, kAddress };
 
 using UnresolvedSymbolHandler =
     std::function<void*(const std::string& lib_name, const std::string& sym_name, ImportUse use)>;
+// Names the runtime binds on first use, not at start (graphics/gl: the host's GL entry points, which need the host's EGL
+// loaded): asked when no table has the symbol, before a weak import is left null. `lib_basename` is empty for a lookup
+// by name alone (dlsym). nullptr: not one of its names.
+using LazyProvider = void* (*)(const std::string& lib_basename, const std::string& sym_name);
 // May replace the address of an export of a loaded image (diagnostic wrappers); returns the address to bind.
 using ExportInterceptor = std::function<void*(const std::string& image_basename, const std::string& name, void* addr)>;
 
@@ -91,6 +96,7 @@ public:
 
     void set_unresolved_handler(UnresolvedSymbolHandler handler) { unresolved_handler_ = std::move(handler); }
     void set_export_interceptor(ExportInterceptor interceptor) { export_interceptor_ = std::move(interceptor); }
+    void set_lazy_provider(LazyProvider provider) { lazy_provider_ = provider; }
 
     // Not synchronized (a reference into the list): for tests and reports while no image is being loaded.
     const std::vector<std::string>& unresolved_log() const MLR_NO_THREAD_SAFETY_ANALYSIS { return unresolved_symbols_; }
@@ -114,6 +120,7 @@ private:
     ExportNameStats name_stats_;
     UnresolvedSymbolHandler unresolved_handler_;
     ExportInterceptor export_interceptor_;
+    std::atomic<LazyProvider> lazy_provider_{nullptr};
     mutable std::mutex unresolved_mtx_;
     std::vector<std::string> unresolved_symbols_ MLR_GUARDED_BY(unresolved_mtx_);
 };

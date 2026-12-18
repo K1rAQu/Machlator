@@ -101,6 +101,8 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/graphics/metal/constexpr_sampler.cpp"
     "${RUNTIME_DIR}/graphics/metal/compile_governor.cpp"
     "${RUNTIME_DIR}/graphics/metal/metal_runtime.cpp"
+    "${RUNTIME_DIR}/graphics/gl/gl_context.cpp"
+    "${RUNTIME_DIR}/graphics/gl/gl_entry.cpp"
     "${RUNTIME_DIR}/game/cpu_profiler.cpp"
     "${RUNTIME_DIR}/game/game_runner.cpp"
     "${RUNTIME_DIR}/game/program_image.cpp"

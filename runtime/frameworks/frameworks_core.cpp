@@ -68,6 +68,11 @@ extern "C" void* darwin_dispatch_get_global_queue(long identifier, unsigned long
 extern "C" void darwin_dispatch_async_f(void* queue, void* context, void (*fn)(void*));
 
 namespace machlator::frameworks {
+// A window's content view was set: windows shown at the screen's size are told so on the next run loop tick
+// (frameworks_controls.inl).
+void note_shown_resize();
+std::vector<void*> ui_take_shown_resizes();
+bool ui_window_asked_size(const void* w, double* width, double* height);
 namespace {
 
 constexpr const char* kTag = "MLR_FW";
@@ -1128,7 +1133,14 @@ void send_window_event(void* w, const char* delegate_sel, const char* note_name)
 // tells an app whose display mode or window size changed.
 std::atomic<uint64_t> g_display_resize_pending{0};
 
+std::atomic<bool> g_shown_resize_pending{false};
+
 void deliver_pending_window_events() {
+    // As AppKit tells a window the system resized: SDL takes its window's size (and its GL drawable's) from it, and
+    // Into the Breach drew in the 1280x720 corner it had asked for.
+    if (g_shown_resize_pending.exchange(false, std::memory_order_acq_rel)) {
+        for (void* w : ui_take_shown_resizes()) send_window_event(w, "windowDidResize:", "NSWindowDidResizeNotification");
+    }
     if (const uint64_t rs = g_display_resize_pending.exchange(0, std::memory_order_acq_rel)) {
         const uint32_t nw = static_cast<uint32_t>(rs >> 32), nh = static_cast<uint32_t>(rs);
         const uint32_t ow = g_display.width, oh = g_display.height;
@@ -2203,6 +2215,12 @@ NSRect nsscreen_frame(objc::ObjcObject*, objc::SEL) {
                  static_cast<double>(g_display.scale_factor));
     }
     return {0.0, 0.0, static_cast<double>(g_display.width), static_cast<double>(g_display.height)};
+}
+
+NSRect nswindow_frame(objc::ObjcObject* w, objc::SEL) {
+    double width = 0.0, height = 0.0;
+    if (ui_window_asked_size(w, &width, &height)) return NSRect{0.0, 0.0, width, height};
+    return nsscreen_frame(nullptr, nullptr);
 }
 double nsscreen_backingScaleFactor(objc::ObjcObject*, objc::SEL) {
     return g_display.scale_factor;
@@ -4018,6 +4036,11 @@ objc::ObjcObject* make_char_set(objc::ObjcClass* cls, bool alnum, const char* ex
 #include "frameworks_foundation_more.inl"
 #include "frameworks_controls.inl"
 
+void note_shown_resize() {
+    g_shown_resize_pending.store(true, std::memory_order_release);
+    wake_main_run_loop();
+}
+
 void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::ObjcClass* nsobj = objc::lookup_class("NSObject");
 
@@ -4504,8 +4527,8 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         std::lock_guard lock(AppKitState::mtx());
         return AppKitState::windows()[w].content_view;
     }));
-    objc::register_method(g_cls_nswindow, "frame", reinterpret_cast<objc::IMP>(&nsscreen_frame));
-    objc::register_method(g_cls_nswindow, "contentLayoutRect", reinterpret_cast<objc::IMP>(&nsscreen_frame));
+    objc::register_method(g_cls_nswindow, "frame", reinterpret_cast<objc::IMP>(&nswindow_frame));
+    objc::register_method(g_cls_nswindow, "contentLayoutRect", reinterpret_cast<objc::IMP>(&nswindow_frame));
     objc::register_method(g_cls_nswindow, "convertRectToBacking:", reinterpret_cast<objc::IMP>(&nsrect_to_backing));
     objc::register_method(g_cls_nswindow, "convertRectFromBacking:", reinterpret_cast<objc::IMP>(&nsrect_from_backing));
     objc::register_method(g_cls_nswindow, "convertPointFromScreen:", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL, NSPoint pt) -> NSPoint { return pt; }));

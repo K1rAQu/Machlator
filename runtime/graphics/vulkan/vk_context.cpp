@@ -1124,6 +1124,23 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     if (!vk11.shaderDrawParameters) {
         MLR_LOGE(kTag, "shaderDrawParameters unsupported: vertex shaders reading [[base_vertex]] / [[base_instance]] will fail");
     }
+#ifndef __ANDROID__
+    // An OpenGL game's frames (graphics/gl) come from the host's GL as dma-buf images shared with this device.
+    {
+        static constexpr const char* kShare[] = {VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+                                                 VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+                                                 VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME};
+        has_dmabuf_export_ = std::all_of(std::begin(kShare), std::end(kShare),
+                                         [&](const char* e) { return avail_set.count(e) != 0; });
+        for (const char* e : kShare) {
+            if (!has_dmabuf_export_) break;
+            if (std::none_of(dev_exts.begin(), dev_exts.end(), [e](const char* x) { return std::strcmp(x, e) == 0; })) {
+                dev_exts.push_back(e);
+            }
+        }
+        MLR_LOGI(kTag, "dma-buf export (OpenGL frames): %s", has_dmabuf_export_ ? "on" : "off (an extension is missing)");
+    }
+#endif
     if (game_vulkan_) {
         // Before the chain is linked: the 1.1 / 1.2 / 1.3 structures are replaced whole, their links put back below.
         widen_for_game_vulkan(feat2.features, vk11, vk12, vk13, avail_set, enable_feat2.features, en11, en12, en13,
@@ -2834,6 +2851,81 @@ bool VkContext::create_image(
     out_img.depth = ici.extent.depth;
     out_img.mip_levels = ici.mipLevels;
     out_img.array_layers = ici.arrayLayers;
+    out_img.current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    return true;
+}
+
+bool VkContext::create_dmabuf_image(uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage,
+                                    VkAllocatedImage& out_img, DmaBuf& out_buf) {
+    out_img = {};
+    out_buf = {};
+    if (device_ == VK_NULL_HANDLE || !has_dmabuf_export_) return false;
+    const auto get_fd = reinterpret_cast<PFN_vkGetMemoryFdKHR>(vkGetDeviceProcAddr(device_, "vkGetMemoryFdKHR"));
+    if (!get_fd) return false;
+
+    const uint64_t linear = 0;  // DRM_FORMAT_MOD_LINEAR
+    VkImageDrmFormatModifierListCreateInfoEXT mods{VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT};
+    mods.drmFormatModifierCount = 1;
+    mods.pDrmFormatModifiers = &linear;
+    VkExternalMemoryImageCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
+    ext.pNext = &mods;
+    ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ici.pNext = &ext;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = format;
+    ici.extent = {std::max(1u, width), std::max(1u, height), 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+    ici.usage = usage;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (const VkResult r = vkCreateImage(device_, &ici, nullptr, &out_img.image); r != VK_SUCCESS) {
+        MLR_LOGE(kTag, "create_dmabuf_image: vkCreateImage %ux%u VkFormat %d failed (VkResult %d)", width, height,
+                 static_cast<int>(format), static_cast<int>(r));
+        out_img.image = VK_NULL_HANDLE;
+        return false;
+    }
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(device_, out_img.image, &req);
+    VkMemoryDedicatedAllocateInfo ded{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+    ded.image = out_img.image;
+    VkExportMemoryAllocateInfo exp{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
+    exp.pNext = &ded;
+    exp.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.pNext = &exp;
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mai.memoryTypeIndex == UINT32_MAX || alloc_memory(mai, out_img.memory, kAllocImage) != VK_SUCCESS) {
+        MLR_LOGE(kTag, "create_dmabuf_image: no exportable memory for %ux%u", width, height);
+        out_img.memory = VK_NULL_HANDLE;
+        destroy_image(out_img);
+        return false;
+    }
+    out_img.alloc_bytes = req.size;
+    mem_images_.fetch_add(req.size, std::memory_order_relaxed);
+    VkMemoryGetFdInfoKHR gfi{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
+    gfi.memory = out_img.memory;
+    gfi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    if (vkBindImageMemory(device_, out_img.image, out_img.memory, 0) != VK_SUCCESS ||
+        get_fd(device_, &gfi, &out_buf.fd) != VK_SUCCESS) {
+        MLR_LOGE(kTag, "create_dmabuf_image: binding or exporting the memory of %ux%u failed", width, height);
+        out_buf.fd = -1;
+        destroy_image(out_img);
+        return false;
+    }
+    // Plane 0 of a DRM-modifier image (single plane formats).
+    VkImageSubresource sub{VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT, 0, 0};
+    VkSubresourceLayout layout{};
+    vkGetImageSubresourceLayout(device_, out_img.image, &sub, &layout);
+    out_buf.offset = layout.offset;
+    out_buf.pitch = layout.rowPitch;
+    out_img.format = format;
+    out_img.width = ici.extent.width;
+    out_img.height = ici.extent.height;
     out_img.current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     return true;
 }

@@ -57,6 +57,7 @@ struct UiWindow {
     void* default_view = nullptr;  // the content view made here for a dialog window, retained (see -contentView)
     std::string title;
     void* initial_responder = nullptr;
+    bool resize_told = false;      // told it is the screen's size (ui_take_shown_resizes)
 };
 
 std::mutex g_ui_mtx;
@@ -1735,6 +1736,45 @@ struct RunningAppObj : objc::ObjcObject {
 
 }  // namespace
 
+namespace {
+// A window with the game's own content view is shown at the screen's size (that view's frame is the screen's). One
+// asked for at another size is told once, with windowDidResize:, and answers the size it asked for until then: SDL
+// reads its window's size from -frame when it makes it and drops a resize to the size it already has. A dialog
+// window (no content view of the game's) keeps its size. Caller holds g_ui_mtx.
+bool shown_at_screen_size_locked(const UiWindow& ws) {
+    return ws.has_rect && ws.content && ws.content != ws.default_view;
+}
+bool asked_other_size_locked(const UiWindow& ws) {
+    return ws.content_rect.w > 0.0 && ws.content_rect.h > 0.0 &&
+           (ws.content_rect.w != view_w() || ws.content_rect.h != view_h());
+}
+bool resize_due_locked(const UiWindow& ws) {
+    return !ws.resize_told && shown_at_screen_size_locked(ws) && asked_other_size_locked(ws);
+}
+}  // namespace
+
+bool ui_window_asked_size(const void* w, double* width, double* height) {
+    std::lock_guard lock(g_ui_mtx);
+    const auto it = g_ui_windows.find(w);
+    if (it == g_ui_windows.end() || !resize_due_locked(it->second)) return false;
+    *width = it->second.content_rect.w;
+    *height = it->second.content_rect.h;
+    return true;
+}
+
+std::vector<void*> ui_take_shown_resizes() {
+    std::vector<void*> out;
+    std::lock_guard lock(g_ui_mtx);
+    for (auto& [w, ws] : g_ui_windows) {
+        // Decided once: a window that asked for the screen's size has nothing to be told, and later display
+        // resizes reach it through the display's own windowDidResize:.
+        if (ws.resize_told || !shown_at_screen_size_locked(ws)) continue;
+        ws.resize_told = true;
+        if (asked_other_size_locked(ws)) out.push_back(const_cast<void*>(w));
+    }
+    return out;
+}
+
 void set_ui_form_sink(UiFormSink sink) {
     g_ui_form_sink.store(sink, std::memory_order_release);
     if (sink) ui_dirty();
@@ -2058,6 +2098,7 @@ void register_controls(loader::SymbolResolver& resolver) {
         if (v) ui_write(v, [](UiState&) {}, false);
         release_any(dropped);
         ui_dirty();
+        if (v) note_shown_resize();
     });
     // A window made smaller than the screen is a dialog: its content view is there from the start, as on a Mac. That view
     // is known here only: the old -setContentView: would make it the view of the mouse events. A window of the screen's
