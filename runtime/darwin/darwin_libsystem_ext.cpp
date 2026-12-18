@@ -1960,9 +1960,16 @@ int accept_impl(int fd, void* addr, socklen_t* len) {
     return gc;
 }
 
-// Darwin struct addrinfo has Bionic's field order (ai_canonname before ai_addr); its addresses are Darwin's and
-// AI_NUMERICSERV is 0x1000 (Bionic 8). Bionic refuses AI_V4MAPPED / AI_ALL (EAI_BADFLAGS): dropped, as they only add
-// IPv4-mapped IPv6 results. Each node of the list given to the game is one allocation (freeaddrinfo_impl).
+// Darwin struct addrinfo has Bionic's field order (ai_canonname before ai_addr); its addresses are Darwin's.
+// Darwin AI_* flags differ from both Bionic and glibc:
+//   Darwin: AI_PASSIVE 0x0001, AI_CANONNAME 0x0002, AI_NUMERICHOST 0x0004, AI_ALL 0x0100, AI_ADDRCONFIG 0x0400,
+//           AI_V4MAPPED 0x0800, AI_NUMERICSERV 0x1000.
+//   glibc:  AI_PASSIVE 0x0001, AI_CANONNAME 0x0002, AI_NUMERICHOST 0x0004, AI_V4MAPPED 0x0008, AI_ALL 0x0010,
+//           AI_ADDRCONFIG 0x0020, AI_NUMERICSERV 0x0400.
+//   Bionic: AI_PASSIVE 0x0001, AI_CANONNAME 0x0002, AI_NUMERICHOST 0x0004, AI_NUMERICSERV 0x0008,
+//           AI_ADDRCONFIG 0x0400 (Bionic refuses AI_V4MAPPED / AI_ALL with EAI_BADFLAGS, so on Android we synthesize
+//           IPv4-mapped IPv6 results manually below when the caller asked for AF_INET6 + AI_V4MAPPED).
+// Also translate EAI_* return codes back to Darwin's positive BSD numbers (glibc uses negative EAI_* values).
 struct DarwinAddrinfo {
     int ai_flags;
     int ai_family;
@@ -1973,14 +1980,48 @@ struct DarwinAddrinfo {
     void* ai_addr;
     DarwinAddrinfo* ai_next;
 };
+constexpr int kDarwinAiAll = 0x0100;
+constexpr int kDarwinAiAddrConfig = 0x0400;
+constexpr int kDarwinAiV4Mapped = 0x0800;
+constexpr int kDarwinAiNumericServ = 0x1000;
+
 int ai_flags_to_host(int f) {
-    int h = f & (AI_PASSIVE | AI_CANONNAME | AI_NUMERICHOST | AI_ADDRCONFIG);
-    if (f & 0x1000) h |= AI_NUMERICSERV;
+    int h = 0;
+    if (f & 0x0001) h |= AI_PASSIVE;
+    if (f & 0x0002) h |= AI_CANONNAME;
+    if (f & 0x0004) h |= AI_NUMERICHOST;
+    if (f & kDarwinAiAddrConfig) h |= AI_ADDRCONFIG;
+    if (f & kDarwinAiNumericServ) h |= AI_NUMERICSERV;
+#if !defined(__ANDROID__)
+    if (f & kDarwinAiV4Mapped) h |= AI_V4MAPPED;
+    if (f & kDarwinAiAll) h |= AI_ALL;
+#endif
     return h;
 }
+int eai_to_darwin(int rc) {
+    switch (rc) {
+        case 0: return 0;
+        case EAI_AGAIN: return 2;
+        case EAI_BADFLAGS: return 3;
+        case EAI_FAIL: return 4;
+        case EAI_FAMILY: return 5;
+        case EAI_MEMORY: return 6;
+#ifdef EAI_NODATA
+        case EAI_NODATA: return 7;
+#endif
+        case EAI_NONAME: return 8;
+        case EAI_SERVICE: return 9;
+        case EAI_SOCKTYPE: return 10;
+        case EAI_SYSTEM: return 11;
+        case EAI_OVERFLOW: return 14;
+        default: return 4;  // EAI_FAIL
+    }
+}
 int getaddrinfo_impl(const char* node, const char* service, const DarwinAddrinfo* hints, DarwinAddrinfo** res) {
-    if (!res) return EAI_FAIL;
+    if (!res) return 4;  // Darwin EAI_FAIL
     *res = nullptr;
+    const bool want_v4mapped = hints && hints->ai_family == 30 && (hints->ai_flags & kDarwinAiV4Mapped);
+    const bool want_all = hints && (hints->ai_flags & kDarwinAiAll);
     addrinfo hh{};
     if (hints) {
         hh.ai_flags = ai_flags_to_host(hints->ai_flags);
@@ -1989,36 +2030,69 @@ int getaddrinfo_impl(const char* node, const char* service, const DarwinAddrinfo
         hh.ai_protocol = hints->ai_protocol;
     }
     addrinfo* host = nullptr;
-    const int rc = ::getaddrinfo(node, service, hints ? &hh : nullptr, &host);
+    int rc = ::getaddrinfo(node, service, hints ? &hh : nullptr, &host);
+#if defined(__ANDROID__)
+    // Bionic rejects AI_V4MAPPED/AI_ALL; synthesize ::ffff:a.b.c.d from an AF_INET lookup when AF_INET6 failed or AI_ALL.
+    addrinfo* host4 = nullptr;
+    if (want_v4mapped && (rc != 0 || want_all)) {
+        addrinfo hh4 = hh;
+        hh4.ai_family = AF_INET;
+        if (::getaddrinfo(node, service, &hh4, &host4) == 0 && host4) {
+            if (rc != 0) rc = 0;
+        }
+    }
+#else
+    (void)want_v4mapped;
+    (void)want_all;
+    addrinfo* host4 = nullptr;
+#endif
     if (rc != 0) {
         if (rc == EAI_SYSTEM) set_err(linux_errno_to_darwin(errno));
-        return rc;
+        return eai_to_darwin(rc);
     }
     DarwinAddrinfo** tail = res;
-    for (const addrinfo* a = host; a; a = a->ai_next) {
-        if (!a->ai_addr || a->ai_addrlen < 2) continue;
-        const size_t cn = a->ai_canonname ? std::strlen(a->ai_canonname) + 1 : 0;
-        auto* block = static_cast<uint8_t*>(std::calloc(1, sizeof(DarwinAddrinfo) + sizeof(sockaddr_storage) + cn));
-        if (!block) break;
-        auto* d = reinterpret_cast<DarwinAddrinfo*>(block);
-        d->ai_flags = hints ? hints->ai_flags : 0;
-        d->ai_family = af_to_darwin(a->ai_family);
-        d->ai_socktype = a->ai_socktype;
-        d->ai_protocol = a->ai_protocol;
-        sockaddr_storage h{};
-        const socklen_t hl = std::min<socklen_t>(a->ai_addrlen, sizeof(h));
-        std::memcpy(&h, a->ai_addr, hl);
-        d->ai_addr = block + sizeof(DarwinAddrinfo);
-        d->ai_addrlen = sockaddr_to_darwin(h, hl, d->ai_addr, sizeof(sockaddr_storage));
-        if (cn) {
-            d->ai_canonname = reinterpret_cast<char*>(block + sizeof(DarwinAddrinfo) + sizeof(sockaddr_storage));
-            std::memcpy(d->ai_canonname, a->ai_canonname, cn);
+    auto append_list = [&](const addrinfo* list, bool map_v4_to_v6) {
+        for (const addrinfo* a = list; a; a = a->ai_next) {
+            if (!a->ai_addr || a->ai_addrlen < 2) continue;
+            const size_t cn = a->ai_canonname ? std::strlen(a->ai_canonname) + 1 : 0;
+            auto* block = static_cast<uint8_t*>(std::calloc(1, sizeof(DarwinAddrinfo) + sizeof(sockaddr_storage) + cn));
+            if (!block) break;
+            auto* d = reinterpret_cast<DarwinAddrinfo*>(block);
+            d->ai_flags = hints ? hints->ai_flags : 0;
+            d->ai_socktype = a->ai_socktype;
+            d->ai_protocol = a->ai_protocol;
+            sockaddr_storage h{};
+            socklen_t hl = 0;
+            if (map_v4_to_v6 && a->ai_family == AF_INET && a->ai_addrlen >= sizeof(sockaddr_in)) {
+                const auto* s4 = reinterpret_cast<const sockaddr_in*>(a->ai_addr);
+                auto* s6 = reinterpret_cast<sockaddr_in6*>(&h);
+                s6->sin6_family = AF_INET6;
+                s6->sin6_port = s4->sin_port;
+                s6->sin6_addr.s6_addr[10] = 0xff;
+                s6->sin6_addr.s6_addr[11] = 0xff;
+                std::memcpy(&s6->sin6_addr.s6_addr[12], &s4->sin_addr, 4);
+                hl = sizeof(sockaddr_in6);
+                d->ai_family = 30;  // Darwin AF_INET6
+            } else {
+                hl = std::min<socklen_t>(a->ai_addrlen, sizeof(h));
+                std::memcpy(&h, a->ai_addr, hl);
+                d->ai_family = af_to_darwin(a->ai_family);
+            }
+            d->ai_addr = block + sizeof(DarwinAddrinfo);
+            d->ai_addrlen = sockaddr_to_darwin(h, hl, d->ai_addr, sizeof(sockaddr_storage));
+            if (cn) {
+                d->ai_canonname = reinterpret_cast<char*>(block + sizeof(DarwinAddrinfo) + sizeof(sockaddr_storage));
+                std::memcpy(d->ai_canonname, a->ai_canonname, cn);
+            }
+            *tail = d;
+            tail = &d->ai_next;
         }
-        *tail = d;
-        tail = &d->ai_next;
-    }
-    ::freeaddrinfo(host);
-    return *res ? 0 : EAI_NONAME;
+    };
+    append_list(host, false);
+    if (host4) append_list(host4, true);
+    if (host) ::freeaddrinfo(host);
+    if (host4) ::freeaddrinfo(host4);
+    return *res ? 0 : 8;  // Darwin EAI_NONAME
 }
 void freeaddrinfo_impl(DarwinAddrinfo* p) {
     while (p) {

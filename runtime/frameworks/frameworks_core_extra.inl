@@ -2319,6 +2319,11 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         const auto at = self->utf8.find("://");
         return make_nsstring(at == std::string::npos ? std::string("file") : self->utf8.substr(0, at));
     });
+    M(url, "resourceSpecifier", +[](CFStringObj* self, SEL) -> void* {
+        if (!self) return nullptr;
+        const auto at = self->utf8.find(':');
+        return make_nsstring(at == std::string::npos ? ("//" + self->utf8) : self->utf8.substr(at + 1));
+    });
     M(url, "isFileURL", +[](CFStringObj* self, SEL) -> bool { return self && self->utf8.find("://") == std::string::npos; });
 
     // File URLs made by +fileURLWithPath: (and the NSFileManager / NSBundle URL methods) are NSStrings holding the path,
