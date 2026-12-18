@@ -3320,6 +3320,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             void* url = nullptr;
             void* method = nullptr;
             void* body = nullptr;
+            void* body_stream = nullptr;
             double timeout = 60.0;
             uint64_t cache_policy = 0;
             std::unordered_map<std::string, void*> headers;
@@ -3431,8 +3432,15 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             }
         });
         M(rq, "setHTTPBodyStream:", +[](void* self, SEL, void* s) {
-            if (!s) return;
-            MLR_LOGW(kTag, "NSMutableURLRequest %p: a body stream is not sent (only HTTPBody is)", self);
+            std::lock_guard l(s_mtx);
+            auto& r = req_of(self);
+            r.body_stream = kept(r, s);
+            if (s) r.body = nullptr;
+        });
+        M(rq, "HTTPBodyStream", +[](void* self, SEL) -> void* {
+            std::lock_guard l(s_mtx);
+            auto it = s_reqs.find(self);
+            return it == s_reqs.end() ? nullptr : it->second.body_stream;
         });
         for (const char* sel : {"setHTTPShouldHandleCookies:", "setHTTPShouldUsePipelining:", "setAllowsCellularAccess:"}) {
             M(rq, sel, +[](void*, SEL, bool) {});
@@ -3471,7 +3479,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             if (copy && it != s_reqs.end()) {
                 UrlReq r = it->second;
                 r.owned.clear();
-                for (void* o : {r.url, r.method, r.body}) kept(r, o);
+                for (void* o : {r.url, r.method, r.body, r.body_stream}) kept(r, o);
                 for (auto& kv : r.headers) kept(r, kv.second);
                 req_of(copy) = std::move(r);
             }

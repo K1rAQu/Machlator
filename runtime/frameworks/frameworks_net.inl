@@ -77,6 +77,18 @@ HostHttpRequest snapshot_request(void* req) {
         const auto* p = static_cast<const uint8_t*>(fw_msg<const void*>(b, "bytes"));
         const uint64_t n = fw_msg<uint64_t>(b, "length");
         if (p && n) r.body.assign(p, p + n);
+    } else if (void* stream = fw_msg(req, "HTTPBodyStream")) {
+        // libHttpClient / PlayFabMultiplayer pass request bodies via an NSInputStream subclass.
+        constexpr size_t kMaxStreamBody = 64u << 20;
+        fw_msg<void>(stream, "open");
+        uint8_t chunk[16384];
+        while (r.body.size() < kMaxStreamBody) {
+            const int64_t got = fw_msg<int64_t>(stream, "read:maxLength:", chunk, static_cast<uint64_t>(sizeof(chunk)));
+            if (got <= 0) break;
+            const size_t take = std::min<size_t>(static_cast<size_t>(got), sizeof(chunk));
+            r.body.insert(r.body.end(), chunk, chunk + take);
+        }
+        fw_msg<void>(stream, "close");
     }
     return r;
 }

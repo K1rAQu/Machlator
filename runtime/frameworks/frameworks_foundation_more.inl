@@ -1737,6 +1737,14 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
         AM(d, "getBytes:", +[](CFDataObj* self, SEL, void* out) {
             if (self && out) std::memcpy(out, self->bytes.data(), self->bytes.size());
         });
+        AM(d, "enumerateByteRangesUsingBlock:", +[](CFDataObj* self, SEL, void* blk) {
+            if (!self || !blk || self->bytes.empty()) return;
+            bool stop = false;
+            // Block signature: void (^)(const void *bytes, NSRange byteRange, BOOL *stop).
+            // On arm64, NSRange (two 64-bit fields) passes in two integer registers (x2, x3) and &stop in x4.
+            invoke_block(blk, static_cast<const void*>(self->bytes.data()), static_cast<uint64_t>(0),
+                         static_cast<uint64_t>(self->bytes.size()), &stop);
+        });
         AM(d, "rangeOfData:options:range:", +[](CFDataObj* self, SEL, CFDataObj* what, uint64_t opts, uint64_t loc, uint64_t len) -> NsRange {
             if (!self || !what || what->bytes.empty()) return {kNsNotFound, 0};
             const NsRange r = clamp_range({loc, len}, self->bytes.size());
@@ -2429,6 +2437,14 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
         AM(session, "downloadTaskWithURL:completionHandler:", +[](UrlSessionObj* s, SEL, void* url, void* blk) -> void* {
             return new_url_task(s, request_for(url), blk, true);
         });
+        AM(session, "uploadTaskWithRequest:fromData:completionHandler:",
+           +[](UrlSessionObj* s, SEL, void* req, void* data, void* blk) -> void* {
+               void* copy = req ? fw_msg(req, "mutableCopy") : nullptr;
+               if (copy && data) fw_msg<void>(copy, "setHTTPBody:", data);
+               void* task_obj = new_url_task(s, copy ? copy : req, blk, false);
+               if (copy) release_any(copy);
+               return task_obj;
+           });
         M(task, "resume", +[](UrlTaskObj* t, SEL) {
             if (!t) return;
             int64_t expected = 1;
