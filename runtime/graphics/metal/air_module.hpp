@@ -214,6 +214,15 @@ struct AirModule {
     // constants (their value, or 0 when undefined) and the globals the module's static initializer (a function in
     // section "air.static_init", run by Metal when the function is created) stores to, evaluated here.
     std::unordered_map<uint32_t, std::vector<uint64_t>> global_init_words;
+    // Element-level stores into an aggregate global emitted by `air.static_init` (e.g. Metal's static matrix/array
+    // constructors: `store <3 x float> <...>, getelementptr inbounds (%struct, %struct* @g, i64 0, i32 0, i64 i)`).
+    // `indices` is the GEP index path after the leading 0 pointer dereference; `words` holds the stored scalar or
+    // vector component bit patterns of the target leaf type.
+    struct GlobalInitPatch {
+        std::vector<uint32_t> indices;
+        std::vector<uint64_t> words;
+    };
+    std::unordered_map<uint32_t, std::vector<GlobalInitPatch>> global_init_patches;
     // A global whose static initializer is a whole-global copy of another (`store @table, @table2`: an aggregate
     // table copied into another global): its initializer is the source global's. No Man's Sky's stageMain does this.
     std::unordered_map<uint32_t, uint32_t> global_init_alias;

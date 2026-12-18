@@ -481,6 +481,61 @@ void AirLowering::declare_globals() {
                 MLR_LOGW("AIR2SPV", "%s: global %s: replaced initializer of type kind %d not materialized",
                          fn.name.c_str(), gv.name.c_str(), static_cast<int>(mod.types[gv.type_id].kind));
             }
+        } else if (auto op = mod.global_init_patches.find(gidx); op != mod.global_init_patches.end()) {
+            // Element-level stores from `air.static_init` into an aggregate global (e.g. Metal's static
+            // matrix/array constructors populating a zero-initialized `static const float3x3` column by column).
+            auto build_patched_const = [&](auto& self, uint32_t tid, const std::vector<uint32_t>& prefix) -> uint32_t {
+                if (tid >= mod.types.size()) return 0;
+                const AirType& t = mod.types[tid];
+                // Check if any patch targets this exact path (later stores win).
+                const AirModule::GlobalInitPatch* exact = nullptr;
+                bool has_child = false;
+                for (const auto& p : op->second) {
+                    if (p.indices.size() < prefix.size()) continue;
+                    bool match = true;
+                    for (size_t k = 0; k < prefix.size(); ++k) {
+                        if (p.indices[k] != prefix[k]) {
+                            match = false;
+                            break;
+                        }
+                    }
+                    if (!match) continue;
+                    if (p.indices.size() == prefix.size()) exact = &p;
+                    else has_child = true;
+                }
+                if (exact) return const_from_scalar_words(tid, exact->words);
+                if (!has_child) return spv.const_null(map_type(tid));
+                if (t.kind == AirType::Struct) {
+                    std::vector<uint32_t> members;
+                    members.reserve(t.elems.size());
+                    for (uint32_t i = 0; i < t.elems.size(); ++i) {
+                        auto sub = prefix;
+                        sub.push_back(i);
+                        uint32_t mc = self(self, t.elems[i], sub);
+                        if (mc == 0) return 0;
+                        members.push_back(mc);
+                    }
+                    return spv.const_composite(map_type(tid), members);
+                }
+                if (t.kind == AirType::Array && !t.elems.empty()) {
+                    std::vector<uint32_t> elems;
+                    elems.reserve(t.count);
+                    for (uint32_t i = 0; i < t.count; ++i) {
+                        auto sub = prefix;
+                        sub.push_back(i);
+                        uint32_t ec = self(self, t.elems[0], sub);
+                        if (ec == 0) return 0;
+                        elems.push_back(ec);
+                    }
+                    return spv.const_composite(map_type(tid), elems);
+                }
+                return 0;
+            };
+            spv_init = build_patched_const(build_patched_const, gv.type_id, {});
+            if (spv_init == 0 && global_used[gidx]) {
+                MLR_LOGW("AIR2SPV", "%s: global %s: patched aggregate initializer not materialized",
+                         fn.name.c_str(), gv.name.c_str());
+            }
         } else if (!init_v.data_words.empty()) {
             spv_init = const_from_data_words(gv.type_id, init_v.data_words);
             if (spv_init == 0 && global_used[gidx]) {
