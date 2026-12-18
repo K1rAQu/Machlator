@@ -636,11 +636,8 @@ SEL register_selector(const char* name) {
     return interned;
 }
 
-ObjcClass* register_class(const char* name, ObjcClass* superclass, size_t instance_size) {
-    std::lock_guard lock(g_objc_mtx);
-    if (auto it = g_classes.find(std::string_view(name)); it != g_classes.end()) {
-        return it->second;
-    }
+namespace {
+ObjcClass* create_class_pair_locked(const char* name, ObjcClass* superclass, size_t instance_size) {
     auto* meta = new ObjcClass();
     meta->name = strdup(name);
     meta->is_metaclass = true;
@@ -657,7 +654,21 @@ ObjcClass* register_class(const char* name, ObjcClass* superclass, size_t instan
     cls->instance_size = instance_size;
     cls->stats_index = g_next_stats_index.fetch_add(1, std::memory_order_relaxed);
     register_host_class(cls);
+    return cls;
+}
 
+ObjcClass* make_isolated_class(const char* name, ObjcClass* superclass, size_t instance_size) {
+    std::lock_guard lock(g_objc_mtx);
+    return create_class_pair_locked(name, superclass, instance_size);
+}
+}  // namespace
+
+ObjcClass* register_class(const char* name, ObjcClass* superclass, size_t instance_size) {
+    std::lock_guard lock(g_objc_mtx);
+    if (auto it = g_classes.find(std::string_view(name)); it != g_classes.end()) {
+        return it->second;
+    }
+    ObjcClass* cls = create_class_pair_locked(name, superclass, instance_size);
     g_classes.emplace(cls->name, cls);
     return cls;
 }
@@ -2724,8 +2735,21 @@ void register_macho_objc_metadata(const loader::LoadedImage& img) {
                 auto* ro = reinterpret_cast<const RawObjcClassRo*>(rc->data & ~0x7ULL);
                 if (!ro || !ro->name) continue;
                 const char* cname = reinterpret_cast<const char*>(ro->name);
-                ObjcClass* registered = register_class(cname, g_ns_object_class,
-                                                       std::max<size_t>(ro->instance_size, sizeof(ObjcObject)));
+                const size_t inst_size = std::max<size_t>(ro->instance_size, sizeof(ObjcObject));
+                ObjcClass* existing = lookup_class(cname);
+                ObjcClass* registered = nullptr;
+                if (existing && existing->from_game) {
+                    // Another guest image already defined a class with this name (e.g. HttpClient.framework and
+                    // PlayFabMultiplayerFramework_macOS both embed private SessionDelegate / RequestBodyStream classes
+                    // with incompatible HC_CALL struct layouts). Isolate this image's RawObjcClass* onto its own
+                    // ObjcClass* so neither image clobbers the other's methods or instance_size; __objc_classrefs in
+                    // each image then bind to its own class via g_raw_class_map.
+                    registered = make_isolated_class(cname, g_ns_object_class, inst_size);
+                    MLR_LOGW(kTag, "Duplicate guest ObjC class '%s' (inst=%u, existing inst=%zu): isolated per image",
+                             cname, ro->instance_size, existing->instance_size);
+                } else {
+                    registered = register_class(cname, g_ns_object_class, inst_size);
+                }
                 {
                     // Both views of the map change together (normalize_class reads the lock-free one on the new
                     // paths, g_raw_class_map on the legacy paths).
