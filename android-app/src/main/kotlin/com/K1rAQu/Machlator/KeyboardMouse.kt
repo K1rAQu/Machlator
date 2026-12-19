@@ -56,7 +56,8 @@ class KeyboardMouse(
         private fun has(d: InputDevice, source: Int) = d.sources and source == source
 
         private fun isMouse(d: InputDevice, pads: List<InputDevice>): Boolean =
-            d.isExternal && PhysicalGamepad.rejectReason(d) == null && PointerSources.isPointer(d.sources) &&
+            (d.isExternal || d.name == "scrcpy") &&
+                PhysicalGamepad.rejectReason(d) == null && PointerSources.isPointer(d.sources) &&
                 // The touchpad of a DualShock / DualSense comes as a mouse of its own with the controller's ids.
                 pads.none { it.vendorId == d.vendorId && it.productId == d.productId }
 
@@ -342,8 +343,9 @@ class KeyboardMouse(
     private fun updateArrow() {
         // Without the capture the system shows its own pointer (for a mouse, not for a controller). A game that hid the
         // cursor draws one itself, or wants none.
-        val on = playing && steering && !mouse.locked && !cursorHidden && (padSteers || focusHolder.hasPointerCapture()) &&
-            picture.width > 0
+        // A captured mouse is handled by the game; only a controller needs our free-pointer overlay.
+        val on = playing && steering && !mouse.locked && !cursorHidden && padSteers &&
+            !focusHolder.hasPointerCapture() && picture.width > 0
         if (!on) {
             if (arrow.visibility != View.INVISIBLE) arrow.visibility = View.INVISIBLE
             return
