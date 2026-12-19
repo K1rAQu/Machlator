@@ -182,6 +182,8 @@ struct MlrMTLFunction : objc::ObjcObject, ShaderFacts {
     // life, as Metal keeps them. Up to 0.3.88 every call made a new array of new attribute objects that nobody released;
     // Unity asks while it sets up pipeline states (Haste, Unity 6: two arrays a frame, SortelOne's pull request 17).
     std::atomic<void*> vertex_attributes{nullptr}, stage_input_attributes{nullptr};
+    // Its MTLArguments for pipeline reflection (metal_runtime_reflection.inl), kept the same way.
+    std::atomic<void*> reflection_arguments{nullptr};
     // What -name and -label answer: one NSString made on the first call and kept (+1) for the function's life. Up to
     // 0.4.2 each call made a new string that nobody released (issue 28).
     std::atomic<void*> name_string{nullptr};
@@ -194,7 +196,7 @@ struct MlrMTLFunction : objc::ObjcObject, ShaderFacts {
     }
     ~MlrMTLFunction() {
         forget_fn_trace_tag(this);
-        for (auto* slot : {&vertex_attributes, &stage_input_attributes, &name_string}) {
+        for (auto* slot : {&vertex_attributes, &stage_input_attributes, &reflection_arguments, &name_string}) {
             if (void* list = slot->load(std::memory_order_acquire)) objc::release_object(static_cast<objc::ObjcObject*>(list));
         }
         // Pipelines built from the module keep working without it; nothing compiles from a function that has no

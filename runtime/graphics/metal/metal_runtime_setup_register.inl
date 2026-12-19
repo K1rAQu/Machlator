@@ -847,7 +847,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             return true;
         }
         static void* dev_new_compute_pso_desc(
-            MlrMTLDevice* dev, objc::SEL, ComputePipelineDesc* cpd, uint64_t /*opts*/, void** /*refl*/, void** err) {
+            MlrMTLDevice* dev, objc::SEL, ComputePipelineDesc* cpd, uint64_t opts, void** refl, void** err) {
             MlrMTLFunction* fn = cpd ? cpd->compute_fn : nullptr;
             // A kernel that traces rays is translated together with the functions its descriptor links.
             uint32_t stage_in[kStageInSpecWords] = {};
@@ -857,6 +857,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             if (!pso) {
                 pso = objc::alloc_object(g_cls_compute_pso, sizeof(MlrMTLComputePipelineState));
             }
+            reflect::set_reflection(refl, opts, true, fn, nullptr);
             return pso;
         }
         static void* dev_new_compute_pso_desc_simple(
@@ -1068,12 +1069,14 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(ExtraMetalTypes::cls_shared_event(), "label", reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::SharedEvent*, objc::SEL) -> void* { return nullptr; }));
 
     objc::register_method(g_cls_device, "newRenderPipelineStateWithDescriptor:error:", reinterpret_cast<objc::IMP>(&dev_new_render_pso));
-    // UE4 (mtlpp) asks for reflection with its pipelines; none is made here (*reflection = nil, as for options 0).
+    // The reflection the options ask for, from the functions' AIR (metal_runtime_reflection.inl).
     objc::register_method(g_cls_device, "newRenderPipelineStateWithDescriptor:options:reflection:error:",
-        reinterpret_cast<objc::IMP>(+[](MlrMTLDevice* dev, objc::SEL s, MlrMTLRenderPipelineDescriptor* desc, uint64_t,
-                                        void** reflection, void** err) -> void* {
-            if (reflection) *reflection = nullptr;
-            return dev_new_render_pso(dev, s, desc, err);
+        reinterpret_cast<objc::IMP>(+[](MlrMTLDevice* dev, objc::SEL s, MlrMTLRenderPipelineDescriptor* desc,
+                                        uint64_t options, void** reflection, void** err) -> void* {
+            void* pso = dev_new_render_pso(dev, s, desc, err);
+            reflect::set_reflection(reflection, pso ? options : 0, false, desc ? desc->vertex_fn : nullptr,
+                                    desc ? desc->fragment_fn : nullptr);
+            return pso;
         }));
 
     objc::register_method(g_cls_device, "newComputePipelineStateWithFunction:error:", reinterpret_cast<objc::IMP>(&dev_new_compute_pso));
@@ -1658,21 +1661,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         uint32_t air_attr_mask = 0;
         if (!f->is_passthrough) {
             MetallibFunction tmp;
-            const MetallibFunction* src = &f->meta;
-            if (f->meta.bitcode.empty()) {
-                std::string dir;
-                {
-                    std::lock_guard dl(g_dump_mtx);
-                    dir = g_debug_opts.pso_library_dir;
-                }
-                if (f->lib_key && psolib_load_fn(dir, f->lib_key, tmp)) {
-                    tmp.name = f->meta.name;
-                    tmp.stage = f->meta.stage;
-                    src = &tmp;
-                } else {
-                    src = nullptr;
-                }
-            }
+            const MetallibFunction* src = reflect::air_of(f, tmp);
             std::vector<air::AirVertexAttrInfo> decoded;
             if (src && !src->bitcode.empty() && air::air_vertex_attributes(*src, decoded)) {
                 for (auto& info : decoded) {
@@ -4033,6 +4022,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     rt::register_classes(nsobj, ExtraMetalTypes::cls_heap());
     // MTLArgumentEncoder: -[MTLFunction newArgumentEncoderWithBufferIndex:] (Resident Evil Village, 0.2.57).
     argenc::register_classes(nsobj);
+    reflect::register_classes(nsobj);
 
     g_cls_layer = objc::lookup_class("CAMetalLayer");
     if (!g_cls_layer) {

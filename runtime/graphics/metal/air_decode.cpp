@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <string>
 #include <unordered_map>
@@ -1751,33 +1752,38 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                                     pm.location_count = std::max<uint32_t>(1, md_u32(inode.elems[k + 2]));
                                 }
                             }
+                        } else if (s == "air.read" || s == "air.read_write" || s == "air.write") {
+                            pm.access = s;
                         } else if (s == "air.arg_unused") {
                             pm.unused = true;
                         } else if (s == "air.arg_type_size" && k + 1 < inode.elems.size()) {
                             pm.arg_size = md_u32(inode.elems[k + 1]);
                         } else if (s == "air.arg_type_align_size" && k + 1 < inode.elems.size()) {
                             pm.arg_align = md_u32(inode.elems[k + 1]);
-                        } else if (s == "air.struct_type_info" && k + 1 < inode.elems.size() &&
-                                   pm.semantic == "air.indirect_buffer") {
-                            // Argument buffer members (MTLArgumentEncoder, 0.2.57, Resident Evil Village): groups of
-                            // {i32 offset, i32 size, i32 array, !"type", !"name"}, each followed by
-                            // !"air.indirect_argument", !{i32 n, !"air.texture", !"air.location_index", i32 id, i32 count,
-                            // ...} when the member is a resource the encoder sets.
-                            const uint32_t sid = inode.elems[k + 1];
-                            if (sid > 0 && sid <= mod.md_nodes.size()) {
+                        } else if (s == "air.struct_type_info" && k + 1 < inode.elems.size()) {
+                            // The struct a buffer points to: groups of {i32 offset, i32 size, i32 array, !"type",
+                            // !"name"}, a group followed by !"air.struct_type_info", !{...} when the member is a struct
+                            // itself and, in an argument buffer, by !"air.indirect_argument", !{i32 n, !"air.texture",
+                            // !"air.location_index", i32 id, i32 count, ...} when it is a resource the encoder sets.
+                            std::function<void(uint32_t, int, std::vector<AirParamMeta::StructMember>&)> members_of =
+                                [&](uint32_t sid, int depth, std::vector<AirParamMeta::StructMember>& out) {
+                                if (sid == 0 || sid > mod.md_nodes.size() || depth > 8) return;
                                 const auto& sn = mod.md_nodes[sid - 1];
                                 for (size_t q = 0; q + 4 < sn.elems.size();) {
-                                    AirParamMeta::ArgBufMember m;
+                                    AirParamMeta::StructMember m;
                                     m.offset = md_u32(sn.elems[q]);
                                     m.size = md_u32(sn.elems[q + 1]);
-                                    m.count = std::max(1u, md_u32(sn.elems[q + 2]));  // array length, 0 = not an array
+                                    m.count = md_u32(sn.elems[q + 2]);
+                                    m.type = get_md_str(sn.elems[q + 3]);
                                     m.name = get_md_str(sn.elems[q + 4]);
                                     q += 5;
-                                    if (q + 1 < sn.elems.size() && get_md_str(sn.elems[q]) == "air.indirect_argument") {
-                                        const uint32_t aid = sn.elems[q + 1];
-                                        q += 2;
-                                        if (aid > 0 && aid <= mod.md_nodes.size()) {
-                                            const auto& an = mod.md_nodes[aid - 1];
+                                    while (q + 1 < sn.elems.size()) {
+                                        const std::string& tag = get_md_str(sn.elems[q]);
+                                        const uint32_t sub = sn.elems[q + 1];
+                                        if (tag == "air.struct_type_info") {
+                                            members_of(sub, depth + 1, m.members);
+                                        } else if (tag == "air.indirect_argument" && sub > 0 && sub <= mod.md_nodes.size()) {
+                                            const auto& an = mod.md_nodes[sub - 1];
                                             if (an.elems.size() >= 2) m.kind = get_md_str(an.elems[1]);
                                             for (size_t r = 2; r + 1 < an.elems.size(); ++r) {
                                                 if (get_md_str(an.elems[r]) == "air.location_index") {
@@ -1785,9 +1791,20 @@ bool decode_air_module(const MetallibFunction& fn_in, AirModule& mod, std::strin
                                                     break;
                                                 }
                                             }
+                                        } else if (tag.rfind("air.", 0) != 0) {
+                                            break;  // the next member's offset
                                         }
+                                        q += 2;
                                     }
-                                    pm.arg_members.push_back(std::move(m));
+                                    out.push_back(std::move(m));
+                                }
+                            };
+                            members_of(inode.elems[k + 1], 0, pm.struct_members);
+                            // Argument buffer members (MTLArgumentEncoder, 0.2.57, Resident Evil Village).
+                            if (pm.semantic == "air.indirect_buffer") {
+                                for (const AirParamMeta::StructMember& sm : pm.struct_members) {
+                                    pm.arg_members.push_back(
+                                        {sm.offset, sm.size, sm.id, std::max(1u, sm.count), sm.kind, sm.name});
                                 }
                             }
                         } else if (s == "air.arg_name" && k + 1 < inode.elems.size()) {
@@ -1840,6 +1857,13 @@ bool air_vertex_attributes(const MetallibFunction& fn, std::vector<AirVertexAttr
             out.push_back({pm.location_idx, pm.arg_name, pm.type_name});
         }
     }
+    return true;
+}
+
+bool air_function_params(const MetallibFunction& fn, std::vector<AirParamMeta>& out, std::string& err) {
+    AirModule mod;
+    if (!decode_air_module(fn, mod, err)) return false;
+    out = std::move(mod.param_meta);
     return true;
 }
 

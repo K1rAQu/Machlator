@@ -134,7 +134,25 @@ struct AirParamMeta {
     std::vector<ArgBufMember> arg_members;
     uint32_t arg_size = 0;
     uint32_t arg_align = 0;
+    // For pipeline reflection (MTLArgument): its access ("air.read", "air.read_write", "air.write"; "" = none given)
+    // and the members of the struct a buffer points to (air.struct_type_info, nested structs included).
+    struct StructMember {
+        uint32_t offset = 0;
+        uint32_t size = 0;            // bytes of one element
+        uint32_t count = 0;           // array length; 0 = not an array
+        std::string type;             // "float4", "float4x4", a struct's name, "texture2d<float, sample>", ...
+        std::string name;
+        std::string kind;             // argument buffer resource: "air.buffer", "air.texture", ... ("" = data)
+        uint32_t id = UINT32_MAX;     // its [[id(n)]]
+        std::vector<StructMember> members;  // a struct's own members
+    };
+    std::string access;
+    std::vector<StructMember> struct_members;
 };
+
+// Every parameter of `fn` as its metadata describes it (pipeline reflection); false when the bitcode cannot be
+// decoded (`err`).
+bool air_function_params(const MetallibFunction& fn, std::vector<AirParamMeta>& out, std::string& err);
 
 // The layout of the argument buffer a function reads at [[buffer(index)]]: false when the function has no argument
 // buffer there (a plain buffer, or nothing) or its bitcode cannot be decoded (`err`).

@@ -852,6 +852,9 @@ namespace {
 // Metal acceleration structures on VK_KHR_acceleration_structure: metal_runtime_raytracing.inl
 #include "metal_runtime_raytracing.inl"
 
+// Pipeline reflection (MTLArgument, MTLStructType, ...) from the functions' AIR: metal_runtime_reflection.inl
+#include "metal_runtime_reflection.inl"
+
 // MTLArgumentEncoder (argument buffers filled by the CPU): metal_runtime_arg_encoder.inl
 #include "metal_runtime_arg_encoder.inl"
 
