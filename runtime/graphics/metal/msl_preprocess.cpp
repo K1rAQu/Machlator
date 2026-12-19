@@ -23,6 +23,7 @@ struct PpTok {
 
 struct Macro {
     bool function_like = false;
+    bool variadic = false;  // last parameter is '...', named __VA_ARGS__ in the body
     std::vector<std::string> params;
     std::vector<PpTok> body;
 };
@@ -176,6 +177,20 @@ public:
                     for (const auto& a : args[0]) blank = blank && a.kind == PpTok::Space;
                     if (blank) args.clear();
                 }
+                if (m.variadic) {
+                    // The arguments past the named ones form __VA_ARGS__, commas included; it may be empty.
+                    const size_t named = m.params.size() - 1;
+                    if (args.size() == named) args.emplace_back();
+                    while (args.size() > m.params.size()) {
+                        PpTok comma;
+                        comma.kind = PpTok::Punct;
+                        comma.text = ",";
+                        auto& va = args[named];
+                        va.push_back(comma);
+                        va.insert(va.end(), args[named + 1].begin(), args[named + 1].end());
+                        args.erase(args.begin() + static_cast<std::ptrdiff_t>(named + 1));
+                    }
+                }
                 if (args.size() != m.params.size()) {
                     return fail(line, 1, "macro '" + t.text + "' takes " + std::to_string(m.params.size()) +
                                              " arguments, " + std::to_string(args.size()) + " given");
@@ -216,7 +231,16 @@ public:
                     expect_param = true;
                     continue;
                 }
-                if (p.kind != PpTok::Ident || !expect_param) {
+                // '...' (three '.' tokens): the arguments from here on are __VA_ARGS__ (ANGLE's texture macros).
+                if (expect_param && p.text == "." && i + 2 < toks.size() && toks[i + 1].text == "." &&
+                    toks[i + 2].text == ".") {
+                    m.params.push_back("__VA_ARGS__");
+                    m.variadic = true;
+                    expect_param = false;
+                    i += 2;
+                    continue;
+                }
+                if (p.kind != PpTok::Ident || !expect_param || m.variadic) {
                     return fail(line, 1, "unsupported parameter '" + p.text + "' of macro '" + name + "'");
                 }
                 m.params.push_back(p.text);

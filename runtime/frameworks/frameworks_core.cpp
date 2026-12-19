@@ -4955,10 +4955,17 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         }
         return l;
     }));
+    // -[NSView makeBackingLayer]: AppKit makes a new layer for a view that wants one. Here it is a CAMetalLayer (the
+    // only layer class, it covers the screen). SDL 3's GLES path (Astro Duel 2 on ANGLE) turns wantsLayer on and hands
+    // [view layer] to eglCreateWindowSurface: nil gave "Could not create GLES window surface".
     objc::register_method(g_cls_nsview, "makeBackingLayer", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* v, objc::SEL) -> void* {
         if (!v) return nullptr;
-        std::lock_guard lock(AppKitState::mtx());
-        return AppKitState::views()[v].layer;
+        {
+            std::lock_guard lock(AppKitState::mtx());
+            if (void* l = AppKitState::views()[v].layer) return l;
+        }
+        objc::ObjcClass* cls = objc::lookup_class("CAMetalLayer");
+        return cls ? objc::mlr_objc_msgSend(reinterpret_cast<objc::ObjcObject*>(cls), objc::register_selector("layer")) : nullptr;
     }));
     objc::register_method(g_cls_nsview, "window", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject* v, objc::SEL) -> void* {
         if (!v) return AppKitState::main_window();
@@ -5057,7 +5064,11 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     }));
     g_cls_nscursor = objc::register_class("NSCursor", nsobj);
     g_cls_nsworkspace = objc::register_class("NSWorkspace", nsobj);
-    g_cls_cametallayer = objc::register_class("CAMetalLayer", nsobj);
+    // CAMetalLayer is a CALayer, as in QuartzCore: ANGLE's Metal back end (Astro Duel 2, SDL 3 GLES) takes a window
+    // only when [window isKindOfClass:[CALayer class]], and the loader would otherwise make CALayer a placeholder.
+    objc::ObjcClass* ca_layer = objc::lookup_class("CALayer");
+    if (!ca_layer) ca_layer = objc::register_class("CALayer", nsobj);
+    g_cls_cametallayer = objc::register_class("CAMetalLayer", ca_layer);
 
     // Additional ObjC classes from cyberpunk's 62 imports
     const char* extra_classes[] = {

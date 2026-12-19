@@ -282,6 +282,7 @@ struct MType {
     int sid = -1;      // Struct
     TexKind tex = TexKind::T2D;
     uint32_t as = 0;   // BufRef / BufPtr: 1 device, 2 constant, 3 threadgroup
+    bool mat = false;  // Array: a matrix floatCxR, n columns of type elem (floatR), column-major as in Metal
 };
 
 struct StructInfo {
@@ -373,7 +374,8 @@ private:
     int intern(const MType& t) {
         const std::string key = std::to_string(t.k) + "," + std::to_string(static_cast<int>(t.s)) + "," +
                                 std::to_string(t.n) + "," + std::to_string(t.elem) + "," + std::to_string(t.sid) +
-                                "," + std::to_string(static_cast<int>(t.tex)) + "," + std::to_string(t.as);
+                                "," + std::to_string(static_cast<int>(t.tex)) + "," + std::to_string(t.as) +
+                                (t.mat ? ",m" : "");
         auto it = type_keys_.find(key);
         if (it != type_keys_.end()) return it->second;
         types_.push_back(t);
@@ -402,6 +404,27 @@ private:
         t.elem = elem;
         t.n = n;
         return intern(t);
+    }
+    // floatCxR / halfCxR: C columns of R lanes (an array of column vectors: same layout as Metal's matrices).
+    int t_mat(SK s, uint32_t cols, uint32_t rows) {
+        MType t;
+        t.k = MType::Array;
+        t.elem = t_vec(s, rows);
+        t.n = cols;
+        t.mat = true;
+        return intern(t);
+    }
+    bool is_mat(int t) const { return t >= 0 && ty(t).k == MType::Array && ty(t).mat; }
+    bool matrix_type_from_name(const std::string& n, int& out) {
+        for (const auto& [b, s] : {std::pair<const char*, SK>{"float", SK::Float}, {"half", SK::Half}}) {
+            const size_t bl = std::strlen(b);
+            if (n.size() != bl + 3 || n.compare(0, bl, b) != 0 || n[bl + 1] != 'x') continue;
+            const char c = n[bl], r = n[bl + 2];
+            if (c < '2' || c > '4' || r < '2' || r > '4') return false;
+            out = t_mat(s, static_cast<uint32_t>(c - '0'), static_cast<uint32_t>(r - '0'));
+            return true;
+        }
+        return false;
     }
     int t_struct(int sid) {
         MType t;
@@ -435,7 +458,9 @@ private:
             case MType::Void: return "void";
             case MType::Scalar: return sk_name(x.s);
             case MType::Vector: return std::string(sk_name(x.s)) + std::to_string(x.n);
-            case MType::Array: return type_str(x.elem) + "[" + std::to_string(x.n) + "]";
+            case MType::Array:
+                if (x.mat) return std::string(sk_name(ty(x.elem).s)) + std::to_string(x.n) + "x" + std::to_string(ty(x.elem).n);
+                return type_str(x.elem) + "[" + std::to_string(x.n) + "]";
             case MType::Struct: return structs_[static_cast<size_t>(x.sid)].name;
             case MType::Texture: return "texture";
             case MType::Sampler: return "sampler";
@@ -555,6 +580,7 @@ private:
                 fail(r.loc, "texture access '" + r.targs[1] + "' is not supported");
             }
             base = intern(t);
+        } else if (matrix_type_from_name(r.name, base)) {
         } else {
             fail(r.loc, "type '" + r.name + "' is not supported");
         }
@@ -1082,6 +1108,7 @@ private:
     struct InlineFrame {
         uint32_t result = ~0u;  // variable of the helper's return value (~0u: void)
         uint32_t exit = 0;      // block after the inlined body
+        bool auto_ret = false;  // `auto f(...)`: the first return statement gives the type (and makes `result`)
     };
     std::vector<InlineFrame> inline_;  // helper functions being inlined (innermost last)
     int ret_t_ = -1;
@@ -1511,6 +1538,14 @@ private:
     RVal arith(const std::string& op, RVal a, RVal b, SrcLoc l);
     RVal compare(const std::string& op, RVal a, RVal b, SrcLoc l);
     RVal construct(int to, const std::vector<RVal>& args, SrcLoc l);
+    RVal construct_matrix(int to, const std::vector<RVal>& args, SrcLoc l);
+    RVal matrix_arith(const std::string& op, RVal a, RVal b, SrcLoc l);
+    RVal mat_col(RVal m, uint32_t c) { return {i_extractval(m.v, c, air_t(ty(m.t).elem)), ty(m.t).elem}; }
+    RVal mat_build(int t, const std::vector<RVal>& cols) {
+        uint32_t v = c_undef(air_t(t));
+        for (uint32_t c = 0; c < cols.size(); ++c) v = i_insertval(v, cols[c].v, c, air_t(t));
+        return {v, t};
+    }
     RVal call_builtin(const std::string& name, const Expr& call, SrcLoc l, bool& handled);
     RVal texture_call(const LV& tex, const std::string& method, const Expr& call, SrcLoc l);
     // args: the argument values; lvs: what each argument denotes (references, pointers, textures and samplers bind
@@ -1825,7 +1860,7 @@ void Compiler::decl(const Stmt& s, bool global) {
             continue;
         }
         if (!d.attrs.empty()) fail(d.attrs[0].loc, "attributes on a variable declaration are not supported");
-        if (!is_num(base) && ty(base).k != MType::Struct) {
+        if (!is_num(base) && ty(base).k != MType::Struct && !is_mat(base)) {
             fail(d.loc, "variables of type " + type_str(base) + " are not supported");
         }
         int t = base;
@@ -2060,6 +2095,7 @@ void Compiler::init_memory(uint32_t ptr, int t, const Expr& init) {
 }
 
 RVal Compiler::arith(const std::string& op, RVal a, RVal b, SrcLoc l) {
+    if (is_mat(a.t) || is_mat(b.t)) return matrix_arith(op, a, b, l);
     const bool bitwise = op == "&" || op == "|" || op == "^";
     const bool shift = op == "<<" || op == ">>";
     if (shift) {
@@ -2199,7 +2235,93 @@ RVal Compiler::compare(const std::string& op, RVal a, RVal b, SrcLoc l) {
     return {i_cmp(pred, a.v, b.v, air_t(t), air_t(rt)), rt};
 }
 
+// Matrix operators (GLSL shaders translated by ANGLE: `uMVP * a_position`): m * v, v * m, m * m, the scalar ones and
+// + / - between matrices, column by column.
+RVal Compiler::matrix_arith(const std::string& op, RVal a, RVal b, SrcLoc l) {
+    const bool ma = is_mat(a.t), mb = is_mat(b.t);
+    const int mt = ma ? a.t : b.t;
+    const uint32_t cols = ty(mt).n, rows = width(ty(mt).elem);
+    const SK s = sk(ty(mt).elem);
+    auto lane = [&](RVal v, uint32_t k) { return width(v.t) == 1 ? v : swizzle_rv(v, {static_cast<uint8_t>(k)}); };
+    if (op == "*" && ma && !mb && is_num(b.t) && width(b.t) == cols && cols > 1) {  // m * v: sum of v[i] * col i
+        const RVal v = convert(b, t_vec(s, cols), l);
+        RVal acc = arith("*", mat_col(a, 0), lane(v, 0), l);
+        for (uint32_t c = 1; c < cols; ++c) acc = arith("+", acc, arith("*", mat_col(a, c), lane(v, c), l), l);
+        return acc;
+    }
+    if (op == "*" && mb && !ma && is_num(a.t) && width(a.t) == rows && rows > 1) {  // v * m: dot(v, col j)
+        const RVal v = convert(a, t_vec(s, rows), l);
+        std::vector<RVal> comps;
+        for (uint32_t c = 0; c < cols; ++c) {
+            const RVal p = arith("*", v, mat_col(b, c), l);
+            RVal sum = lane(p, 0);
+            for (uint32_t k = 1; k < rows; ++k) sum = arith("+", sum, lane(p, k), l);
+            comps.push_back(sum);
+        }
+        return construct(t_vec(s, cols), comps, l);
+    }
+    if (op == "*" && ma && mb) {  // m * n: column j is m * (col j of n)
+        if (ty(b.t).n == 0 || width(ty(b.t).elem) != cols) fail(l, type_str(a.t) + " * " + type_str(b.t));
+        std::vector<RVal> out;
+        for (uint32_t c = 0; c < ty(b.t).n; ++c) out.push_back(matrix_arith("*", a, mat_col(b, c), l));
+        return mat_build(t_mat(s, ty(b.t).n, rows), out);
+    }
+    const bool scalar_other = (ma && !mb && is_num(b.t) && width(b.t) == 1) || (mb && !ma && is_num(a.t) && width(a.t) == 1);
+    if (scalar_other && (op == "*" || (op == "/" && ma) || op == "+" || op == "-")) {
+        std::vector<RVal> out;
+        for (uint32_t c = 0; c < cols; ++c) {
+            out.push_back(ma ? arith(op, mat_col(a, c), convert(b, t_scalar(s), l), l)
+                             : arith(op, convert(a, t_scalar(s), l), mat_col(b, c), l));
+        }
+        return mat_build(mt, out);
+    }
+    if (ma && mb && a.t == b.t && (op == "+" || op == "-")) {
+        std::vector<RVal> out;
+        for (uint32_t c = 0; c < cols; ++c) out.push_back(arith(op, mat_col(a, c), mat_col(b, c), l));
+        return mat_build(mt, out);
+    }
+    fail(l, "operator " + op + " on " + type_str(a.t) + " and " + type_str(b.t));
+}
+
+// floatCxR(s): s on the diagonal; floatCxR(col0, ..., colC-1); floatCxR(C*R scalars, column by column);
+// floatCxR(m): a copy (or the other precision).
+RVal Compiler::construct_matrix(int to, const std::vector<RVal>& args, SrcLoc l) {
+    const uint32_t cols = ty(to).n, rows = width(ty(to).elem);
+    const SK s = sk(ty(to).elem);
+    const int colt = ty(to).elem;
+    std::vector<RVal> out;
+    if (args.size() == 1 && is_mat(args[0].t) && ty(args[0].t).n == cols && width(ty(args[0].t).elem) == rows) {
+        for (uint32_t c = 0; c < cols; ++c) out.push_back(convert(mat_col(args[0], c), colt, l));
+        return mat_build(to, out);
+    }
+    if (args.size() == 1 && is_num(args[0].t) && width(args[0].t) == 1) {
+        const RVal d = convert(args[0], t_scalar(s), l);
+        const RVal zero{make_scalar_const(s, CNum{}), t_scalar(s)};
+        for (uint32_t c = 0; c < cols; ++c) {
+            std::vector<RVal> lanes;
+            for (uint32_t r = 0; r < rows; ++r) lanes.push_back(r == c ? d : zero);
+            out.push_back(construct(colt, lanes, l));
+        }
+        return mat_build(to, out);
+    }
+    std::vector<RVal> comps;  // every argument split into scalars, column-major
+    for (const RVal& a : args) {
+        if (!is_num(a.t)) fail(l, type_str(to) + " constructor argument of type " + type_str(a.t));
+        for (uint32_t k = 0; k < width(a.t); ++k) {
+            comps.push_back(convert(width(a.t) == 1 ? a : swizzle_rv(a, {static_cast<uint8_t>(k)}), t_scalar(s), l));
+        }
+    }
+    if (comps.size() != cols * rows) {
+        fail(l, type_str(to) + " constructor with " + std::to_string(comps.size()) + " components");
+    }
+    for (uint32_t c = 0; c < cols; ++c) {
+        out.push_back(construct(colt, std::vector<RVal>(comps.begin() + c * rows, comps.begin() + (c + 1) * rows), l));
+    }
+    return mat_build(to, out);
+}
+
 RVal Compiler::construct(int to, const std::vector<RVal>& args, SrcLoc l) {
+    if (is_mat(to)) return construct_matrix(to, args, l);
     if (!is_num(to)) fail(l, "constructor of " + type_str(to) + " is not supported");
     const uint32_t n = width(to);
     const SK s = sk(to);
@@ -2310,6 +2432,34 @@ RVal Compiler::call_builtin(const std::string& name, const Expr& call, SrcLoc l,
         if (sk(a.t) == SK::Bool) fail(l, "abs of bool");
         return {i_call("air.abs.s." + suffix(a.t), air_t(a.t), {a.v}), a.t};
     }
+    // get_num_samples(): the render target's sample count. Render targets are single-sampled here (as
+    // air.get_num_samples_texture_2d_ms, air_lower_builtins.cpp), so 1 (ANGLE's alpha-to-coverage emulation).
+    if (name == "get_num_samples") {
+        need(0);
+        return {c_i32(1), t_scalar(SK::UInt)};
+    }
+    // unpack_snorm4x8_to_float / unpack_unorm4x8_to_float (ANGLE reads its flipXY uniform with the first): the four
+    // bytes of a uint, lowest first, as normalized floats.
+    if (name == "unpack_snorm4x8_to_float" || name == "unpack_unorm4x8_to_float") {
+        need(1);
+        const bool snorm = name[7] == 's';
+        const RVal x = convert(arg(0), t_scalar(snorm ? SK::Int : SK::UInt), l);
+        auto ic = [&](uint32_t v) { return RVal{c_i32(v), t_scalar(SK::Int)}; };
+        auto fc = [&](double v) { return RVal{make_scalar_const(SK::Float, CNum{v, 0}), t_scalar(SK::Float)}; };
+        std::vector<RVal> comps;
+        for (uint32_t k = 0; k < 4; ++k) {
+            RVal b;
+            if (snorm) {  // sign-extended byte k: (x << (24 - 8k)) >> 24, arithmetic
+                b = arith(">>", arith("<<", x, ic(24 - 8 * k), l), ic(24), l);
+            } else {
+                b = arith("&", arith(">>", x, ic(8 * k), l), RVal{c_i32(0xFFu), t_scalar(SK::UInt)}, l);
+            }
+            RVal f = arith("/", convert(b, t_scalar(SK::Float), l), fc(snorm ? 127.0 : 255.0), l);
+            if (snorm) f = math("clamp", {f, fc(-1.0), fc(1.0)}, t_scalar(SK::Float));  // -128 reads as -1
+            comps.push_back(f);
+        }
+        return construct(t_vec(SK::Float, 4), comps, l);
+    }
     if (name == "min" || name == "max" || name == "clamp") {
         const size_t n = name == "clamp" ? 3 : 2;
         need(n);
@@ -2329,7 +2479,7 @@ RVal Compiler::call_builtin(const std::string& name, const Expr& call, SrcLoc l,
     if (name == "dot") {
         std::vector<RVal> a;
         const int t = float_args(2, a);
-        if (width(t) < 2) fail(l, "dot of scalars");
+        if (width(t) < 2) return arith("*", a[0], a[1], l);  // GLSL dot(float, float), as ANGLE_dot passes it
         const int rt = t_scalar(sk(t));
         return {i_call("air.dot." + suffix(t), air_t(rt), {a[0].v, a[1].v}), rt};
     }
@@ -2916,6 +3066,17 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
 // Template parameters of `f` deduced from the argument types: a parameter written `T` takes the argument's type, one
 // written `vec<T, N>` takes the argument's scalar type for T and its lane count for N (a scalar argument: N = 1).
 // False (with `why`) when a parameter cannot be deduced or two arguments disagree.
+// `thread T& x` (ANGLE: `thread ANGLE_VertexOut & out`, `thread Texture &texture`): helpers are inlined, so the
+// parameter names the caller's own variable; its type is T.
+static bool is_thread_ref(const TypeRef& t) { return t.is_ref && (t.addrspace.empty() || t.addrspace == "thread"); }
+static TypeRef referenced_type(const TypeRef& t) {
+    if (!is_thread_ref(t)) return t;
+    TypeRef r = t;
+    r.is_ref = false;
+    r.addrspace.clear();
+    return r;
+}
+
 bool Compiler::deduce_template(const FunctionDecl& f, const std::vector<RVal>& args, std::map<std::string, int>& types,
                                std::map<std::string, int>& values, std::string& why) {
     auto is_tp = [&](const std::string& n) { return std::find(f.tparams.begin(), f.tparams.end(), n) != f.tparams.end(); };
@@ -2929,7 +3090,7 @@ bool Compiler::deduce_template(const FunctionDecl& f, const std::vector<RVal>& a
         return true;
     };
     for (size_t i = 0; i < f.params.size() && i < args.size(); ++i) {
-        const TypeRef& pt = f.params[i].type;
+        const TypeRef pt = referenced_type(f.params[i].type);
         if (pt.is_ref || pt.is_ptr) continue;
         const int at = args[i].t;
         if (pt.targs.empty() && is_tp(pt.name)) {
@@ -2969,12 +3130,24 @@ const FunctionDecl* Compiler::pick_helper(const std::string& n, const std::vecto
         if (!f.tparams.empty() || !f.vparams.empty()) {
             std::map<std::string, int> ty, va;
             std::string why;
-            if (!templ && deduce_template(f, args, ty, va, why)) templ = &f;
+            if (!deduce_template(f, args, ty, va, why)) continue;
+            // Among templates, one whose other parameters take the argument types exactly wins (ANGLE's
+            // ANGLE_texture2D_impl overloads differ only by `float2 coord` / `float3 coord`).
+            bool exact = true;
+            for (size_t i = 0; i < args.size() && exact; ++i) {
+                const TypeRef pt = referenced_type(f.params[i].type);
+                const bool templated = std::find(f.tparams.begin(), f.tparams.end(), pt.name) != f.tparams.end() ||
+                                       !pt.targs.empty() || pt.is_ref || pt.is_ptr;
+                if (templated) continue;
+                exact = resolve_type(pt) == args[i].t;
+            }
+            if (exact) return &f;
+            if (!templ) templ = &f;
             continue;
         }
         bool exact = true;
         for (size_t i = 0; i < args.size() && exact; ++i) {
-            const TypeRef& pt = f.params[i].type;
+            const TypeRef pt = referenced_type(f.params[i].type);
             if (pt.is_ref || pt.is_ptr) {
                 exact = false;
                 break;
@@ -3007,7 +3180,8 @@ RVal Compiler::inline_call(const FunctionDecl& f, const Expr& call, const std::v
     std::vector<RVal> vals = args;
     for (size_t i = 0; i < f.params.size() && i < vals.size() && i < lvs.size(); ++i) {
         if (vals[i].v != ~0u) continue;
-        const MType::K k = ty(resolve_type(f.params[i].type)).k;
+        const MType::K k = ty(resolve_type(referenced_type(f.params[i].type))).k;
+        if (is_thread_ref(f.params[i].type) && lvs[i].k == LV::Mem && lvs[i].swz.empty()) continue;  // bound below
         if (k != MType::BufRef && k != MType::BufPtr && k != MType::Texture && k != MType::Sampler) {
             vals[i] = read(lvs[i], call.kids[i + 1]->loc);
         }
@@ -3025,7 +3199,8 @@ RVal Compiler::inline_call(const FunctionDecl& f, const Expr& call, const std::v
         declare(f.loc, vp, s);
     }
     const int saved_ret = ret_t_;
-    ret_t_ = resolve_type(f.ret);
+    const bool auto_ret = f.ret.name == "auto" && f.ret.targs.empty();
+    ret_t_ = auto_ret ? t_void() : resolve_type(f.ret);
     if (ty(ret_t_).k != MType::Void && !is_num(ret_t_) && ty(ret_t_).k != MType::Struct) {
         fail(f.ret.loc, "helper functions returning " + type_str(ret_t_) + " are not supported");
     }
@@ -3034,8 +3209,21 @@ RVal Compiler::inline_call(const FunctionDecl& f, const Expr& call, const std::v
         // Attributes on a helper's parameters (HLSLcc copies the entry point's `[[buffer(0)]]` etc. onto the vertex
         // function its hull kernel calls) bind nothing: the argument is what the parameter names.
         const SrcLoc al = call.kids[i + 1]->loc;
-        const int pt = resolve_type(p.type);
+        const int pt = resolve_type(referenced_type(p.type));
         const MType pm = ty(pt);
+        if (is_thread_ref(p.type) && pm.k != MType::Texture && pm.k != MType::Sampler && lvs[i].k == LV::Mem &&
+            lvs[i].swz.empty()) {
+            // A reference to the caller's variable (or buffer element): reads and writes go to its memory.
+            const LV& a = lvs[i];
+            if (a.t != pt) fail(al, "cannot bind " + type_str(a.t) + " to '" + p.name + "' (" + type_str(pt) + "&)");
+            Sym s;
+            s.k = a.as == 0 ? Sym::Var : Sym::Buffer;
+            s.t = pt;
+            s.v = a.v;
+            s.as = a.as;
+            declare(p.loc, p.name, s);
+            continue;
+        }
         if (pm.k == MType::BufRef || pm.k == MType::BufPtr || pm.k == MType::Texture || pm.k == MType::Sampler) {
             // Bound to what the argument denotes: a buffer / threadgroup reference or pointer, a texture, a sampler.
             const LV& a = lvs[i];
@@ -3069,7 +3257,7 @@ RVal Compiler::inline_call(const FunctionDecl& f, const Expr& call, const std::v
         s.v = alloca_of(pt);
         if (is_num(pt)) {
             i_store(s.v, convert(av, pt, al).v);
-        } else if (ty(pt).k == MType::Struct && av.t == pt) {
+        } else if ((ty(pt).k == MType::Struct || is_mat(pt)) && av.t == pt) {
             i_store(s.v, av.v);
         } else {
             fail(call.kids[i + 1]->loc, "cannot pass " + type_str(args[i].t) + " as " + type_str(pt));
@@ -3079,8 +3267,10 @@ RVal Compiler::inline_call(const FunctionDecl& f, const Expr& call, const std::v
     InlineFrame fr;
     fr.exit = new_block();
     if (ty(ret_t_).k != MType::Void) fr.result = alloca_of(ret_t_);
+    fr.auto_ret = auto_ret;
     inline_.push_back(fr);
     stmt(*f.body);
+    fr.result = inline_.back().result;
     inline_.pop_back();
     if (!blocks_[cur_].term) {
         if (ty(ret_t_).k != MType::Void) {
@@ -3290,7 +3480,7 @@ LV Compiler::eval(const Expr& e) {
                 width(ct) != 2 && width(ct) != 4) {
                 ct = -1;  // packed_float3(...): not the plain vector (resolve_type)
             }
-            if (ct >= 0 || numeric_type_from_name(n, ct)) {
+            if (ct >= 0 || numeric_type_from_name(n, ct) || matrix_type_from_name(n, ct)) {
                 std::vector<RVal> args;
                 for (size_t k = 1; k < e.kids.size(); ++k) {
                     if (e.kids[k]->kind == Expr::InitList) fail(e.kids[k]->loc, "{ ... } as a constructor argument");
@@ -3728,6 +3918,25 @@ void Compiler::stmt(const Stmt& s) {
             fail(s.loc, "continue outside a loop");
         }
         case Stmt::Return: {
+            if (!inline_.empty() && inline_.back().auto_ret) {
+                // `auto` helper: the first return value fixes the type; later ones convert to it.
+                const size_t fi = inline_.size() - 1;
+                if (!s.expr) fail(s.loc, "return without a value in an auto function");
+                const RVal v = rv(*s.expr);
+                if (inline_[fi].result == ~0u) {
+                    if (!is_num(v.t) && ty(v.t).k != MType::Struct) {
+                        fail(s.loc, "helper functions returning " + type_str(v.t) + " are not supported");
+                    }
+                    ret_t_ = v.t;
+                    inline_[fi].result = alloca_of(v.t);
+                }
+                if (v.t != ret_t_ && !(is_num(v.t) && is_num(ret_t_))) {
+                    fail(s.loc, "return of " + type_str(v.t) + " from a function returning " + type_str(ret_t_));
+                }
+                i_store(inline_[fi].result, is_num(ret_t_) ? convert(v, ret_t_, s.loc).v : v.v);
+                br(inline_[fi].exit);
+                return;
+            }
             if (!inline_.empty()) {
                 // Return from an inlined helper: the value goes to its result variable, control to its exit.
                 // A copy: the value may itself be a call, and inlining that call moves the frames in memory.

@@ -2666,6 +2666,58 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         return r;
     });
     M(loc, "localeIdentifier", +[](void*, SEL) -> void* { return make_nsstring(darwin::system_locale().identifier); });
+    // +componentsFromLocaleIdentifier: "en-US", "zh-Hans_CN", "fr_FR@calendar=gregorian" -> language / script / country
+    // (keys as Apple's NSLocaleLanguageCode... constants); a missing part is not in the dictionary. cocos2d-x's
+    // getCurrentLanguage reads the language of AppleLanguages[0] this way (Astro Duel 2 crashed on the nil before).
+    CM(loc, "componentsFromLocaleIdentifier:", +[](ObjcClass*, SEL, void* ident) -> void* {
+        auto* d = static_cast<CFDictObj*>(make_owning_dict(new_dict()));
+        std::string id = ident ? cf_string_utf8(ident) : std::string();
+        id = id.substr(0, id.find('@'));
+        std::vector<std::string> parts;
+        for (size_t b = 0; b <= id.size();) {
+            const size_t e = id.find_first_of("-_", b);
+            parts.push_back(id.substr(b, e == std::string::npos ? std::string::npos : e - b));
+            if (e == std::string::npos) break;
+            b = e + 1;
+        }
+        if (!parts.empty() && !parts[0].empty()) {
+            std::string lang = parts[0];
+            for (char& c : lang) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            d->kv["kCFLocaleLanguageCodeKey"] = make_nsstring(lang);
+            for (size_t i = 1; i < parts.size(); ++i) {
+                std::string p = parts[i];
+                if (p.size() == 4 && !d->kv.count("kCFLocaleScriptCodeKey")) {
+                    for (size_t k = 0; k < 4; ++k) p[k] = static_cast<char>(k ? std::tolower(static_cast<unsigned char>(p[k])) : std::toupper(static_cast<unsigned char>(p[k])));
+                    d->kv["kCFLocaleScriptCodeKey"] = make_nsstring(p);
+                } else if ((p.size() == 2 || p.size() == 3) && !d->kv.count("kCFLocaleCountryCodeKey")) {
+                    for (char& c : p) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                    d->kv["kCFLocaleCountryCodeKey"] = make_nsstring(p);
+                }
+            }
+        }
+        return objc::autorelease_object(d);
+    });
+    CM(loc, "localeIdentifierFromComponents:", +[](ObjcClass*, SEL, void* dict) -> void* {
+        std::string id;
+        if (cf_kind_of(dict) == CfKind::kDictionary) {
+            const auto& kv = static_cast<CFDictObj*>(dict)->kv;
+            const auto part = [&](const char* k) {
+                const auto it = kv.find(k);
+                return it == kv.end() ? std::string() : cf_string_utf8(it->second);
+            };
+            id = part("kCFLocaleLanguageCodeKey");
+            if (const std::string sc = part("kCFLocaleScriptCodeKey"); !sc.empty()) id += "_" + sc;
+            if (const std::string cc = part("kCFLocaleCountryCodeKey"); !cc.empty()) id += "_" + cc;
+        }
+        return objc::autorelease_owed(make_nsstring(id));
+    });
+    for (const char* sel : {"canonicalLocaleIdentifierFromString:", "canonicalLanguageIdentifierFromString:"}) {
+        CM(loc, sel, +[](ObjcClass*, SEL, void* str) -> void* {
+            std::string t = str ? cf_string_utf8(str) : std::string();
+            for (char& c : t) if (c == '-') c = '_';
+            return objc::autorelease_owed(make_nsstring(t));
+        });
+    }
     M(loc, "languageCode", +[](void*, SEL) -> void* { return make_nsstring(darwin::system_locale().language); });
     M(loc, "countryCode", +[](void*, SEL) -> void* { return make_nsstring(darwin::system_locale().country); });
     // languageIdentifier (macOS 13+): the language with its script / region parts, BCP 47 ("en-US"). Control asks it.
@@ -2788,7 +2840,26 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         static ObjcObject* s_ud = objc::alloc_object(c, sizeof(ObjcObject));
         return s_ud;
     });
-    static auto ud_get = [](void* key) -> void* { return key ? defaults_get(cf_string_utf8(key)) : nullptr; };
+    // AppleLanguages / AppleLocale: macOS answers them from the global domain (the user's languages); here the phone's
+    // (cocos2d-x reads [[NSUserDefaults standardUserDefaults] objectForKey:@"AppleLanguages"][0] for its language).
+    static auto ud_get = [](void* key) -> void* {
+        if (!key) return nullptr;
+        const std::string k = cf_string_utf8(key);
+        if (void* v = defaults_get(k)) return v;
+        if (k == "AppleLanguages") {
+            static CFArrayObj* s_langs = [] {
+                auto* a = static_cast<CFArrayObj*>(make_owning_array(new_array()));
+                a->items.push_back(make_nsstring(darwin::system_locale().tag));
+                return a;
+            }();
+            return s_langs;
+        }
+        if (k == "AppleLocale") {
+            static void* s_locale = make_nsstring(darwin::system_locale().identifier);
+            return s_locale;
+        }
+        return nullptr;
+    };
 
     M(ud, "objectForKey:", +[](void*, SEL, void* k) -> void* { return ud_get(k); });
     // Key-value coding on the defaults is objectForKey: (Unity's player reads a default with -valueForKey:).
@@ -4926,6 +4997,17 @@ void register_foundation_extras(loader::SymbolResolver& resolver) {
         resolver.register_host_library_symbol("CoreFoundation", name, reinterpret_cast<void*>(ptr));
     };
     // The text is copied; bytes the caller hands over with a deallocator are not freed.
+    // NSLocale's keys (NSString* variables; Apple: NSLocaleLanguageCode == kCFLocaleLanguageCode, the same text). Astro
+    // Duel 2 links them from CoreFoundation, others from Foundation; until 0.4.74 they read nil, and
+    // [components objectForKey:NSLocaleLanguageCode] with them.
+    for (const char* lib : {"CoreFoundation", "Foundation"}) {
+        for (const auto& [sym, text] : std::initializer_list<std::pair<const char*, const char*>>{
+                 {"_NSLocaleLanguageCode", "kCFLocaleLanguageCodeKey"}, {"_NSLocaleCountryCode", "kCFLocaleCountryCodeKey"},
+                 {"_NSLocaleScriptCode", "kCFLocaleScriptCodeKey"}, {"_NSLocaleVariantCode", "kCFLocaleVariantCodeKey"},
+                 {"_NSLocaleIdentifier", "kCFLocaleIdentifierKey"}}) {
+            resolver.register_host_library_symbol(lib, sym, new void*(make_nsstring(text)));
+        }
+    }
     reg_cf("_CFStringCreateWithBytesNoCopy", +[](void* a, const uint8_t* b, long n, uint32_t enc, bool ext, void*) -> void* {
         return cf_string_create_bytes(a, b, n, enc, ext);
     });

@@ -4034,9 +4034,14 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     // MTLArgumentEncoder: -[MTLFunction newArgumentEncoderWithBufferIndex:] (Resident Evil Village, 0.2.57).
     argenc::register_classes(nsobj);
 
+    // CALayer, the class CAMetalLayer inherits from. ANGLE's Metal back end (Astro Duel 2, SDL 3 GLES) takes a window
+    // only when [window isKindOfClass:[CALayer class]]: without the class the loader made a placeholder NSObject
+    // subclass, the test failed and eglCreateWindowSurface gave EGL_NO_SURFACE ("Could not create GLES window surface").
+    objc::ObjcClass* ca_layer = objc::lookup_class("CALayer");
+    if (!ca_layer) ca_layer = objc::register_class("CALayer", nsobj);
     g_cls_layer = objc::lookup_class("CAMetalLayer");
     if (!g_cls_layer) {
-        g_cls_layer = objc::register_class("CAMetalLayer", nsobj, sizeof(MlrCAMetalLayer));
+        g_cls_layer = objc::register_class("CAMetalLayer", ca_layer, sizeof(MlrCAMetalLayer));
     } else {
         g_cls_layer->instance_size = std::max(g_cls_layer->instance_size, sizeof(MlrCAMetalLayer));
     }
