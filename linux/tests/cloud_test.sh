@@ -333,23 +333,124 @@ check "two-way: a conflict at exit is left as it is" "is '$CL/user1.dat' pc4 && 
 synced A ok ok true
 check "two-way: ... and taken at the next start" "is '$U/user1.dat' pc4 && grep -rqx mac4 '$W/A/windows-cloud-conflicts'"
 
+LR="$W/A/cloud.autocloud-launch"
 rm "$U/user3.dat"
 : > "$W/log"
 synced A ok ok true
-check "two-way: deleted here, stays deleted, and the cloud's copy stays" "[ ! -e '$U/user3.dat' ] && [ -e '$CL/user3.dat' ]"
-check "two-way: ... and the log says so rather than in step" \
-    "grep -q '1 file(s) deleted here still in the cloud' '$W/log' && ! grep -q 'in step' '$W/log'"
-echo pc5 > "$CL/user3.dat"
+check "two-way: deleted here between sessions, the cloud's copy comes back" "is '$U/user3.dat' new && [ -e '$CL/user3.dat' ]"
+check "two-way: ... and the log says why" "grep -q '1 file(s) missing here with no record of the game deleting them' '$W/log'"
+check "two-way: a clean exit sync leaves no launch record" "[ ! -e '$LR' ]"
+: > "$W/cloud/calls"
+synced A ok ok "rm '$U/user3.dat'"
+check "two-way: deleted here in a session, deleted in the cloud at exit" "[ ! -e '$U/user3.dat' ] && [ ! -e '$CL/user3.dat' ]"
+check "two-way: ... as Steam deletes, named in the batch" \
+    "grep -q 'begin -%WinAppDataLocalLow%Team Cherry/Game/22/user3.dat' '$W/cloud/calls' && grep -q 'delete .*user3.dat explicit 1' '$W/cloud/calls'"
+check "two-way: ... forgotten, and logged" "! grep -q user3 '$W/A/cloud.autocloud' && grep -q '1 deleted in the cloud' '$W/log'"
+# The newest folder of deleted files' copies, and a file's copy in it.
+newest() { echo "$W/A/windows-cloud-deleted/$(ls "$W/A/windows-cloud-deleted" | LC_ALL=C sort | tail -n 1)/"; }
+kept() { echo "$(newest)Library/Application Support/unity.Team-Cherry.Game/22/$1"; }
+synced A ok ok "echo k1 > '$U/user3.dat'"
+synced A ok ok "rm '$U/user3.dat'"
+check "two-way: the cloud's copy is kept before it is deleted there" "[ ! -e '$CL/user3.dat' ] && is \"\$(kept user3.dat)\" k1"
+synced A ok ok "echo k2 > '$U/user3.dat'"
+synced A ok get_fail "rm '$U/user3.dat'"
+check "two-way: a copy that cannot be kept holds the deletion back" \
+    "is '$CL/user3.dat' k2 && cut -f1 '$LR' | grep -qx '%winappdatalocallow%team cherry/game/22/user3.dat'"
 synced A ok ok true
-check "two-way: deleted here, then changed in the cloud: comes down" "is '$U/user3.dat' pc5"
-rm "$CL/user3.dat"
+check "two-way: ... and it is made at the next sync, with its copy" "[ ! -e '$CL/user3.dat' ] && is \"\$(kept user3.dat)\" k2"
+synced A ok ok "echo k3 > '$U/user3.dat' && echo k4 > '$U/user4.dat'"
+synced A ok ok "rm '$U/user3.dat'"
+EXITGEN="$(newest)"
+rm "$CL/user4.dat"
+synced A ok ok true
+check "two-way: a copy kept at exit survives the next sync's" \
+    "[ \"\$(newest)\" != '$EXITGEN' ] && is '${EXITGEN}Library/Application Support/unity.Team-Cherry.Game/22/user3.dat' k3 && is \"\$(kept user4.dat)\" k4"
+
+synced A ok ok "echo r > '$U/user3.dat'"
+synced A ok offline "rm '$U/user3.dat'"
+check "two-way: exit sync offline: the cloud's copy stays, the launch record is kept" \
+    "[ -e '$CL/user3.dat' ] && cut -f1 '$LR' | grep -qx '%winappdatalocallow%team cherry/game/22/user3.dat'"
+synced A ok ok true
+check "two-way: ... deleted in the cloud at the next start" "[ ! -e '$CL/user3.dat' ] && [ ! -e '$U/user3.dat' ]"
+synced A ok offline true
+rm "$U/user1.dat"
+synced A ok ok true
+check "two-way: exit sync offline: a file deleted after the game ended comes back" \
+    "[ -e '$CL/user1.dat' ] && [ -e '$U/user1.dat' ] && [ ! -e '$LR' ]"
+
+synced A ok ok "echo s > '$U/user3.dat'"
+: > "$W/log"
+synced A offline ok "rm '$U/user3.dat'"
+check "two-way: start not synced: a deletion is not made in the cloud" "is '$CL/user3.dat' s"
+check "two-way: ... and the log says it comes back" "grep -q 'the cloud.s copy comes back at the next start' '$W/log'"
+synced A ok ok true
+check "two-way: ... and it comes back at the next start" "is '$U/user3.dat' s"
+
+synced A ok refuse_delete "rm '$U/user3.dat'"
+check "two-way: a deletion Steam refuses is left, and the launch record kept" "[ -e '$CL/user3.dat' ] && [ -e '$LR' ]"
+REFUSED="$(newest)"
+synced A ok ok true
+check "two-way: ... and made at the next sync" "[ ! -e '$CL/user3.dat' ] && [ ! -e '$U/user3.dat' ] && [ ! -e '$LR' ]"
+check "two-way: ... with the copy kept the first time, not a second one" "[ \"\$(newest)\" = '$REFUSED' ]"
+
+synced A ok ok "echo m7 > '$U/user1.dat' && echo p7 > '$CL/user1.dat' && echo n7 > '$U/user7.dat'"
+check "two-way: an exit sync that left a conflict keeps no record of the files here" "is '$CL/user7.dat' n7 && [ ! -e '$LR' ]"
+rm "$U/user7.dat"
+synced A ok ok true
+check "two-way: ... so a file deleted after it comes back" "is '$U/user7.dat' n7 && is '$CL/user7.dat' n7"
+FAKE_QUIT=1 synced A ok ok "rm '$U/user7.dat'"
+check "two-way: at Steam's Stop the record keeps only what the game deleted" \
+    "[ \"\$(tail -n +3 '$LR' | cut -f1)\" = '%winappdatalocallow%team cherry/game/22/user7.dat' ]"
+rm "$U/user1.dat"
+synced A ok ok true
+check "two-way: ... the next start deletes it in the cloud" "[ ! -e '$CL/user7.dat' ] && [ ! -e '$U/user7.dat' ]"
+check "two-way: ... and a file deleted after the game ended comes back" "is '$U/user1.dat' p7 && is '$CL/user1.dat' p7"
+
+synced A ok ok "echo b > '$U/user3.dat'"
+FAKE_FREE=1 synced A ok ok "rm '$U/user3.dat' && echo big > '$U/user5.dat'"
+check "two-way: an upload that does not fit does not hold back the folder's deletion" \
+    "[ ! -e '$CL/user3.dat' ] && [ ! -e '$CL/user5.dat' ]"
+synced A ok ok true
+check "two-way: ... and goes up when it fits" "is '$CL/user5.dat' big"
+
+synced A ok offline "rm '$U/user1.dat'"
+sed -i 's/^rules .*/rules 0000000000000000000000000000000000000000/' "$LR"
+synced A ok ok true
+check "two-way: a launch record made under other rules deletes nothing" "[ -e '$CL/user1.dat' ] && [ -e '$U/user1.dat' ]"
+synced A ok offline "rm -r '$U'"
+synced A ok ok true
+check "two-way: a rule's folder gone from the home deletes nothing" "[ -e '$CL/user1.dat' ] && [ -e '$U/user1.dat' ]"
+rm "$U/user1.dat"
+synced A get_fail ok true
+check "two-way: a file that could not come back is not deleted in the cloud at exit" \
+    "[ -e '$CL/user1.dat' ] && [ ! -e '$U/user1.dat' ]"
+synced A ok ok true
+check "two-way: ... and comes back at the next start" "[ -e '$U/user1.dat' ]"
+
+rm "$CL/user5.dat"
 : > "$W/cloud/calls"
 : > "$W/log"
 synced A ok ok true
-check "two-way: deleted in the cloud, the log says so" \
-    "grep -q '1 file(s) deleted in the cloud still here' '$W/log' && ! grep -q 'in step' '$W/log'"
-check "two-way: deleted in the cloud, stays here and is not uploaded again" \
-    "[ -e '$U/user3.dat' ] && [ ! -e '$CL/user3.dat' ] && ! grep -q user3 '$W/cloud/calls'"
+check "two-way: deleted in the cloud, taken out of the home and not uploaded again" \
+    "[ ! -e '$U/user5.dat' ] && [ ! -e '$CL/user5.dat' ] && ! grep -q user5 '$W/cloud/calls'"
+PREV="$(kept user5.dat)"
+check "two-way: ... kept in the data folder, and logged" "is '$PREV' big && grep -q '1 deleted here' '$W/log'"
+synced A ok ok "echo q > '$U/user6.dat'"
+rm "$CL/user6.dat"
+synced A ok ok true
+check "two-way: the next deletion in the cloud is kept in its own folder" "is \"\$(kept user6.dat)\" q && is '$PREV' big"
+mkdir -p "$W/A/windows-cloud-deleted/2026 old saves" "$W/A/windows-cloud-deleted/1"
+for n in 1 2 3 4 5; do
+    synced A ok ok "echo g$n > '$U/user6.dat'"
+    rm "$CL/user6.dat"
+    synced A ok ok true
+done
+check "two-way: the copies of the last 5 syncs that kept one are kept" \
+    "[ \"\$(ls '$W/A/windows-cloud-deleted' | wc -l)\" = 7 ] && [ ! -e '$PREV' ] && is \"\$(kept user6.dat)\" g5"
+check "two-way: ... and folders put there by hand are left alone" \
+    "[ -d '$W/A/windows-cloud-deleted/2026 old saves' ] && [ -d '$W/A/windows-cloud-deleted/1' ]"
+synced A ok ok "echo t > '$U/user3.dat'"
+rm "$CL/user3.dat"
 echo mac6 > "$U/user3.dat"
 synced A ok ok true
 check "two-way: deleted in the cloud, then changed here: goes up" "is '$CL/user3.dat' mac6"

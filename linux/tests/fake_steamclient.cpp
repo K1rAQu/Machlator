@@ -6,7 +6,8 @@
 // FAKE_MODE: no_user, read_fail, damaged, cloud_off, offline (signed in, not logged on), enum_fail, short_page,
 // dotdot (a name leaving its folder), busy, get_fail, corrupt, corrupt_second (the second download), refuse_first (the
 // first file upload), kill_after_commit, stop_in_put (Steam's Stop as a file's upload is answered), stop_in_wait (an
-// upload never answered, Steam's Stop while it is awaited), complete_lost (no answer to a batch's completion).
+// upload never answered, Steam's Stop while it is awaited), complete_lost (no answer to a batch's completion),
+// refuse_delete (every deletion in the cloud).
 // FAKE_ACCOUNT: the signed-in account (1). FAKE_FREE: the cloud's free bytes.
 #include <fcntl.h>
 #include <signal.h>
@@ -178,6 +179,7 @@ std::string handle(const std::string& method, const Msg& in, int32_t& result) {
     if (method == "Cloud.BeginAppUploadBatch#1") {
         std::string names;
         for (const std::string& n : in.s.count(3) ? in.s.at(3) : std::vector<std::string>()) names += " " + n;
+        for (const std::string& n : in.s.count(4) ? in.s.at(4) : std::vector<std::string>()) names += " -" + n;
         note("begin" + names);
         // One open batch per cloud, as Steam keeps it (another begin is refused with 108 until it is completed).
         if (mode() == "busy" || fs::exists(path("batch"))) {
@@ -226,6 +228,17 @@ std::string handle(const std::string& method, const Msg& in, int32_t& result) {
         }
         note("commit failed " + in.t(4));
         return num(1, 0);
+    }
+    if (method == "Cloud.ClientDeleteFile#1") {  // in an open batch, which named it among its deletions
+        note("delete " + in.t(2) + " explicit " + std::to_string(in.u(3)));
+        const auto all = listing();
+        const auto it = all.find(fold(in.t(2)));
+        if (mode() == "refuse_delete" || it == all.end() || read_all(path("batch")) != std::to_string(in.u(4))) {
+            result = 2;
+            return "";
+        }
+        fs::remove(auto_dir() / it->second);
+        return "";
     }
     if (method == "Cloud.CompleteAppUploadBatchBlocking#1") {
         note("complete " + std::to_string(in.u(3)));

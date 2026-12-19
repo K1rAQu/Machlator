@@ -11,7 +11,17 @@
 // cloud.autocloud). The side that changed since B wins; a file changed on both sides (or made on both without a base)
 // is a conflict: at start the cloud's copy replaces it and this one is kept in windows-cloud-conflicts/ (or, with
 // MACHLATOR_SYNC_RESOLVE=local, this one is uploaded and the cloud's kept there), at exit it is left for the next
-// start. A file deleted on one side stays where it is on the other: nothing is deleted in the cloud.
+// start.
+//
+// Deletions go both ways, as with Steam's own sync. A file the game deleted while it ran (here after the start sync,
+// as cloud.autocloud-launch records, and gone at the exit sync, or at the next start if that exit sync did not
+// finish) is deleted in the cloud. A file deleted here without such a record (between sessions, or in a session
+// whose start was not synced) is taken from the cloud again at the next start. Once the game has ended the record
+// keeps only the files it deleted (narrow_launch); if neither the game nor the helper got to that (a crash with no
+// helper), it keeps them all, and a file deleted before the next start is then deleted in the cloud too. A file
+// deleted in the cloud is taken out of the home at the next sync. Both ways a copy is kept: the file taken out of the
+// home, or the cloud's copy, downloaded before it is deleted there (the deletion waits for the next sync if it cannot
+// be). They go in windows-cloud-deleted/<the sync's time>/, which keeps the last kGenerations syncs that kept one.
 
 #include "host_cloud.hpp"
 #include "host_cloud_internal.hpp"
@@ -31,6 +41,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -55,6 +66,9 @@ namespace {
 constexpr const char* kState = "cloud.autocloud";
 constexpr const char* kStaging = "windows-cloud-staging";
 constexpr const char* kConflicts = "windows-cloud-conflicts";
+constexpr const char* kDeleted = "windows-cloud-deleted";  // the deleted files' copies, a folder per sync
+constexpr size_t kGenerations = 5;  // the syncs whose deleted files kDeleted keeps
+constexpr const char* kLaunch = "cloud.autocloud-launch";  // the files here after the start sync, for the exit sync
 constexpr const char* kBatch = "cloud.autocloud-batch";  // the upload batch open now, closed at the next sync if left
 constexpr const char* kLock = "cloud.autocloud-lock";
 constexpr uint64_t kMaxFile = 1ull << 30;
@@ -663,9 +677,14 @@ private:
     bool list_cloud();
     bool list_home();
     bool download(const std::vector<std::string>& keys, std::map<std::string, fs::path>& staged);
-    void upload(const std::vector<std::string>& keys, State& st);
+    void upload(const std::vector<std::string>& keys, const std::vector<std::string>& gone, State& st);
+    void read_launch();
+    void write_launch() const;
+    std::string rules_id() const;
     bool keep_conflict(const Local& l, std::string& kept);
-    bool keep_cloud_copy(const std::string& key);
+    bool keep_cloud(const std::string& key, const fs::path& to);
+    std::vector<fs::path> generations() const;
+    const fs::path& generation();
 
     std::string data_;
     fs::path home_;
@@ -676,7 +695,14 @@ private:
     std::map<std::string, Remote> cloud_;
     std::map<std::string, Local> local_;
     std::set<std::string> windows_;  // taken from the Windows build's saves at the first sync
-    size_t done_down_ = 0, done_up_ = 0, conflicts_ = 0, left_ = 0, deleted_here_ = 0, deleted_cloud_ = 0;
+    std::set<const Mapping*> present_;  // the rules whose folder is in the home
+    std::set<std::string> launch_;  // the files here after the session's start sync (kLaunch)
+    // For the launch record, each with its path in the home: at start the files here after the sync; at exit only the
+    // deletions left for the cloud.
+    std::map<std::string, std::string> here_;
+    fs::path generation_;  // this sync's folder in kDeleted, once made
+    size_t done_down_ = 0, done_up_ = 0, conflicts_ = 0, left_ = 0, deleted_here_ = 0, deleted_cloud_ = 0,
+           restored_ = 0, return_ = 0;
 };
 
 bool Sync::list_cloud() {
@@ -732,6 +758,15 @@ bool Sync::list_home() {
     for (const Mapping& m : maps_) {
         const fs::path dir = resolve(home_, m.mac);
         std::error_code ec;
+        // A rule's folder that is not here has no files; an error once its listing began leaves it open which it has.
+        if (!fs::is_directory(dir, ec)) {
+            if (unreadable(ec)) {
+                say("%s could not be listed (%s): nothing synced", dir.c_str(), ec.message().c_str());
+                return false;
+            }
+            continue;
+        }
+        present_.insert(&m);
         fs::path at = dir;
         for (auto it = fs::recursive_directory_iterator(dir, ec); !ec && it != fs::recursive_directory_iterator();
              it.increment(ec)) {
@@ -753,7 +788,7 @@ bool Sync::list_home() {
                 return false;
             }
         }
-        if (unreadable(ec)) {
+        if (ec) {
             say("%s could not be listed (%s): nothing synced", at.c_str(), ec.message().c_str());
             return false;
         }
@@ -823,36 +858,71 @@ bool Sync::keep_conflict(const Local& l, std::string& kept) {
     return !ec;
 }
 
-// The cloud's copy of a conflict, kept before this one replaces it (MACHLATOR_SYNC_RESOLVE=local), beside the
-// copies keep_conflict keeps: windows-cloud-conflicts/<its path in the home>.<hash>.
-bool Sync::keep_cloud_copy(const std::string& key) {
+// The cloud's copy of `key`, downloaded to `to`.
+bool Sync::keep_cloud(const std::string& key, const fs::path& to) {
     std::map<std::string, fs::path> staged;
     if (!download({key}, staged)) return false;
-    const Local& l = local_.at(key);
-    const fs::path to = fs::path(data_) / kConflicts /
-                        (l.path.lexically_relative(home_).generic_string() + "." + cloud_.at(key).sha.substr(0, 12));
     std::error_code ec;
     fs::create_directories(to.parent_path(), ec);
     if (!ec) fs::rename(staged.at(key), to, ec);
-    if (ec) {
-        say("the cloud's copy of %s could not be kept in %s (%s): left as it is", l.path.c_str(), to.c_str(),
-            ec.message().c_str());
-        return false;
-    }
-    say("%s changed here and in the cloud: this copy is uploaded, the cloud's kept as %s", l.path.c_str(), to.c_str());
-    return true;
+    if (ec) say("the cloud's copy of %s could not be kept in %s (%s)", cloud_.at(key).name.c_str(), to.c_str(),
+                ec.message().c_str());
+    return !ec;
 }
 
-void Sync::upload(const std::vector<std::string>& keys, State& st) {
+// The folders of deleted files' copies, oldest first: only those named as generation() names them,
+// <YYYYMMDD-HHMMSS>[-<n>], so that no other folder there is counted or removed.
+std::vector<fs::path> Sync::generations() const {
+    const auto ours = [](const std::string& n) {
+        const auto digits = [&](size_t from, size_t to) {
+            for (size_t i = from; i < to; ++i) {
+                if (!std::isdigit(static_cast<unsigned char>(n[i]))) return false;
+            }
+            return true;
+        };
+        return n.size() >= 15 && digits(0, 8) && n[8] == '-' && digits(9, 15) &&
+               (n.size() == 15 || (n.size() > 16 && n[15] == '-' && digits(16, n.size())));
+    };
+    std::vector<fs::path> out;
+    std::error_code ec;
+    for (fs::directory_iterator it(fs::path(data_) / kDeleted, ec), end; !ec && it != end; it.increment(ec)) {
+        if (ours(it->path().filename().string()) && it->is_directory(ec)) out.push_back(it->path());
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+// This sync's folder for the deleted files' copies, windows-cloud-deleted/<date-time>: named on first use, made by the
+// first copy put in it. Named to sort after every one there, so that the oldest are the first by name: a second
+// folder within the same second (or with a clock set back) takes the last one's time and a number after its own.
+const fs::path& Sync::generation() {
+    if (!generation_.empty()) return generation_;
+    char name[48];
+    const std::time_t now = std::time(nullptr);
+    std::strftime(name, sizeof(name), "%Y%m%d-%H%M%S", std::localtime(&now));
+    const std::vector<fs::path> old = generations();
+    const std::string last = old.empty() ? std::string() : old.back().filename().string();
+    if (last >= name) {
+        const int n = last.size() > 16 ? std::atoi(last.c_str() + 16) : 1;
+        std::snprintf(name, sizeof(name), "%s-%03d", last.substr(0, 15).c_str(), n + 1);
+    }
+    generation_ = fs::path(data_) / kDeleted / name;
+    return generation_;
+}
+
+// `keys` uploaded and `gone` deleted in the cloud: one batch per folder of the cloud, as Steam syncs one rule's files.
+void Sync::upload(const std::vector<std::string>& keys, const std::vector<std::string>& gone, State& st) {
     char host[256] = "machlator";
     ::gethostname(host, sizeof(host) - 1);
-    // One batch per folder of the cloud, as Steam uploads one rule's files.
-    std::map<std::string, std::vector<std::string>> groups;
-    for (const std::string& key : keys) groups[key.substr(0, key.rfind('/') + 1)].push_back(key);
-    size_t waiting = keys.size();  // files of this group and the ones after it
-    for (const auto& [group, members] : groups) {
-        const size_t these = members.size();
-        waiting -= these;
+    struct Group {
+        std::vector<std::string> ups, gone;
+    };
+    std::map<std::string, Group> groups;
+    for (const std::string& key : keys) groups[key.substr(0, key.rfind('/') + 1)].ups.push_back(key);
+    for (const std::string& key : gone) groups[key.substr(0, key.rfind('/') + 1)].gone.push_back(key);
+    size_t waiting = keys.size() + gone.size();  // files of this group and the ones after it
+    for (const auto& [group, g] : groups) {
+        waiting -= g.ups.size() + g.gone.size();
         struct Out {
             std::string key, name, data, sha;
             uint64_t time;
@@ -860,7 +930,7 @@ void Sync::upload(const std::vector<std::string>& keys, State& st) {
         };
         std::vector<Out> outs;
         uint64_t bytes = 0, replaced = 0;
-        for (const std::string& key : members) {
+        for (const std::string& key : g.ups) {
             const Local& l = local_.at(key);
             Out o;
             std::string why;
@@ -880,31 +950,32 @@ void Sync::upload(const std::vector<std::string>& keys, State& st) {
             if (c != cloud_.end()) replaced += c->second.size;
             outs.push_back(std::move(o));
         }
-        if (outs.empty()) continue;
-        if (uint64_t free = 0; svc_.available(free) && bytes > free + replaced) {
+        if (uint64_t free = 0; !outs.empty() && svc_.available(free) && bytes > free + replaced) {
             say("the files of %s (%llu bytes) do not fit the game's Steam Cloud (%llu bytes free): not uploaded",
                 group.c_str(), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(free));
             left_ += outs.size();
-            continue;
+            outs.clear();
         }
+        if (outs.empty() && g.gone.empty()) continue;
         // Not begun after Steam's Stop: the process is killed before it ends, and a batch left open blocks the
         // game's uploads on every device until it is completed.
         if (g_quit.load()) {
-            say("the game was asked to stop: %s is uploaded at the next start", group.c_str());
-            left_ += outs.size();
+            say("the game was asked to stop: %s is synced at the next start", group.c_str());
+            left_ += outs.size() + g.gone.size();
             continue;
         }
         Pb begin;
         begin.num(1, appid_).str(2, host);
         for (const Out& o : outs) begin.str(3, o.name);
+        for (const std::string& key : g.gone) begin.str(4, cloud_.at(key).name);
         Fields b;
         // Not given up at Steam's Stop: a batch begun without its id known could not be closed. 108: another upload
         // of the game's cloud is open (one left open by a killed process stays so for about half an hour, unless the
         // device that began it completes it).
         const int r = svc_.call("Cloud.BeginAppUploadBatch#1", begin, b, in(60), true);
         if (r != 1) {
-            say("the upload of %s could not begin (EResult %d): uploaded at the next sync", group.c_str(), r);
-            left_ += outs.size() + waiting;
+            say("the upload of %s could not begin (EResult %d): synced at the next sync", group.c_str(), r);
+            left_ += outs.size() + g.gone.size() + waiting;
             return;
         }
         const uint64_t batch = b.num(1);
@@ -913,10 +984,30 @@ void Sync::upload(const std::vector<std::string>& keys, State& st) {
         if (!write_file(open, std::vector<uint8_t>(id.begin(), id.end()))) {
             say("%s could not be written: nothing uploaded", open.c_str());
             complete(batch, false);
-            left_ += outs.size() + waiting;
+            left_ += outs.size() + g.gone.size() + waiting;
             return;
         }
         bool all = true;
+        // The deletions first: one call each, none waits behind an upload.
+        size_t d = 0;
+        for (; d < g.gone.size() && !g_quit.load(); ++d) {
+            const std::string& key = g.gone[d];
+            Fields f;
+            if (svc_.call("Cloud.ClientDeleteFile#1", Pb().num(1, appid_).str(2, cloud_.at(key).name).num(3, 1)
+                              .num(4, batch), f, in(60)) == 1) {
+                st.drop(key);
+                here_.erase(key);
+                ++deleted_cloud_;
+            } else {
+                say("%s could not be deleted in the cloud: deleted at the next sync", cloud_.at(key).name.c_str());
+                all = false;
+                ++left_;
+            }
+        }
+        if (d < g.gone.size()) {
+            all = false;
+            left_ += g.gone.size() - d;
+        }
         size_t i = 0;
         // Steam's Stop ends the upload of the file under way (its waits end): the second left goes to closing the
         // batch, with that file and the ones after it left for the next start.
@@ -991,8 +1082,58 @@ void Sync::upload(const std::vector<std::string>& keys, State& st) {
     }
 }
 
+// The rules the launch record was made under, as one hash: a record made under others (a game update moved a folder)
+// says nothing about the files here now.
+std::string Sync::rules_id() const {
+    std::string all;
+    for (const Mapping& m : maps_) {
+        all += m.prefix + '\n' + m.mac + '\n' + m.pattern + (m.recursive ? "\n1\n" : "\n0\n");
+    }
+    return sha1_hex(all);
+}
+
+// The files here after the session's start sync: "machlator-autocloud-launch 1", "rules <rules_id>", then a line each,
+// "<name>\t<its path in the home>". None (a file missing, damaged or made under other rules): no file is deleted in the
+// cloud.
+void Sync::read_launch() {
+    std::ifstream f(fs::path(data_) / kLaunch);
+    std::string line;
+    if (!std::getline(f, line) || line != "machlator-autocloud-launch 1") return;
+    if (!std::getline(f, line) || line != "rules " + rules_id()) return;
+    while (std::getline(f, line)) {
+        const size_t tab = line.find('\t');
+        if (tab == std::string::npos) {
+            launch_.clear();
+            return;
+        }
+        launch_.insert(line.substr(0, tab));
+    }
+}
+
+// After a start sync, the files here, for the session's exit sync; after an exit sync, the deletions it left for the
+// next start, or none.
+void Sync::write_launch() const {
+    const fs::path path = fs::path(data_) / kLaunch;
+    std::error_code ec;
+    if (when_ == When::kExit && here_.empty()) {
+        fs::remove(path, ec);
+        return;
+    }
+    std::string s = "machlator-autocloud-launch 1\nrules " + rules_id() + "\n";
+    for (const auto& [key, rel] : here_) s += key + "\t" + rel + "\n";
+    if (!write_file(path.string(), std::vector<uint8_t>(s.begin(), s.end()))) {
+        say("%s could not be written: files deleted here in this session are not deleted in the cloud", path.c_str());
+        fs::remove(path, ec);
+    }
+}
+
 void Sync::run(State& st) {
-    std::vector<std::string> down, up, clash;
+    read_launch();
+    std::vector<std::string> down, up, clash, gone, removed;
+    std::set<std::string> restore;
+    const auto rel = [](const Mapping& m, const std::string& tail) {
+        return (fs::path(m.mac) / tail).generic_string();
+    };
     std::set<std::string> keys;
     for (const auto& kv : local_) keys.insert(kv.first);
     for (const auto& kv : cloud_) keys.insert(kv.first);
@@ -1005,6 +1146,7 @@ void Sync::run(State& st) {
         const Remote* c = ci == cloud_.end() ? nullptr : &ci->second;
         // A seeded base was never the cloud's: against a file in the cloud there is none.
         const std::string* b = bi == st.base.end() || (c && st.seeded.count(key)) ? nullptr : &bi->second;
+        if (l && when_ != When::kExit) here_[key] = rel(*l->map, l->tail);
         if (l && c && l->sha == c->sha) {
             st.set(key, l->sha);  // 1: the same on both sides
         } else if (l && c) {
@@ -1012,12 +1154,20 @@ void Sync::run(State& st) {
             else if (b && c->sha == *b) up.push_back(key);    // 3: changed here
             else clash.push_back(key);                         // 4, 12: changed on both sides, or made on both
         } else if (c) {
-            if (!b || c->sha != *b) down.push_back(key);      // 6, 11: new or changed in the cloud
-            else ++deleted_here_;                              // 5: deleted here, the cloud's as it was: left
+            if (!b || c->sha != *b) {
+                down.push_back(key);                           // 6, 11: new or changed in the cloud
+            } else if (launch_.count(key) && present_.count(c->map)) {
+                gone.push_back(key);                           // 5: deleted here in a session: deleted in the cloud
+            } else if (when_ != When::kExit) {
+                down.push_back(key);                           // 5 without a record of it: the cloud's comes back
+                restore.insert(key);
+            } else {
+                ++return_;                                     // ... at the next start
+            }
         } else if (l) {
             if (!b || l->sha != *b) up.push_back(key);        // 8, 10: new or changed here
-            // 7: deleted in the cloud, here as it was: left (a seeded file here was never in the cloud)
-            else if (!st.seeded.count(key)) ++deleted_cloud_;
+            // 7: deleted in the cloud, here as it was: taken out (a seeded file here was never in the cloud)
+            else if (!st.seeded.count(key)) removed.push_back(key);
         } else {
             st.drop(key);                                      // 9: gone on both sides
         }
@@ -1026,7 +1176,13 @@ void Sync::run(State& st) {
         left_ += clash.size();  // decided at the next start, with the time to download
     } else if (keep_local()) {
         for (const std::string& key : clash) {
-            if (keep_cloud_copy(key)) {
+            // The cloud's copy kept beside the copies keep_conflict keeps: <its path in the home>.<hash>.
+            const Local& l = local_.at(key);
+            const fs::path to = fs::path(data_) / kConflicts /
+                (l.path.lexically_relative(home_).generic_string() + "." + cloud_.at(key).sha.substr(0, 12));
+            if (keep_cloud(key, to)) {
+                say("%s changed here and in the cloud: this copy is uploaded, the cloud's kept as %s", l.path.c_str(),
+                    to.c_str());
                 up.push_back(key);
                 ++conflicts_;
             } else {
@@ -1074,23 +1230,76 @@ void Sync::run(State& st) {
                 continue;
             }
             st.set(key, c.sha);
+            if (when_ != When::kExit) here_[key] = rel(*c.map, c.tail);
+            restored_ += restore.count(key);
             ++done_down_;
         }
     }
     std::error_code ec;
+    // Deleted in the cloud: out of the home, into this sync's folder of deleted files.
+    for (const std::string& key : removed) {
+        const Local& l = local_.at(key);
+        const fs::path to = generation() / l.path.lexically_relative(home_);
+        fs::create_directories(to.parent_path(), ec);
+        if (!ec) fs::rename(l.path, to, ec);
+        if (ec) {
+            say("%s, deleted in the cloud, could not be taken out of the home (%s): left", l.path.c_str(),
+                ec.message().c_str());
+            ++left_;
+            continue;
+        }
+        st.drop(key);
+        here_.erase(key);
+        ++deleted_here_;
+    }
+    // Deleted here: the cloud's copy is kept in the same folder before it is deleted there, and before the batch opens
+    // (an open batch holds back the game's uploads everywhere). One that cannot be kept is not deleted. A deletion left
+    // for a later sync stays in the launch record.
+    std::vector<std::string> kept;
+    for (const std::string& key : gone) {
+        const Remote& c = cloud_.at(key);
+        here_[key] = rel(*c.map, c.tail);
+        if (g_quit.load()) {
+            ++left_;
+            continue;
+        }
+        // A copy already kept with the cloud's content (a deletion that failed after it) is not downloaded again, if
+        // it is in the newest folder: this sync can make a new one, but never removes that one.
+        const std::vector<fs::path> gens = generations();
+        std::string data, why;
+        const bool have = !gens.empty() && read_whole(gens.back() / here_[key], data, why) && sha1_hex(data) == c.sha;
+        if (!have && !keep_cloud(key, generation() / here_[key])) {
+            say("%s was not deleted in the cloud: its copy could not be kept first; deleted at the next sync",
+                c.name.c_str());
+            ++left_;
+            continue;
+        }
+        kept.push_back(key);
+    }
     fs::remove_all(fs::path(data_) / kStaging, ec);
-    if (!up.empty()) upload(up, st);
-    const bool moved = done_down_ || done_up_ || conflicts_ || left_;
-    const bool apart = deleted_here_ || deleted_cloud_;
+    if (!up.empty() || !kept.empty()) upload(up, kept, st);
+    // Once this sync's folder holds a copy, the oldest past the last kGenerations are removed.
+    if (!generation_.empty() && fs::exists(generation_, ec)) {
+        const std::vector<fs::path> all = generations();
+        for (size_t i = 0; i + kGenerations < all.size(); ++i) fs::remove_all(all[i], ec);
+    }
+    const bool moved = done_down_ || done_up_ || deleted_cloud_ || deleted_here_ || conflicts_ || left_;
     if (moved) {
-        say("Steam Cloud saves: %zu downloaded, %zu uploaded, %zu conflict(s) kept in %s/%s, %zu left for the next sync",
-            done_down_, done_up_, conflicts_, data_.c_str(), kConflicts, left_);
+        say("Steam Cloud saves: %zu downloaded, %zu uploaded, %zu deleted in the cloud, %zu deleted here (both kept in "
+            "%s), %zu conflict(s) kept in %s/%s, %zu left for the next sync", done_down_, done_up_, deleted_cloud_,
+            deleted_here_, (fs::exists(generation_, ec) ? generation_ : fs::path(data_) / kDeleted).c_str(), conflicts_,
+            data_.c_str(), kConflicts, left_);
     }
-    if (apart) {
-        say("Steam Cloud saves: deletions are not synced: %zu file(s) deleted here still in the cloud, %zu file(s) "
-            "deleted in the cloud still here", deleted_here_, deleted_cloud_);
+    if (restored_) {
+        say("Steam Cloud saves: %zu file(s) missing here with no record of the game deleting them: taken from the "
+            "cloud again", restored_);
     }
-    if (!moved && !apart) say("Steam Cloud saves in step with the cloud");
+    if (return_) {
+        say("Steam Cloud saves: %zu file(s) deleted here with no record of the game deleting them: the cloud's copy "
+            "comes back at the next start", return_);
+    }
+    if (!moved && !return_) say("Steam Cloud saves in step with the cloud");
+    write_launch();
 }
 
 bool synced_two_way(const std::string& data_dir) {
@@ -1248,14 +1457,39 @@ bool autocloud_start(const std::string& data_dir, const std::function<void()>& a
     return true;
 }
 
+// Once the game has ended, before anything else (a sync after it may fail, or there may be no time for one): the launch
+// record keeps only the files no longer here, which the game deleted in its session, so that a file deleted after it
+// ended (by the player, before the next start) is not taken for one.
+void narrow_launch(const std::string& data_dir) {
+    const fs::path path = fs::path(data_dir) / kLaunch, home = fs::path(data_dir) / "home";
+    std::ifstream f(path);
+    std::string head, rules, line, s;
+    if (!std::getline(f, head) || !std::getline(f, rules)) return;
+    s = head + "\n" + rules + "\n";
+    size_t kept = 0;
+    while (std::getline(f, line)) {
+        const size_t tab = line.find('\t');
+        std::error_code ec;
+        // One that cannot be looked at is left out: it is not deleted in the cloud.
+        if (tab == std::string::npos || fs::exists(resolve(home, line.substr(tab + 1)), ec) || ec) continue;
+        s += line + "\n";
+        ++kept;
+    }
+    f.close();
+    std::error_code ec;
+    if (!kept || !write_file(path.string(), std::vector<uint8_t>(s.begin(), s.end()))) fs::remove(path, ec);
+}
+
 bool autocloud_finish(const std::string& data_dir) {
     if (!synced_two_way(data_dir)) return false;
     if (g_quit.load()) {
+        if (g_locked) narrow_launch(data_dir);
         say("the game was asked to stop: its saves are uploaded %s", g_helper ? "after it, by the helper" :
             "at the next start");
     } else if (!g_locked && !hold_lock(data_dir, now_ns())) {  // not had at the start
         say("the saves are still being synced after the game's last session: synced at the next start");
     } else {
+        narrow_launch(data_dir);
         sync(data_dir, When::kExit);
     }
     return true;
@@ -1300,8 +1534,13 @@ int cloud_sync_exit(int argc, char** argv) {
     std::strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", std::localtime(&now));
     say("%s: the sync after the game of %s waits for it to end", stamp, data.c_str());
     // A stop that came before the wait began is looked at once the lock is had.
-    if (!hold_lock(data, INT64_MAX) || !g_locked || g_quit.load()) {
+    if (!hold_lock(data, INT64_MAX) || !g_locked) {
         say("stopped before the game ended, or %s cannot be locked: its saves are synced at the next start", kLock);
+        return 1;
+    }
+    narrow_launch(data);
+    if (g_quit.load()) {
+        say("stopped before the game ended: its saves are synced at the next start");
         return 1;
     }
     if (synced_two_way(data)) sync(data, When::kExit);

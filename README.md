@@ -178,35 +178,34 @@ it as `machlator-linux-arm64.tar.gz`; extract it into Steam's `compatibilitytool
   `libxcb-xinput` for touch (a finger is the mouse, as in the APK). Movies play through the decode-only FFmpeg 8
   build the package carries in `lib/` (LGPL-2.1; see `THIRD_PARTY_NOTICES.md`).
 - The game's Steam API reaches the running Steam client through its native arm64 library (`linuxarm64/steamclient.so`).
-- Saves: Steam's Linux client cannot sync a Mac game's Auto-Cloud files when it runs through a tool, so the runtime keeps
-  the game's Mac home (saves, preferences) in the game's Steam Cloud itself, as one file (`machlator-home.mlrcloud`):
-  it is taken from the cloud before the game starts and kept there when it ends, so every device that runs the game
-  this way has the same saves, deletions included. A damaged cloud copy is found before anything is written and the
-  home stays as it is. A device only replaces the cloud's copy it last took; otherwise its home is kept beside it as
-  `cloud-conflict-<time>.mlrcloud` in `compatdata/<appid>/machlator`, where `cloud-backup.mlrcloud` also holds the home
-  as it was before the last copy taken from the cloud. On a game first played through Proton on this device, the Windows
-  build's saves that Steam set aside go into the Mac home once, at the first start, if the game has not used the home
-  yet. Only the files the game's Steam Cloud rules place on a Mac are taken, where Steam's Mac client would put them. To
-  take them into a home the game has used, add `MACHLATOR_CLOUD_SAVES=import %command%` to its launch options: the home
-  is kept first as `windows-import-backup-<time>.mlrcloud` in `compatdata/<appid>/machlator`; delete
-  `cloud.windows-import` there to import again. Games that keep their saves in the install folder on a Mac are not
-  covered.
-- `MACHLATOR_CLOUD_SAVES=sync %command%` syncs a game's saves two-way with its Steam Cloud, the same saves the Windows
-  build uses on a PC (Steam's Linux client cannot do this for a Mac game run through a compatibility tool). At start and
-  exit, with Steam online, each file the game's rules place on a Mac goes the way it changed. A game ended with Steam's
-  Exit Game has no time to upload: its saves go up at its next start on this device, unless the system provides a helper
-  (below). A file changed on both sides, or that differs at the first sync, takes the cloud's copy at the next start and
-  keeps this device's in `windows-cloud-conflicts` in `compatdata/<appid>/machlator`; `MACHLATOR_SYNC_RESOLVE=local`
-  keeps this device's copy instead. Deletions are not synced. At the first sync, the Windows saves Steam set aside on
-  this device count as made here. The mode stays on until `cloud.autocloud` is deleted from that folder; meanwhile files
-  outside the rules stay on this device and the home's own copy in the cloud is not used (it comes back when the mode is
-  turned off). Whether the Mac and Windows builds read each other's saves depends on the game: try it first with a save
-  you can lose.
+- Saves: Steam's Linux client cannot sync a Mac game's Auto-Cloud files when it runs through a tool, so the runtime
+  keeps the game's Mac home (saves, preferences) in the game's Steam Cloud itself, as one file downloaded before the
+  game starts and uploaded when it ends: every device that runs the game this way has the same saves. A damaged cloud
+  copy is never taken. If another device uploaded since this one last synced, the cloud's copy is taken, and this
+  device's home, if it changed too, is kept as `cloud-conflict-<time>.mlrcloud` in `compatdata/<appid>/machlator`, where
+  `cloud-backup.mlrcloud` also holds the home as it was before the last copy taken from the cloud. Games that keep their
+  saves in the install folder on a Mac are not covered.
+- Saves from the Windows build: on a game first played through Proton on this device, the saves Steam set aside go into
+  the Mac home at the first start, where Steam's Mac client would put them. For a home the game has already used, add
+  `MACHLATOR_CLOUD_SAVES=import %command%` to its launch options: the home is kept first as
+  `windows-import-backup-<time>.mlrcloud` in `compatdata/<appid>/machlator`, and deleting `cloud.windows-import` there
+  imports again.
+- `MACHLATOR_CLOUD_SAVES=sync %command%` syncs the game's saves two-way with its Steam Cloud, the same saves the Windows
+  build uses on a PC. Only the files the game's Steam Cloud rules place on a Mac are synced, at start and exit with
+  Steam online; the rest stay on this device, and the whole-home copy above is not used while the mode is on. A save the
+  game deletes while it runs is deleted in the cloud, and one deleted in the cloud is deleted here, as with Steam's own
+  sync; a save deleted while the game is not running comes back at the next start. A file changed on both sides, or that
+  differs when the mode is first turned on, takes the cloud's copy at the game's start (`MACHLATOR_SYNC_RESOLVE=local`
+  keeps this device's). The other copy is kept in `windows-cloud-conflicts` in `compatdata/<appid>/machlator`, and
+  deleted files in `windows-cloud-deleted` there (from the last 5 syncs that deleted any). After Steam's Exit Game the
+  saves go up at the next start, unless the system provides a helper (below). The mode stays on, also without the launch
+  option, until `cloud.autocloud` is deleted from the game's `machlator` folder. Whether the Mac and Windows builds read
+  each other's saves depends on the game: try it first with a save you can lose.
 - `MACHLATOR_CLOUD_HELPER=<program>`, set by the system rather than in launch options, lets a two-way sync finish after
-  Steam's Exit Game: the game hands it a command line (`--cloud-sync-exit`) to start, unchanged, outside the game's
-  processes, for example with `systemd-run --user --collect --expand-environment=no -- "$@"`. That command waits for the
-  game to end, then syncs, logging to `logs/cloud-helper.txt` in the game's `machlator` folder. The helper's contract is
-  in the comment above `start_helper` in `linux/host/host_autocloud.cpp`.
+  Exit Game: the game hands it a command line to start outside its processes (for example with
+  `systemd-run --user --collect --expand-environment=no -- "$@"`), which waits for the game to end, then syncs and logs
+  to `logs/cloud-helper.txt` in the game's `machlator` folder. Its contract is in the comment above `start_helper` in
+  `linux/host/host_autocloud.cpp`.
 - `MACHLATOR_GAME_MEMORY_MB=<MiB> %command%` in a game's launch options is the APK's "Memory for the game": what the
   game is told it has (Cyberpunk 2077's profile sizes its texture and ray tracing budgets from it).
 - Cyberpunk 2077 from Steam (2.51) reaches its menus and character creation on an Adreno 830 with 8 GB; entering the
