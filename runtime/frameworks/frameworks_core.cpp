@@ -4321,16 +4321,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     // not answer it). Every Mac has that file and the runtime has no /System, so the standard contents - the version
     // the rest of the runtime reports (kern.osproductversion "15.5", kern.osversion "24F74",
     // -[NSProcessInfo operatingSystemVersion]) - are answered for it when the disk has no copy.
-    static constexpr char kSystemVersionPlist[] =
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-        "<plist version=\"1.0\">\n<dict>\n"
-        "  <key>ProductBuildVersion</key><string>24F74</string>\n"
-        "  <key>ProductCopyright</key><string>1983-2025 Apple Inc.</string>\n"
-        "  <key>ProductName</key><string>macOS</string>\n"
-        "  <key>ProductUserVisibleVersion</key><string>15.5</string>\n"
-        "  <key>ProductVersion</key><string>15.5</string>\n"
-        "</dict>\n</plist>\n";
+    // The text is darwin::system_version_plist(); remap_darwin_path also serves it as a file.
     objc::register_class_method(g_cls_nsdict, "dictionaryWithContentsOfFile:",
         reinterpret_cast<objc::IMP>(+[](objc::ObjcClass* cls, objc::SEL, void* path) -> void* {
             if (!path) return nullptr;
@@ -4340,7 +4331,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             bool synthetic = false;
             std::string bytes = read_file_bytes(darwin::remap_darwin_path(t.c_str()));
             if (bytes.empty() && standard) {
-                bytes = kSystemVersionPlist;
+                bytes = darwin::system_version_plist();
                 synthetic = true;
             }
             if (bytes.empty()) {

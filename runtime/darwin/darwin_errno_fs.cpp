@@ -862,7 +862,40 @@ void ensure_user_parent_dirs(const std::string& mapped) {
     }
 }
 
+// /System/Library/CoreServices/SystemVersion.plist as a file: Python's platform.mac_ver() reads it with plistlib, and
+// Ren'Py decides it runs on a Mac from that (else "Linux", and Doki Doki Literature Club Plus took its Windows save
+// folder: "module 'ctypes' has no attribute 'windll'"). Written once under the user data dir; "" if it cannot be.
+std::string standard_system_version_file(const std::string& user_dir) {
+    static std::once_flag once;
+    static std::string host;
+    std::call_once(once, [&] {
+        const std::string path = user_dir + "/system/SystemVersion.plist";
+        std::error_code ec;
+        std::filesystem::create_directories(user_dir + "/system", ec);
+        if (FILE* f = std::fopen(path.c_str(), "wb")) {
+            const char* text = system_version_plist();
+            const bool ok = std::fwrite(text, 1, std::strlen(text), f) == std::strlen(text);
+            if (std::fclose(f) == 0 && ok) host = path;
+        }
+        MLR_LOGI(kTag, "/System/Library/CoreServices/SystemVersion.plist: %s", host.empty() ? "could not be written"
+                                                                                           : host.c_str());
+    });
+    return host;
+}
+
 }  // namespace
+
+const char* system_version_plist() {
+    return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+           "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+           "<plist version=\"1.0\">\n<dict>\n"
+           "  <key>ProductBuildVersion</key><string>24F74</string>\n"
+           "  <key>ProductCopyright</key><string>1983-2025 Apple Inc.</string>\n"
+           "  <key>ProductName</key><string>macOS</string>\n"
+           "  <key>ProductUserVisibleVersion</key><string>15.5</string>\n"
+           "  <key>ProductVersion</key><string>15.5</string>\n"
+           "</dict>\n</plist>\n";
+}
 
 std::string remap_darwin_path(const char* path) {
     if (!path) return "";
@@ -884,6 +917,8 @@ std::string remap_darwin_path(const char* path) {
             p = user_dir + p;
         } else if (p.rfind("/var/tmp/", 0) == 0) {
             p = user_dir + p.substr(4);
+        } else if (p == "/System/Library/CoreServices/SystemVersion.plist") {
+            if (std::string host = standard_system_version_file(user_dir); !host.empty()) return host;
         }
     }
     // The game's own macOS install path (a profile names it, add_game_path_alias): up to 0.2.59 Cyberpunk 2077's was
