@@ -1907,6 +1907,12 @@ gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSe
     gfx::vk::VkDriverConfig vk_driver;
     vk_driver.driver_dir = cfg.vk_driver_dir;
     vk_driver.driver_lib = cfg.vk_driver_lib;
+    // Stray hangs during the opening on the OnePlus Pad 4 with push-descriptor constant buffers.
+    // Keep the address path limited to the exact system GPU/driver pair that reproduced the fault.
+    if (cfg.vk_driver_lib.empty() && frameworks::app_bundle_id() == "com.annapurnainteractive.Stray") {
+        vk_driver.no_ubo_device_id = 0x44050a31;       // Adreno 840
+        vk_driver.no_ubo_driver_version = 0x8034a02c;  // Qualcomm 842.44
+    }
     // Before the driver library is loaded (Mesa reads these on its first message / first traced command buffer).
     ::setenv("MESA_LOG", "file", 1);  // file only: not into logcat as well
     start_mesa_capture("Driver messages", "MESA_LOG_FILE");
