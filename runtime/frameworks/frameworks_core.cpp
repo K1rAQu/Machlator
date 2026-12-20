@@ -7348,6 +7348,24 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     };
     reg_cf("___CFConstantStringClassReference", g_cls_nsstring);
     reg_cf("_kCFAllocatorDefault", &g_cf_allocator_default);
+    // SystemConfiguration: reqwest builds a dynamic store to query the guest's proxy settings.
+    // The guest has no configured proxies. Both Create and Copy return objects the caller releases.
+    for (const auto& [symbol, key] : std::initializer_list<std::pair<const char*, const char*>>{
+             {"_kSCDynamicStoreUseSessionKeys", "UseSessionKeys"},
+             {"_kSCPropNetProxiesHTTPEnable", "HTTPEnable"}, {"_kSCPropNetProxiesHTTPPort", "HTTPPort"},
+             {"_kSCPropNetProxiesHTTPProxy", "HTTPProxy"}, {"_kSCPropNetProxiesHTTPSEnable", "HTTPSEnable"},
+             {"_kSCPropNetProxiesHTTPSPort", "HTTPSPort"}, {"_kSCPropNetProxiesHTTPSProxy", "HTTPSProxy"}}) {
+        resolver.register_host_library_symbol("SystemConfiguration", symbol, new void*(framework_string_constant(key)));
+    }
+    resolver.register_host_library_symbol("SystemConfiguration", "_SCDynamicStoreCreateWithOptions",
+        reinterpret_cast<void*>(+[](void*, void*, void*, void*, void*) -> void* {
+            return cf_dict_create_mutable(nullptr, 0, nullptr, nullptr);
+        }));
+    resolver.register_host_library_symbol("SystemConfiguration", "_SCDynamicStoreCopyProxies",
+        reinterpret_cast<void*>(+[](void*) -> void* {
+            return cf_dict_create_mutable(nullptr, 0, nullptr, nullptr);
+        }));
+
     reg_cf("_kCFBooleanTrue", &g_cf_boolean_true_ptr);
     reg_cf("_kCFBooleanFalse", &g_cf_boolean_false_ptr);
     // The objects themselves: what a constant @YES / @NO literal (-fobjc-constant-literals) is bound to.
