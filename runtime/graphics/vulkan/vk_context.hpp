@@ -33,9 +33,6 @@ std::vector<VkFormat> reinterpret_view_formats(VkFormat f);
 struct VkDriverConfig {
     std::string driver_dir;  // directory holding the custom driver .so and its dependencies
     std::string driver_lib;  // file name of the custom driver HAL (e.g. vulkan.ad07XX.so)
-    // An optional per-game exception to push-descriptor UBOs, matched after physical device selection.
-    uint32_t no_ubo_device_id = 0;
-    uint32_t no_ubo_driver_version = 0;
 };
 
 class GpuAllocator;

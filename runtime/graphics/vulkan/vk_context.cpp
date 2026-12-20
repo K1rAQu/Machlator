@@ -1115,11 +1115,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     // Not on Turnip: LoP 0.1.50 A/B on Adreno 825 (marker machlator_no_ubo_cbuffers, logs 111515 / 112256, same scene):
     // with UBOs the G-buffer cost 31 us/draw against 27, the depth prepass 8.1 against 7.0, the GPU frame 49.8 ms
     // against 45.8 (~1500 push-descriptor updates a frame), and render PSOs no longer took the GPL fast link.
-    const bool avoid_ubo = driver_is_qualcomm_ && driver && driver->no_ubo_device_id != 0 &&
-                           props.deviceID == driver->no_ubo_device_id && props.driverVersion == driver->no_ubo_driver_version;
-    if (ubo_cbuffers_requested_ && avoid_ubo) {
-        MLR_LOGI(kTag, "Constant buffers through device addresses for this game and Qualcomm driver");
-    } else if (ubo_cbuffers_requested_) {
+    if (ubo_cbuffers_requested_) {
         const bool pd_ext = avail_set.count(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) != 0;
         const bool layout_ok = vk12.uniformBufferStandardLayout == VK_TRUE || vk12.scalarBlockLayout == VK_TRUE;
         const bool range_ok = props.limits.maxUniformBufferRange >= 65536u &&
