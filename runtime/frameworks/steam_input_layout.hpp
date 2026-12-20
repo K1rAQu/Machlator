@@ -160,7 +160,10 @@ inline uint32_t controls_down(const Pad& p) {
 enum class Part : int { kNone, kLeftStick, kRightStick, kLeftTrigger, kRightTrigger };
 
 // EInputSourceMode, as the game is told it with an analog action's value.
-enum SourceMode : int { kModeNone = 0, kModeJoystickMove = 6, kModeJoystickMouse = 7, kModeJoystickCamera = 8, kModeTrigger = 10 };
+enum SourceMode : int {
+    kModeNone = 0, kModeAbsoluteMouse = 4, kModeJoystickMove = 6, kModeJoystickMouse = 7,
+    kModeJoystickCamera = 8, kModeTrigger = 10
+};
 
 // --- The layout -----------------------------------------------------------------------------------------------------
 struct Binding {
