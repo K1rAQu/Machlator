@@ -3389,6 +3389,7 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     reg(sys, "_dup", +[](int fd) -> int {
         const int r = guest_fd_adopt(::dup(fd));  // the game's: its close() may close it
         if (r < 0) return fail_host();
+        kqueue_note_dup(fd, r);
         vfs::dup_fd(fd, r);  // a network game's file reads through its cache through the copy too
         return r;
     });

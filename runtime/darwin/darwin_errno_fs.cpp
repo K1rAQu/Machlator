@@ -1963,6 +1963,7 @@ extern "C" int darwin_close(int fd) {
         g_fd_closed_by[fd].store(objc::game_vm_address(caller), std::memory_order_relaxed);
         // Another thread blocked in recv / accept on it returns now, as on macOS (darwin_libsystem_ext.cpp).
         if (g_socket_waits[fd].load(std::memory_order_acquire) > 0) ::shutdown(fd, SHUT_RDWR);
+        kqueue_note_close(fd);
         darwin_note_fd_closed(fd);  // a log of the game's: its last line copied, the number forgotten
         // I/O of another thread in flight on it: the last one releases the number (guest_fd_io_end). New I/O on it is
         // refused from here on (the state is kFdClosed).
@@ -1988,6 +1989,7 @@ extern "C" int darwin_close(int fd) {
         if (r < 0) sync_darwin_errno_from_host();
         return r;
     }
+    kqueue_note_close(fd);
     if (vfs::active()) vfs::forget_fd(fd);  // before the number can be reused
     int r = ::close(fd);
     if (r < 0) sync_darwin_errno_from_host();
@@ -2000,7 +2002,10 @@ extern "C" int darwin_fcntl_arg(int fd, int cmd, intptr_t arg) {
         case 0: /* F_DUPFD */ {
             int r = guest_fd_adopt(::fcntl(fd, F_DUPFD, static_cast<int>(arg)));
             if (r < 0) sync_darwin_errno_from_host();
-            if (r >= 0 && vfs::active()) vfs::dup_fd(fd, r);
+            if (r >= 0) {
+                kqueue_note_dup(fd, r);
+                if (vfs::active()) vfs::dup_fd(fd, r);
+            }
             return r;
         }
         case 1: /* F_GETFD */ {
@@ -2102,7 +2107,10 @@ extern "C" int darwin_fcntl_arg(int fd, int cmd, intptr_t arg) {
         case kDarwinFDupFdCloexec: {
             int r = guest_fd_adopt(::fcntl(fd, F_DUPFD_CLOEXEC, static_cast<int>(arg)));
             if (r < 0) sync_darwin_errno_from_host();
-            if (r >= 0 && vfs::active()) vfs::dup_fd(fd, r);
+            if (r >= 0) {
+                kqueue_note_dup(fd, r);
+                if (vfs::active()) vfs::dup_fd(fd, r);
+            }
             return r;
         }
         default:

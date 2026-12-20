@@ -984,6 +984,7 @@ int darwin_dup2(int from, int to) {
         sync_darwin_errno_from_host();
         return r;
     }
+    kqueue_note_dup(from, r);
     if (r != from) vfs::dup_fd(from, r);
     return r;
 }

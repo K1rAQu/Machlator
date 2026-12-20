@@ -1033,7 +1033,7 @@ static_assert(sizeof(DarwinKevent64) == 48);
 // kevent64(change {ident 0, EVFILT_TIMER, EV_ADD|EV_ENABLE|EV_ONESHOT, NOTE_ABSOLUTE|NOTE_LEEWAY|NOTE_CRITICAL|
 // NOTE_MACHTIME, data = mach_absolute_time() + ~half a frame}, 1 event, timeout 100 ms) at 0x103a96be4. Until 0.1.221
 // kevent returned 0 at once (no pacing at all); 0.1.222 slept the whole 100 ms timeout, which held the game's frame
-// generation to ~10 presents a second (log 210440). The timers live per kqueue descriptor in this file; the epoll
+// generation to ~10 presents a second (log 210440). The timers live per kqueue in this file; the epoll
 // descriptor from kqueue() is only the handle.
 
 // sys/event.h
@@ -1112,9 +1112,8 @@ std::unordered_map<int, std::shared_ptr<KqState>> g_kq;
 
 std::shared_ptr<KqState> kq_state(int kq) {
     std::lock_guard lock(g_kq_mtx);
-    auto& s = g_kq[kq];
-    if (!s) s = std::make_shared<KqState>();
-    return s;
+    const auto it = g_kq.find(kq);
+    return it == g_kq.end() ? nullptr : it->second;
 }
 
 int64_t clock_ns(clockid_t c) {
@@ -1421,9 +1420,13 @@ int kevent_common(const char* fn, int kq, const DarwinEv* changes, int nchanges,
         *darwin_errno_ptr() = kDarwinEINVAL;
         return -1;
     }
+    const std::shared_ptr<KqState> st = kq_state(kq);
+    if (!st) {
+        *darwin_errno_ptr() = kDarwinEBADF;
+        return -1;
+    }
     std::vector<Kev> out;
     out.reserve(static_cast<size_t>(nevents));
-    const std::shared_ptr<KqState> st = kq_state(kq);
     {
         std::lock_guard lock(st->mtx);
         for (int i = 0; i < nchanges; ++i) {
@@ -1507,15 +1510,33 @@ int kevent_common(const char* fn, int kq, const DarwinEv* changes, int nchanges,
 
 }  // namespace
 
+// Rust mio can arm EVFILT_USER on a duplicate and wait on the original. Independent
+// registrations would miss the wake and turn an idle poll into a busy loop.
+void kqueue_note_dup(int from, int to) {
+    if (from == to || to < 0) return;
+    std::lock_guard lock(g_kq_mtx);
+    const auto it = g_kq.find(from);
+    if (it == g_kq.end()) {
+        g_kq.erase(to);  // dup2 may replace a kqueue with a different kind of file.
+        return;
+    }
+    g_kq.insert_or_assign(to, it->second);
+}
+
+void kqueue_note_close(int fd) {
+    std::lock_guard lock(g_kq_mtx);
+    g_kq.erase(fd);
+}
+
 extern "C" int darwin_kqueue() {
     int fd = guest_fd_adopt(epoll_create1(EPOLL_CLOEXEC));  // the game's: its close() may close it
     if (fd < 0) {
         sync_darwin_errno_from_host();
         return fd;
     }
-    // The descriptor number may be a closed kqueue's: start without its timers.
+    // A duplicate may be made before the first kevent call.
     std::lock_guard lock(g_kq_mtx);
-    g_kq.erase(fd);
+    g_kq[fd] = std::make_shared<KqState>();
     return fd;
 }
 

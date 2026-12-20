@@ -267,6 +267,9 @@ void sync_darwin_errno_from_host();
 // the game holds (fopen, fileno): read / write / lseek / fstat on it are not refused even if the game once closed an
 // earlier descriptor with this number.
 int guest_fd_adopt(int fd);
+// A kqueue belongs to the open file description, shared by every duplicate descriptor.
+void kqueue_note_dup(int from, int to);
+void kqueue_note_close(int fd);
 // A thread is about to block in recv / accept on the game's socket (+1), or came back (-1).
 void socket_wait_add(int fd, int delta);
 void guest_fd_to_stdio(int fd);
