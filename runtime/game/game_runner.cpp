@@ -5,6 +5,7 @@
 #include "game_profile.hpp"
 #include "program_image.hpp"
 #include "runner_markers.hpp"
+#include "turnip_options.hpp"
 #include "verified_patch.hpp"
 
 #include <algorithm>
@@ -1791,7 +1792,7 @@ void apply_ab_switches(const RunnerConfig& cfg, gfx::metal::MetalDebugOptions& m
 
 // Options of the Metal layer: shader dump folder, launcher switches, A/B switches, markers, the RelaxedPrecision
 // experiment and the shader / pipeline cache folders.
-void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfile* profile) {
+void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfile* profile, const TurnipOptions& tu) {
     gfx::metal::MetalDebugOptions mdo;
     mdo.dump_dir = cfg.shader_dump_dir;
     if (mdo.dump_dir.empty() && !cfg.log_file_path.empty()) {
@@ -1885,7 +1886,7 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
         // IR3_SHADER_DEBUG changes the code ir3 generates, but nothing guarantees it is part of Turnip's pipeline
         // cache key: a cache filled without the flag would hand back the old binaries and hide its effect.
         std::string suffix;
-        for (char c : cfg.ir3_shader_debug) {
+        for (char c : tu.ir3) {
             const bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
             suffix.push_back(alnum ? c : '-');
         }
@@ -1900,7 +1901,8 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m, GameProfi
 
 // The Vulkan driver and what it reads when it loads: GPU turbo, Mesa's log capture, TU_DEBUG (sysmem on Turnip),
 // GPU traces, TU_AUTOTUNE_ALGO, IR3_SHADER_DEBUG, Mesa's shader cache. Before the driver library is loaded.
-gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSettings& m) {
+gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSettings& m, bool turnip,
+                                           const TurnipOptions& tu) {
     // KEEP AWAKE of a killed earlier run is still in force unless this run wants it again.
     if (cfg.gpu_turbo != gfx::vk::kGpuTurboKeepAwake) gfx::vk::reset_stale_gpu_power();
     if (cfg.gpu_turbo != gfx::vk::kGpuTurboOff) gfx::vk::set_gpu_turbo(cfg.gpu_turbo);
@@ -1916,43 +1918,18 @@ gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSe
     // Before the driver library is loaded (Mesa reads these on its first message / first traced command buffer).
     ::setenv("MESA_LOG", "file", 1);  // file only: not into logcat as well
     start_mesa_capture("Driver messages", "MESA_LOG_FILE");
-    bool tu_perf = false;  // the flag "perf" itself ("perfc" / "perfcraw" are counters)
-    bool tu_mode = false;  // "gmem" / "sysmem": the user picked how Turnip renders passes
-    for (size_t b = 0; b <= cfg.tu_debug.size();) {
-        size_t e = cfg.tu_debug.find_first_of(",: ", b);
-        if (e == std::string::npos) e = cfg.tu_debug.size();
-        tu_perf = tu_perf || cfg.tu_debug.compare(b, e - b, "perf") == 0;
-        tu_mode = tu_mode || cfg.tu_debug.compare(b, e - b, "gmem") == 0 ||
-                  cfg.tu_debug.compare(b, e - b, "sysmem") == 0;
-        b = e + 1;
-    }
     // Turnip draws a render pass either straight into memory (sysmem) or tile by tile in on-chip memory (GMEM), chosen
     // per pass. On Mesa_Turnip_v27.0.0-20261123-A8xx some GMEM passes (depth-only clear + store, e.g. 1024x1024 D16)
     // leave wrong content for single frames: distant buildings, the banner and palms at the Dogtown border go dark /
     // dotted as if in shadow, more often at higher frame rates; Qualcomm's driver is clean. TU_DEBUG=sysmem alone
     // removes it (user, 2026-11-27); none of our passes does anything GMEM-only (no vertex-shader side effects, no
     // layered rendering, full render area; docs/workarounds.md). sysmem costs no frame time here: render passes were
-    // ~3 ms faster with it (docs/optimization-audit-2.md, 0.1.142). So a Turnip run gets "sysmem" unless TU_DEBUG already
-    // names gmem / sysmem or the marker file machlator_turnip_gmem (next to the game folder) gives the choice back to
-    // Turnip, e.g. to retest a newer driver. The driver is recognised by its folder / library name like the launcher
-    // does (DriverStore.isMesa); TU_DEBUG is ignored by other drivers anyway.
-    std::string tu_debug = cfg.tu_debug;
-    bool turnip = false;
-    {
-        std::string drv = cfg.vk_driver_dir + "/" + cfg.vk_driver_lib;
-        for (char& c : drv) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        turnip = !cfg.vk_driver_lib.empty() &&
-                 (drv.find("freedreno") != std::string::npos || drv.find("turnip") != std::string::npos);
-        if (turnip && !tu_mode) {
-            if (m.turnip_gmem) {
-                MLR_LOGW(kTag, "%s/machlator_turnip_gmem exists: Turnip picks GMEM or sysmem per render pass itself "
-                         "(single-frame dark objects in GMEM on v27 A8xx, docs/workarounds.md)", m.marker_dir.c_str());
-            } else {
-                tu_debug += tu_debug.empty() ? "sysmem" : ",sysmem";
-                MLR_LOGI(kTag, "Turnip: render passes in sysmem (TU_DEBUG +sysmem): its GMEM path leaves single-frame "
-                         "dark objects on v27 A8xx; Debug -> Turnip flag gmem or TU_AUTOTUNE gives the choice back");
-            }
-        }
+    // ~3 ms faster with it (docs/optimization-audit-2.md, 0.1.142). Keep that default unless a mode, autotune
+    // algorithm or the marker next to the game folder explicitly overrides it.
+    if (tu.forced_by_runtime) {
+        MLR_LOGI(kTag, "Turnip: render passes in sysmem (TU_DEBUG +sysmem): workaround for dark objects on v27 A8xx");
+    } else if (turnip && m.turnip_gmem) {
+        MLR_LOGI(kTag, "%s/machlator_turnip_gmem exists: no automatic TU_DEBUG=sysmem", m.marker_dir.c_str());
     }
     // Mesa's own cache of compiled shaders, one entry per shader in a few files: off by default on Android. With it the
     // driver reads only the shaders a run uses and writes each one as it is compiled, so nothing is lost when the process
@@ -1962,9 +1939,9 @@ gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSe
     // build and outlives a change of the translator. Of its own folder: IR3_SHADER_DEBUG is not part of Mesa's key.
     if (turnip) {
         std::string dir = cfg.data_dir + "/shader_cache/driver_cache";
-        if (!cfg.ir3_shader_debug.empty()) {
+        if (!tu.ir3.empty()) {
             dir += "_ir3-";
-            for (char c : cfg.ir3_shader_debug) dir.push_back(std::isalnum(static_cast<unsigned char>(c)) ? c : '-');
+            for (char c : tu.ir3) dir.push_back(std::isalnum(static_cast<unsigned char>(c)) ? c : '-');
         }
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
@@ -1992,7 +1969,7 @@ gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSe
             ::setenv("MESA_SHADER_CACHE_MAX_SIZE", "256M", 0);
         }
     }
-    if (tu_perf) {
+    if (tu.trace_passes) {
         ::setenv("MESA_GPU_TRACES", "print", 1);
         // Only the render pass tracepoints (u_trace toggle of tu_tracepoints.py, env TU_GPU_TRACEPOINT): with all of
         // them on, log 154338 got 24 000 records a second (every draw IB, copy, clear, dispatch), which loaded the CPU
@@ -2012,23 +1989,23 @@ gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSe
         // <log dir>/machlator_ue_cvars.txt: console variables an engine module may apply (UE: saved Engine.ini).
         ::setenv("MACHLATOR_UE_CVARS", (m.cvar_commands.substr(0, slash) + "/machlator_ue_cvars.txt").c_str(), 1);
     }
-    if (!tu_debug.empty()) {
-        ::setenv("TU_DEBUG", tu_debug.c_str(), 1);
-        MLR_LOGI(kTag, "TU_DEBUG=%s (read only by Mesa Turnip drivers)", tu_debug.c_str());
+    if (!tu.debug.empty()) {
+        ::setenv("TU_DEBUG", tu.debug.c_str(), 1);
+        MLR_LOGI(kTag, "TU_DEBUG=%s (read only by Mesa Turnip drivers)", tu.debug.c_str());
     }
-    if (!cfg.tu_autotune_algo.empty()) {
+    if (!tu.autotune.empty()) {
         // Read once by tu_autotune::get_env_config() when the first device is created; unknown values make
         // Turnip warn and keep its default.
-        ::setenv("TU_AUTOTUNE_ALGO", cfg.tu_autotune_algo.c_str(), 1);
-        MLR_LOGI(kTag, "TU_AUTOTUNE_ALGO=%s (read only by Mesa Turnip drivers)", cfg.tu_autotune_algo.c_str());
+        ::setenv("TU_AUTOTUNE_ALGO", tu.autotune.c_str(), 1);
+        MLR_LOGI(kTag, "TU_AUTOTUNE_ALGO=%s (read only by Mesa Turnip drivers)", tu.autotune.c_str());
     }
-    if (!cfg.ir3_shader_debug.empty()) {
+    if (!tu.ir3.empty()) {
         // Read once when the ir3 compiler is created (first device); unknown flag names are ignored by Mesa.
         // "nopreamble" keeps uniform loads / guards in the shader body instead of the once-per-draw preamble
         // (test of the per-draw cost of the G-buffer, docs/performance.md 0.1.90). Check "pic=" in the driver stats.
-        ::setenv("IR3_SHADER_DEBUG", cfg.ir3_shader_debug.c_str(), 1);
+        ::setenv("IR3_SHADER_DEBUG", tu.ir3.c_str(), 1);
         MLR_LOGI(kTag, "IR3_SHADER_DEBUG=%s (read only by Mesa Turnip drivers; own vk_pipeline_cache_ir3-*.bin)",
-                 cfg.ir3_shader_debug.c_str());
+                 tu.ir3.c_str());
     }
     MLR_LOGI(kTag, "Vulkan driver: %s", vk_driver.driver_lib.empty()
                                             ? "system"
@@ -2659,11 +2636,17 @@ int run_game(const RunnerConfig& cfg) {
     if ((cfg.ab_flags & RunnerConfig::kExpRam8Gb) && darwin_reported_memory_override() == 0) {
         darwin_set_reported_memory(kSim8GbPhoneBytes);
     }
-    configure_metal(cfg, markers, profile);
+    // prepare_process has now applied both launch-script and user environment variables.
+    std::string drv = cfg.vk_driver_dir + "/" + cfg.vk_driver_lib;
+    for (char& c : drv) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const bool turnip = !cfg.vk_driver_lib.empty() &&
+                        (drv.find("freedreno") != std::string::npos || drv.find("turnip") != std::string::npos);
+    const auto tu = turnip_options(cfg.tu_debug, cfg.tu_autotune_algo, cfg.ir3_shader_debug, turnip, markers.turnip_gmem);
+    configure_metal(cfg, markers, profile, tu);
     // Here: the switch is known, and the threads that exist now are Android's and the launcher's. This thread becomes
     // the game's main thread.
     darwin::placement::start();
-    const gfx::vk::VkDriverConfig vk_driver = configure_driver(cfg, markers);
+    const gfx::vk::VkDriverConfig vk_driver = configure_driver(cfg, markers, turnip, tu);
     configure_frame_generation(cfg);
 
     // The game's world: the Vulkan context the Metal runtime draws with, the loaded images, their stubs and the
