@@ -107,6 +107,17 @@ std::string DyldRuntime::find_in_library_path(const std::string& path_or_name) c
         const std::filesystem::path file = std::filesystem::absolute(std::filesystem::path(dir) / base, ec);
         if (!ec && std::filesystem::is_regular_file(file, ec)) return file.lexically_normal().string();
     }
+    // A launcher can leave the working directory outside the running .app (Tiny Glade).
+    // Only fall back for a leaf name or ../Frameworks/leaf, after the explicit search path.
+    if (base.ends_with(".dylib") && !executable_dir_.empty() &&
+        (path_or_name == base || path_or_name == "../Frameworks/" + base)) {
+        const auto exe = std::filesystem::path(executable_dir_).lexically_normal();
+        if (exe.filename() == "MacOS" && exe.parent_path().filename() == "Contents") {
+            const auto candidate = exe.parent_path() / "Frameworks" / base;
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(candidate, ec)) return candidate.string();
+        }
+    }
     return {};
 }
 

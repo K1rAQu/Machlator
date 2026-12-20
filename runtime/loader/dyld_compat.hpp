@@ -27,7 +27,7 @@ public:
     // DYLD_LIBRARY_PATH of the game's launch script: folders searched by file name for a library that is not where it
     // was asked for. Relative entries are taken from the process's working folder at the time of the search.
     void set_library_path(std::vector<std::string> dirs);
-    // The file of this name in one of those folders; empty when none has it.
+    // After those folders, try the active app's Contents/Frameworks for a bare or ../Frameworks dylib name.
     std::string find_in_library_path(const std::string& path_or_name) const;
 
     // Called before the initializers of newly loaded images run (load_image with run_inits, run_all_initializers),
