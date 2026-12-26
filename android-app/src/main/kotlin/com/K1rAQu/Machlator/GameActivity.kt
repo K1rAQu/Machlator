@@ -2324,6 +2324,9 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 val lib = SteamRuntime.libDir(this)?.absolutePath
                 if (lib != null) {
                     setSteamEnv(lib, app)
+                    // A game whose saves go through ISteamRemoteStorage: after the sync writes the Steam client's copy,
+                    // the host is started anew so Valve's client reads those files instead of its in-memory list.
+                    MachlatorJni.attachCloudHostRefresh { restartSteamHostForCloud(app, hostLog) }
                     val held = SteamHost.holdForGame(this) {
                         MachlatorJni.nativeLogLine("Steam host process is gone while the game runs: Valve's client in the game ends the game on this")
                     }
@@ -2357,6 +2360,32 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
+    /** Called by the runtime (steam_cloud.cpp) after it changed Valve's Remote Storage copy: a fresh host reads it. */
+    private fun restartSteamHostForCloud(app: Int, hostLog: String?): Boolean {
+        return try {
+            startNote("Steam Cloud: restarting the Steam client to read the changed Remote Storage files")
+            SteamHost.stop(this)
+            val until = SystemClock.elapsedRealtime() + 10_000
+            while (SteamHost.alive(this) && SystemClock.elapsedRealtime() < until) Thread.sleep(100)
+            if (SteamHost.alive(this)) {
+                startNote("Steam Cloud: the Steam client did not stop: not restarted")
+                return false
+            }
+            val cannot = SteamHost.start(this, app, hostLog)
+            if (cannot != null) { startNote("Steam Cloud: Steam client restart failed: $cannot"); return false }
+            val failed = SteamHost.waitReady(applicationContext, 60_000)
+            if (failed != null) { startNote("Steam Cloud: Steam client not ready after restart: $failed"); return false }
+            val held = SteamHost.holdForGame(this) {
+                MachlatorJni.nativeLogLine("Steam host process is gone while the game runs: Valve's client in the game ends the game on this")
+            }
+            startNote("Steam Cloud: Steam client restarted (held $held), reading the new Remote Storage files")
+            true
+        } catch (t: Throwable) {
+            startNote("Steam Cloud: Steam client restart failed: $t")
+            false
+        }
+    }
+
     /** What the runtime needs to give the game Valve's client; set before the runtime starts. */
     private fun setSteamEnv(lib: String, appId: Int) {
         val app = appId.toString()
@@ -2367,6 +2396,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             android.system.Os.setenv("Steam3Master", SteamHost.MASTER, true)
             android.system.Os.setenv("SteamClientService", SteamHost.SERVICE, true)
             android.system.Os.setenv("STEAM_SSL_CERT_FILE", File(SteamRuntime.root(this), "home/cacert.pem").path, true)
+            android.system.Os.setenv("MACHLATOR_STEAM_HOME", File(SteamRuntime.root(this), "home").path, true)
             // The game's Steam Cloud saves, brought together before it starts and uploaded when it ends (steam_cloud.cpp;
             // the debug variables may still turn it off: they are set later, in the runtime). "off" puts a line in the log.
             val syncs = intent.getBooleanExtra(EXTRA_STEAM_CLOUD_SAVES, false)

@@ -393,6 +393,27 @@ void cloud_upload_to_launcher(const char* line) {
     });
 }
 
+// The Steam host restarted so that Valve's client reads the Remote Storage files the sync wrote
+// (frameworks::set_cloud_host_refresh_sink) -> MachlatorJni.cloudRefreshHost(): true when the host is ready again.
+jmethodID g_cloud_host_refresh = nullptr;
+
+bool cloud_host_refresh_from_launcher() {
+    if (!g_vm || !g_jni_class || !g_cloud_host_refresh) return false;
+    bool ok = false;
+    run_on_jni_stack([&] {
+        VmThread vm;
+        JNIEnv* env = vm.env();
+        if (!env) return;
+        ok = env->CallStaticBooleanMethod(g_jni_class, g_cloud_host_refresh) == JNI_TRUE;
+        if (env->ExceptionCheck()) {
+            const std::string exc = take_jni_exception(env);
+            MLR_LOGW("MLR_CLOUD", "cloudRefreshHost: exception: %s", exc.c_str());
+            ok = false;
+        }
+    });
+    return ok;
+}
+
 void host_http_impl(const machlator::frameworks::HostHttpRequest& req, machlator::frameworks::HostHttpResponse& resp) {
     VmThread vm;
     JNIEnv* env = vm.env();
@@ -716,6 +737,19 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetCloudUploadSink(JNIEnv* env, jcl
     if (!g_cloud_upload) g_cloud_upload = env->GetStaticMethodID(g_jni_class, "cloudUpload", "(Ljava/lang/String;)V");
     if (env->ExceptionCheck()) env->ExceptionClear();
     machlator::frameworks::set_cloud_upload_sink(g_cloud_upload ? &cloud_upload_to_launcher : nullptr);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetCloudHostRefreshSink(JNIEnv* env, jclass clazz, jboolean present) {
+    if (present != JNI_TRUE) {
+        machlator::frameworks::set_cloud_host_refresh_sink(nullptr);
+        return;
+    }
+    if (!g_vm) env->GetJavaVM(&g_vm);
+    if (!g_jni_class) g_jni_class = static_cast<jclass>(env->NewGlobalRef(clazz));
+    if (!g_cloud_host_refresh) g_cloud_host_refresh = env->GetStaticMethodID(g_jni_class, "cloudRefreshHost", "()Z");
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    machlator::frameworks::set_cloud_host_refresh_sink(g_cloud_host_refresh ? &cloud_host_refresh_from_launcher : nullptr);
 }
 
 // The player quit from the panel: the saves go to Steam Cloud before the process is ended. `done`: the game said it is

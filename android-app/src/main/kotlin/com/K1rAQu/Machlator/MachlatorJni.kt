@@ -160,6 +160,20 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeSetCloudUploadSink(present: Boolean)
 
+    /** The runtime restarts the Steam host so Valve's client reads the Remote Storage files it just wrote. */
+    @Volatile private var cloudHostRefresher: (() -> Boolean)? = null
+
+    fun attachCloudHostRefresh(refresher: () -> Boolean) {
+        cloudHostRefresher = refresher
+        nativeSetCloudHostRefreshSink(true)
+    }
+
+    @JvmStatic
+    fun cloudRefreshHost(): Boolean = runCatching { cloudHostRefresher?.invoke() ?: false }.getOrDefault(false)
+
+    @JvmStatic
+    external fun nativeSetCloudHostRefreshSink(present: Boolean)
+
     /** The player quit: the saves go to Steam Cloud. [done]: the game said it is over (nativeQuitState). Blocks; off the UI thread. */
     @JvmStatic
     external fun nativeCloudUpload(done: Boolean)
