@@ -42,4 +42,9 @@ void set_cloud_choice_sink(CloudChoiceSink sink);
 using CloudUploadSink = void (*)(const char* line);
 void set_cloud_upload_sink(CloudUploadSink sink);
 
+// The launcher restarts the Steam host (Valve's Android client) so it reads the Remote Storage files a sync just wrote;
+// true when it is ready again. Only for games whose saves go through ISteamRemoteStorage; called before the game starts.
+using CloudHostRefreshSink = bool (*)();
+void set_cloud_host_refresh_sink(CloudHostRefreshSink sink);
+
 }  // namespace machlator::frameworks

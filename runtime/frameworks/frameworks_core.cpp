@@ -2375,6 +2375,7 @@ void nsapp_run(objc::ObjcObject* self, objc::SEL sel) {
     }
     darwin_dispatch_set_main_queue_waker(nullptr);
     MLR_LOGI(kTag, "nsapp_run exited (should_quit=%d)", g_should_quit.load() ? 1 : 0);
+    if (g_should_quit.load(std::memory_order_relaxed)) audio::audio_shutdown_for_exit();
 }
 void nsapp_terminate(objc::ObjcObject*, objc::SEL sel, void*) {
     MLR_LOGW(kTag, "nsapp_terminate called via selector %s", sel ? sel : "?");
