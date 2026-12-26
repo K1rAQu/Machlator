@@ -68,7 +68,7 @@ object Components {
                     if (there) AlertDialog.Builder(activity)
                         .setTitle(str(R.string.could_not_install))
                         .setMessage(why)
-                        .setPositiveButton("OK", null)
+                        .setPositiveButton(str(android.R.string.ok), null)
                         .show()
                     else Toast.makeText(app, why, Toast.LENGTH_LONG).show()
                     then(null)
@@ -156,7 +156,7 @@ object Components {
                         Toast.LENGTH_LONG).show()
                 }.onFailure { e ->
                     AlertDialog.Builder(activity).setTitle("Lossless.dll").setMessage("$name: ${e.message}")
-                        .setPositiveButton("OK", null).show()
+                        .setPositiveButton(str(android.R.string.ok), null).show()
                 }
                 then()
             }
@@ -264,12 +264,12 @@ object Components {
                 result.onSuccess { p ->
                     val warning = npuWarning(p.arch)
                     if (warning == null) Toast.makeText(activity, str(R.string.installed, p.title), Toast.LENGTH_LONG).show()
-                    else AlertDialog.Builder(activity).setTitle(p.title).setMessage(warning).setPositiveButton("OK", null).show()
+                    else AlertDialog.Builder(activity).setTitle(p.title).setMessage(warning).setPositiveButton(str(android.R.string.ok), null).show()
                 }.onFailure { e ->
                     if ((e as? NpuPacks.Refused)?.why != NpuPacks.Why.CANCELLED) AlertDialog.Builder(activity)
                         .setTitle(str(R.string.could_not_install))
                         .setMessage("$name\n\n${npuReason(e)}")
-                        .setPositiveButton("OK", null)
+                        .setPositiveButton(str(android.R.string.ok), null)
                         .show()
                 }
                 then()
@@ -334,7 +334,7 @@ object Components {
                     if (!cancelled.get()) AlertDialog.Builder(activity)
                         .setTitle(str(R.string.could_not_download))
                         .setMessage(e.message ?: e.javaClass.simpleName)
-                        .setPositiveButton("OK", null)
+                        .setPositiveButton(str(android.R.string.ok), null)
                         .show()
                 }
                 then()

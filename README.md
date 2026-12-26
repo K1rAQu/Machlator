@@ -105,7 +105,7 @@ Other arm64 Mac games may or may not start: there is no general compatibility ye
   "Bundle id" in the game's **Details**):
   `am start -n com.K1rAQu.Machlator/com.K1rAQu.Machlator.LaunchGameActivity -e game_id <id>`
   (the part before the `/` is the package name of the APK you installed, see **Install and update** below)
-- English, Ukrainian, Russian, Spanish and Brazilian Portuguese interface.
+- English, Simplified Chinese, Ukrainian, Russian, Spanish and Brazilian Portuguese interface.
 
 ## Requirements
 

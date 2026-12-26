@@ -11,7 +11,8 @@ class HudPage(private val activity: Activity, private val ui: UiKit, private val
     fun summary(): String {
         val hud = load()
         if (!hud.on) return str(R.string.off_2)
-        return HudItem.values().filter { it in hud.items }.joinToString(", ") { it.title() }
+        val separator = if (L10n.language == L10n.ZH_CN) "、" else ", "
+        return HudItem.values().filter { it in hud.items }.joinToString(separator) { it.title() }
     }
 
     fun fill(col: LinearLayout) {

@@ -6,7 +6,7 @@ before the Kotlin step. The final links take the same ids through --stable-ids.
 
 The PC tests compile some launcher sources without Android (tests/test_overlay, tests/test_controls): test_kotlin()
 writes an R.kt of its own with str() / plural() that read the texts from these files, in the language set by
-`stringsLanguage` ("en", "ru", "uk", "pt", "es").
+`stringsLanguage` ("en", "ru", "uk", "pt", "es", "zh").
 """
 from __future__ import annotations
 
@@ -15,7 +15,8 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 RES_DIR = Path(__file__).resolve().parent.parent / "android-app" / "src" / "main" / "res"
-LANG_DIRS = {"en": "values", "ru": "values-ru", "uk": "values-uk", "pt": "values-pt-rBR", "es": "values-es"}
+LANG_DIRS = {"en": "values", "ru": "values-ru", "uk": "values-uk", "pt": "values-pt-rBR", "es": "values-es",
+             "zh": "values-zh-rCN"}
 PACKAGE = "com.K1rAQu.Machlator"
 # Hard keywords of Kotlin and Java: a resource with such a name cannot be named in code (R.string.import).
 KOTLIN_KEYWORDS = {
@@ -126,7 +127,7 @@ def test_kotlin(out: Path, res_dir: Path = RES_DIR, functions: bool = True) -> N
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return
-    lines += ["", "/** The language str() reads: en, ru, uk, pt, es. */", 'var stringsLanguage = "en"', "",
+    lines += ["", "/** The language str() reads: en, ru, uk, pt, es, zh. */", 'var stringsLanguage = "en"', "",
               "// Each language's texts in name order, joined by U+0000 (U+0001: none in that language). In pieces: a",
               "// constant of the class file holds at most 65535 bytes, and a method (the tables' initializer) 64 KiB.",
               "private fun texts(vararg pieces: String): List<String?> =",
@@ -165,6 +166,7 @@ def test_kotlin(out: Path, res_dir: Path = RES_DIR, functions: bool = True) -> N
         "    return when (stringsLanguage) {",
         '        "ru", "uk" -> when { m10 == 1 && m100 != 11 -> "one"; m10 in 2..4 && m100 !in 12..14 -> "few"; else -> "many" }',
         '        "pt" -> if (n == 0 || n == 1) "one" else "other"',
+        '        "zh" -> "other"',
         '        else -> if (n == 1) "one" else "other"',
         "    }",
         "}",

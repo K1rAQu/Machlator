@@ -336,6 +336,7 @@ fun runningGameNoticeTests() {
     val en = "en"
     val ru = "ru"
     val uk = "uk"
+    val zh = "zh"
     fun RunningGameNotice.text(name: String?, lang: String): String {
         stringsLanguage = lang
         return text(name).also { stringsLanguage = "en" }
@@ -345,7 +346,9 @@ fun runningGameNoticeTests() {
     eq("notice: text names the app, not a game", RunningGameNotice.text("Frostpunk 2", en), "Running in Machlator")
     eq("notice: Russian text", RunningGameNotice.text("Frostpunk 2", ru), "Запущена в Machlator")
     eq("notice: Ukrainian text", RunningGameNotice.text("Frostpunk 2", uk), "Запущено в Machlator")
+    eq("notice: Simplified Chinese text", RunningGameNotice.text("Frostpunk 2", zh), "正在 Machlator 中运行")
     eq("notice: unknown name, generic Ukrainian text", RunningGameNotice.text(null, uk), "Гру запущено")
+    eq("notice: unknown name, generic Simplified Chinese text", RunningGameNotice.text(null, zh), "游戏正在运行")
     for (g in listOf("Frostpunk 2", "Stray", "Saleblazers", "", null)) {
         val all = RunningGameNotice.title(g) + " " + RunningGameNotice.text(g, en) + " " + RunningGameNotice.text(g, ru)
         check("notice: no other game named for <$g>", !all.contains("Cyberpunk"), all)

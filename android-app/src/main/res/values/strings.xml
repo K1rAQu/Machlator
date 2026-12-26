@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Launcher texts in English: the fallback for every language. One file per language in
-     values-ru, values-uk, values-pt-rBR, values-es (same names). Kotlin: str(R.string.name). -->
+     values-ru, values-uk, values-pt-rBR, values-es, values-zh-rCN (same names). Kotlin: str(R.string.name). -->
 <resources>
     <string name="a_disk_image_is_here">A disk image is here</string>
     <string name="a_dot_will_remind">The dot on “%1$s” will remind you</string>
@@ -201,6 +201,7 @@
     <string name="build_mode">compiling: %1$s</string>
     <string name="builds_every_pipeline_the_game_makes">Builds every pipeline the game makes at once, as before. Without this, those it never drew with in earlier runs wait until it draws with them. To compare loading time and new things that appear late.</string>
     <string name="built_into_the_phone">Built into the phone</string>
+    <string name="bundle_id">Bundle id</string>
     <string name="button">Button</string>
     <string name="buttons_and_sticks_standing_on_the">Buttons and sticks standing on the area keep working: it takes only the touches that land on nothing else.</string>
     <string name="by_address">By address</string>
@@ -517,6 +518,7 @@
     <string name="folder">"Folder: "</string>
     <string name="folder_for_installed_games">Folder for installed games</string>
     <string name="folder_not_found">Folder not found</string>
+    <string name="follow_system">System</string>
     <string name="for_device_lost_on_adreno_830">For DEVICE_LOST on Adreno 830 (Snapdragon 8 Elite): an indexed draw of more than 6144 indices goes to the GPU in pieces with a wait between them. Auto turns it on for Turnip on Adreno 830 only; On turns it on with any driver, Qualcomm\'s included. Slightly slower.</string>
     <string name="for_games_without_a_separate_picture">For games without a separate picture of the scene: finds the HUD in the frames so it does not slide with the camera.</string>
     <string name="for_gpu_crashes_device_lost_marks">For GPU crashes (DEVICE_LOST): marks every pass, dispatch and draw on the GPU, so the log names the one that crashed and its buffers. Slower. Only this switch turns them on: starting again after a crash does not.</string>
@@ -755,6 +757,7 @@
     <string name="hud_batteries_two">Two</string>
     <string name="hud_battery">Battery charge</string>
     <string name="hud_battery_temp">Battery temperature</string>
+    <string name="hud_bypass">bypass</string>
     <string name="hud_clock">Clock</string>
     <string name="hud_column">In a column</string>
     <string name="hud_cpu_load">CPU load</string>

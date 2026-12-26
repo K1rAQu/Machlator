@@ -581,7 +581,7 @@ internal object DebugPage {
             },
             if (f.mfxFrameGen) str(R.string.frame_generation_2) else null)
         row(str(R.string.metalfx_in_the_game), when {
-            mfx.isNotEmpty() -> mfx.joinToString(", ")
+            mfx.isNotEmpty() -> mfx.joinToString(listComma())
             !f.mfxKnown -> str(R.string.not_searched_yet)
             else -> str(R.string.none)
         })

@@ -23,15 +23,22 @@ fun sizeText(bytes: Long): String {
 /** [n] files, in the interface language. */
 fun filesText(n: Int): String = plural(R.plurals.count_files, n)
 
+/** The comma between a count and a size, like "3 files, 12 KB"; Chinese uses a full-width comma. */
+fun countComma(): String = if (L10n.language == L10n.ZH_CN) "，" else ", "
+
+/** The comma between items of a list, like "A, B, C"; Chinese uses the enumeration comma. */
+fun listComma(): String = if (L10n.language == L10n.ZH_CN) "、" else ", "
+
 /**
  * The diagnostic stored in a library entry, in the interface language. Entries keep it in English, Russian and
- * Ukrainian; for the other languages the English templates are read back and said with R.string problem_*.
+ * Ukrainian; for the other languages (Chinese, Spanish, Brazilian Portuguese) the English templates are read back and
+ * said with R.string problem_*.
  */
 fun localizedProblem(problem: String, ru: String = "", uk: String = ""): String {
     if (problem.isEmpty()) return problem
     if (L10n.russian && ru.isNotEmpty()) return ru
     if (L10n.ukrainian && uk.isNotEmpty()) return uk
-    if (L10n.language != L10n.PT_BR && L10n.language != L10n.ES) return problem
+    if (L10n.language != L10n.ZH_CN && L10n.language != L10n.PT_BR && L10n.language != L10n.ES) return problem
     fun between(before: String, after: String): String =
         problem.removePrefix(before).removeSuffix(after)
     return when {
