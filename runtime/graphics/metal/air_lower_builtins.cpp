@@ -225,8 +225,13 @@ uint32_t AirLowering::sg_ballot_word(uint32_t pred) {
     // MLR_MESH_BEGIN
     if (mesh_kind != MeshKind::None) return mesh_ballot_word(bal);
     // MLR_MESH_END
-    uint32_t wx = spv.alloc_id(), wy = spv.alloc_id();
+    uint32_t wx = spv.alloc_id();
     spv.emit_op(81 /* OpCompositeExtract */, {t_u32, wx, bal, 0});
+    if (translated_wave_size() == 16u) {
+        // 16-lane wave (ARM Mali): only bits 0..15 of bal.x exist; never select bal.y.
+        return sg_and(wx, 0xFFFFu);
+    }
+    uint32_t wy = spv.alloc_id();
     spv.emit_op(81 /* OpCompositeExtract */, {t_u32, wy, bal, 1});
     uint32_t lo = spv.alloc_id();
     spv.emit_op(176 /* OpULessThan */, {t_bool, lo, sg_wave_lane(), spv.const_u32(32)});
@@ -240,6 +245,7 @@ uint32_t AirLowering::sg_first_lane() {
     uint32_t w = sg_ballot_word(spv.const_bool(true));
     uint32_t lsb = spv.alloc_id();
     spv.emit_op(12 /* OpExtInst */, {t_u32, lsb, glsl_ext, 73 /* FindILsb */, w});
+    if (translated_wave_size() == 16u) return sg_and(lsb, 15u);
     uint32_t r = spv.alloc_id();
     spv.emit_op(197 /* OpBitwiseOr */, {t_u32, r, sg_and(sg_wave_lane(), ~31u), lsb});
     return r;
@@ -317,6 +323,10 @@ uint32_t AirLowering::sg_cluster_read(uint32_t val, uint32_t rt, uint32_t air_t,
     // MLR_MESH_BEGIN
     if (mesh_kind != MeshKind::None) return mesh_group_read(val, rt, air_t, c0);
     // MLR_MESH_END
+    if (translated_wave_size() == 16u) {
+        // 16-lane wave (ARM Mali): only lanes 0..15 exist; a broadcast from (c1 & 31) | 32 reads out of bounds.
+        return sg_xfer(337 /* OpGroupNonUniformBroadcast */, val, rt, air_t, sg_and(c0, 15u));
+    }
     uint32_t id1 = spv.alloc_id();
     spv.emit_op(197 /* OpBitwiseOr */, {t_u32, id1, sg_and(c1, 31u), spv.const_u32(32)});
     const uint32_t v0 = sg_xfer(337 /* OpGroupNonUniformBroadcast */, val, rt, air_t, sg_and(c0, 31u));
@@ -333,6 +343,13 @@ uint32_t AirLowering::sg_read_first_of(uint32_t val, uint32_t rt, uint32_t air_t
     // MLR_MESH_BEGIN
     if (mesh_kind != MeshKind::None) return mesh_group_first(val, rt, air_t, bal);
     // MLR_MESH_END
+    if (translated_wave_size() == 16u) {
+        // 16-lane wave (ARM Mali): single cluster inside bal.x & 0xFFFF; clamp lane id to 0..15.
+        uint32_t w0 = spv.alloc_id(), f0 = spv.alloc_id();
+        spv.emit_op(81 /* OpCompositeExtract */, {t_u32, w0, bal, 0});
+        spv.emit_op(12 /* OpExtInst */, {t_u32, f0, glsl_ext, 73 /* FindILsb */, sg_and(w0, 0xFFFFu)});
+        return sg_xfer(337 /* OpGroupNonUniformBroadcast */, val, rt, air_t, sg_and(f0, 15u));
+    }
     uint32_t w0 = spv.alloc_id(), w1 = spv.alloc_id(), f0 = spv.alloc_id(), f1 = spv.alloc_id();
     spv.emit_op(81 /* OpCompositeExtract */, {t_u32, w0, bal, 0});
     spv.emit_op(81 /* OpCompositeExtract */, {t_u32, w1, bal, 1});
@@ -2775,7 +2792,12 @@ bool AirLowering::call_simd_reduce(const AirInst& inst, const std::string& cname
             ident = count == 1 ? s : spv.const_composite(rt, std::vector<uint32_t>(count, s));
         }
     }
-    if (subgroup_clustered_supported() || ident == 0) {
+    if (translated_wave_size() == 16u) {
+        // On 16-lane subgroups (ARM Mali), ClusteredReduce 32 is invalid SPIR-V (ClusterSize must not exceed
+        // SubgroupSize). A plain Reduce covers the whole 16-lane subgroup without clustered operations.
+        spv.add_capability(63 /* GroupNonUniformArithmetic */);
+        spv.emit_op(op, {rt, res, spv.const_u32(3 /* Subgroup */), 0 /* Reduce */, val});
+    } else if (subgroup_clustered_supported() || ident == 0) {
         if (!subgroup_clustered_supported()) {
             // No identity for this type (8 / 16-bit integers): the clustered form is the only one left. Named, since
             // this is what Qualcomm's compiler crashes on.
@@ -3714,13 +3736,15 @@ bool AirLowering::call_simd_shuffle(const AirInst& inst, const std::string& cnam
         } else if (op == 345 && (pred = ballot_ctz_pred(inst.args[1])) != 0) {
             res = sg_read_first_of(x, rt, inst.explicit_type, sg_ballot_vec(pred));
         } else if (op == 345) {  // simd_shuffle(x, lane), lane divergent: absolute shuffle
+            const uint32_t lane_mask = translated_wave_size() == 16u ? 15u : 31u;
             uint32_t src = spv.alloc_id();
-            spv.emit_op(197 /* OpBitwiseOr */, {t_u32, src, sg_and(wl, ~31u), sg_and(lane, 31u)});
+            spv.emit_op(197 /* OpBitwiseOr */, {t_u32, src, sg_and(wl, ~lane_mask), sg_and(lane, lane_mask)});
             res = sg_shuffle(x, rt, inst.explicit_type, src);
         } else {
             // Relative shuffle by the (normally uniform) delta, then keep the own value where the
             // source lies outside this lane's cluster (Metal: undefined; up/down keep own value).
-            const uint32_t cl = sg_and(wl, 31u);
+            const uint32_t cluster = translated_wave_size() == 16u ? 16u : 32u;
+            const uint32_t cl = sg_and(wl, cluster - 1u);
             const uint32_t moved = sg_xfer(op, x, rt, inst.explicit_type, lane);
             uint32_t inside = spv.alloc_id();
             if (op == 347) {  // up: lane - delta
@@ -3728,16 +3752,17 @@ bool AirLowering::call_simd_shuffle(const AirInst& inst, const std::string& cnam
             } else {  // down: lane + delta
                 uint32_t cd = spv.alloc_id();
                 spv.emit_op(128 /* OpIAdd */, {t_u32, cd, cl, lane});
-                spv.emit_op(176 /* OpULessThan */, {t_bool, inside, cd, spv.const_u32(32)});
+                spv.emit_op(176 /* OpULessThan */, {t_bool, inside, cd, spv.const_u32(cluster)});
             }
             res = spv.alloc_id();
             spv.emit_op(169 /* OpSelect */, {rt, res, inside, moved, x});
         }
     } else {
-        // xor with a mask < 32 stays inside the 32-lane cluster (quad masks are 1..3). Through sg_xfer like the other
+        // xor with a mask < cluster stays inside the cluster (quad masks are 1..3). Through sg_xfer like the other
         // forms: half and 8 / 16-bit values are widened and 64-bit ones split (no shaderSubgroupExtendedTypes);
         // until 2026-12-09 this path shuffled them as they were (invalid SPIR-V for f16 / i16 / i64).
-        uint32_t m = (op == 346) ? sg_and(lane, 31u) : lane;
+        const uint32_t lane_mask = translated_wave_size() == 16u ? 15u : 31u;
+        uint32_t m = (op == 346) ? sg_and(lane, lane_mask) : lane;
         res = sg_xfer(op, get_val(inst.args[0]), rt, inst.explicit_type, m);
     }
     result_of(inst).spv_id = res;
