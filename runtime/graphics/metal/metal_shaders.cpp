@@ -1383,6 +1383,10 @@ std::string disk_cache_variant_suffix() {
     // MLR_ADDR_BEGIN
     if (high_buffer_addresses()) n += std::snprintf(suffix + n, sizeof(suffix) - static_cast<size_t>(n), "_h%u", kHighAddressForm);
     // MLR_ADDR_END
+    // Separate cached SPIR-V when subgroup lowering targets a narrow wave (e.g. ARM Mali 16-lane waves).
+    if (const uint32_t wave = translated_wave_size(); wave > 0 && wave < 32) {
+        n += std::snprintf(suffix + n, sizeof(suffix) - static_cast<size_t>(n), "_w%u", wave);
+    }
     if (other_shader_form()) std::snprintf(suffix + n, sizeof(suffix) - static_cast<size_t>(n), "_f1");
     return suffix;
 }
@@ -2046,6 +2050,7 @@ std::atomic<uint32_t> g_sg_logged{0}, g_sg_shaders{0}, g_sg_wrong{0};
 }  // namespace
 
 void set_translated_wave_size(uint32_t lanes) { g_translated_wave.store(lanes, std::memory_order_relaxed); }
+uint32_t translated_wave_size() { return g_translated_wave.load(std::memory_order_relaxed); }
 
 namespace {
 void note_subgroup_use(const MetallibFunction& fn, const std::vector<uint32_t>& spv) {

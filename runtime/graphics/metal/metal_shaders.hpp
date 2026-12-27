@@ -236,11 +236,13 @@ public:
     OtherShaderForm& operator=(const OtherShaderForm&) = delete;
 };
 bool other_shader_form();
-// Diagnostics only (no effect on the SPIR-V or the cache): the subgroup size translated fragment / compute shaders run
-// at (VkContext::translated_subgroup_size; 64 on every Adreno). Below 64 (ARM Mali: 16) every translated shader
-// with subgroup operations is checked against the translator's 64-lane wave / 32-lane SIMD-group model and logged
-// once with what each operation does at that size ("Subgroups@16" lines). Set before the first translation.
+// The subgroup size translated fragment / compute shaders run at (VkContext::translated_subgroup_size; 64 on every
+// Adreno, 16 on ARM Mali). Below 64, air_lower_builtins.cpp emits 16-lane subgroup ops instead of assuming a 64-lane
+// wave / 32-lane cluster (ClusteredReduce 32 and broadcast lanes 32..63 are invalid on 16-lane waves), and
+// disk_cache_variant_suffix() appends "_w<lanes>". Every translated shader with subgroup operations is also checked
+// and logged once ("Subgroups@16" lines). Set before the first translation.
 void set_translated_wave_size(uint32_t lanes);
+uint32_t translated_wave_size();
 // A/B switches of single translator fixes (marker file machlator_translator_ab, words below; MetalDebugOptions::
 // translator_ab). A set bit restores the translation before the fix; a cache variant of its own (_a<mask>), so
 // switching it never mixes SPIR-V of the two translations. Set before the first shader is translated.
