@@ -1740,8 +1740,17 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         game_vulkan_info_.v11.pNext = game_vulkan_info_.v12.pNext = game_vulkan_info_.v13.pNext = nullptr;
         game_vulkan_info_.extensions.assign(dev_exts.begin(), dev_exts.end());
     }
-    // ARM Mali: GPU load and clock from the GPU's hardware counters into the log (sysfs is closed on MediaTek phones).
-    if (profile_.mali()) mali::start();
+    // ARM Mali: hardware counter polling opens a second /dev/mali0 kbase context and calls hwcnt ioctls
+    // (rejected with ENOTTY on MT6899 kernel 6.6.118, and similar probes rebooted older MediaTek kernels).
+    // Opt-in only via MACHLATOR_MALI_COUNTERS=1 so we do not touch /dev/mali0 unnecessarily on Mali launches.
+    if (profile_.mali()) {
+        const char* mc = std::getenv("MACHLATOR_MALI_COUNTERS");
+        if (mc && std::strcmp(mc, "1") == 0) {
+            mali::start();
+        } else {
+            MLR_LOGI(kTag, "Mali hardware counters: off (set MACHLATOR_MALI_COUNTERS=1 to probe /dev/mali0)");
+        }
+    }
     if (has_display_timing_) {
         get_refresh_cycle_ = reinterpret_cast<PFN_vkGetRefreshCycleDurationGOOGLE>(
             vkGetDeviceProcAddr(device_, "vkGetRefreshCycleDurationGOOGLE"));
