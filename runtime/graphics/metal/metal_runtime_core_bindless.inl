@@ -428,14 +428,19 @@ bool ensure_bindless_infra() {
         // The size translated shaders run at: the device's subgroupSize, or 64 where the pipelines pin it (Adreno
         // 6xx / 7xx report 128; vk_context.cpp "Wave size" line).
         const uint32_t wave = g_vk->translated_subgroup_size();
-        set_translated_wave_size(wave);  // per-shader "Subgroups@<size>" lines below 64 lanes (diagnostics only)
+        set_translated_wave_size(wave);  // 16-lane lowering + cache variant "_w16" when wave == 16; diagnostics below 64
         if ((sgp.supportedOperations & kUsed) != kUsed || (sgp.supportedStages & kStages) != kStages ||
             wave != vk::VkContext::kTranslatorWave) {
-            // The translation models a 64-lane wave as two 32-lane SIMD-groups and uses these operations in
-            // fragment and compute shaders; nothing replaces them yet.
-            MLR_LOGE(kTag, "Subgroups: the translator needs size 64 (shaders run %u), operations 0x%x and stages "
-                     "0x%x; shaders with SIMD-group operations may be miscompiled or rejected on this driver", wave,
-                     kUsed, kStages);
+            if (wave == 16u && (sgp.supportedOperations & kUsed) == kUsed && (sgp.supportedStages & kStages) == kStages) {
+                MLR_LOGW(kTag, "Subgroups: wave size 16; lowering ballots, broadcasts, shuffles and reductions to "
+                         "16 lanes (whole-subgroup ops still span 16 lanes rather than 32)");
+            } else {
+                // The translation models a 64-lane wave as two 32-lane SIMD-groups and uses these operations in
+                // fragment and compute shaders; nothing replaces them yet.
+                MLR_LOGE(kTag, "Subgroups: the translator needs size 64 (shaders run %u), operations 0x%x and stages "
+                         "0x%x; shaders with SIMD-group operations may be miscompiled or rejected on this driver", wave,
+                         kUsed, kStages);
+            }
         }
     }
 
