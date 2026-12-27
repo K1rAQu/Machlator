@@ -381,6 +381,36 @@ const char* foreign_library(const DriverImage& im) {
     return nullptr;
 }
 
+bool contains_icase(const char* hay, const char* needle) {
+    if (!hay || !needle || !*needle) return false;
+    for (const char* p = hay; *p; ++p) {
+        size_t i = 0;
+        while (p[i] && needle[i]) {
+            unsigned char a = static_cast<unsigned char>(p[i]);
+            unsigned char b = static_cast<unsigned char>(needle[i]);
+            if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+            if (a != b) break;
+            ++i;
+        }
+        if (!needle[i]) return true;
+    }
+    return false;
+}
+
+// Single-library Mesa drivers other than Turnip (e.g. PanVK libvulkan_panfrost.so on Mali, RADV libvulkan_radeon.so
+// on Xclipse) also have no foreign DT_NEEDED entries, so !foreign_library() alone misidentifies them as Turnip.
+// Neither Turnip's custom heap (driver_heap.hpp) nor the KGSL ioctl hook applies to non-KGSL drivers (issue #192).
+bool is_non_kgsl_driver_name(const char* lib_name) {
+    static const char* const kNonKgsl[] = {
+        "panfrost", "panvk", "mali", "radv", "radeon", "powervr", "lavapipe", "swiftshader",
+    };
+    for (const char* k : kNonKgsl) {
+        if (contains_icase(lib_name, k)) return true;
+    }
+    return false;
+}
+
 void redirect_driver_heap(const DriverImage& im) {
     if (im.packed) {
         note(ANDROID_LOG_WARN, "driver heap: off, the driver's relocations are packed");
@@ -485,9 +515,21 @@ void* load_custom_driver(const char* requested, int flags, android_namespace_t* 
     }
     read_chip_id_override();
     read_fault_go_on();
-    g_answer_polls = !foreign_library(im);
-    redirect_driver_ioctl(im);
-    if (g_params.driver_heap) redirect_driver_heap(im);
+    const bool non_kgsl = is_non_kgsl_driver_name(g_driver_lib);
+    g_answer_polls = !non_kgsl && !foreign_library(im);
+    if (non_kgsl) {
+        g_ioctl_seen = 0;
+        note(ANDROID_LOG_INFO, "KGSL fault report: off (non-KGSL driver: %s)", g_driver_lib);
+    } else {
+        redirect_driver_ioctl(im);
+    }
+    if (g_params.driver_heap) {
+        if (non_kgsl) {
+            note(ANDROID_LOG_INFO, "driver heap: off, only for Turnip (non-KGSL driver: %s)", g_driver_lib);
+        } else {
+            redirect_driver_heap(im);
+        }
+    }
     return h;
 }
 
