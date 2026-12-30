@@ -13,6 +13,8 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+namespace machlator::x86 { void host_mask_changed(); }  // runtime/x86/guest.cpp
+
 namespace machlator::darwin {
 
 inline constinit thread_local int t_no_stop = 0;     // NoStops this thread is under
@@ -44,6 +46,7 @@ inline void send_late_stops() {
     }
     t_stops_late = 0;
     pthread_sigmask(SIG_SETMASK, &before, nullptr);  // here they come
+    machlator::x86::host_mask_changed();             // the host mask changed: the translator reads it again
     errno = saved_errno;
 }
 

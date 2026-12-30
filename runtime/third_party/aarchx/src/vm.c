@@ -1827,18 +1827,34 @@ static char *str_into(char *p, const char *s)
     return p;
 }
 
+/* True once this thread's host signal mask was seen (or made) empty.  A callback does not block signals before it
+   reads the mask (sigsetjmp(jb, 0)): a reading syscall on every callback cost about 30 % of the call on the phone.
+   The runtime changes the host mask in a few places (a guest sigprocmask mirrored onto the host, short critical
+   sections that block and restore); those call ocerz_host_mask_dirty(), which makes the next callback read again. */
+static __thread int t_host_mask_known_empty;
+
+void ocerz_host_mask_dirty(void)
+{
+    t_host_mask_known_empty = 0;
+}
+
 static void ocerz_host_sigmask_clear(const char *where)
 {
+    if (__builtin_expect(t_host_mask_known_empty, 1))
+        return;
     sigset_t cur, empty;
     if (pthread_sigmask(SIG_BLOCK, NULL, &cur) != 0)
         return;
     unsigned v = 0;
     for (int sg = 1; sg < 32; sg++)
         if (sigismember(&cur, sg)) v |= 1u << sg;
-    if (!v)
+    if (!v) {
+        t_host_mask_known_empty = 1;
         return;
+    }
     sigemptyset(&empty);
     pthread_sigmask(SIG_SETMASK, &empty, NULL);
+    t_host_mask_known_empty = 1;
     if (ENV_SET("OCERZ_HOSTMASKLOG"))
         fprintf(stderr, "ocerz: HOSTMASK-CLEARED[%d] %s had %#x blocked\n", (int)getpid(), where, v);
 }

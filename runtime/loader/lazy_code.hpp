@@ -38,6 +38,8 @@
 
 #include <atomic>
 
+namespace machlator::x86 { void host_mask_changed(); }  // runtime/x86/guest.cpp
+
 namespace machlator::loader::lazy_code {
 
 constexpr size_t kChunkLeast = 16u << 10;  // a page of an arm64 Mach-O
@@ -110,6 +112,7 @@ inline bool load(Region& r, size_t i) {
             pthread_sigmask(SIG_BLOCK, &all, &old);
             if (!__atomic_compare_exchange_n(&r.state[i], &s, kLoading, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
                 pthread_sigmask(SIG_SETMASK, &old, nullptr);
+                machlator::x86::host_mask_changed();
                 continue;
             }
             const int64_t t0 = now_ns();
@@ -147,6 +150,7 @@ inline bool load(Region& r, size_t i) {
             while (took > longest && !r.longest_ns.compare_exchange_weak(longest, took, std::memory_order_relaxed)) {
             }
             pthread_sigmask(SIG_SETMASK, &old, nullptr);
+            machlator::x86::host_mask_changed();
             return ok;
         }
         r.waits.fetch_add(1, std::memory_order_relaxed);

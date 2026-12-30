@@ -31,6 +31,11 @@ inline std::atomic<Guest> g_guest{Guest::kArm64};
 // Whether the program is an Intel one. Known before the first image is loaded and the first symbol registered.
 inline bool active() { return g_guest.load(std::memory_order_relaxed) == Guest::kIntel; }
 
+// The runtime changed this thread's host signal mask (sigprocmask mirrored onto the host, a critical section that
+// blocked and restored it): the translator's next callback has to read the mask again.  Does nothing for an arm64
+// program.  Implemented in guest.cpp.
+void host_mask_changed();
+
 // how the arguments past the named ones are told apart (OCERZ_VA_* of ocerz/mlr.h)
 enum class Varargs : int { kWords = 0, kPrintf = 1, kScanf = 2, kWidePrintf = 3, kObjectFormat = 4, kNilEnded = 5 };
 
