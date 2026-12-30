@@ -60,6 +60,7 @@ and changes between versions.
 | Baldur's Gate 3 (Steam, Mac build 4.1.1) | Divinity Engine 4 | **Supported** |
 | Frostpunk 2 | Unreal Engine 5 | **Supported** |
 | NBA 2K26 Arcade Edition | Visual Concepts' own | **Supported** |
+| NBA 2K27 Arcade Edition | Visual Concepts' own | **Supported** |
 | HITMAN World of Assassination | Glacier | **Supported** |
 | Gear.Club Stradale | Unity | **Supported** |
 | Sniper Elite 4 | Asura | **Supported** |
