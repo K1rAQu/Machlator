@@ -1913,6 +1913,7 @@ void register_darwin_symbols(
     reg("_bzero", &darwin_bzero);
     reg("_memchr", static_cast<void* (*)(void*, int, size_t)>(&std::memchr));
     reg("_memcmp", &std::memcmp);
+    reg("_bcmp", &std::memcmp);
     reg("_memcpy", &std::memcpy);
     reg("_memmove", &std::memmove);
     reg("_memset", &std::memset);
