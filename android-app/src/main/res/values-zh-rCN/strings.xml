@@ -1525,6 +1525,7 @@
     <string name="steam_client_not_downloaded">未下载 Steam 客户端</string>
     <string name="steam_client_offer">版本 %1$s 已发布，大小 %2$s。你当前用的是 %3$s。通过 Steam 启动的游戏都经由这个客户端运行。</string>
     <string name="steam_cloud_sync">同步存档</string>
+    <string name="steam_cloud_sync_in_background">后台同步</string>
     <string name="steam_cloud_sync_note">通过 Steam 启动前，较新的存档会从 Steam 云取回；游戏结束时，改动会写回 Steam 云。如果两边都有改动，Machlator 会询问要保留哪一份。被替换的副本会留在手机上。关闭：不改动存档。</string>
     <string name="steam_cloud_which_saves_to_keep">Steam 云：要保留哪份存档？</string>
     <string name="steam_could_not_reach_a_server">连接不上 Steam 服务器。请检查网络后重试。</string>

@@ -2086,6 +2086,11 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             // The runtime is gone once nativeRunGame returned (it saved the pipeline cache and flushed the log
             // itself): nothing native may be called from here on.
             gameReturned = true
+            if (backgroundSync) {  // the closing picture was left: the upload ended with the runtime
+                GameKeepAliveService.stop(applicationContext)
+                Process.killProcess(Process.myPid())
+                return@Thread
+            }
             runOnUiThread {
                 if (psoWarmupOnly) {
                     // Leave the summary (last log lines) on screen for a moment.
@@ -2268,12 +2273,21 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     /**
      * An upload of the saves to Steam Cloud says how far it is (steam_cloud.hpp, CloudUploadSink; from the thread that
      * uploads): on the start screen before the game, on the closing picture after it, which comes up here when the game
-     * ended by itself. A button ends the wait: what is not up yet goes at the next start.
+     * ended by itself. The player may sync in the background or end the wait: what is not up yet goes at the next start.
      */
     private fun showCloudUpload(line: String) {
         val f = line.split('\t').map { it.toIntOrNull() ?: 0 }
         if (f.size < 3) return
         val text = if (f[1] <= 0) str(R.string.asking_steam_cloud) else str(R.string.uploading_your_saves_to_steam, f[1], f[2])
+        if (f[0] == 1) {
+            lastUploadText = text
+            lastUploadIndex = f[1]
+            lastUploadFiles = f[2]
+            if (backgroundSync) {
+                GameKeepAliveService.uploadProgress(text, f[1], f[2])
+                return
+            }
+        }
         runOnUiThread {
             val a = front ?: this
             if (a.isDestroyed) {
@@ -2305,6 +2319,22 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private var uploadsAtEnd = false
+    @Volatile private var backgroundSync = false
+    @Volatile private var lastUploadText = ""
+    @Volatile private var lastUploadIndex = 0
+    @Volatile private var lastUploadFiles = 0
+
+    /**
+     * The player leaves the closing picture while the upload goes on: the screen returns to the launcher, the
+     * foreground service stays, and its notification shows the upload's progress. When the upload ends the process
+     * ends as it does after waiting on the closing picture.
+     */
+    private fun syncInBackground() {
+        backgroundSync = true
+        GameKeepAliveService.uploadProgress(
+            lastUploadText.ifEmpty { str(R.string.asking_steam_cloud) }, lastUploadIndex, lastUploadFiles)
+        finish()
+    }
 
     private fun uploadAtEnd(text: String) {
         if (!uploadsAtEnd) {
@@ -2315,12 +2345,21 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             }
             stayForUpload(applicationContext)
         }
-        loadingView.closingStep(text, str(R.string.what_is_not_uploaded_yet_goes), str(R.string.do_not_wait)) {
-            MachlatorJni.nativeStopCloudUpload()
-            // Closing what is open at Steam takes a moment more.
-            endHandler.removeCallbacks(endProcess)
-            endHandler.postDelayed(endProcess, STOP_UPLOAD_MS)
-        }
+        loadingView.closingStep(
+            text,
+            str(R.string.what_is_not_uploaded_yet_goes),
+            listOf(
+                str(R.string.steam_cloud_sync_in_background) to { syncInBackground() },
+                str(R.string.do_not_wait) to {
+                    backgroundSync = false
+                    GameKeepAliveService.clearUploadProgress()
+                    MachlatorJni.nativeStopCloudUpload()
+                    // Closing what is open at Steam takes a moment more.
+                    endHandler.removeCallbacks(endProcess)
+                    endHandler.postDelayed(endProcess, STOP_UPLOAD_MS)
+                },
+            ),
+        )
     }
 
     /**
@@ -2623,11 +2662,12 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         applyHidden()
         endHandler.postDelayed(endProcess, QUIT_GAME_MS + 6000L)
         if (uploadsAtStart) MachlatorJni.nativeStopCloudUpload()
+        val app = applicationContext
         Thread({
             endGame(psoWarmupOnly)
-            GameKeepAliveService.stop(this)
-            runOnUiThread {
-                finish()
+            GameKeepAliveService.stop(app)
+            endHandler.post {
+                if (!isDestroyed) finish()
                 Process.killProcess(Process.myPid())
             }
         }, "MachlatorQuit").start()
