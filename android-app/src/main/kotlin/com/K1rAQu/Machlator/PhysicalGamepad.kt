@@ -20,6 +20,10 @@ class PhysicalGamepad(
     private val onModeButton: () -> Unit,
     /** Who takes its state: the game's controller, or the mouse and keys made of it (PadRouter). */
     private val out: PadOutput,
+    /** Select + L1 or R1 pressed (true): the zoom on, until the chord is let go (false) (GameZoom). */
+    private val onZoom: (Boolean) -> Unit = {},
+    /** Select held: the right stick (-1..1, +y down) moves the enlarged part; (0, 0) when it stops. */
+    private val onZoomPan: (Float, Float) -> Unit = { _, _ -> },
 ) {
     companion object {
         private const val BTN_A = 0
@@ -117,6 +121,25 @@ class PhysicalGamepad(
     private var rt = 0f
 
     private var sentMask = -1
+    /**
+     * Select is held: L1 / R1 and the right stick are the zoom's (as Steam + a button on a Steam Deck), not the game's.
+     * The guide button would be the natural one, but a handheld's Home button is Android's own and never reaches the app
+     * (AYN Odin 3, user 2026-12-31). [selectChord]: one of them was used, so letting go of Select sends the game nothing.
+     */
+    private var selectHeld = false
+    private var selectChord = false
+    /**
+     * The shoulders (their key codes' bits: 1 L1, 2 R1) that hold the zoom on: the zoom lasts while Select and one of them
+     * are held (user, 2027-01-01: on with the chord, off when it is let go).
+     */
+    private var zoomShoulders = 0
+
+    /** The chord is let go: the zoom goes off. */
+    private fun zoomOff() {
+        if (zoomShoulders == 0) return
+        zoomShoulders = 0
+        onZoom(false)
+    }
     private var sentAxes = FloatArray(6)
 
     /** True when the event came from a controller and was consumed. */
@@ -134,6 +157,49 @@ class PhysicalGamepad(
             KeyEvent.KEYCODE_BUTTON_MODE -> {
                 if (down && event.repeatCount == 0) onModeButton()
                 return true
+            }
+            // Select reaches the game as a tap when it is let go without a chord, not while it is held: a held one
+            // may still become a chord. No time limit on the hold (user, 2026-12-31): a game that wants Select held
+            // down gets only the tap.
+            KeyEvent.KEYCODE_BUTTON_SELECT, KeyEvent.KEYCODE_BACK -> {
+                if (down) {
+                    if (event.repeatCount == 0) {
+                        selectHeld = true
+                        selectChord = false
+                    }
+                    return true
+                }
+                if (!selectHeld) return true
+                selectHeld = false
+                onZoomPan(0f, 0f)
+                zoomOff()
+                if (!selectChord) {
+                    // Down and up at once: the runtime shows the game every press for a frame at least (pad_tap_logic.hpp).
+                    keyMask = keyMask or (1 shl BTN_OPTIONS)
+                    send()
+                    keyMask = keyMask and (1 shl BTN_OPTIONS).inv()
+                }
+                // and the right stick is the game's again
+            }
+            KeyEvent.KEYCODE_BUTTON_L1, KeyEvent.KEYCODE_BUTTON_R1 -> {
+                val shoulder = if (event.keyCode == KeyEvent.KEYCODE_BUTTON_L1) 1 else 2
+                if (down && selectHeld) {
+                    if (event.repeatCount == 0) {
+                        selectChord = true
+                        val was = zoomShoulders
+                        zoomShoulders = zoomShoulders or shoulder
+                        if (was == 0) onZoom(true)
+                    }
+                    return true
+                }
+                // A shoulder of the chord let go: the zoom is off once neither holds it (the game never had it down).
+                if (!down && (zoomShoulders and shoulder) != 0) {
+                    zoomShoulders = zoomShoulders and shoulder.inv()
+                    if (zoomShoulders == 0) onZoom(false)
+                    return true
+                }
+                val bit = buttonBit(event.keyCode)
+                keyMask = if (down) keyMask or (1 shl bit) else keyMask and (1 shl bit).inv()
             }
             else -> {
                 val bit = buttonBit(event.keyCode)
@@ -170,6 +236,7 @@ class PhysicalGamepad(
             // are back at rest, so they are let go here. The buttons come as key events and keep their own state.
             hatMask = 0
             lx = 0f; ly = 0f; rx = 0f; ry = 0f; lt = 0f; rt = 0f
+            if (selectHeld) onZoomPan(0f, 0f)
             send()
             return true
         }
@@ -182,6 +249,10 @@ class PhysicalGamepad(
         val rawRx = if (zr) axis(ev, MotionEvent.AXIS_Z) else axis(ev, MotionEvent.AXIS_RX)
         val rawRy = if (zr) axis(ev, MotionEvent.AXIS_RZ) else axis(ev, MotionEvent.AXIS_RY)
         stick(rawRx, rawRy).let { (x, y) -> rx = x; ry = -y }
+        if (selectHeld) {
+            if (rx != 0f || ry != 0f) selectChord = true
+            onZoomPan(rx, -ry)
+        }
         lt = max(axis(ev, MotionEvent.AXIS_LTRIGGER), axis(ev, MotionEvent.AXIS_BRAKE)).coerceIn(0f, 1f)
         rt = max(axis(ev, MotionEvent.AXIS_RTRIGGER), axis(ev, MotionEvent.AXIS_GAS)).coerceIn(0f, 1f)
         if ((lt > 0f || rt > 0f) && analogTriggers != ev.deviceId) {
@@ -203,6 +274,9 @@ class PhysicalGamepad(
 
     /** Neutral state to the game (controller disconnected, activity paused). */
     fun reset() {
+        if (selectHeld) onZoomPan(0f, 0f)
+        selectHeld = false
+        zoomOff()
         keyMask = 0
         hatMask = 0
         keyLt = false
@@ -215,6 +289,9 @@ class PhysicalGamepad(
         val mask = keyMask or hatMask
         val l = if (keyLt) 1f else lt
         val r = if (keyRt) 1f else rt
+        // While Select is held the right stick moves the zoom: the game sees it at rest.
+        val rx = if (selectHeld) 0f else rx
+        val ry = if (selectHeld) 0f else ry
         val a = sentAxes
         if (mask == sentMask && a[0] == lx && a[1] == ly && a[2] == rx && a[3] == ry && a[4] == l && a[5] == r) return
         sentMask = mask

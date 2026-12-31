@@ -172,6 +172,8 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
             if (pointerView.visibility != INVISIBLE) pointerView.visibility = INVISIBLE
             return
         }
+        // The zoom follows the pointer (GameZoom.follow): first, so the pointer is placed where the moved picture has it.
+        onPointer?.invoke(engine.pointerX, engine.pointerY)
         pointerView.setUnit(min(width, height) / 100f)
         pointerView.held = engine.mouseHeld
         val (x, y) = engine.pointerOnView()
@@ -180,6 +182,12 @@ class ControlsView(ctx: Context, private val offline: Boolean = false) : View(ct
         pointerView.alpha = if (cursorHidden) 0.35f else 1f
         if (pointerView.visibility != VISIBLE) pointerView.visibility = VISIBLE
     }
+
+    /** The mouse mode's pointer is at this point of the picture (0..1), on screen. */
+    var onPointer: ((Float, Float) -> Unit)? = null
+
+    /** The picture moved under the controls (the zoom): the pointer is placed again. */
+    fun refreshPointer() = placeViews()
 
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
         super.onVisibilityChanged(changedView, visibility)

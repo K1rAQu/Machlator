@@ -1125,6 +1125,55 @@ private fun testPointer() {
     g.toGame = { x, y -> ((x - 200f) / 1600f) to (y / H) }
     val (vx, vy) = g.pointerOnView()
     check(abs(vx - (200f + g.pointerX * 1600f)) < 0.5f && abs(vy - g.pointerY * H) < 0.5f, "the pointer is drawn over the picture (got $vx, $vy)")
+
+    // Zoomed in (GameZoom), as GameActivity maps a touch: the pointer is drawn where the enlarged picture has it.
+    val z = GameZoom()
+    z.set(true)
+    g.toGame = { x, y -> z.toPictureX((x - 200f) / 1600f) to z.toPictureY(y / H) }
+    val (zx, zy) = g.pointerOnView()
+    check(abs(zx - (200f + z.toViewX(g.pointerX) * 1600f)) < 0.5f && abs(zy - z.toViewY(g.pointerY) * H) < 0.5f,
+        "zoomed: the pointer is drawn over the enlarged picture (got $zx, $zy)")
+}
+
+/** The magnifier (GameZoom): on and off, the mapping both ways, the edges, the stick and following the pointer. */
+private fun testZoom() {
+    val z = GameZoom()
+    var changes = 0
+    z.onChange = { changes++ }
+    check(!z.zoomed && z.toPictureX(0.3f) == 0.3f && z.toViewY(0.8f) == 0.8f, "off: the view is the picture")
+    z.set(false)
+    eq(changes, 0, "off while off changes nothing")
+    z.set(true)
+    check(z.zoomed && z.scale == GameZoom.SCALE && changes == 1, "on at the fixed factor")
+    eq(GameZoom.SCALE, 2f, "the numbers below are for 2x")
+    z.set(true)
+    eq(changes, 1, "on while on changes nothing")
+    check(z.cx == 0.5f && z.cy == 0.5f, "on around the middle")
+    eq(z.toPictureX(0.5f), 0.5f, "the middle of the view is the zoom's point")
+    eq(z.toPictureX(0f), 0.25f, "2x: the view's left edge is a quarter into the picture")
+    for (f in listOf(0f, 0.2f, 0.77f, 1f)) check(abs(z.toViewX(z.toPictureX(f)) - f) < 1e-5f, "the mapping goes back ($f)")
+    // A view 1000 px wide: the translation puts the zoom's point at its middle, as GameActivity scales about the middle.
+    z.pan(1f, 0f, 10f)
+    eq(z.cx, 0.75f, "the stick moves the part to the picture's edge, no further")
+    eq(z.toPictureX(1f), 1f, "the view's right edge is the picture's")
+    val tx = z.translationX(1000)
+    val px = 0.75f * 1000f  // the zoom's point in the view's pixels
+    check(abs((px - 500f) * z.scale + 500f + tx - 500f) < 0.01f, "the translation puts the point in the middle (tx $tx)")
+    z.pan(-1f, 0f, 0.1f)
+    check(abs(z.cx - 0.7f) < 1e-5f, "a tenth of a second at full tilt: a tenth of the part's width (got ${z.cx})")
+    // The pointer near the edge takes the part along; well inside it, not.
+    val before = changes
+    check(!z.follow(0.7f, 0.5f), "a pointer in the middle moves nothing")
+    eq(changes, before, "and says nothing")
+    check(z.follow(0.3f, 0.5f), "a pointer left of the part moves it")
+    check(z.toViewX(0.3f) >= GameZoom.FOLLOW_MARGIN - 1e-5f, "the pointer is inside the part again (${z.toViewX(0.3f)})")
+    val (keptX, keptY) = z.cx to z.cy
+    z.set(false)
+    check(!z.zoomed && z.cx == 0.5f && z.cy == 0.5f && z.toPictureX(0.3f) == 0.3f, "off again: the view is the picture")
+    check(!z.follow(0f, 0f), "off: nothing follows")
+    z.pan(1f, 1f, 1f)
+    z.set(true)
+    check(z.cx == keptX && z.cy == keptY, "on again: the same part as last time (${z.cx}, ${z.cy})")
 }
 
 /** Records what a connected keyboard and mouse send. */
@@ -1916,6 +1965,7 @@ fun main() {
     testStylus()
     testTouchpad()
     testNintendoSigns()
+    testZoom()
     println("controls test: $passed checks passed, $failed failed")
     if (failed > 0) exitProcess(1)
 }

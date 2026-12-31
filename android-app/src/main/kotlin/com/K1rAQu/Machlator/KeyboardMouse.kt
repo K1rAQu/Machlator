@@ -47,6 +47,8 @@ class KeyboardMouse(
     private val onUsed: () -> Unit,
     /** Ctrl + Alt + M: the settings open or close. */
     private val onSettings: () -> Unit,
+    /** The magnifier over [picture]: the mouse's place on screen and in the picture differ while it is on. */
+    private val zoom: GameZoom,
 ) : KeyMouseSink {
     companion object {
         private const val POLL_MS = 150L
@@ -353,6 +355,20 @@ class KeyboardMouse(
         if (at != -1L) mouse.warped(Float.fromBits((at ushr 32).toInt()), Float.fromBits(at.toInt()))
     }
 
+    /**
+     * The picture's unzoomed top left in the window, into [place]. Not picture.getLocationInWindow: that one follows the
+     * zoom's scale and translation, and [GameZoom] maps from the unzoomed place.
+     */
+    private fun picturePlace() {
+        val parent = picture.parent as? View
+        if (parent != null) parent.getLocationInWindow(place) else { place[0] = 0; place[1] = 0 }
+        place[0] += picture.left
+        place[1] += picture.top
+    }
+
+    /** The zoom changed: the arrow goes where the picture has the mouse now. */
+    fun zoomChanged() = updateArrow()
+
     private fun updateArrow() {
         // Without the capture the system shows its own pointer (for a mouse, not for a controller). A game that hid the
         // cursor draws one itself, or wants none.
@@ -362,9 +378,11 @@ class KeyboardMouse(
             if (arrow.visibility != View.INVISIBLE) arrow.visibility = View.INVISIBLE
             return
         }
+        // The zoom follows the mouse (GameZoom.follow), before the arrow is placed on the picture it moved.
+        zoom.follow(mouse.x, mouse.y)
         arrow.setUnit(min(picture.width, picture.height) / 100f)
         arrow.held = mouse.buttons != 0
-        arrow.placeTip(picture.x + mouse.x * picture.width, picture.y + mouse.y * picture.height)
+        arrow.placeTip(picture.left + zoom.toViewX(mouse.x) * picture.width, picture.top + zoom.toViewY(mouse.y) * picture.height)
         if (arrow.visibility != View.VISIBLE) arrow.visibility = View.VISIBLE
     }
 
@@ -439,11 +457,11 @@ class KeyboardMouse(
     fun onPointer(ev: MotionEvent): Boolean {
         if (!playing || ev.deviceId !in mice || !ev.isFromSource(InputDevice.SOURCE_MOUSE)) return false
         mouseEvent()
-        picture.getLocationInWindow(place)
+        picturePlace()
         when (ev.actionMasked) {
             MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_MOVE, MotionEvent.ACTION_DOWN,
-            MotionEvent.ACTION_UP -> mouse.moveTo((ev.x - place[0]) / picture.width.coerceAtLeast(1),
-                (ev.y - place[1]) / picture.height.coerceAtLeast(1))
+            MotionEvent.ACTION_UP -> mouse.moveTo(zoom.toPictureX((ev.x - place[0]) / picture.width.coerceAtLeast(1)),
+                zoom.toPictureY((ev.y - place[1]) / picture.height.coerceAtLeast(1)))
             MotionEvent.ACTION_SCROLL -> wheel(ev)
         }
         mouse.setButtons(if (ev.actionMasked == MotionEvent.ACTION_CANCEL) 0 else ev.buttonState)
@@ -501,8 +519,8 @@ class KeyboardMouse(
         if (!playing || picture.width <= 0 || picture.height <= 0) return false
         follow()
         if (mouse.locked) return false
-        picture.getLocationInWindow(place)
-        mouse.moveTo((ev.x - place[0]) / picture.width, (ev.y - place[1]) / picture.height)
+        picturePlace()
+        mouse.moveTo(zoom.toPictureX((ev.x - place[0]) / picture.width), zoom.toPictureY((ev.y - place[1]) / picture.height))
         return true
     }
 
