@@ -13,6 +13,13 @@ ROOT = pathlib.Path(sys.argv[1])
 HERE = ROOT / "tests" / "test_steam_cloud"
 W = pathlib.Path(tempfile.mkdtemp(prefix="mlr_steam_cloud_"))
 ID = 76561197960265729  # account 1
+GAMEINSTALL_RULES = r'''"ufs" { "quota" "1000000"
+ "savefiles" {
+  "0" { "root" "gameinstall" "path" "preferences" "pattern" "*" }
+  "2" { "root" "gameinstall" "path" "betaPreferences" "pattern" "*" }
+  "3" { "root" "gameinstall" "path" "saves" "pattern" "*" } }
+ "rootoverrides" { "0" { "root" "gameinstall" "os" "MacOS" "oscompare" "=" "useinstead" "gameinstall" "addpath" "SlayTheSpire.app/Contents/Resources/" } } }
+'''
 RULES = r'''"ufs" { "quota" "1000000"
  "savefiles" {
   "0" { "root" "WinAppDataLocalLow" "path" "Team\\Game" "pattern" "*" "recursive" "1" }
@@ -36,12 +43,13 @@ def check(what, ok, out=""):
 class Phone:
     """A phone and the game's cloud."""
 
-    def __init__(self, name):
+    def __init__(self, name, rules=RULES):
         self.dir = W / name
         self.data, self.home, self.cloud = self.dir / "data", self.dir / "home", self.dir / "cloud"
-        for d in (self.data, self.home, self.cloud / "auto"):
+        self.game_root = self.dir / "game"
+        for d in (self.data, self.home, self.cloud / "auto", self.game_root):
             d.mkdir(parents=True)
-        (self.data / "steam_cloud_rules.vdf").write_text(RULES)
+        (self.data / "steam_cloud_rules.vdf").write_text(rules)
         self.saves = self.home / "Library/Application Support/Team/Game"
         self.own = self.home / "Library/Application Support/Own/1"
         self.up = self.cloud / "auto/%WinAppDataLocalLow%Team/Game"
@@ -70,6 +78,7 @@ class Phone:
         elif game:
             script = game
         e = dict(os.environ, SteamAppId="1", MACHLATOR_CLOUD_SAVES="sync", FAKE_CLOUD_DIR=str(self.cloud),
+                 GAME_ROOT=str(self.game_root),
                  FAKE_STEAMCLIENT=str(W / "steamclient.so"), FAKE_RULES=str(ROOT / "linux/tests/cloud_rules.txt"),
                  CLOUD_AT_ONCE="1")  # most sessions here are about the order of things
         e.update({k: v for k, v in env.items() if v is not None})
@@ -123,6 +132,31 @@ def ordinary():
     p = Phone("own").run(game=f"mkdir -p '{W}/own/home/Library/Application Support/Own/1' && "
                               f"echo x > '{W}/own/home/Library/Application Support/Own/1/m.sav'")
     check("a rule for the Mac alone: its files are marked so", "%MacAppSupport%Own/1/m.sav platforms 2 " in p.calls(), p.calls())
+
+
+def game_install():
+    class GameInstallPhone(Phone):
+        def __init__(self, name):
+            super().__init__(name, rules=GAMEINSTALL_RULES)
+            self.saves = self.game_root / "SlayTheSpire.app/Contents/Resources/preferences"
+            self.up = self.cloud / "auto/%GameInstall%preferences"
+
+    p = GameInstallPhone("gameinstall")
+    p.put(p.game_root / "SlayTheSpire.app/Contents/Resources/saves", "run", "run one")
+    p.run(game={"STSSaveSlots": "one"})
+    check("a game keeping its saves in its install folder: they go up under the rule's root",
+          p.tree(p.up) == {"STSSaveSlots": "one"} and p.tree(p.cloud / "auto/%GameInstall%saves") == {"run": "run one"}, p.out)
+    p.run(game={"STSSaveSlots": "one more"})
+    check("... a changed save goes up", p.tree(p.up).get("STSSaveSlots") == "one more", p.out)
+    p.run()
+    check("... and nothing else is sent when it did not change", "changed none" in p.end and p.calls() == "", p.out)
+    p.put(p.up, "STSSaveSlots", "from pc")
+    p.run()
+    check("... a save from the cloud comes down into the install folder without a question",
+          p.tree(p.saves).get("STSSaveSlots") == "from pc" and "ASKED" not in p.out, p.out)
+    check("... the phone's older copy is kept under gameinstall/",
+          "gameinstall/SlayTheSpire.app/Contents/Resources/preferences/STSSaveSlots" in
+          [k.split("/", 1)[1] for k in p.backups()], str(p.backups()))
 
 
 def between_devices():
@@ -471,7 +505,7 @@ try:
     if not build():
         print("FAIL build")
         sys.exit(1)
-    for part in (ordinary, between_devices, names, careful, broken, at_once, switches, old_state, remote_storage, client_storage):
+    for part in (ordinary, game_install, between_devices, names, careful, broken, at_once, switches, old_state, remote_storage, client_storage):
         part()
 finally:
     shutil.rmtree(W, ignore_errors=True)

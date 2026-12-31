@@ -4,7 +4,7 @@
 #if !defined(__ANDROID__) && !defined(MLR_STEAM_CLOUD_TEST)
 
 namespace machlator::frameworks {
-void steam_cloud_before_start(const std::string&) {}
+void steam_cloud_before_start(const std::string&, const std::string&) {}
 void steam_cloud_after_game() {}
 bool steam_cloud_uploading_after_game() { return false; }
 void steam_cloud_stop_upload() {}
@@ -271,11 +271,14 @@ private:
     size_t i_ = 0;
 };
 
-// A rule's folder: its files are named "%<root>%<from>/<file>" in the cloud and are at `mac` in the Mac home.
+// A rule's folder: its files are named "%<root>%<from>/<file>" in the cloud and are at `mac` in the Mac home, or in the
+// game's install folder when `game_install` is set (a rule whose Mac rootoverride stays on gameinstall, as Slay the
+// Spire's does into its .app bundle).
 struct Mapping {
     std::string prefix, mac, pattern;
     bool recursive;
     uint32_t platforms;
+    bool game_install = false;
 };
 
 bool safe_rel(const std::string& rel) {
@@ -348,7 +351,8 @@ bool unity_fallback(const std::string& root, const std::string& from, const fs::
 // The rules for macOS (savefiles with a MacOS rootoverride into the home), as Steam's Mac client reads them; the same
 // reading as the Linux build's cloud_rules (linux/host/host_cloud.cpp). A Unity game's Windows saves without one go
 // where its Mac build keeps them (unity_fallback).
-std::vector<Mapping> mac_mappings(const Kv& ufs, uint32_t account, const fs::path& home, const std::string& bundle_id) {
+std::vector<Mapping> mac_mappings(const Kv& ufs, uint32_t account, const fs::path& home, const fs::path& game_root,
+                                  const std::string& bundle_id) {
     std::vector<Mapping> out;
     const Kv* files = ufs.get("savefiles");
     const Kv* overs = ufs.get("rootoverrides");
@@ -413,8 +417,10 @@ std::vector<Mapping> mac_mappings(const Kv& ufs, uint32_t account, const fs::pat
                      out.back().mac.c_str(), out.back().recursive ? " (with subfolders)" : "");
             continue;
         }
-        const char* to_root = over ? mac_root(over->str("useinstead")) : nullptr;
-        if (!to_root) {
+        const std::string use_root = over ? over->str("useinstead") : root;
+        const char* to_root = mac_root(use_root);
+        const bool in_install = !to_root && same(use_root, "gameinstall") && !game_root.empty();
+        if (!to_root && !in_install) {
             std::string from, mac;
             if (over || !below_root(tokens(rule.str("path")), from) ||
                 !unity_fallback(root, from, home, bundle_id, mac)) {
@@ -429,9 +435,10 @@ std::vector<Mapping> mac_mappings(const Kv& ufs, uint32_t account, const fs::pat
                      out.back().recursive ? " (with subfolders)" : "");
             continue;
         }
+        if (!to_root) to_root = "";
         std::string mac_path = slashes(rule.str("path"));
         bool unknown = false;
-        if (const Kv* tr = over->get("pathtransforms")) {
+        if (const Kv* tr = over ? over->get("pathtransforms") : nullptr) {
             for (const Kv& t : tr->kids) {
                 const std::string find = slashes(t.str("find")), replace = slashes(t.str("replace"));
                 std::string below;
@@ -446,16 +453,18 @@ std::vector<Mapping> mac_mappings(const Kv& ufs, uint32_t account, const fs::pat
         }
         std::string from, to, add;
         if (unknown || !below_root(tokens(rule.str("path")), from) || !below_root(tokens(mac_path), to) ||
-            !below_root(tokens(over->str("addpath")), add)) {
+            !below_root(tokens(over ? over->str("addpath") : ""), add)) {
             continue;
         }
         std::string pattern = rule.str("pattern");
         if (pattern.empty() || pattern == "*.*") pattern = "*";
         const std::string mac = (fs::path(to_root) / add / to).lexically_normal().generic_string();
-        out.push_back({"%" + root + "%" + (from.empty() ? "" : from + "/"), mac == "." ? std::string() : mac, pattern,
-                       rule.str("recursive") == "1", platforms});
-        MLR_LOGI(kTag, "Steam Cloud rule: %s%s -> ~/%s%s", out.back().prefix.c_str(), pattern.c_str(),
-                 out.back().mac.c_str(), out.back().recursive ? " (with subfolders)" : "");
+        const std::string cloud_root = same(root, "gameinstall") ? "GameInstall" : root;
+        out.push_back({"%" + cloud_root + "%" + (from.empty() ? "" : from + "/"), mac == "." ? std::string() : mac,
+                       pattern, rule.str("recursive") == "1", platforms, in_install});
+        MLR_LOGI(kTag, "Steam Cloud rule: %s%s -> %s/%s%s", out.back().prefix.c_str(), pattern.c_str(),
+                 in_install ? game_root.c_str() : "~", out.back().mac.c_str(),
+                 out.back().recursive ? " (with subfolders)" : "");
     }
     return out;
 }
@@ -991,7 +1000,8 @@ std::string stamp() {
     return buf;
 }
 
-// The copies of replaced files, each as <folder>/<its path in the home>, in <data_dir>/steam-cloud-backup:
+// The copies of replaced files, each as <folder>/<its path in the home, or gameinstall/<its path in the game's install
+// folder>>, in <data_dir>/steam-cloud-backup:
 //   <time>/         the phone's, before the cloud's took their place;
 //   <time>-cloud/   the cloud's the player gave up for the phone's (the phone never had them: kept for good);
 //   <time>-steam/   copies in Valve's Remote Storage folder that no sync had seen, before others took their place;
@@ -1001,8 +1011,8 @@ constexpr const char* kPart = ".mlrcloud-part";
 
 fs::path backup_root(const std::string& data_dir) { return fs::path(data_dir) / "steam-cloud-backup"; }
 
-bool back_up(const fs::path& file, const fs::path& home, const fs::path& backup) {
-    const fs::path to = backup / file.lexically_relative(home);
+bool back_up(const fs::path& file, const fs::path& rel, const fs::path& backup) {
+    const fs::path to = backup / rel;
     std::error_code ec;
     fs::create_directories(to.parent_path(), ec);
     if (!ec) fs::copy_file(file, to, fs::copy_options::overwrite_existing, ec);
@@ -1046,6 +1056,7 @@ void drop_old_cloud_backups(const std::string& data_dir) {
 struct Session {
     std::string data_dir;
     fs::path home;
+    fs::path game_root;
     uint32_t appid = 0;
     bool upload = false;
     std::vector<Mapping> maps;  // empty: the start did not get as far as the rules
@@ -1201,8 +1212,21 @@ bool fetch(Client& steam, const Remote& c, std::string& body) {
     return true;
 }
 
+// The folder a rule is relative to: the game's home, or its install folder for a rule that names gameinstall.
+const fs::path& mapping_root(const Session& s, const Mapping* m) {
+    return m && m->game_install ? s.game_root : s.home;
+}
+
+// Where a file of the game is kept in the backup folder: its path in the home, or under gameinstall/ its path in the
+// game's install folder.
+fs::path backup_rel(const Session& s, const fs::path& file, const Mapping* m) {
+    const fs::path rel = file.lexically_relative(mapping_root(s, m));
+    return m && m->game_install ? fs::path("gameinstall") / rel : rel;
+}
+
 fs::path place(const Session& s, const Remote& c) {
-    return resolve(s.home, (c.map->mac.empty() ? "" : c.map->mac + "/") + c.tail);
+    const fs::path& root = mapping_root(s, c.map);
+    return resolve(root, (c.map->mac.empty() ? "" : c.map->mac + "/") + c.tail);
 }
 
 // A file of the game's Remote Storage goes to the Steam client by the call the game itself would make: the client lists it for
@@ -1334,7 +1358,7 @@ void download(Session& s, Client& steam, const Listing& cloud, State& state, std
                 // The player saw the cloud's copy and kept this one: it is not asked again until the cloud's changes,
                 // and this one goes up. The cloud's is put aside first; without that the question comes again.
                 if (s.upload) {
-                    const fs::path aside = backup_root(s.data_dir) / (now + "-cloud") / p.to.lexically_relative(s.home);
+                    const fs::path aside = backup_root(s.data_dir) / (now + "-cloud") / backup_rel(s, p.to, c.map);
                     if (!fetch(steam, c, body) || !put_file(aside, body, c.time)) {
                         ++failed;
                         MLR_LOGW(kTag, "Steam Cloud: %s: the cloud's copy could not be put aside: neither side is touched",
@@ -1357,7 +1381,7 @@ void download(Session& s, Client& steam, const Listing& cloud, State& state, std
             continue;
         }
         if (p.here) {
-            if (!back_up(p.to, s.home, backup)) {
+            if (!back_up(p.to, backup_rel(s, p.to, c.map), backup)) {
                 ++failed;
                 MLR_LOGW(kTag, "Steam Cloud: %s could not be backed up: the phone's copy kept", p.to.c_str());
                 continue;
@@ -1417,7 +1441,7 @@ std::vector<Local> list_local(const Session& s, const Listing* cloud, int64_t& n
     std::set<std::string> keys, twins;
     newest = 0;
     for (const Mapping& m : s.maps) {
-        const fs::path dir = resolve(s.home, m.mac);
+        const fs::path dir = resolve(mapping_root(s, &m), m.mac);
         std::error_code ec;
         if (!fs::is_directory(dir, ec)) continue;
         for (auto it = fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, ec);
@@ -1700,7 +1724,7 @@ void upload(const Session& s, Client& steam, const Listing& cloud, State& state,
     for (const auto& [name, ups] : groups) {
         for (const Up& u : ups) {
             if (!u.c || kept.count(u.l->key)) continue;
-            copies.push_back({u.c, backup / u.l->path.lexically_relative(s.home)});
+            copies.push_back({u.c, backup / backup_rel(s, u.l->path, u.l->map)});
             biggest = std::max(biggest, u.c->size);
         }
     }
@@ -1871,10 +1895,10 @@ bool find_name_root(const fs::path& home, const std::vector<Remote>& cloud, uint
 // list them, and the end of the game asks again.
 enum class Prepared { kReady, kNoPlace, kNoAnswer };
 Prepared prepare_listing(Session& s, Client& steam, const Kv& ufs, Listing& cloud) {
-    s.maps = mac_mappings(ufs, steam.account(), s.home, app_bundle_id());
+    s.maps = mac_mappings(ufs, steam.account(), s.home, s.game_root, app_bundle_id());
     if (!s.maps.empty()) return list_cloud(steam, s.appid, s.maps, cloud) ? Prepared::kReady : Prepared::kNoAnswer;
     if (ufs.get("savefiles")) {
-        MLR_LOGI(kTag, "Steam Cloud: the game's rules place no file in the Mac home: saves not synced");
+        MLR_LOGI(kTag, "Steam Cloud: the game's rules place no file on this Mac: saves not synced");
         return Prepared::kNoPlace;
     }
     // No Auto-Cloud rules: pass-through first, just to read the names and find the folder they live in.
@@ -2033,7 +2057,7 @@ void set_cloud_choice_sink(CloudChoiceSink sink) { g_choice_sink.store(sink); }
 void set_cloud_upload_sink(CloudUploadSink sink) { g_upload_sink.store(sink); }
 void set_cloud_host_refresh_sink(CloudHostRefreshSink sink) { g_host_refresh_sink.store(sink); }
 
-void steam_cloud_before_start(const std::string& data_dir) {
+void steam_cloud_before_start(const std::string& data_dir, const std::string& game_root) {
     const char* mode = std::getenv("MACHLATOR_CLOUD_SAVES");
     if (!mode || !*mode) return;
     if (std::strcmp(mode, "off") == 0) {
@@ -2063,6 +2087,7 @@ void steam_cloud_before_start(const std::string& data_dir) {
     Session& s = session();
     s.data_dir = data_dir;
     s.home = home_env;
+    s.game_root = game_root;
     s.appid = appid;
     s.upload = std::strcmp(mode, "sync") == 0 && !upload_off;
     sync_before(s);
