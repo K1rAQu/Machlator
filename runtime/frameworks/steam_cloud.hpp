@@ -9,7 +9,7 @@ namespace machlator::frameworks {
 // Steam Cloud saves on Android, both ways (MACHLATOR_CLOUD_SAVES, set by the launcher for every start with Steam: "sync", or
 // "off" when its Steam settings say so; "download" only brings them down, and so does MACHLATOR_CLOUD_UPLOAD=0, a debug switch
 // up to 0.6.14 that a game's variables may still hold): the game's
-// Auto-Cloud files, in the folders its Steam Cloud rules give them on macOS in the game's home. The rules come from the
+// Auto-Cloud files, in the folders its Steam Cloud rules give them on macOS (the game's home and its install folder). The rules come from the
 // launcher (<data_dir>/steam_cloud_rules.vdf, appinfo "ufs" read through its own Steam session), the files go through
 // Valve's client the game uses (the Cloud service's calls and ISteamHTTP).
 // Before the game: what changed in the cloud only comes down, what changed here only goes up, what changed on both sides
@@ -21,7 +21,7 @@ namespace machlator::frameworks {
 // Valve's own copy of them (MACHLATOR_STEAM_HOME, the Steam client's home) is kept the same. Only names the cloud or that
 // copy has go up. On a new phone this begins with the second start: the first one makes the folder.
 // Does nothing outside Steam mode, and nothing on other systems (the Linux build syncs in its host).
-void steam_cloud_before_start(const std::string& data_dir);
+void steam_cloud_before_start(const std::string& data_dir, const std::string& game_root);
 // The game is over: its changed saves go up, once. Whoever calls it second waits for the first one's upload.
 void steam_cloud_after_game();
 // steam_cloud_after_game() is at work.

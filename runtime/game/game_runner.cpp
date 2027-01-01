@@ -3346,7 +3346,7 @@ int run_game(const RunnerConfig& cfg) {
         return 0;
     }
     // Steam Cloud saves sync before the game reads them (MACHLATOR_CLOUD_SAVES, Steam mode only).
-    frameworks::steam_cloud_before_start(cfg.data_dir);
+    frameworks::steam_cloud_before_start(cfg.data_dir, cfg.game_root);
     if (!markers.no_shader_pretranslate) {
         // After the warm-up (which needs the cores) and in parallel with the game's start: every shader of the shader
         // caches the profile names goes into the SPIR-V cache, once per cache variant.

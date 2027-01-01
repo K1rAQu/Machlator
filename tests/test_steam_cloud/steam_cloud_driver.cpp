@@ -1,6 +1,7 @@
 // One session of a game on the phone, for run_steam_cloud_test.py: steam_cloud.cpp (built with MLR_STEAM_CLOUD_TEST)
 // against linux/tests/fake_steamclient.cpp.
 //   driver <data dir> <home> <Steam's mode before> <Steam's mode after> <what the game does> [the player's choice]
+// GAME_ROOT: the game's install folder (a rule may keep its files there, not in the home).
 // The choice: 0 the cloud's copies, 1 the phone's, -1 none (as without a screen to ask on).
 // Environment of its own: STOP_AT=<n>: the player does not wait once file n of the upload after the game begins;
 // SECOND_CALLER=1: the upload after the game is asked for by two threads at once; HOST_LOST=1: the Steam host does not
@@ -112,7 +113,8 @@ int main(int argc, char** argv) {
         return std::getenv("HOST_LOST") == nullptr;
     });
     setenv("FAKE_MODE", argv[3], 1);
-    steam_cloud_before_start(argv[1]);
+    const char* game_root = std::getenv("GAME_ROOT");
+    steam_cloud_before_start(argv[1], game_root ? game_root : "");
     std::printf("GAME\n");
     std::fflush(stdout);
     if (std::system(argv[5]) != 0) return 3;
