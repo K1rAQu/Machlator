@@ -13,6 +13,7 @@ linux/tests/* text eol=lf
 *.png binary
 *.jpg binary
 *.zip binary
+*.dylib binary
 *.jar binary
 *.spv binary
 *.bin binary

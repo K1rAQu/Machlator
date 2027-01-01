@@ -52,7 +52,7 @@ object IntelGames {
     /**
      * The folder with the libraries that were a part of macOS for Intel programs (GNU's C++ library), out of the APK. The
      * files of another build of the app are not reused. [part]: "x86", or "x86_32" for the C++ libraries of 32-bit programs
-     * (tools/guest32_cxx.py), which not every build of the app has: "" is answered then.
+     * (tools/guest32_cxx.py), where "" is the answer of an app without them.
      */
     fun libraries(ctx: Context, part: String = "x86"): String {
         val all = File(ctx.filesDir, part)

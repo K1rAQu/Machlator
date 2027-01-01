@@ -39,8 +39,8 @@ runtime and Darwin interfaces that the runtime provides are written from scratch
 | LSFG frame-generation engine | GPL-3.0 | `runtime/third_party/lsfg/` | yes, as the separate `libmlr_lsfg.so` |
 | AArchX (x86_64 → ARM64 translator, Android port) | **LGPL-2.1-or-later** | `runtime/third_party/aarchx/` | yes, as the separate `libocerz.so` |
 | GNU's C++ library, libstdc++ (GCC 15.2.0), as a Mac library for games built for Intel Macs | GPL-3.0 with the GCC Runtime Library Exception 3.1 | `android-app/src/main/assets/x86/libstdc++.6.dylib`, made by `tools/build_gnu_cxx.py` | yes, as `assets/x86/libstdc++.6.dylib` |
-| GNU's C++ library and libgcc (GCC 15.3.0) as i386 Mac libraries, for 32-bit games | GPL-3.0 with the GCC Runtime Library Exception 3.1 | out of MacPorts' package `libgcc15` by `tools/guest32_cxx.py`; not in the repository | yes, in `assets/x86_32/`, when the package was there at the build |
-| LLVM's libc++ and libc++abi 5.0.1 as i386 Mac libraries, for 32-bit games | MIT or University of Illinois/NCSA | out of MacPorts' package `libcxx` by `tools/guest32_cxx.py`; not in the repository | yes, in `assets/x86_32/`, when the package was there at the build |
+| GNU's C++ library and libgcc (GCC 15.3.0) as i386 Mac libraries, for 32-bit games | GPL-3.0 with the GCC Runtime Library Exception 3.1 | `android-app/src/main/assets/x86_32/libstdc++.6.dylib`, `libgcc_*.dylib`, out of MacPorts' package `libgcc15` by `tools/guest32_cxx.py` | yes, in `assets/x86_32/` |
+| LLVM's libc++ and libc++abi 5.0.1 as i386 Mac libraries, for 32-bit games | MIT or University of Illinois/NCSA | `android-app/src/main/assets/x86_32/libc++*.dylib`, out of MacPorts' package `libcxx` by `tools/guest32_cxx.py` | yes, in `assets/x86_32/` |
 | DXVK DXBC → SPIR-V translator 2.6.2 | zlib | `runtime/third_party/dxbc/` | yes, inside `libmlr_lsfg.so` |
 | Khronos SPIR-V headers (`spirv.hpp`, `GLSL.std.450.h`) | Khronos (MIT-style) | `runtime/third_party/dxbc/include/spirv/thirdparty/` | compiled in |
 | AMD FidelityFX Super Resolution 1 (EASU, RCAS) | MIT | `runtime/graphics/metal/shaders/mtlfx_rcas.comp`, `fsr1_easu.frag`, `fsr1_rcas.frag` | yes, as SPIR-V inside `libmachlator.so` |
@@ -464,11 +464,11 @@ Apple's is in it.
 ## C++ libraries for 32-bit games: GPL-3.0 with the GCC Runtime Library Exception, MIT or University of Illinois/NCSA
 
 A 32-bit (i386) Mac game uses `/usr/lib/libstdc++.6.dylib` or `/usr/lib/libc++.1.dylib` of macOS, which has had no 32-bit
-libraries since 10.15. In their place the APK carries the same free libraries as MacPorts (<https://www.macports.org>) builds
-them. `tools/guest32_cxx.py` takes them out of two binary packages, checks the packages' SHA-256 and changes nothing in the
-files; of a file for several processors it keeps the i386 part. They are used only by such games, whose translated code calls
-them; nothing of them is linked into Machlator's own libraries. No file of Apple's is among them. A build made without the
-packages has none of this.
+libraries since 10.15. In their place the repository (`android-app/src/main/assets/x86_32/`) and the APK carry the same free
+libraries as MacPorts (<https://www.macports.org>) builds them. `tools/guest32_cxx.py` took them out of two binary packages,
+whose SHA-256 it checks, and changed nothing in the files; of a file for several processors it keeps the i386 part. They are
+used only by such games, whose translated code calls them; nothing of them is linked into Machlator's own libraries. No file
+of Apple's is among them.
 
 - `libstdc++.6.dylib`, `libgcc_s.1.dylib`, `libgcc_s.1.1.dylib`, `libgcc_ehs.1.1.dylib`: GCC 15.3.0, from the package
   `libgcc15-15.3.0_0+stdlib_flag.darwin_10.i386.tbz2`. Copyright (C) Free Software Foundation, Inc. GNU General Public License,

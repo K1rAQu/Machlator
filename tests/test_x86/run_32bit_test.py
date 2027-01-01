@@ -6,11 +6,12 @@ usage: python tests/test_x86/run_32bit_test.py --out <folder of run_runtime_test
 A program ends with "all passed" and the exit code 0, or it says what is wrong. insns32.c is one more: its lines have to be
 those of the same instructions on the PC's own processor, for which it is built as a Linux program.
 
-The programs in C++ (programs32/*.cpp) run with the library of GCC and with that of LLVM, which tools/guest32_cxx.py takes out
-of local packages; without those they are left out. The headers are the package's for the one and the NDK's for the other, both
-over programs32/c_library.h. unwind32_test.c looks at the unwind tables of the same files.
+The programs in C++ (programs32/*.cpp) run with the library of GCC and with that of LLVM, which the APK carries
+(tools/guest32_cxx.py). The headers are those of MacPorts' package for the one, which is left out when that package is not on this
+PC, and the NDK's for the other, both over programs32/c_library.h. unwind32_test.c looks at the unwind tables of the same files.
 """
 import argparse
+import hashlib
 import os
 import pathlib
 import shutil
@@ -44,7 +45,7 @@ def build(source, folder, kind):
 
 
 def cxx_headers(out):
-    """include folders for the two C++ libraries, by the names link32.py has for them; those whose package is there"""
+    """include folders for the two C++ libraries, by the names link32.py has for them"""
     if (out / "include32").is_dir():
         shutil.rmtree(out / "include32")
     system, site, gnu = (out / "include32" / n for n in ("system", "llvm", "gnu"))
@@ -56,8 +57,8 @@ def cxx_headers(out):
                                         "#define _LIBCPP_HAS_NO_VENDOR_AVAILABILITY_ANNOTATIONS\n#define _LIBCPP_ENABLE_ASSERTIONS_DEFAULT 0\n")
     base = [system, HERE / "programs32", next((NDK.parent / "lib" / "clang").iterdir()) / "include"]
     found = {}
-    package = guest32_cxx.FOLDER / guest32_cxx.PACKAGES[0][0]  # libraries() has compared its SHA-256
-    if package.is_file():
+    package, digest = (guest32_cxx.FOLDER / guest32_cxx.PACKAGES[0][0]), guest32_cxx.PACKAGES[0][1]
+    if package.is_file() and hashlib.sha256(package.read_bytes()).hexdigest() == digest:
         inside = "opt/local/include/gcc/c++/"
         with tarfile.open(package) as tar:
             for m in tar:
@@ -68,8 +69,7 @@ def cxx_headers(out):
                     to.write_bytes(tar.extractfile(m).read())
         # a file stream has Apple's layout, which the inline functions of these headers do not know: the library's are called
         found["gnu"] = ["-std=gnu++98", "-D_GLIBCXX_USE_CXX11_ABI=0", "-fno-inline", gnu, gnu / "i386-apple-darwin10", *base]
-    if (guest32_cxx.FOLDER / guest32_cxx.PACKAGES[1][0]).is_file():
-        found["llvm"] = ["-std=gnu++11", site, NDK.parent / "sysroot" / "usr" / "include" / "c++" / "v1", *base]
+    found["llvm"] = ["-std=gnu++11", site, NDK.parent / "sysroot" / "usr" / "include" / "c++" / "v1", *base]
     return {k: [x for f in v for x in (["-isystem", f] if isinstance(f, pathlib.Path) else [f])] for k, v in found.items()}
 
 
@@ -207,8 +207,8 @@ def main():
     if in_cxx:
         libraries = guest32_cxx.write(out / "guest32")
         headers = cxx_headers(out)
-        if not headers:
-            print(f"left out: {', '.join(p.stem for p in in_cxx)}, no packages of tools/guest32_cxx.py in {guest32_cxx.FOLDER}")
+        if "gnu" not in headers:
+            print(f"left out: {', '.join(p.stem for p in in_cxx)} with GCC's library, no {guest32_cxx.PACKAGES[0][0]} in {guest32_cxx.FOLDER}")
         files = [out / "guest32" / n for n in libraries if n in ("libc++.1.dylib", "libc++abi.dylib", "libgcc_ehs.1.1.dylib")]
         for source in in_cxx:
             for library in headers:

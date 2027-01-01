@@ -1,12 +1,13 @@
-"""The C++ libraries of 32-bit (i386) Mac programs, for the APK: they were a part of macOS until 10.14, no NDK makes i386 Mac
-code, and nothing else of the system runs as the program's own code (runtime/x86/guest32.cpp).
+"""The C++ libraries of 32-bit (i386) Mac programs: they were a part of macOS until 10.14, no NDK makes i386 Mac code, and
+nothing else of the system runs as the program's own code (runtime/x86/guest32.cpp).
 
-    python tools/guest32_cxx.py [folder with the packages] [--out folder]
+    python tools/guest32_cxx.py [folder with the packages] [--check]
 
-They come out of two binary packages of MacPorts, which have to lie in .deps/guest32-cxx or in the folder MACHLATOR_GUEST32_CXX
-names. NOTHING IS DOWNLOADED here: a build without the packages makes an APK whose 32-bit games in C++ do not start, and says
-so. Each package is checked against its SHA-256; only the files named below are read out of it, and of a file for several
-processors only its i386 part is kept. Nothing else is changed in them.
+Result: android-app/src/main/assets/x86_32/*.dylib, committed, so that every build has them; a build only compares them with the
+SHA-256 below and does not make them. They come out of two binary packages of MacPorts (https://packages.macports.org/libgcc15/
+and /libcxx/), looked for in .deps/guest32-cxx or in the folder MACHLATOR_GUEST32_CXX names; nothing is downloaded here. Each
+package is checked against its SHA-256; only the files named below are read out of it, and of a file for several processors only
+its i386 part is kept. Nothing else is changed in them. --check: compares the packages' files with the committed ones.
 """
 from __future__ import annotations
 
@@ -23,6 +24,15 @@ ROOT = Path(__file__).resolve().parents[1]
 FOLDER = Path(os.environ.get("MACHLATOR_GUEST32_CXX") or
               Path(os.environ.get("MACHLATOR_DEPS_DIR", ROOT / ".deps")) / "guest32-cxx").resolve()
 ASSETS = "x86_32"  # the folder of the APK's assets; IntelGames.kt puts its files where the runtime reads them
+RESULT = ROOT / "android-app" / "src" / "main" / "assets" / ASSETS
+FILES = {
+    "libstdc++.6.dylib": "3a8658d3e53216b6ca96f3ee2bd14dd303427e0d884615ea8df3f6d8ebf255c1",
+    "libgcc_s.1.dylib": "fd8de8b7e03701af7df8776b67473c4bdfa8ab3e53bb08a0ab20346f55da5237",
+    "libgcc_s.1.1.dylib": "425fee2a2efade32648e9b5372fe23af11d0834a51f999df762d57b4a2c76e33",
+    "libgcc_ehs.1.1.dylib": "bf625e35e53a771510bc115386e1deb980fcebbee3547e7cc83822c9fc55991f",
+    "libc++.1.dylib": "1f624e7fe5afab8f5c8216203fbd7dc3e58b2e964af8b18218a91b2f517f1915",
+    "libc++abi.dylib": "50288d33d28161e7d6801a9c4edfd5052192b14178628247c23a6f6f0220a87f",
+}
 
 # package, SHA-256, an archive inside of it, the files taken out. GCC's: GPL-3.0 with the GCC Runtime Library Exception 3.1;
 # LLVM's: MIT or the University of Illinois' licence (THIRD_PARTY_NOTICES.md).
@@ -61,13 +71,23 @@ def _i386(data: bytes, name: str) -> bytes:
     return data
 
 
-def libraries(folder: Path = FOLDER) -> dict[str, bytes]:
-    """The i386 libraries by their file names, of the packages that are in the folder; {} when there are none."""
+def libraries(folder: Path = RESULT) -> dict[str, bytes]:
+    """The libraries by their file names, each compared with its SHA-256."""
+    out = {}
+    for name, digest in FILES.items():
+        file = folder / name
+        if not file.is_file() or hashlib.sha256(out.setdefault(name, file.read_bytes())).hexdigest() != digest:
+            raise SystemExit(f"guest32_cxx: {file} is missing or is not the one recorded in tools/guest32_cxx.py")
+    return out
+
+
+def from_packages(folder: Path = FOLDER) -> dict[str, bytes]:
+    """The i386 libraries out of the packages in the folder."""
     out: dict[str, bytes] = {}
     for package, digest, inner, names in PACKAGES:
         file = folder / package
         if not file.is_file():
-            continue
+            raise SystemExit(f"guest32_cxx: no {file}")
         data = file.read_bytes()
         if hashlib.sha256(data).hexdigest() != digest:
             raise SystemExit(f"guest32_cxx: {file} does not match its recorded SHA-256")
@@ -79,40 +99,38 @@ def libraries(folder: Path = FOLDER) -> dict[str, bytes]:
     return out
 
 
-def write(to: Path, folder: Path = FOLDER) -> dict[str, bytes]:
-    """Puts them into a folder, which holds nothing else afterwards; without packages there is no folder."""
-    found = libraries(folder)
-    if to.is_dir():
-        for old in to.iterdir():
-            old.unlink()
-    if found:
-        to.mkdir(parents=True, exist_ok=True)
-        for name, data in found.items():
-            (to / name).write_bytes(data)
-    elif to.is_dir():
-        to.rmdir()
+def write(to: Path) -> dict[str, bytes]:
+    """Puts them into a folder for the tests, which holds nothing else afterwards."""
+    found = libraries()
+    to.mkdir(parents=True, exist_ok=True)
+    for old in to.iterdir():
+        old.unlink()
+    for name, data in found.items():
+        (to / name).write_bytes(data)
     return found
 
 
-def for_apk(assets: Path) -> None:
-    found = write(assets / ASSETS)
-    if len(found) == sum(len(p[3]) for p in PACKAGES):
-        print(f"C++ libraries for 32-bit programs inside ({sum(map(len, found.values())) / (1 << 20):.1f} MiB)")
-    else:
-        print(f"C++ libraries for 32-bit programs: {', '.join(found) or 'none'}; 32-bit games in C++ will not all start "
-              f"(put the packages named in tools/guest32_cxx.py into {FOLDER})")
+def check_apk(assets: Path) -> None:
+    """The build's: the assets that go into the APK have all of them, or there is no APK."""
+    found = libraries(assets / ASSETS)
+    print(f"C++ libraries for 32-bit programs inside ({sum(map(len, found.values())) / (1 << 20):.1f} MiB)")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("folder", nargs="?", type=Path, default=FOLDER)
-    parser.add_argument("--out", type=Path)
+    parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
-    found = write(args.out, args.folder) if args.out else libraries(args.folder)
-    for name, data in found.items():
-        print(f"{len(data):9d}  {name}")
-    print(f"{sum(map(len, found.values())):9d}  in all" if found else f"no packages in {args.folder}")
-    return 0 if found else 1
+    made = from_packages(args.folder)
+    if args.check:
+        same = made == libraries()
+        print("the committed files are those of the packages" if same else "the committed files are NOT those of the packages")
+        return 0 if same else 1
+    RESULT.mkdir(parents=True, exist_ok=True)
+    for name, data in made.items():
+        (RESULT / name).write_bytes(data)
+        print(f'{len(data):9d}  {name}  {hashlib.sha256(data).hexdigest()}{"" if FILES.get(name) == hashlib.sha256(data).hexdigest() else "  <- put it into FILES"}')
+    return 0
 
 
 if __name__ == "__main__":

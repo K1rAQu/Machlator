@@ -744,8 +744,9 @@ def main() -> int:
     # launcher checked up to 0.3.26 (game_files.tsv) is gone: a copy left in the work folder by an older build is not packed.
     app_assets = APP_DIR / "src" / "main" / "assets"
     (WORK / "assets" / "game_files.tsv").unlink(missing_ok=True)
+    shutil.rmtree(WORK / "assets" / guest32_cxx.ASSETS, ignore_errors=True)  # nothing of an older build passes for this one's
     shutil.copytree(app_assets, WORK / "assets", dirs_exist_ok=True)
-    guest32_cxx.for_apk(WORK / "assets")  # the C++ libraries of 32-bit Mac games, from local packages; never downloaded
+    guest32_cxx.check_apk(WORK / "assets")  # the C++ libraries of 32-bit Mac games: all there, or no APK
     launcher_strings.write_tables(WORK / "assets" / "l10n")  # L10n.kt: where the system gives another language than asked for
 
     # 5. Link APK resources/manifest via aapt2, bundle dex & .so, zipalign & sign. One compiled set of classes and
