@@ -55,7 +55,8 @@ constexpr const char* kTag = "MLR_X86";
     X(ocerz_m32_main) X(ocerz_m32_address) X(ocerz_m32_object) X(ocerz_m32_calls) X(ocerz_m32_name) X(ocerz_guest_instruction) X(ocerz_guest_memory) X(ocerz_m32_initializer) X(ocerz_host_code) X(ocerz_host_fenv) X(ocerz_mlr_store) X(ocerz_mlr_image) X(ocerz_mlr_store_flush) X(ocerz_mlr_store_report) X(ocerz_guest_run) \
     X(ocerz_host_msgsend) X(ocerz_host_msgsend_stret) X(ocerz_host_msgsend_fpret) X(ocerz_host_msgsend_super2)        \
     X(ocerz_host_msgsend_super2_stret) X(ocerz_host_msgsend_super) X(ocerz_host_msgsend_super_stret)                  \
-    X(ocerz_host_msgsend_fixup) X(ocerz_host_msgsend_stret_fixup) X(ocerz_host_msgsend_super2_fixup)
+    X(ocerz_host_msgsend_fixup) X(ocerz_host_msgsend_stret_fixup) X(ocerz_host_msgsend_super2_fixup) \
+    X(ocerz_host_mask_dirty)
 struct Library {
 #define X(name) decltype(&::name) name = nullptr;
     MLR_X86_LIBRARY(X)
@@ -121,6 +122,17 @@ bool open_library()
     if (!all) return false;
 #endif
     return true;
+}
+
+// The runtime changed the host signal mask on this thread: tell the translator, whose callbacks keep track of a
+// mask that is known to be empty (see ocerz_host_mask_dirty in aarchx's src/vm.c).
+void host_mask_changed()
+{
+#if defined(MLR_X86_LINKED)
+    ::ocerz_host_mask_dirty();
+#else
+    if (g_lib.ocerz_host_mask_dirty) g_lib.ocerz_host_mask_dirty();
+#endif
 }
 
 // a variable of the library

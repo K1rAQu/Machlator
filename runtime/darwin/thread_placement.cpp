@@ -3,6 +3,7 @@
 #include "thread_policy.hpp"
 #include "../core/device_info.hpp"
 #include "../core/logger.hpp"
+#include "../x86/guest.hpp"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -155,6 +156,7 @@ int probe_clock_floor() {
     if (pid == 0) _exit(set_clock_floor(0, 0));
     const int fork_err = errno;
     pthread_sigmask(SIG_SETMASK, &old, nullptr);
+    machlator::x86::host_mask_changed();
     if (pid < 0) return fork_err;
     int st = 0;
     while (waitpid(pid, &st, 0) < 0) {

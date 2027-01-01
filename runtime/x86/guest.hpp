@@ -40,6 +40,11 @@ inline bool intel()
     return guest == Guest::kIntel || guest == Guest::kIntel32;
 }
 
+// The runtime changed this thread's host signal mask (sigprocmask mirrored onto the host, a critical section that
+// blocked and restored it): the translator's next callback has to read the mask again.  Does nothing for an arm64
+// program.  Implemented in guest.cpp.
+void host_mask_changed();
+
 // how the arguments past the named ones are told apart (OCERZ_VA_* of ocerz/mlr.h)
 enum class Varargs : int { kWords = 0, kPrintf = 1, kScanf = 2, kWidePrintf = 3, kObjectFormat = 4, kNilEnded = 5, kJavaSignature = 6 };
 

@@ -267,6 +267,11 @@ void ocerz_guest_reset(void);
 /* A SIGSEGV, SIGBUS, SIGILL or SIGTRAP: 1 when the thread may go on, 0 when it is not the translator's affair. */
 int ocerz_vm_fault(int sig, siginfo_t *si, void *ctx);
 
+/* The host thread's signal mask was changed by the runtime (a guest sigprocmask mirrored onto the host, a critical
+ * section that blocked and restored it): the next callback must read the mask again instead of trusting that it is
+ * empty. */
+void ocerz_host_mask_dirty(void);
+
 /* A signal that stops this thread, or runs a handler of the program: 1 when the thread is in the middle of something of the
  * translator's that others may wait for. The signal is sent again when that is over; its handler returns at once. */
 int ocerz_guest_not_now(int sig, const siginfo_t *info);

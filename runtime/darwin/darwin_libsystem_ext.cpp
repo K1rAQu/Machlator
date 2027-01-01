@@ -537,6 +537,7 @@ extern "C" int mlr_darwin_setcontext(const void* ucp) {
     sigset_t mask;
     darwin_sigset_to_host(at<uint32_t>(ucp, kUcSigmask), &mask);
     pthread_sigmask(SIG_SETMASK, &mask, nullptr);
+    machlator::x86::host_mask_changed();
     // As libplatform: the machine context inside the ucontext, whatever uc_mcontext points at.
     mlr_ctx_restore(static_cast<const uint8_t*>(ucp) + kUcMcontextData);
 }

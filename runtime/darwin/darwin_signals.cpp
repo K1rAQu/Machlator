@@ -114,6 +114,7 @@ extern "C" int darwin_sigprocmask(int how, const uint32_t* set, uint32_t* oset) 
     int r = sigprocmask(darwin_how_to_linux(how), set ? &lset : nullptr, oset ? &loset : nullptr);
     if (r == 0 && oset) *oset = linux_sigset_to_darwin(&loset);
     if (r < 0) sync_darwin_errno_from_host();
+    if (set) x86::host_mask_changed();   // the host mask changed: the translator must read it again
     return r;
 }
 
@@ -123,6 +124,7 @@ extern "C" int darwin_pthread_sigmask(int how, const uint32_t* set, uint32_t* os
     if (set) darwin_sigset_to_linux(*set, &lset);
     int r = pthread_sigmask(darwin_how_to_linux(how), set ? &lset : nullptr, oset ? &loset : nullptr);
     if (r == 0 && oset) *oset = linux_sigset_to_darwin(&loset);
+    if (r == 0 && set) x86::host_mask_changed();
     return linux_errno_to_darwin(r);
 }
 
