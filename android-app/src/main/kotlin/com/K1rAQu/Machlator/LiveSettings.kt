@@ -378,11 +378,6 @@ class LiveSettings {
             if (s.psoPrecacheOff) "r.ShaderPipelineCache.Enabled=0" else null,
             uePoolMb(s.gameRamMb).takeIf { it > 0 }?.let { "r.Streaming.PoolSize=$it" },
         ).joinToString("\n")
-        const val LOOK_SENS_MIN = 20
-        // 300 % was still slow in 3D games: the touch swipe is 600 mouse points across the screen's short side
-        // (0.56 points per pixel at 1080p, 1.67 at 300 %). A slower game can be turned further up now (5.6 points
-        // per pixel at 1000 %). The default stays 100 %.
-        const val LOOK_SENS_MAX = 1000
         val AUTO_HIDE_SECONDS = listOf(0, 3, 5, 10)
         val AUTO_HIDE_LABELS get() = listOf(str(R.string.never), str(R.string.t_3_s), str(R.string.t_5_s), str(R.string.t_10_s))
         val FRAME_GEN_VALUES = listOf(0, 2, 3)
@@ -622,14 +617,14 @@ class LiveSettings {
             s.padAutoHideSec = int(K_PAD_AUTOHIDE, 5).let { if (it in AUTO_HIDE_SECONDS) it else 5 }
             s.padOpacity = int(K_PAD_OPACITY, 80).coerceIn(20, 100)
             s.controlScheme = int(K_CONTROL_SCHEME, SCHEME_PAD).let { if (it == SCHEME_TOUCH) it else SCHEME_PAD }
-            s.lookSens = int(K_LOOK_SENS, 100).coerceIn(LOOK_SENS_MIN, LOOK_SENS_MAX)
+            s.lookSens = int(K_LOOK_SENS, 100).let(SensSteps::stored)
             s.pointerMouse = bool(K_POINTER_MOUSE, false)
-            s.pointerSpeed = int(K_POINTER_SPEED, 100).coerceIn(LOOK_SENS_MIN, LOOK_SENS_MAX)
-            s.mouseSpeed = int(K_MOUSE_SPEED, 100).coerceIn(LOOK_SENS_MIN, LOOK_SENS_MAX)
+            s.pointerSpeed = int(K_POINTER_SPEED, 100).let(SensSteps::stored)
+            s.mouseSpeed = int(K_MOUSE_SPEED, 100).let(SensSteps::stored)
             s.padMode = PadMode.named(p.getProperty(K_PAD_MODE))
             s.padMap.scheme = PadScheme.named(p.getProperty(K_PAD_SCHEME), PadScheme.forGame(GameLibrary.current?.bundleId ?: ""))
             for (scheme in PadScheme.values()) s.padMap.read(p.getProperty(K_PAD_KEYS_PREFIX + scheme.name), scheme)
-            s.padMouseSpeed = int(K_PAD_MOUSE_SPEED, 100).coerceIn(LOOK_SENS_MIN, LOOK_SENS_MAX)
+            s.padMouseSpeed = int(K_PAD_MOUSE_SPEED, 100).let(SensSteps::stored)
             s.ownGamepad = bool(K_OWN_GAMEPAD, false)
             s.naniteOff = bool(K_NANITE_OFF, false)
             s.psoPrecacheOff = bool(K_PSO_PRECACHE_OFF, false)
@@ -643,8 +638,8 @@ class LiveSettings {
             s.padScale = int(K_PAD_SCALE, 100).coerceIn(PAD_SCALE_MIN, PAD_SCALE_MAX)
             s.padHaptics = int(K_PAD_HAPTICS, 1).coerceIn(0, 2)
             s.gyroMode = int(K_GYRO_MODE, 0).coerceIn(0, 2)
-            s.gyroSens = int(K_GYRO_SENS, 100).coerceIn(LOOK_SENS_MIN, LOOK_SENS_MAX)
-            s.gyroSensY = int(K_GYRO_SENS_Y, 100).coerceIn(LOOK_SENS_MIN, LOOK_SENS_MAX)
+            s.gyroSens = int(K_GYRO_SENS, 100).let(SensSteps::stored)
+            s.gyroSensY = int(K_GYRO_SENS_Y, 100).let(SensSteps::stored)
             s.gyroInvertX = bool(K_GYRO_INVERT_X, false)
             s.gyroInvertY = bool(K_GYRO_INVERT_Y, false)
             s.frameGen = int(K_FRAME_GEN, 0).let { if (it in FRAME_GEN_VALUES) it else 0 }

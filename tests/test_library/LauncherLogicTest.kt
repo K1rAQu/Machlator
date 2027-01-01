@@ -26,6 +26,7 @@ import com.K1rAQu.Machlator.PadGeometry
 import com.K1rAQu.Machlator.CpuFeatures
 import com.K1rAQu.Machlator.ProcessEnd
 import com.K1rAQu.Machlator.RunRecord
+import com.K1rAQu.Machlator.SensSteps
 import com.K1rAQu.Machlator.SteamCm
 import com.K1rAQu.Machlator.SteamHostIdle
 import com.K1rAQu.Machlator.SteamOffline
@@ -951,6 +952,20 @@ private fun npuPacksTests() {
     files.deleteRecursively()
 }
 
+fun sensStepsTests() {
+    val all = (0..SensSteps.LAST).map { SensSteps.fromSlider(it) }
+    eq("speeds: every value a slider could give up to 0.6.91 is still one", (20..300 step 10).filter { it !in all }, emptyList<Int>())
+    eq("speeds: the ends", listOf(all.first(), all.last()), listOf(20, 1000))
+    eq("speeds: each further than the last", all, all.distinct().sorted())
+    eq("speeds: a value of the slider comes back as it is", all.map { SensSteps.fromSlider(SensSteps.toSlider(it)) }, all)
+    eq("speeds: a value between two steps is at the nearest", listOf(104, 106, 330, 940, 5, 4000).map { SensSteps.fromSlider(SensSteps.toSlider(it)) },
+        listOf(100, 110, 350, 900, 20, 1000))
+    eq("speeds: 100 % is not at the very end of the bar", SensSteps.toSlider(100) * 100 / SensSteps.LAST in 15..50, true)
+    eq("speeds: a position out of the bar", listOf(-1, 99).map { SensSteps.fromSlider(it) }, listOf(20, 1000))
+    eq("speeds: the text", SensSteps.text(SensSteps.toSlider(100)), "100 %")
+    eq("speeds: a stored value stays", listOf(137, 0, 2000).map { SensSteps.stored(it) }, listOf(137, 20, 1000))
+}
+
 fun libraryOrderTests() {
     val steam = LibraryOrder.Source.STEAM
     fun item(id: String, name: String, source: LibraryOrder.Source = steam, ok: Boolean = true, size: Long = 0, played: Long = 0) =
@@ -1245,6 +1260,7 @@ fun main(args: Array<String>) {
     carouselTests()
     padTests()
     libraryOrderTests()
+    sensStepsTests()
     println("\n$checks checks, $failures failed")
     if (failures != 0) kotlin.system.exitProcess(1)
 }

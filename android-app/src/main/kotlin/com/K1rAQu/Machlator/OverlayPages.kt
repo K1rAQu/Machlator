@@ -351,13 +351,7 @@ internal object ControlsPage {
             buttons()
         }.row
         extras += scheme.view
-        extras += h.sliderRow(str(R.string.speed_of_the_right_stick), "", LiveSettings.LOOK_SENS_MIN,
-            LiveSettings.LOOK_SENS_MAX, live.padMouseSpeed, 10, { "$it %" },
-            onChange = { v ->
-                live.padMouseSpeed = v
-                h.onPadChanged()
-            },
-            onDone = { h.save() }).first.view
+        extras += speedRow(h, str(R.string.speed_of_the_right_stick), "", live.padMouseSpeed) { live.padMouseSpeed = it }.first.view
         val box = h.foldRow(item.id, str(R.string.gamepad_buttons))
         extras += h.units.last()
         buttons = padButtons(h, box)
@@ -419,17 +413,19 @@ internal object ControlsPage {
         return draw
     }
 
-    @Suppress("UNUSED_PARAMETER")
-    private fun look(h: OverlayHost, item: OverlayItem) {
-        val live = h.live
-        h.sliderRow(str(R.string.look_sensitivity),
-            str(R.string.the_camera_swipe_the_camera_area),
-            LiveSettings.LOOK_SENS_MIN, LiveSettings.LOOK_SENS_MAX, live.lookSens, 10, { "$it %" },
-            onChange = { v ->
-                live.lookSens = v
+    /** The slider of a speed in percent ([SensSteps]); it acts at once and is saved when the finger lets go. */
+    private fun speedRow(h: OverlayHost, title: String, hint: String, percent: Int, set: (Int) -> Unit) =
+        h.sliderRow(title, hint, 0, SensSteps.LAST, SensSteps.toSlider(percent), 1, SensSteps::text,
+            onChange = { pos ->
+                set(SensSteps.fromSlider(pos))
                 h.onPadChanged()
             },
             onDone = { h.save() })
+
+    @Suppress("UNUSED_PARAMETER")
+    private fun look(h: OverlayHost, item: OverlayItem) {
+        val live = h.live
+        speedRow(h, str(R.string.look_sensitivity), str(R.string.the_camera_swipe_the_camera_area), live.lookSens) { live.lookSens = it }
         val extras = ArrayList<OverlayRow>()
         fun paint() = extras.forEach { it.shown = live.pointerMouse }
         h.selectRow(str(R.string.cursor_in_menus_and_on_the),
@@ -440,23 +436,10 @@ internal object ControlsPage {
             h.onPadChanged()
             paint()
         }
-        extras += h.sliderRow(str(R.string.pointer_speed), "", LiveSettings.LOOK_SENS_MIN,
-            LiveSettings.LOOK_SENS_MAX, live.pointerSpeed, 10, { "$it %" },
-            onChange = { v ->
-                live.pointerSpeed = v
-                h.onPadChanged()
-            },
-            onDone = { h.save() }).first
+        extras += speedRow(h, str(R.string.pointer_speed), "", live.pointerSpeed) { live.pointerSpeed = it }.first
         paint()
         if (KeyboardMouse.mousePresent()) {
-            h.sliderRow(str(R.string.speed_of_the_connected_mouse),
-                str(R.string.the_camera_and_the_cursor_ctrl),
-                LiveSettings.LOOK_SENS_MIN, LiveSettings.LOOK_SENS_MAX, live.mouseSpeed, 10, { "$it %" },
-                onChange = { v ->
-                    live.mouseSpeed = v
-                    h.onPadChanged()
-                },
-                onDone = { h.save() })
+            speedRow(h, str(R.string.speed_of_the_connected_mouse), str(R.string.the_camera_and_the_cursor_ctrl), live.mouseSpeed) { live.mouseSpeed = it }
         }
     }
 
@@ -483,20 +466,8 @@ internal object ControlsPage {
             h.onPadChanged()
             paint()
         }
-        extras += h.sliderRow(str(R.string.gyroscope_speed), "", LiveSettings.LOOK_SENS_MIN,
-            LiveSettings.LOOK_SENS_MAX, live.gyroSens, 10, { "$it %" },
-            onChange = { v ->
-                live.gyroSens = v
-                h.onPadChanged()
-            },
-            onDone = { h.save() }).first
-        extras += h.sliderRow(str(R.string.gyroscope_speed_up_down), str(R.string.gyroscope_speed_up_down_hint), LiveSettings.LOOK_SENS_MIN,
-            LiveSettings.LOOK_SENS_MAX, live.gyroSensY, 10, { "$it %" },
-            onChange = { v ->
-                live.gyroSensY = v
-                h.onPadChanged()
-            },
-            onDone = { h.save() }).first
+        extras += speedRow(h, str(R.string.gyroscope_speed), "", live.gyroSens) { live.gyroSens = it }.first
+        extras += speedRow(h, str(R.string.gyroscope_speed_up_down), str(R.string.gyroscope_speed_up_down_hint), live.gyroSensY) { live.gyroSensY = it }.first
         extras += h.switchRow(str(R.string.invert_up_down), "", live.gyroInvertY) { on ->
             live.gyroInvertY = on
             h.save()

@@ -2,13 +2,13 @@
 """PC test of the launcher's launch-script reading (LaunchScript.kt), per-store installed state (StoreInstalls.kt),
 the library's keys (LibraryIds.kt), the words of the running-game notification (RunningGameNotice.kt), the choice
 of an update (AppRelease.kt), the order of the library (LibraryOrder.kt), the files for the NPU (NpuFiles.kt, NpuPacks.kt, NfruFile.kt), the connections (Https.kt), the choice of a Steam server (SteamCm.kt), what a
-game without Steam's client is told (SteamOffline.kt), the variables field (RuntimeVars.kt)
+game without Steam's client is told (SteamOffline.kt), the variables field (RuntimeVars.kt), the speeds of the sliders (SensSteps.kt)
 and the texts for a system that answers in another language (TextTable.kt).
 
 Compiles the Android-free sources with tests/test_library/LauncherLogicTest.kt and runs them on this machine's JVM.
 No game files are read: the script samples are in the test. Run after any change of LaunchScript.kt, StoreInstalls.kt,
 LibraryIds.kt, RunningGameNotice.kt, AppRelease.kt, NpuFiles.kt, NpuPacks.kt, RuntimeVars.kt, GameOptions.kt,
-CarouselMath.kt, PadGeometry.kt, ProcessEnd.kt, RunRecord.kt, NxNativeFiles.kt or TextTable.kt.
+CarouselMath.kt, PadGeometry.kt, ProcessEnd.kt, RunRecord.kt, NxNativeFiles.kt, SensSteps.kt or TextTable.kt.
 
 Usage: python tests/test_library/run_launcher_logic_test.py
 Outputs go to work/test_launcher_logic/ (ignored by git).
@@ -30,7 +30,7 @@ WORK = ROOT / "work" / "test_launcher_logic"
 KT = ROOT / "android-app" / "src" / "main" / "kotlin" / "com" / "K1rAQu" / "Machlator"
 SOURCES = [KT / "LaunchScript.kt", KT / "StoreInstalls.kt", KT / "LibraryIds.kt", KT / "RunningGameNotice.kt", KT / "AppRelease.kt",
            KT / "NpuFiles.kt", KT / "NfruFile.kt", KT / "Https.kt", KT / "SteamCm.kt", KT / "SteamHostIdle.kt", KT / "SteamOffline.kt", KT / "NpuPacks.kt", KT / "RuntimeVars.kt", KT / "GameProfiles.kt", KT / "RecordNames.kt", KT / "RecordedHudPlace.kt", KT / "LibraryOrder.kt",
-           KT / "GameOptions.kt", KT / "DriverCaches.kt", KT / "CarouselMath.kt", KT / "PadGeometry.kt", KT / "ProcessEnd.kt", KT / "CpuFeatures.kt", KT / "RunRecord.kt", KT / "NxNativeFiles.kt", KT / "TextTable.kt",
+           KT / "GameOptions.kt", KT / "DriverCaches.kt", KT / "CarouselMath.kt", KT / "PadGeometry.kt", KT / "ProcessEnd.kt", KT / "CpuFeatures.kt", KT / "RunRecord.kt", KT / "NxNativeFiles.kt", KT / "TextTable.kt", KT / "SensSteps.kt",
            Path(__file__).resolve().parent / "LauncherLogicTest.kt"]
 
 

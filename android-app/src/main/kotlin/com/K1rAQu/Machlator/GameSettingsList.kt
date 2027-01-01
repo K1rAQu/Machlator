@@ -76,6 +76,11 @@ class GameSettingsList(private val activity: Activity, private val ui: UiKit, pr
                         shown: () -> Boolean = { true }, set: (Int) -> Unit) =
         add(id, title, Control.Slider(min, max, step, usual, { "$it %" }, get, set), { about }, shown = shown)
 
+    /** A speed of [SensSteps]: [get] and [set] are in percent, the slider counts its steps. */
+    private fun sens(id: String, title: String, about: String, get: () -> Int, shown: () -> Boolean = { true }, set: (Int) -> Unit) =
+        add(id, title, Control.Slider(0, SensSteps.LAST, 1, SensSteps.toSlider(100), SensSteps::text, { SensSteps.toSlider(get()) },
+            { set(SensSteps.fromSlider(it)) }), { about }, shown = shown)
+
     fun options(): GameOptions {
         out.clear()
         section = PICTURE; picture()
@@ -452,8 +457,6 @@ class GameSettingsList(private val activity: Activity, private val ui: UiKit, pr
     // ---- controls and HUD
 
     private fun controls() {
-        val sensMin = LiveSettings.LOOK_SENS_MIN
-        val sensMax = LiveSettings.LOOK_SENS_MAX
         group = str(R.string.grp_touch)
         toggle("tch", str(R.string.touch_controls), str(R.string.on_screen_controls_a_usb_bluetooth), true, { live.padEnabled }) { live.padEnabled = it }
         add("lay", str(R.string.layout_2), Control.Custom(bare = true) { host.layouts() }, { str(R.string.controls_are_moved_added_and_restyled) })
@@ -469,20 +472,20 @@ class GameSettingsList(private val activity: Activity, private val ui: UiKit, pr
             { live.padMode.ordinal }) { live.padMode = PadMode.values()[it] }
         choice("stk", str(R.string.left_stick), "", listOf("W A S D", str(R.string.walks_to_it), str(R.string.arrow_keys)),
             PadScheme.forGame(game.bundleId).ordinal, { live.padMap.scheme.ordinal }, { asMouse() }) { live.padMap.scheme = PadScheme.values()[it] }
-        percent("pms", str(R.string.speed_of_the_right_stick), "", sensMin, sensMax, 10, 100, { live.padMouseSpeed }, { asMouse() }) { live.padMouseSpeed = it }
+        sens("pms", str(R.string.speed_of_the_right_stick), "", { live.padMouseSpeed }, { asMouse() }) { live.padMouseSpeed = it }
 
         group = str(R.string.grp_look)
-        percent("look", str(R.string.look_sensitivity), str(R.string.the_camera_swipe_the_camera_area), sensMin, sensMax, 10, 100, { live.lookSens }) { live.lookSens = it }
+        sens("look", str(R.string.look_sensitivity), str(R.string.the_camera_swipe_the_camera_area), { live.lookSens }) { live.lookSens = it }
         choice("cur", str(R.string.cursor_in_menus_and_on_the), str(R.string.keyboard_and_mouse_layouts_touch_the), LiveSettings.POINTER_LABELS, 0,
             { if (live.pointerMouse) 1 else 0 }) { live.pointerMouse = it == 1 }
-        percent("cus", str(R.string.pointer_speed), "", sensMin, sensMax, 10, 100, { live.pointerSpeed }, { live.pointerMouse }) { live.pointerSpeed = it }
-        percent("mus", str(R.string.speed_of_the_connected_mouse), str(R.string.the_camera_and_the_cursor_ctrl), sensMin, sensMax, 10, 100, { live.mouseSpeed }) { live.mouseSpeed = it }
+        sens("cus", str(R.string.pointer_speed), "", { live.pointerSpeed }, { live.pointerMouse }) { live.pointerSpeed = it }
+        sens("mus", str(R.string.speed_of_the_connected_mouse), str(R.string.the_camera_and_the_cursor_ctrl), { live.mouseSpeed }) { live.mouseSpeed = it }
 
         group = str(R.string.grp_gyro)
         fun gyro() = live.gyroMode != 0
         choice("gyro", str(R.string.gyroscope_aiming), str(R.string.marked_buttons_only_while_a_button), LiveSettings.GYRO_LABELS, 0, { live.gyroMode }) { live.gyroMode = it }
-        percent("gys", str(R.string.gyroscope_speed), "", sensMin, sensMax, 10, 100, { live.gyroSens }, { gyro() }) { live.gyroSens = it }
-        percent("gysy", str(R.string.gyroscope_speed_up_down), str(R.string.gyroscope_speed_up_down_hint), sensMin, sensMax, 10, 100, { live.gyroSensY }, { gyro() }) { live.gyroSensY = it }
+        sens("gys", str(R.string.gyroscope_speed), "", { live.gyroSens }, { gyro() }) { live.gyroSens = it }
+        sens("gysy", str(R.string.gyroscope_speed_up_down), str(R.string.gyroscope_speed_up_down_hint), { live.gyroSensY }, { gyro() }) { live.gyroSensY = it }
         toggle("gyy", str(R.string.invert_up_down), "", false, { live.gyroInvertY }, { gyro() }) { live.gyroInvertY = it }
         toggle("gyx", str(R.string.invert_left_right), "", false, { live.gyroInvertX }, { gyro() }) { live.gyroInvertX = it }
 
