@@ -533,6 +533,12 @@ void main_run_loop_wait(int64_t wait_ms);
 // From here on a block for the main queue ends that wait.
 void main_run_loop_wakes_for_blocks();
 
+// SKArcadeService: the NBA 2K27 Mac build asks for a repair of the Arcade app at boot and then kills its own process
+// at once (the system normally relaunches it). With no App Store here, compat_kill holds that own SIGKILL for 10 s
+// after the request so the boot goes on (MACHLATOR_HOLD_SIGKILL=1 holds every own SIGKILL, =0 turns the hold off).
+void note_arcade_repair();
+bool arcade_repair_recent();
+
 // Foundation / CoreFoundation beyond the core's own set (frameworks_core_extra.inl): NSString formatting, NSNumber,
 // mutable arrays and dictionaries, NSFileManager, NSError, NSURL, NSLocale, NSUserDefaults, NSCondition, mutable
 // CFDictionary, CFEqual ... Called by an engine module after register_framework_shims; it replaces the thin

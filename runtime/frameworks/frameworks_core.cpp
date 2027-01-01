@@ -8717,4 +8717,23 @@ void main_run_loop_wait(int64_t wait_ms) {
     if (wait_ms > 0) wait_main_run_loop(wait_ms);
 }
 
+// SKArcadeService (+repairArcadeApp): steady-clock time of the last repair request (-1 = never), for compat_kill.
+namespace {
+std::atomic<int64_t> g_arcade_repair_ms{-1};
+constexpr int64_t kArcadeRepairHoldMs = 10000;
+}  // namespace
+void note_arcade_repair() {
+    g_arcade_repair_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch()).count(),
+                             std::memory_order_relaxed);
+}
+bool arcade_repair_recent() {
+    const int64_t t = g_arcade_repair_ms.load(std::memory_order_relaxed);
+    if (t < 0) return false;
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+    const int64_t d = now - t;
+    return d >= 0 && d < kArcadeRepairHoldMs;
+}
+
 }  // namespace machlator::frameworks

@@ -3982,6 +3982,17 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         static ObjcClass* s_gk = cls_or_new("GKLocalPlayer", nsobj);
         static std::mutex s_gk_mtx;
         static void* s_handler = nullptr;  // the authenticate handler (a copy of the block), kept like Game Center does
+        // NBA 2K27 Arcade Edition's Mac build waits for a successful Game Center login before it leaves its boot, and
+        // there is no Game Center login of its own here. Only that bundle (com.2ksports.nba2k27arcade) answers as a
+        // signed-in player; every other game keeps the signed-out answer. MACHLATOR_GC_SIGNED_IN=0 turns it off.
+        static const bool gc_force_signed_in = [] {
+            const char* e = std::getenv("MACHLATOR_GC_SIGNED_IN");
+            const bool on = !(e && *e == '0');
+            const bool for_2k27 = app_bundle_id() == "com.2ksports.nba2k27arcade";
+            if (on && for_2k27)
+                MLR_LOGI(kTag, "GKLocalPlayer: NBA 2K27 answers signed in (MACHLATOR_GC_SIGNED_IN != 0)");
+            return on && for_2k27;
+        }();
         static auto gk_error = +[]() -> void* {
             auto* info = new_dict();
             info->kv["NSLocalizedDescription"] = make_nsstring("Game Center is not available on this device");
@@ -4000,7 +4011,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             return s_player;
         });
         CM(s_gk, "local", +[](ObjcClass* c, SEL) -> void* { return objc::mlr_objc_msgSend(c, objc::register_selector("localPlayer")); });
-        M(s_gk, "isAuthenticated", +[](void*, SEL) -> bool { return false; });
+        M(s_gk, "isAuthenticated", +[](void*, SEL) -> bool { return gc_force_signed_in; });
         M(s_gk, "isUnderage", +[](void*, SEL) -> bool { return false; });
         for (const char* sel : {"alias", "displayName"}) {
             M(s_gk, sel, +[](void*, SEL) -> void* {
@@ -4008,7 +4019,15 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
                 return s_empty;
             });
         }
-        for (const char* sel : {"playerID", "gamePlayerID", "teamPlayerID"}) M(s_gk, sel, +[](void*, SEL) -> void* { return nullptr; });
+        for (const char* sel : {"playerID", "gamePlayerID", "teamPlayerID"}) {
+            M(s_gk, sel, +[](void*, SEL) -> void* {
+                if (gc_force_signed_in) {
+                    static void* const s_id = make_nsstring("G:0000000000000000");
+                    return s_id;
+                }
+                return nullptr;
+            });
+        }
         M(s_gk, "authenticateHandler", +[](void*, SEL) -> void* {
             std::lock_guard l(s_gk_mtx);
             return s_handler;
@@ -4021,6 +4040,18 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
                 s_handler = copy;
             }
             if (!copy) return;
+            if (gc_force_signed_in) {
+                MLR_LOGI(kTag, "GKLocalPlayer: signed in (NBA 2K27), the authenticate handler gets the player on the "
+                         "main queue");
+                darwin_Block_copy(copy);  // the call's own reference
+                darwin_dispatch_async_f(darwin_dispatch_main_q, copy, +[](void* b) {
+                    using Fn = void (*)(void*, void*, void*);
+                    void* const player = objc::mlr_objc_msgSend(s_gk, objc::register_selector("localPlayer"));
+                    ::machlator::x86::callable(reinterpret_cast<Fn>(static_cast<GuestBlock*>(b)->invoke))(b, player, nullptr);
+                    darwin_Block_release(b);
+                });
+                return;
+            }
             MLR_LOGW(kTag, "GKLocalPlayer: no Game Center here, the authenticate handler gets 'not authenticated' on "
                      "the main queue");
             darwin_Block_copy(copy);  // the call's own reference
@@ -4583,6 +4614,52 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         // "Rate this game": the store may show it or not, here it never does.
         ObjcClass* review = cls_or_new("SKStoreReviewController", nsobj);
         CM(review, "requestReview", +[](ObjcClass*, SEL) {});
+
+        // SKArcadeService: the NBA 2K27 Mac build looks this class up by name at boot and waits for the status of its
+        // Arcade subscription; with the class missing that wait never ends. No App Store here: the status answers
+        // success on the main queue with stand-in data (the game only passes it on), and +repairArcadeApp is ignored,
+        // with compat_kill holding the game's own SIGKILL for 10 s after it (arcade_repair_recent).
+        ObjcClass* arcade = cls_or_new("SKArcadeService", nsobj);
+        static auto arcade_ok = +[](void* blk) {
+            if (!blk) return;
+            static const uint8_t kStatus[16] = {1};
+            static const uint8_t kCmac[32] = {1};
+            void* const nsdata = objc::lookup_class("NSData");
+            void* const status = fw_msg(nsdata, "dataWithBytes:length:", static_cast<const void*>(kStatus), sizeof(kStatus));
+            void* const cmac = fw_msg(nsdata, "dataWithBytes:length:", static_cast<const void*>(kCmac), sizeof(kCmac));
+            if (status) objc::retain_object(static_cast<ObjcObject*>(status));  // outlives the caller's pool
+            if (cmac) objc::retain_object(static_cast<ObjcObject*>(cmac));
+            struct Call {
+                void* blk;
+                void* status;
+                void* cmac;
+            };
+            darwin_dispatch_async_f(darwin_dispatch_main_q, new Call{darwin_Block_copy(blk), status, cmac}, +[](void* p) {
+                auto* const c = static_cast<Call*>(p);
+                using Fn = void (*)(void*, void*, uint32_t, void*, uint32_t, void*);
+                void* const fn = *reinterpret_cast<void**>(static_cast<uint8_t*>(c->blk) + 0x10);
+                ::machlator::x86::callable(reinterpret_cast<Fn>(fn))(c->blk, c->status, 16u, c->cmac, 32u, nullptr);
+                darwin_Block_release(c->blk);
+                delete c;
+            });
+        };
+        CM(arcade, "registerArcadeAppWithRandomFromLib:randomFromLibLength:resultHandler:",
+           +[](ObjcClass*, SEL, void*, uint32_t, void* blk) {
+               static std::atomic<bool> s_told{false};
+               if (!s_told.exchange(true))
+                   MLR_LOGW(kTag, "StoreKit: SKArcadeService: no App Store here, the Arcade subscription status answers "
+                            "success with stand-in data");
+               arcade_ok(blk);
+           });
+        CM(arcade, "arcadeSubscriptionStatusWithNonce:resultHandler:",
+           +[](ObjcClass*, SEL, uint64_t, void* blk) { arcade_ok(blk); });
+        CM(arcade, "repairArcadeApp", +[](ObjcClass*, SEL) {
+            note_arcade_repair();
+            static std::atomic<bool> s_told{false};
+            if (!s_told.exchange(true))
+                MLR_LOGW(kTag, "StoreKit: SKArcadeService: repairArcadeApp ignored (no App Store here); the game's own "
+                         "SIGKILL is held 10 s");
+        });
     }
 
     // --- RE Village (RE Engine, 0.2.16 log 000404): selectors met at start ---------------------------------------------
