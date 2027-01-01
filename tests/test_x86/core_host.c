@@ -322,6 +322,16 @@ int main(int argc, char **argv)
         entry(&h, i);
     }
     { extern unsigned long long ocerz_churn_refused; printf("  instructions refused a translation: %llu\n", ocerz_churn_refused); }
+    /* with OCERZ_NO_LDAPUR no ordered load may be an ldapur or one of its forms that extend the sign */
+    u64 lo, hi, ldapur = 0, ldapr = 0;
+    uint32_t frame;
+    ocerz_jit_arena(&lo, &hi, &frame);
+    for (const uint32_t *w = (const uint32_t *)lo; w < (const uint32_t *)hi; w++) {
+        ldapur += (*w & 0x3f200c00u) == 0x19000000u && ((*w >> 22) & 3);
+        ldapr += (*w & 0x3ffffc00u) == 0x38bfc000u;
+    }
+    printf("  ordered loads: %lu ldapur, %lu ldapr\n", ldapur, ldapr);
+    if (only < 0 && (argc > 3 ? atoi(argv[3]) : 0) != 1) check(getenv("OCERZ_NO_LDAPUR") ? !ldapur && ldapr > 100 : ldapur > 100, "the kind of ordered loads", ldapur, ldapr);
     printf("checks: %d good, %d bad\n", g_ok, g_bad);
     return g_bad != 0;
 }

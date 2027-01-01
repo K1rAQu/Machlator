@@ -24,8 +24,8 @@ std::string le32(uint32_t v) {
 std::string be32(uint32_t v) {
     return {static_cast<char>(v >> 24), static_cast<char>(v >> 16), static_cast<char>(v >> 8), static_cast<char>(v)};
 }
-constexpr uint32_t kArm64 = 0x0100000C, kX86 = 0x01000007;
-std::string thin(uint32_t cpu, uint32_t type) { return le32(0xFEEDFACF) + le32(cpu) + le32(0) + le32(type) + std::string(64, '\0'); }
+constexpr uint32_t kArm64 = 0x0100000C, kX86 = 0x01000007, kI386 = 7, kArm32 = 12;
+std::string thin(uint32_t cpu, uint32_t type) { return le32(cpu < 0x01000000 ? 0xFEEDFACE : 0xFEEDFACF) + le32(cpu) + le32(0) + le32(type) + std::string(64, '\0'); }
 
 ProgramKind kind_of(const std::string& bytes) {
     const char* name = "program_image_test.bin";
@@ -69,16 +69,19 @@ TEST(ProgramPath, Inside) {
 TEST(Program, Kinds) {
     EXPECT_EQ(kind_of(thin(kArm64, 2)), ProgramKind::kArm64);
     EXPECT_EQ(kind_of(thin(kX86, 2)), ProgramKind::kX86_64);
+    EXPECT_EQ(kind_of(thin(kI386, 2)), ProgramKind::kI386);
     EXPECT_EQ(kind_of(thin(kArm64, 6)), ProgramKind::kUnknown);  // a library
+    EXPECT_EQ(kind_of(thin(kI386, 6)), ProgramKind::kUnknown);
+    EXPECT_EQ(kind_of(thin(kArm32, 2)), ProgramKind::kUnknown);  // of an iPhone
     EXPECT_EQ(kind_of("#!/bin/sh\necho\n"), ProgramKind::kScript);
     EXPECT_EQ(kind_of("plain text, long enough"), ProgramKind::kUnknown);
     EXPECT_EQ(kind_of(""), ProgramKind::kUnknown);
     EXPECT_EQ(probe_program("no/such/file"), ProgramKind::kMissing);
     EXPECT_EQ(probe_program("."), ProgramKind::kNotAFile);
     // Universal: x86_64 at 0x100, arm64 at 0x200, with 32-bit and with 64-bit slice records.
-    auto fat = [](bool wide, uint32_t second_cpu) {
+    auto fat = [](bool wide, uint32_t second_cpu, uint32_t first_cpu = kX86) {
         std::string s = be32(wide ? 0xCAFEBABF : 0xCAFEBABE) + be32(2);
-        const uint32_t cpus[2] = {kX86, second_cpu};
+        const uint32_t cpus[2] = {first_cpu, second_cpu};
         for (uint32_t i = 0; i < 2; ++i) {
             s += be32(cpus[i]) + be32(0);
             if (wide) s += be32(0);
@@ -95,6 +98,13 @@ TEST(Program, Kinds) {
     EXPECT_EQ(kind_of(fat(false, kArm64)), ProgramKind::kArm64);
     EXPECT_EQ(kind_of(fat(true, kArm64)), ProgramKind::kArm64);
     EXPECT_EQ(kind_of(fat(false, kX86)), ProgramKind::kX86_64);
+    // The 32-bit code of a file is taken only when there is nothing newer in it.
+    EXPECT_EQ(kind_of(fat(false, kI386)), ProgramKind::kX86_64);
+    EXPECT_EQ(kind_of(fat(false, kX86, kI386)), ProgramKind::kX86_64);
+    EXPECT_EQ(kind_of(fat(false, kArm64, kI386)), ProgramKind::kArm64);
+    EXPECT_EQ(kind_of(fat(false, kI386, kArm64)), ProgramKind::kArm64);
+    EXPECT_EQ(kind_of(fat(false, kI386, kI386)), ProgramKind::kI386);
+    EXPECT_EQ(kind_of(fat(true, kI386, kArm32)), ProgramKind::kI386);
     EXPECT_EQ(kind_of(be32(0xCAFEBABE) + be32(52) + std::string(64, '\0')), ProgramKind::kUnknown);  // a Java class
 }
 

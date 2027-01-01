@@ -39,7 +39,7 @@ void* cloud_error() {
     static void* const s_domain = framework_string_constant("CKErrorDomain");
     auto* info = new_dict();
     info->kv["NSLocalizedDescription"] = make_nsstring("This request requires an authenticated account");
-    return make_error(s_domain, kCloudNotAuthenticated, info);
+    return error_with(s_domain, kCloudNotAuthenticated, info);
 }
 // CloudKit answers on a queue of its own: a caller that waits for the answer on the main thread gets it.
 void cloud_later(std::function<void()> fn) {

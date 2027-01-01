@@ -382,12 +382,13 @@ class MainActivity : Activity(), TurnedScreen {
             if (found != null) StoreLog.i("MLR_STEAM", "branch ${b.name} of ${steam.name}: ${found.describe()}")
             runOnUiThread {
                 if (isFinishing || isDestroyed || !dialog.isShowing) return@runOnUiThread
-                val translated = found != null && found.result == StoreListing.INTEL_ONLY &&
-                    StoreListing.state(found.result, "", found.reason, false, false, MachO.intelRuns) == StoreListing.State.TRANSLATED
+                val state = found?.let { StoreListing.state(it.result, "", it.reason, false, false, MachO.intelRuns, MachO.runs32) }
+                val translated = state == StoreListing.State.TRANSLATED || state == StoreListing.State.TRANSLATED_32
                 dialog.setMessage(note + "\n\n" + str(when (found?.result) {
                     null -> R.string.no_answer_from_steam
                     StoreListing.ARM64 -> R.string.branch_will_run
-                    StoreListing.INTEL_ONLY -> if (translated) R.string.intel_note else R.string.branch_is_for_intel
+                    StoreListing.INTEL_ONLY -> if (state == StoreListing.State.TRANSLATED_32) R.string.intel32_note
+                        else if (translated) R.string.intel_note else R.string.branch_is_for_intel
                     else -> R.string.branch_has_no_mac_program
                 }))
                 dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = found?.result == StoreListing.ARM64 || translated
@@ -731,6 +732,7 @@ class MainActivity : Activity(), TurnedScreen {
             // > 0: the game screen signs the Steam host in for this app before the runtime starts.
             putExtra(GameActivity.EXTRA_STEAM_APP_ID, steamApp)
             putExtra(GameActivity.EXTRA_STEAM_CLOUD_SAVES, cloudSaves)
+            if (steamApp > 0) putExtra(GameActivity.EXTRA_STEAM_ABSENT_ADD_ONS, SteamStore.absentAddOns(this@MainActivity, steamApp))
             putExtra(GameActivity.EXTRA_GAME_ROOT, gameRoot)
             putExtra(GameActivity.EXTRA_GAME_ID, game.id)
             putExtra(GameActivity.EXTRA_PROFILE_ID, game.profileId)

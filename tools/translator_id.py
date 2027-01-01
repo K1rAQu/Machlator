@@ -21,9 +21,10 @@ of games without mesh shaders. Their own number is in the cache keys of mesh and
 Lines between "// MLR_ADDR_BEGIN" and "// MLR_ADDR_END" count nowhere: they act only with drivers whose buffers have high
 addresses (AMD's RADV), and the cache entries made there carry a number raised by hand (kHighAddressForm in metal_shaders.hpp).
 
-Lines between "// MLR_MENDS_BEGIN" and "// MLR_MENDS_END" count nowhere either: they act only on functions that came out as an
-invalid module or read the wrong memory before, and leave every other one as it was, byte for byte. That has to be shown, not
-believed: translate the shaders of several games with and without the change (tests/test_shaders/run_air_corpus.py) and compare.
+Lines between "// MLR_MENDS_BEGIN" and "// MLR_MENDS_END" count nowhere either: they act only on functions that were refused,
+came out as an invalid module or read the wrong memory before, and leave every other one as it was, byte for byte. That has to
+be shown, not believed: translate the shaders of several games with and without the change (tests/test_shaders/run_air_corpus.py)
+and compare. When they take functions that were refused before, raise kRefusedForm in metal_shaders.cpp: stubs are in the cache too.
 
 Lines between "// MLR_STAGE_IN_BEGIN" and "// MLR_STAGE_IN_END" count nowhere either: they act only on kernels with [[stage_in]],
 whose cache keys carry a number raised by hand (kStageInForm in metal_shaders.hpp).

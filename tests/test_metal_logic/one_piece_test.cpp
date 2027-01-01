@@ -75,10 +75,10 @@ void lines_and_protections() {
     CHECK(p.parts().size() == 2);
 }
 
-void a_piece_in_place() {
+void a_piece_in_place(bool direct) {  // `direct`: a dma-buf
     const size_t pages = 64, size = pages * kPage;
     const int fd = shared_file(size);
-    const MemoryObject o{fd, 0, size};
+    const MemoryObject o{fd, 0, size, direct};
     auto* const own = static_cast<uint8_t*>(::mmap(nullptr, size, kRw, MAP_SHARED, fd, 0));
     const auto at = reinterpret_cast<uintptr_t>(own);
     for (size_t i = 0; i < pages; ++i) own[i * kPage] = static_cast<uint8_t>(i + 1);
@@ -105,7 +105,7 @@ void a_piece_in_place() {
     // Refused, with nothing changed: parts of another length, an unknown page, no object.
     PageProtections shorter(at, at + 3 * kPage, kPage), unknown(at, at + len, kPage);
     shorter.set(at, at + size, kRw);
-    OnePiece again(o, 0, len, kPage), none({-1, 0, size}, 0, len, kPage);
+    OnePiece again(o, 0, len, kPage), none({-1, 0, size, direct}, 0, len, kPage);
     CHECK(!again.move_to(shorter.parts()) && !again.move_to(unknown.parts()) && !none.ready());
     CHECK(own[0] == 1);
     ::munmap(own, size);
@@ -143,10 +143,12 @@ void on_segv(int, siginfo_t* info, void*) {
     }
 }
 
-void while_a_program_writes() {
+void while_a_program_writes(bool direct) {
+    for (auto& state : g_state) state.store(0);
+    g_faults.store(0);
     const size_t size = kPages * kPage;
     const int fd = shared_file(size);
-    const MemoryObject o{fd, 0, size};
+    const MemoryObject o{fd, 0, size, direct};
     g_mem = static_cast<uint8_t*>(::mmap(nullptr, size, kRw, MAP_SHARED, fd, 0));
     const auto at = reinterpret_cast<uintptr_t>(g_mem);
     struct sigaction sa {}, old {};
@@ -257,8 +259,14 @@ void while_a_program_writes() {
 
 int main() {
     lines_and_protections();
-    a_piece_in_place();
-    while_a_program_writes();
+    for (const bool direct : {false, true}) {
+        a_piece_in_place(direct);
+#if defined(__SANITIZE_THREAD__)
+        // To ThreadSanitizer an mmap is a write of the whole range, and so every access of the threads a race with it.
+        if (direct) continue;
+#endif
+        while_a_program_writes(direct);
+    }
     std::printf("one_piece: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

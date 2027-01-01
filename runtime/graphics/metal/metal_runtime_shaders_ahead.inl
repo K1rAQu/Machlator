@@ -57,7 +57,7 @@ bool compile_part_ahead(MlrMTLFunction* fn) {
     VkPipeline made = VK_NULL_HANDLE;
     VkResult r;
     {
-        const DriverTurn turn;
+        const DriverTurn turn(fn_words(fn));
         r = vkCreateGraphicsPipelines(g_vk->device(), g_vk->pipeline_cache(), 1, &g, nullptr, &made);
     }
     inflight_end(inflight);
@@ -68,7 +68,7 @@ bool compile_part_ahead(MlrMTLFunction* fn) {
     return true;
 }
 
-// With little memory left the game needs it more than its next place does.
+// With little memory left the game needs it more than its next place does. A very large one waits in DriverTurn as well.
 bool memory_for_shaders_ahead() {
     const long left = system_memory_left();
     return left < 0 || left >= 1024 * 1024;

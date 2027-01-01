@@ -124,6 +124,46 @@ struct SizedRun {
 void a_moment() { std::this_thread::sleep_for(std::chrono::milliseconds(40)); }
 }  // namespace
 
+// Builds that may not begin now (no memory for them) stay in the queue, and the threads do the others.
+std::atomic<uint64_t> g_most_words{0};
+void test_held_builds() {
+    SizedPool pool{SizedPool::Hooks{&compile_sized, [](Sized&, void*) {}, [](int) {}, [](SizedPool&) {}, nullptr,
+                                    [](const Sized& b) { return b.words <= g_most_words; }}};
+    pool.set_limits(1, 1);
+    pool.set_long_build(std::chrono::milliseconds(4));
+    std::atomic<bool> begun[6]{};
+    SizedPool::Slot s[6]{};
+    const uint64_t words[6] = {900, 800, 10, 700, 20, 600};
+    g_most_words = 100;
+    for (int i = 0; i < 6; ++i) pool.submit(s[i], Sized{i + 1, words[i], &begun[i], nullptr}, nullptr, true);
+    pool.missing(s[1], BuildRank::kWanted);
+    std::thread t([&] { pool.work(0); });
+    until(begun[2]);
+    until(begun[4]);
+    while (s[2].pending() || s[4].pending()) std::this_thread::yield();
+    a_moment();
+    check(!begun[0] && !begun[1] && !begun[3] && !begun[5], "the large ones stay where they are, though a draw lacks one");
+    check(pool.stats.held >= 1 && pool.stats.queued == 4 && pool.held(s[1]) && !pool.held(s[2]), "and are known for that");
+    check(pool.wait(s[1]) == 2 && begun[1] && !pool.held(s[1]), "a thread that cannot go on builds its own");
+    pool.missing(s[3], BuildRank::kNeeded);
+    until(begun[3]);
+    a_moment();
+    check(!begun[0] && !begun[5], "what a pass needs is not asked");
+    pool.cancel(s[5]);
+    check(pool.stats.held <= 1, "one that goes away is not counted any more");
+    g_most_words = 1000;
+    until(begun[0]);
+    while (s[0].pending()) std::this_thread::yield();
+    a_moment();
+    check(!pool.busy() && pool.stats.held == 0 && s[0].value == 1, "the last one, once there is room; nothing is left");
+    g_most_words = 0;
+    pool.submit(s[2], Sized{7, 5, nullptr, nullptr}, nullptr, true);
+    while (pool.stats.held == 0) std::this_thread::yield();
+    check(!pool.busy() && pool.unfinished() == 0, "one that may not begin keeps nobody else from working");
+    check(pool.stop(std::chrono::milliseconds(1000)) == 1 && pool.stats.held == 0, "dropped at the end");
+    t.join();
+}
+
 // The small builds do not wait behind the ones that take seconds.
 void test_long_builds() {
     using std::chrono::milliseconds;
@@ -240,6 +280,7 @@ void test_ahead_rule() {
 }
 
 int main() {
+    test_held_builds();
     test_ahead_rule();
     test_long_builds();
     {
@@ -464,11 +505,14 @@ int main() {
         });
         while (s[2].s->pending() || s[3].s->pending()) std::this_thread::yield();
         check(g_order[0] == 4 && g_order[1] == 3 && !done && s[4].s->pending(), "it builds its own in turn, and no other's");
+        while (r.pool.stats.awaited == 0) std::this_thread::yield();
+        check(r.pool.stats.awaited == 1, "now it waits for another thread's build");
         go = true;
         pass.join();
         bool all = true;
         for (int i = 0; i < 4; ++i) all = all && !s[i].s->pending() && s[i].s->value == i + 1;
         check(all && r.pool.stats.waits == 1 && r.pool.stats.by_caller == 2 && r.pool.stats.waiting == 0, "and waits for the others");
+        check(r.pool.stats.awaited == 0, "and for nobody any more");
         check(r.pool.wait(*s[4].s) == 5, "the last one is built as well");
     }
     {

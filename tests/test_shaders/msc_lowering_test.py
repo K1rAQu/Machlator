@@ -416,6 +416,65 @@ entry:
 '''
 
 
+# A texture buffer read by Metal 4's compiler.
+READ_TEXBUF = PRELUDE + r'''
+declare ptr addrspace(2) @air.get_read_sampler()
+declare { <4 x float>, i8 } @air.read_texture_buffer_1d.v4f32(ptr addrspace(1), ptr addrspace(2), i32, i32)
+define void @read_texbuf(ptr addrspace(1) %b, ptr addrspace(1) %i) {
+entry:
+  %s = call ptr addrspace(2) @air.get_read_sampler()
+  %r = call { <4 x float>, i8 } @air.read_texture_buffer_1d.v4f32(ptr addrspace(1) %i, ptr addrspace(2) %s, i32 7, i32 1)
+  %v = extractvalue { <4 x float>, i8 } %r, 0
+  %e = extractelement <4 x float> %v, i64 1
+  %t = fptoui float %e to i32
+  store i32 %t, ptr addrspace(1) %b, align 4
+  ret void
+}
+''' + BUF_META.replace("NAME", "read_texbuf").replace("!2 = !{!3}", "!2 = !{!3, !4}") + \
+    r'''!4 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture_buffer<float, read>", !"air.arg_name", !"i"}
+'''
+
+
+def texel_atomics(kind: str, offset: bool) -> str:
+    """Load, store and compare-exchange of a texel (kind: 2d, 2d_array, 3d), with the offset Metal 4's compiler adds or without."""
+    coord = "<3 x i32>" if kind == "3d" else "<2 x i32>"
+    at = f"{coord} <i32 1, i32 2" + (", i32 3>" if kind == "3d" else ">")
+    layer = ", i32 4" if kind == "2d_array" else ""
+    by = f", {coord} zeroinitializer" if offset else ""
+    pre = f"ptr addrspace(1), {coord}{', i32' if layer else ''}{f', {coord}' if offset else ''}"
+    args = f"ptr addrspace(1) %i, {at}{layer}{by}"
+    name = f"texel_{kind}{'_offset' if offset else ''}"
+    return PRELUDE + f'''
+declare <4 x i32> @air.atomic_load_explicit_texture_{kind}.s.v4i32({pre}, i32, i32)
+declare void @air.atomic_store_explicit_texture_{kind}.u.v4i32({pre}, <4 x i32>, i32, i32)
+declare i1 @air.atomic_compare_exchange_weak_explicit_texture_{kind}.s.v4i32({pre}, ptr, <4 x i32>, i32, i32, i32)
+define void @{name}(ptr addrspace(1) %b, ptr addrspace(1) %i) {{
+entry:
+  %e = alloca <4 x i32>, align 16
+  %first = call <4 x i32> @air.atomic_load_explicit_texture_{kind}.s.v4i32({args}, i32 0, i32 3)
+  br label %again
+again:
+  %seen = phi <4 x i32> [ %first, %entry ], [ %now, %again ]
+  store <4 x i32> %seen, ptr %e, align 16
+  %x = extractelement <4 x i32> %seen, i64 0
+  %f = bitcast i32 %x to float
+  %g = fadd float %f, 1.5
+  %h = bitcast float %g to i32
+  %n = insertelement <4 x i32> zeroinitializer, i32 %h, i64 0
+  %done = call i1 @air.atomic_compare_exchange_weak_explicit_texture_{kind}.s.v4i32({args}, ptr %e, <4 x i32> %n, i32 0, i32 0, i32 3)
+  %now = load <4 x i32>, ptr %e, align 16
+  br i1 %done, label %end, label %again
+end:
+  call void @air.atomic_store_explicit_texture_{kind}.u.v4i32({args}, <4 x i32> %now, i32 0, i32 3)
+  store i32 %h, ptr addrspace(1) %b, align 4
+  ret void
+}}
+''' + BUF_META.replace("NAME", name).replace("!2 = !{!3}", "!2 = !{!3, !4}") + \
+        '''!4 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.arg_type_name", !"texture''' + kind + \
+        '''<int, read_write>", !"air.arg_name", !"i"}
+'''
+
+
 # The parameters of a mesh function: an argument buffer of two pointers at [[buffer(0)]] among them.
 MESH_ARGS = PRELUDE + r'''
 %args = type { ptr addrspace(2), ptr addrspace(1) }
@@ -463,6 +522,10 @@ CASES = {
     "quad": ("fs", QUAD, {365: 3}),  # OpGroupNonUniformQuadBroadcast
     "cube_compare": ("fs", CUBE_COMPARE, {89: 1, 90: 1}),  # OpImageSampleDref: ImplicitLod, ExplicitLod
     "read_sampler": ("cs", read_sampler(60), {95: 1}),  # OpImageFetch
+    "read_texbuf": ("cs", READ_TEXBUF, {}),
+    # One OpAtomicLoad 227, OpAtomicStore 228 and OpAtomicCompareExchange 230.
+    **{f"texel_{k}{'_offset' if o else ''}": ("cs", texel_atomics(k, o), {227: 1, 228: 1, 230: 1})
+       for k in ("2d", "2d_array", "3d") for o in (False, True)},
 }
 
 

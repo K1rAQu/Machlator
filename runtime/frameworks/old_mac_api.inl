@@ -140,32 +140,6 @@ long alert(const char* what, const void* title, const void* text) {
     return 1;  // NSAlertDefaultReturn
 }
 
-// ---- files named by an FSRef: 80 bytes, of which a tag and the number of the path are used (FSFindFolder has a tag of its own)
-constexpr uint32_t kPathRefTag = 0x4d4c5270;  // 'MLRp'
-std::mutex g_ref_mtx;
-std::vector<std::string> g_ref_paths;
-int32_t path_make_ref(const char* path, uint8_t* ref, uint8_t* is_folder) {
-    if (!path || !ref) return kParamErr;
-    std::error_code ec;
-    const auto kind = std::filesystem::status(path, ec);
-    if (ec || !std::filesystem::exists(kind)) return -43;  // fnfErr
-    if (is_folder) *is_folder = std::filesystem::is_directory(kind);
-    uint32_t at = 0;
-    {
-        std::lock_guard lock(g_ref_mtx);
-        at = static_cast<uint32_t>(std::find(g_ref_paths.begin(), g_ref_paths.end(), path) - g_ref_paths.begin());
-        if (at == g_ref_paths.size()) g_ref_paths.emplace_back(path);
-    }
-    std::memset(ref, 0, 80);
-    std::memcpy(ref, &kPathRefTag, 4);
-    std::memcpy(ref + 4, &at, 4);
-    return 0;
-}
-std::string path_of_ref(uint32_t at) {
-    std::lock_guard lock(g_ref_mtx);
-    return at < g_ref_paths.size() ? g_ref_paths[at] : std::string();
-}
-
 // ---- the C library
 // get_etext, get_edata, get_end: where the program's segments end, as its file has them (macOS adds no slide either)
 uint64_t segment_end(loader::SymbolResolver& resolver, const char* name) {
@@ -244,7 +218,6 @@ void register_all(loader::SymbolResolver& resolver) {
     reg(cs, "_CSCopyMachineName", []() -> void* { return cf_make_string("Mac"); });
     // an AbsoluteTime is a number of nanoseconds here (mach_timebase_info 1/1)
     reg(cs, "_UpTime", []() -> uint64_t { return darwin_mach_absolute_time(); });
-    reg(cs, "_FSGetVolumeInfo", [](int16_t, uint64_t, int16_t*, uint32_t, void*, void*, void*) -> int32_t { return -35; });  // nsvErr
     // Carbon's processes: this one is the only one
     reg("ApplicationServices", "_GetCurrentProcess", [](uint32_t* number) -> int32_t {
         if (!number) return kParamErr;
@@ -273,17 +246,8 @@ void register_all(loader::SymbolResolver& resolver) {
     reg("libobjc.A.dylib", "_objc_collectingEnabled", []() -> int8_t { return 0; });
     reg(cs, "_UTTypeConformsTo", [](const void* type, const void* to) -> uint8_t {
         if (!type || !to) return 0;
-        const std::string a = cf_string_utf8(type), b = cf_string_utf8(to);
-        return a == b || b == "public.item" || b == "public.data" ||
-               (b == "public.image" && (a == "public.png" || a == "public.jpeg" || a == "public.tiff" || a == "com.microsoft.bmp"));
+        return types::conforms(cf_string_utf8(type), cf_string_utf8(to));
     });
-    reg(cs, "_FSCreateFileUnicode", [](const void*, uint64_t, const char16_t*, uint32_t, const void*, void*, void*) -> int32_t {
-        UE4_ONCE("FSCreateFileUnicode", "files are not made through an FSRef here: afpAccessDenied");
-        return -5000;
-    });
-
-    reg(cs, "_FSPathMakeRef", &path_make_ref);
-
     // Carbon's events: nothing sends them, a handler is taken and never called
     static uint64_t s_target[4];
     reg(carbon, "_GetApplicationEventTarget", []() -> void* { return s_target; });
@@ -366,9 +330,6 @@ void register_all(loader::SymbolResolver& resolver) {
     reg(cg, "_CGWindowListCopyWindowInfo", [](uint32_t, uint32_t) -> void* { return msg(objc::lookup_class("NSMutableArray"), "new"); });
     resolver.register_host_library_symbol(cg, "_kCGWindowOwnerName", new void*(cf_make_string("kCGWindowOwnerName")));
     resolver.register_host_library_symbol(cf, "_NSURLIsRegularFileKey", new void*(cf_make_string("NSURLIsRegularFileKey")));
-    static constexpr const char* kTypes[][2] = {{"_kUTTypeBMP", "com.microsoft.bmp"}, {"_kUTTypeJPEG", "public.jpeg"},
-                                                {"_kUTTypePNG", "public.png"}, {"_kUTTypeTIFF", "public.tiff"}};
-    for (const auto& t : kTypes) resolver.register_host_library_symbol(cs, t[0], new void*(cf_make_string(t[1])));
 
     // what is in the brackets of the text stays as it is written: the arguments behind it are not looked at
     for (const char* name : {"_NSRunAlertPanel", "_NSRunCriticalAlertPanel", "_NSRunInformationalAlertPanel"}) {
@@ -398,11 +359,12 @@ void register_all(loader::SymbolResolver& resolver) {
     });
     reg(cf, "_CFStringCreateWithSubstring", [](void*, const void* s, long at, long length) -> void* {
         if (!s || at < 0 || length < 0 || at + length > msg<long>(s, "length")) return nullptr;
+        objc::AutoreleasePoolScope pool;  // nothing of it stays in the caller's pool
         return msg(msg(s, "substringWithRange:", at, length), "retain");
     });
     reg(cf, "_CFURLGetFSRef", [](const void* url, uint8_t* ref) -> uint8_t {
         const void* const path = url ? msg(url, "path") : nullptr;
-        return path && path_make_ref(cf_string_utf8(path).c_str(), ref, nullptr) == 0;
+        return path && files::make_ref(cf_string_utf8(path).c_str(), ref, nullptr) == 0;
     });
     reg(cf, "_CFRunLoopGetTypeID", []() -> uint64_t {
         auto type_of = reinterpret_cast<uint64_t (*)(const void*)>(s_resolver->find("CoreFoundation", "_CFGetTypeID"));

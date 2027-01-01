@@ -382,7 +382,12 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
         cur.emplace_back(tid, std::move(tc));
     }
     s_prev.swap(next);
-    uint64_t total = 0;
+    uint64_t total = 0, held = 0;
+    std::erase_if(cur, [&](const auto& c) {  // the threads that hold the clock up fill idle time: no work of the game's
+        if (c.second.name.rfind("mlr-hold", 0) != 0) return false;
+        held += c.second.ticks;
+        return true;
+    });
     for (const auto& c : cur) total += c.second.ticks;
     std::sort(cur.begin(), cur.end(), [](const auto& a, const auto& b) { return a.second.ticks > b.second.ticks; });
     const double tick_pct = 100.0 / (static_cast<double>(hz) * secs);  // % of one core per tick
@@ -392,6 +397,10 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
         if (!cur[i].second.ticks) break;
         std::snprintf(buf, sizeof(buf), " %s(%d)=%.0f%%", cur[i].second.name.c_str(), cur[i].first,
                       static_cast<double>(cur[i].second.ticks) * tick_pct);
+        line += buf;
+    }
+    if (held) {
+        std::snprintf(buf, sizeof(buf), " | beside them %.2f cores of idle time filled to hold the clock", static_cast<double>(held) * tick_pct / 100.0);
         line += buf;
     }
     MLR_LOGI(kTag, "CPU threads %.1fs: process %.2f cores over %zu threads | busiest (%% of one core):%s", secs,
@@ -1182,11 +1191,56 @@ void log_gpu_memory(long mem_avail) {
                  states / 1048576.0, static_cast<unsigned long long>(r.made + c.made),
                  static_cast<unsigned long long>(r.reused + c.reused), static_cast<unsigned long long>(r.freed + c.freed));
     }
-    if (const DriverCrowd::Stats dc = g_driver_crowd.stats(); dc.waited_count) {
-        MLR_LOGI(kTag, "Driver's compiler: %u threads in it now, %u at most; %llu compiles of the game's queues waited for "
-                 "their turn, %.1f s in all (up to %u at once now)", dc.inside, dc.most,
-                 static_cast<unsigned long long>(dc.waited_count), static_cast<double>(dc.waited_ns) * 1e-9, dc.limit);
+    if (const DriverCrowd::Stats dc = g_driver_crowd.stats(); dc.waited_count || dc.big_most_kib) {
+        MLR_LOGI(kTag, "Driver's compiler: %u threads in it now, %u at most; %llu compiles waited for their turn, %.1f s in all "
+                 "(up to %u of the game's queues at once now) | very large shaders: %u in it now, for up to %llu MiB, %llu MiB "
+                 "at most; %llu waited for memory, %.1f s in all", dc.inside, dc.most,
+                 static_cast<unsigned long long>(dc.waited_count), static_cast<double>(dc.waited_ns) * 1e-9, dc.limit,
+                 dc.big_inside, static_cast<unsigned long long>(dc.big_kib >> 10),
+                 static_cast<unsigned long long>(dc.big_most_kib >> 10), static_cast<unsigned long long>(dc.room_count),
+                 static_cast<double>(dc.room_ns) * 1e-9);
     }
+}
+
+// Who has the phone's memory: a game that is ended for memory with gigabytes of swap free had its own in GPU memory, which
+// cannot go there, or the kernel had it.
+void log_system_memory() {
+    std::unique_ptr<FILE, int (*)(FILE*)> f(std::fopen("/proc/meminfo", "re"), &std::fclose);
+    if (!f) return;
+    struct Row {
+        const char* name;
+        long kib;
+    } rows[] = {{"MemTotal", 0}, {"MemFree", 0}, {"MemAvailable", 0}, {"Cached", 0}, {"SwapCached", 0}, {"AnonPages", 0},
+                {"Shmem", 0}, {"Slab", 0}, {"KReclaimable", 0}, {"KernelStack", 0}, {"PageTables", 0}, {"VmallocUsed", 0},
+                {"SwapTotal", 0}, {"SwapFree", 0}, {"Mlocked", 0}};
+    char line[160], name[64];
+    while (std::fgets(line, sizeof(line), f.get())) {
+        long v = 0;
+        if (std::sscanf(line, "%63[^:]: %ld", name, &v) != 2) continue;
+        for (Row& r : rows) {
+            if (std::strcmp(r.name, name) == 0) r.kib = v;
+        }
+    }
+    const auto mib = [&rows](const char* n) {
+        for (const Row& r : rows) {
+            if (std::strcmp(r.name, n) == 0) return r.kib >> 10;
+        }
+        return 0L;
+    };
+    const long rest = mib("MemTotal") - mib("MemFree") - mib("Cached") - mib("SwapCached") - mib("AnonPages") - mib("Slab") -
+                      mib("KernelStack") - mib("PageTables") - mib("VmallocUsed");
+    long pools = -1;  // pages of freed dma-bufs the kernel keeps for the next ones
+    if (std::unique_ptr<FILE, int (*)(FILE*)> p(std::fopen("/sys/kernel/dma_heap/total_pools_kb", "re"), &std::fclose); p) {
+        if (std::fscanf(p.get(), "%ld", &pools) != 1) pools = -1;
+    }
+    char kept[64] = "not readable";
+    if (pools >= 0) std::snprintf(kept, sizeof(kept), "%ld", pools >> 10);
+    MLR_LOGI(kTag, "Memory of the phone, MiB: %ld in all | free %ld, available %ld | files %ld (shared memory %ld), programs' own "
+             "%ld, slabs %ld, page tables %ld, vmalloc %ld | the rest %ld: GPU memory, dma-bufs, compressed swap | freed dma-buf pages "
+             "kept by the kernel: %s | kernel memory it can give back %ld | swap %ld of %ld used",
+             mib("MemTotal"), mib("MemFree"), mib("MemAvailable"), mib("Cached"), mib("Shmem"), mib("AnonPages"), mib("Slab"),
+             mib("PageTables"), mib("VmallocUsed"), rest, kept, mib("KReclaimable"), mib("SwapTotal") - mib("SwapFree"),
+             mib("SwapTotal"));
 }
 
 // MemAvailable in KiB, -1 = not known.
@@ -1424,6 +1478,16 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
                  static_cast<unsigned long long>(now[4] - s_prev[4]), static_cast<unsigned long long>(now[5] - s_prev[5]),
                  static_cast<unsigned long long>(cur.frames - prev.frames));
         for (int i = 0; i < 6; ++i) s_prev[i] = now[i];
+        if (enqueue_order::g_used.load(std::memory_order_relaxed) != 0) {
+            static uint64_t s_held = 0, s_forced = 0;
+            const uint64_t held = enqueue_order::g_stat_held.load(std::memory_order_relaxed);
+            const uint64_t forced = enqueue_order::g_stat_forced.load(std::memory_order_relaxed);
+            MLR_LOGI(kTag, "Enqueued order %.1fs: %llu command buffers held until their turn, %llu went before it (a wrong "
+                     "picture is possible)", secs, static_cast<unsigned long long>(held - s_held),
+                     static_cast<unsigned long long>(forced - s_forced));
+            s_held = held;
+            s_forced = forced;
+        }
     }
     {
         // objc_msgSend method cache: slow lookups are cache misses (first call of a class + selector, or after a
@@ -1547,6 +1611,7 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
         // Little left: the freed memory malloc still keeps goes back to the system (purge_malloc_heap).
         if (mem_avail >= 0 && mem_avail < (1024L << 10)) purge_malloc_heap("MemAvailable under 1 GiB", mem_avail >> 10);
         log_gpu_memory(mem_avail);
+        log_system_memory();
         static uint64_t s_prev_tlv = 0;
         static uint64_t s_prev_big_n = 0, s_prev_big_bytes = 0;
         const loader::TlvStats tlv = loader::tlv_stats();

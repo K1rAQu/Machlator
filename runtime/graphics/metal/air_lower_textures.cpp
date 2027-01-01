@@ -1628,6 +1628,7 @@ bool AirLowering::call_texture_atomic_2d(const AirInst& inst, const std::string&
     // air.atomic_fetch_<op>_explicit_texture_2d[_array].u.v4i32(tex, uint2 coord, [uint layer,] value, order, scope)
     // air.atomic_fetch_<op>_explicit_texture_3d.u.v4i32(tex, uint3 coord, value, order, scope): the R32ui alias of
     // binding 5 (until 0.4.6 a stub: UE5's CompositeObjectsIntoPagesCS, virtual shadow maps).
+    // The offset Metal 4's compiler puts in front of the value is in the coordinate by now (air_rt_link.cpp canonical_atomics).
     const bool is_arr = cname.find("texture_2d_array") != std::string::npos;
     const std::string opn = cname.substr(11, cname.find("_explicit") - 11);  // "fetch_add", "exchange", ...
     const bool sgn = cname.find(".s.") != std::string::npos;
@@ -1640,6 +1641,11 @@ bool AirLowering::call_texture_atomic_2d(const AirInst& inst, const std::string&
     else if (opn == "fetch_min") op = sgn ? 236 : 237;
     else if (opn == "fetch_max") op = sgn ? 238 : 239;
     else if (opn == "exchange") op = 229;
+    // MLR_MENDS_BEGIN
+    else if (opn == "load") op = 227;
+    else if (opn == "store") op = 228;
+    else if (opn == "compare_exchange_weak") op = 230;
+    // MLR_MENDS_END
     const size_t val_arg = is_arr ? 3 : 2;
     if (op == 0 || inst.args.size() <= val_arg) {
         fail_reason = "Unsupported call " + cname + " (argc=" + std::to_string(inst.args.size()) + ")";
@@ -1667,6 +1673,12 @@ bool AirLowering::call_texture_atomic_2d(const AirInst& inst, const std::string&
     spv.emit_op(60 /* OpImageTexelPointer */, {spv.type_pointer(11 /* Image */, t_u32), texel, img_ptr, xyz,
                                                spv.const_u32(0)});
     nonuniform(texel, tid32);
+    // MLR_MENDS_BEGIN
+    if (op == 227 || op == 228 || op == 230) {
+        texel_atomic(inst, cname, op, texel, val_arg);
+        return true;
+    }
+    // MLR_MENDS_END
     uint32_t v = get_val(inst.args[val_arg]);
     const AirValue& vv = mod.values[inst.args[val_arg]];
     if (vv.type_id < mod.types.size() && mod.types[vv.type_id].kind == AirType::Vector) {
@@ -1686,6 +1698,76 @@ bool AirLowering::call_texture_atomic_2d(const AirInst& inst, const std::string&
     return true;
 }
 
+// MLR_MENDS_BEGIN
+// The texture atomics that are no fetch-and-modify, on the texel `texel` points to (refused until 0.6.89; first seen in a D3D12
+// layer's kernel that adds floats to an R32 volume in a loop of compare-exchanges):
+//   air.atomic_load_explicit_texture_3d.s.v4i32(tex, coord, order, scope): the texel in the first component
+//   air.atomic_store_explicit_texture_3d.u.v4i32(tex, coord, value, order, scope)
+//   air.atomic_compare_exchange_weak_explicit_texture_3d.s.v4i32(tex, coord, thread expected*, value, order, order of a
+//   failure, scope) -> i1: written; *expected gets what was there. OpAtomicCompareExchange is the strong form, as in atomic_cmpxchg.
+void AirLowering::texel_atomic(const AirInst& inst, const std::string& cname, uint16_t op, uint32_t texel, size_t first_arg) {
+    const uint32_t device = spv.const_u32(1), relaxed = spv.const_u32(0);
+    const auto refuse = [&] {
+        fail_reason = "Unsupported call " + cname + " (argc=" + std::to_string(inst.args.size()) + ")";
+    };
+    const auto first_component = [&](uint32_t vi) {
+        uint32_t v = get_val(vi);
+        const uint32_t ti = mod.values[vi].type_id;
+        const bool vec = ti < mod.types.size() && mod.types[ti].kind == AirType::Vector;
+        const uint32_t from = map_type(vec ? mod.types[ti].elems[0] : ti);
+        if (vec) {
+            const uint32_t x = spv.alloc_id();
+            spv.emit_op(81 /* OpCompositeExtract */, {from, x, v, 0});
+            v = x;
+        }
+        if (from == t_u32) return v;
+        const uint32_t as_uint = spv.alloc_id();
+        spv.emit_op(124 /* OpBitcast */, {t_u32, as_uint, v});
+        return as_uint;
+    };
+    if (op == 227 /* OpAtomicLoad */) {
+        if (inst.val_idx == ~0u) return;
+        const uint32_t zero = spv.const_u32(0), now = spv.alloc_id(), v4 = spv.alloc_id(), carrier = spv.alloc_id();
+        spv.emit_op(op, {t_u32, now, texel, device, relaxed});
+        spv.emit_op(80 /* OpCompositeConstruct */, {t_v4u32, v4, now, zero, zero, zero});
+        spv.emit_op(124 /* OpBitcast */, {t_v4f32, carrier, v4});
+        pack_v4_result(inst, carrier);
+        return;
+    }
+    if (op == 228 /* OpAtomicStore */) {
+        if (inst.args.size() < first_arg + 3) return refuse();
+        spv.emit_op(op, {texel, device, relaxed, first_component(inst.args[first_arg])});
+        return;
+    }
+    if (inst.args.size() < first_arg + 5) return refuse();
+    const auto expected = local_ptrs.find(inst.args[first_arg]);
+    if (expected == local_ptrs.end() || expected->second.storage == kSpvStorageWorkgroup) return refuse();
+    uint32_t ptr = expected->second.spv_ptr, pt = expected->second.elem_spv_type;
+    if (spv.numeric_type_bits(pt) != 32) std::tie(ptr, pt) = first_leaf_ptr(expected->second, 32);
+    if (spv.numeric_type_bits(pt) != 32) return refuse();
+    const uint32_t in = spv.alloc_id();
+    spv.emit_op(61 /* OpLoad */, {pt, in, ptr});
+    uint32_t compared = in;
+    if (pt != t_u32) {
+        compared = spv.alloc_id();
+        spv.emit_op(124 /* OpBitcast */, {t_u32, compared, in});
+    }
+    const uint32_t value = first_component(inst.args[first_arg + 1]), old = spv.alloc_id();
+    spv.emit_op(op, {t_u32, old, texel, device, relaxed, relaxed, value, compared});
+    uint32_t back = old;
+    if (pt != t_u32) {
+        back = spv.alloc_id();
+        spv.emit_op(124 /* OpBitcast */, {pt, back, old});
+    }
+    spv.emit_op(62 /* OpStore */, {ptr, back});
+    if (inst.val_idx == ~0u) return;
+    const uint32_t same = spv.alloc_id();
+    spv.emit_op(170 /* OpIEqual */, {t_bool, same, old, compared});
+    result_of(inst).spv_id = same;
+    result_of(inst).spv_type = t_bool;
+}
+
+// MLR_MENDS_END
 // air.atomic_[fetch_]max / min_explicit_texture_2d[_array].{u,s}.v4i64(tex, uint2 coord, [uint layer,] ulong value,
 // order, scope): Metal's 64-bit texture atomics on an RG32Uint texture read as ulong (UE5 Nanite: MicropolyRasterize
 // and HWRasterizePS write depth << 32 | id into the visibility buffer with atomic_max). The R64_UINT view of the same

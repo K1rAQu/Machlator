@@ -54,6 +54,8 @@ int ocerz_host_code(uint64_t a);
 
 /* copies through the kernel, which answers a bad address with an error; the number of bytes copied */
 size_t ocerz_safe_read(void *to, uint64_t from, size_t n);
+/* the regions of an i386 program's 4 GB, one after the other, in its own addresses (src/mlr_mem.c) */
+int ocerz_window_region(uint64_t *lo, uint64_t *hi, int *prot);
 
 /* ---- host functions the guest may call --------------------------------------------------------------------------- */
 
@@ -163,6 +165,18 @@ void ocerz_guest_leave(void *level);
 _Noreturn void ocerz_guest_land(void *level, const uint64_t regs[8], uint64_t rax, uint64_t rdx);
 uint64_t ocerz_vm_call_sentinel(void);   /* the return address of the outermost frame of a level */
 
+/* i386 programs, whose unwinder is src/m32_unwind.c. A level is a call from the host into the guest. _outer: the level
+ * outside of it and the registers its code had at the call into the host that led here (eax, ecx, edx, ebx, ebp, esp, esi,
+ * edi, eip, the last where that call returns to); NULL for the outermost. _land goes on there with these registers, over the
+ * host's functions in between. _resume: the program has set its registers to those of a frame it had before (longjmp). */
+void *ocerz_level32(void);
+void *ocerz_level32_outer(void *level, uint32_t regs[9]);
+_Noreturn void ocerz_level32_land(void *level, const uint32_t regs[9]);
+void ocerz_level32_resume(struct OcerzCPU *cpu);
+/* set by the runtime: leaves the host's frames on the stack below host_sp, running what they have to clean up, and calls
+ * then(arg), which does not return */
+extern void (*ocerz_unwind_host)(uint64_t host_sp, void (*then)(void *), void *arg);
+
 /* ---- for the runtime, which has the library by its functions ------------------------------------------------------- */
 
 unsigned ocerz_guest_page(uint64_t at);                      /* ocerz_guest_code */
@@ -258,6 +272,10 @@ int ocerz_guest_not_now(int sig, const siginfo_t *info);
 /* What the guest was doing when the host's registers were these (a crash report): 1 with rip and the registers; 2 when it
  * is inside a function of the host, with the place that function returns to; 0 when the thread runs no guest code. */
 int ocerz_guest_state(void *ctx, uint64_t *rip, uint64_t gpr[16]);
+/* The same of an i386 program: its eight registers and the places its functions are at, the innermost first, as addresses
+ * of the program; how many were found. And such a place in words: "file+0x1234", a function of the runtime by its name. */
+int ocerz_m32_calls(void *ctx, uint32_t gpr[8], uint32_t *eip, int max);
+void ocerz_m32_name(uint32_t at, char *out, size_t n);
 
 #ifdef __cplusplus
 }

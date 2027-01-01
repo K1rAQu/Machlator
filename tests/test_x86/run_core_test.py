@@ -64,11 +64,17 @@ def main() -> None:
     exe = OUT / "core_test"
     build([CLANG, "--target=aarch64-linux-android31", "-static", *objs, "-lm", "-o", exe], exe, objs)
     args = " ".join(sys.argv[1:])
-    r = subprocess.run(["wsl", "-e", "bash", "-c",
-                        f"cd {wsl(OUT)} && OCERZ_JIT_CODE_MB=64 {os.environ.get('X86_TEST_ENV', '')} timeout 240 {QEMU} ./core_test ./core_guest {args}"],
-                       capture_output=True, text=True, errors="replace")
-    print(r.stdout[-6000:], r.stderr[-2000:], f"exit {r.returncode}", sep="\n")
-    sys.exit(r.returncode != 0)
+    # ordered loads by ldapur, and as on a processor that is slow with it (jit.c, no_ldapur)
+    def run(env: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["wsl", "-e", "bash", "-c",
+                               f"cd {wsl(OUT)} && OCERZ_JIT_CODE_MB=64 {env} {os.environ.get('X86_TEST_ENV', '')} timeout 240 {QEMU} ./core_test ./core_guest {args}"],
+                              capture_output=True, text=True, errors="replace")
+    kinds = ("", "OCERZ_NO_LDAPUR=1")
+    with cf.ThreadPoolExecutor(2) as pool:
+        runs = list(pool.map(run, kinds))
+    for kind, r in zip(kinds, runs):
+        print(kind, r.stdout[-6000:], r.stderr[-2000:], f"exit {r.returncode}", sep="\n")
+    sys.exit(any(r.returncode for r in runs))
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <tuple>
@@ -21,7 +22,9 @@
 
 namespace machlator::x86 {
 
-enum class Guest : int { kUnknown = 0, kArm64 = 1, kIntel = 2 };
+// kIntel32: a 32-bit Intel program (guest32.cpp). It has a loader of its own and everything it hands over is made callable
+// on its side of the border, so for the runtime it is an arm64 program; only the signatures are noted down for it.
+enum class Guest : int { kUnknown = 0, kArm64 = 1, kIntel = 2, kIntel32 = 3 };
 #if defined(__aarch64__)
 extern std::atomic<Guest> g_guest;
 #else
@@ -30,6 +33,12 @@ inline std::atomic<Guest> g_guest{Guest::kArm64};
 
 // Whether the program is an Intel one. Known before the first image is loaded and the first symbol registered.
 inline bool active() { return g_guest.load(std::memory_order_relaxed) == Guest::kIntel; }
+// The same of either size: whether the signatures of what the program is given are wanted.
+inline bool intel()
+{
+    const Guest guest = g_guest.load(std::memory_order_relaxed);
+    return guest == Guest::kIntel || guest == Guest::kIntel32;
+}
 
 // how the arguments past the named ones are told apart (OCERZ_VA_* of ocerz/mlr.h)
 enum class Varargs : int { kWords = 0, kPrintf = 1, kScanf = 2, kWidePrintf = 3, kObjectFormat = 4, kNilEnded = 5, kJavaSignature = 6 };
@@ -54,12 +63,40 @@ template <typename... A> constexpr int variadic_kind()
         else return static_cast<int>(Varargs::kWords);
     }
 }
-void note(const void* fn, const char* notation, int variadic);
+// Where a pointer argument leads to something of eight bytes that has four in a 32-bit program: four bits for each argument.
+// Of use to guest32.cpp alone; a 64-bit program's pointers need no conversion.
+enum PointerKind : std::uint64_t {
+    kPlainPointer = 0, kPointerOut = 1, kPointersIn = 2, kLongOut = 3, kUnsignedLongOut = 4, kLongsIn = 5, kDoubleOut = 6, kDoublesIn = 7
+};
+template <typename T> constexpr std::uint64_t pointer_kind()
+{
+    if constexpr (!std::is_pointer_v<T>) {
+        return kPlainPointer;
+    } else {
+        using To = std::remove_pointer_t<T>;
+        using V = std::remove_cv_t<To>;
+        constexpr bool in = std::is_const_v<To>;
+        if constexpr (std::is_pointer_v<V>) return in ? kPointersIn : kPointerOut;
+        else if constexpr (std::is_same_v<V, long>) return in ? kLongsIn : kLongOut;
+        else if constexpr (std::is_same_v<V, unsigned long>) return in ? kLongsIn : kUnsignedLongOut;
+        else if constexpr (std::is_same_v<V, double>) return in ? kDoublesIn : kDoubleOut;
+        else return kPlainPointer;
+    }
+}
+template <typename... A> constexpr std::uint64_t pointer_kinds()
+{
+    std::uint64_t all = 0;
+    unsigned at = 0;
+    ((all |= at < 64 ? pointer_kind<std::remove_cv_t<A>>() << at : 0, at += 4), ...);
+    return all;
+}
+void note(const void* fn, const char* notation, int variadic, std::uint64_t pointers);
+std::uint64_t pointers_of(const void* fn);
 const void* guest_callable(const void* fn, const char* notation);
-inline void noted(const void* fn, const char* notation, int variadic = kNotVariadic)
+inline void noted(const void* fn, const char* notation, int variadic = kNotVariadic, std::uint64_t pointers = 0)
 {
     // tables made before main() come while the program is still unknown
-    if (g_guest.load(std::memory_order_relaxed) != Guest::kArm64) [[unlikely]] note(fn, notation, variadic);
+    if (g_guest.load(std::memory_order_relaxed) != Guest::kArm64) [[unlikely]] note(fn, notation, variadic, pointers);
 }
 }  // namespace detail
 
@@ -68,7 +105,7 @@ template <typename R, typename... A>
 inline void* host_fn(R (*fn)(A...))
 {
     if constexpr (std::is_void_v<R> && sizeof...(A) == 0) detail::noted(reinterpret_cast<const void*>(fn), kAnyNotation);
-    else detail::noted(reinterpret_cast<const void*>(fn), notation<R, A...>());
+    else detail::noted(reinterpret_cast<const void*>(fn), notation<R, A...>(), detail::kNotVariadic, detail::pointer_kinds<A...>());
     return reinterpret_cast<void*>(fn);
 }
 // The arguments after the named ones come as the arm64 Mac passes them: in eight-byte slots on the stack. How many there
@@ -92,7 +129,7 @@ template <typename F>
 inline void* host_fn_as(const void* fn)
 {
     []<typename R, typename... A>(const void* f, R (*)(A...)) {
-        detail::noted(f, notation<R, A...>());
+        detail::noted(f, notation<R, A...>(), detail::kNotVariadic, detail::pointer_kinds<A...>());
     }(fn, static_cast<std::add_pointer_t<std::remove_pointer_t<F>>>(nullptr));
     return const_cast<void*>(fn);
 }
@@ -159,6 +196,8 @@ void methods_changed();
 // The folder where translated code is kept for the game's next start (runtime/third_party/aarchx/src/mlr_store.c), before
 // begin(). MACHLATOR_X86_STORE=0: nothing is kept.
 void set_store_dir(const std::string& dir);
+// Whether the file is a program for 32-bit Intel processors and for no other the runtime knows.
+bool is_program32(const std::string& path);
 // Says what the program is. For an Intel one the translator is loaded; false when it is not in this build.
 bool begin(Guest guest);
 
@@ -173,6 +212,8 @@ void register_intel_symbols(loader::SymbolResolver& resolver);
 // those of them that are there handed to the loader. The folder before the game starts; "" = none.
 void set_library_dir(const std::string& dir);
 void add_libraries(loader::DyldRuntime& dyld);
+// The same for 32-bit programs, whose own loader looks there: GNU's and LLVM's C++ libraries (tools/guest32_cxx.py).
+void set_library_dir32(const std::string& dir);
 
 // code of the program: the pages [lo, hi) with the rights it asked for (PROT_*); never executable for the processor
 void set_code(std::uintptr_t lo, std::uintptr_t hi, int prot);
@@ -216,6 +257,10 @@ bool caller_registers(Registers& r);
 bool program_state(void* ucontext, std::uint64_t* rip, std::uint64_t gpr[16]);
 // The same, and which of the two it is: 1 in its own code, 2 in a function it called (rip: where that one returns to), 0.
 int program_place(void* ucontext, std::uint64_t* rip, std::uint64_t gpr[16]);
+// Of a 32-bit program: its registers in the processor's numbering, and where its functions are, the innermost first, as
+// addresses of the program; how many, 0 when this thread runs none of it. The other one says such an address in words.
+int program_calls32(void* ucontext, std::uint32_t gpr[8], std::uint32_t* eip, int max);
+void program_name32(std::uint32_t at, char* out, std::size_t n);
 void translated_code(std::uintptr_t* lo, std::uintptr_t* hi);
 // In a signal handler that stops the thread or runs one of the program's: true when the thread holds a lock of the
 // translator, which whoever sent the signal may need. The handler returns then, and the signal comes again.
@@ -230,6 +275,10 @@ void back_to_parent();
 
 // Runs the program: main(argc, argv, envp, apple), or the start routine of an old one, which reads them off the stack.
 int run_main(std::uintptr_t entry, bool start_routine, int argc, char** argv, char** envp, char** apple);
+// Runs a 32-bit program from its file, after begin(Guest::kIntel32) and every symbol's registration. Most end the process.
+// kNotStarted32: it could not be started, the log says why.
+inline constexpr int kNotStarted32 = -32;  // OCERZ_M32_NOT_STARTED
+int run_program32(loader::SymbolResolver& resolver, const std::string& path, int argc, char** argv, char** envp);
 
 }  // namespace machlator::x86
 

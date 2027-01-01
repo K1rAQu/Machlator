@@ -19,6 +19,8 @@
 #include "ocerz/interp.h"
 #include "ocerz/jit.h"
 #include "ocerz/leaf.h"
+#include "ocerz/m32.h"
+#include "ocerz/m32_port.h"
 #include "ocerz/mem.h"
 #include "ocerz/mlr.h"
 #include "ocerz/vm.h"
@@ -99,6 +101,8 @@ typedef struct Level {
     uint64_t rsp;      /* where the guest's stack pointer is once the function has returned */
     uint64_t save[7];  /* what the outer level's code still needs: kept[] below, and the rest */
     uint64_t rip, jit_fp, cur_rip, slow_op;
+    uint64_t rsi, rdi;   /* i386 functions keep these too (ocerz_vm_call32) */
+    uint8_t ftop;        /* and the x87 stack */
     uint64_t jit_mark;
     Jump jump;
 } Level;
@@ -343,6 +347,32 @@ void ocerz_vm_adopt(OcerzVM *vm)
     tier_start(vm);
 }
 
+/* the memory of a thread's guest stack: *lo becomes its guest address */
+static char *stack_map(size_t len, size_t guard, uint64_t *lo)
+{
+    char *map;
+    if (m32_active) {   /* in the window of an i386 program */
+        *lo = ocerz_map_anywhere(len, PROT_READ | PROT_WRITE);
+        if (!*lo)
+            return MAP_FAILED;
+        map = ocerz_g2h(*lo);
+    } else {
+        map = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        *lo = (uint64_t)(uintptr_t)map;
+    }
+    if (map != MAP_FAILED)
+        mprotect(map, guard, PROT_NONE);
+    return map;
+}
+
+static void stack_unmap(void *map, size_t len)
+{
+    if (m32_active)
+        ocerz_unmap(ocerz_h2g(map), len);
+    else
+        munmap(map, len);
+}
+
 static void thread_end(void *p)
 {
     Thread *t = p;
@@ -360,7 +390,7 @@ static void thread_end(void *p)
         syscall(SYS_timer_delete, t->tier_timer);
     if (t->sig_map && sigaltstack(&t->sig_before, NULL) == 0)
         munmap(t->sig_map, SIG_STACK + 0x4000);
-    munmap(t->map, t->map_len);
+    stack_unmap(t->map, t->map_len);
     free(t);
 }
 
@@ -387,22 +417,24 @@ OcerzCPU *ocerz_thread_attach(OcerzVM *vm)
         size = 1u << 20;
     if (size > 64u << 20)
         size = 64u << 20;
+    if (m32_active)   /* 4 GB hold everything the program has; one that asks for more gets a stack of its own (src/m32_thread.c) */
+        size = 0x1f0000;
     size = (size + page - 1) & ~(page - 1);
     const size_t len = page + size + block;
-    char *map = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    uint64_t lo;
+    char *map = stack_map(len, page, &lo);
     Thread *t = NULL;
     if (map == MAP_FAILED || posix_memalign((void **)&t, 64, sizeof *t) != 0) {
         if (map != MAP_FAILED)
-            munmap(map, len);
+            stack_unmap(map, len);
         ocerz_mlr_logf("no memory for a thread's guest stack (%zu bytes)", len);
         return NULL;
     }
-    mprotect(map, page, PROT_NONE);
     memset(t, 0, sizeof *t);
     t->thread = pthread_self();
     t->map = map;
     t->map_len = len;
-    t->lo = (uint64_t)(uintptr_t)map + page;
+    t->lo = lo + page;
     t->hi = t->lo + size;
     OcerzCPU *cpu = &t->cpu;
     cpu->vm = vm;
@@ -417,8 +449,14 @@ OcerzCPU *ocerz_thread_attach(OcerzVM *vm)
     /* %fs is nothing on macOS; code made for Linux (GNU's C++ library, tools/build_gnu_cxx.py) reads its stack guard there */
     static uint64_t nothing[16];
     cpu->fs_base = (uint64_t)(uintptr_t)nothing;
-    ocerz_st(cpu->gs_base, 8, cpu->gs_base);
+    ocerz_st(cpu->gs_base, m32_active ? 4 : 8, cpu->gs_base);
     cpu->gpr[OCERZ_RSP] = t->hi - 16;
+    if (m32_active) {   /* %gs of an i386 thread is its specific data, 4 bytes to a key (m32_tsd_set) */
+        cpu->fs_base = 0;
+        cpu->mode32 = 1;
+        cpu->cs_sel = M32_CS;
+        cpu->seg_sel[OCERZ_SREG_CS] = M32_CS;
+    }
 
     ocerz_lock(&g_threads_lock);
     t->next = g_threads;
@@ -519,9 +557,10 @@ static void fatal(OcerzCPU *cpu)
                        (unsigned long long)(i + 1 < n ? rips[i + 1] : 0), (unsigned long long)(i + 2 < n ? rips[i + 2] : 0),
                        (unsigned long long)(i + 3 < n ? rips[i + 3] : 0));
     uint64_t fp = cpu->gpr[OCERZ_RBP];
-    for (int i = 0; i < 24 && ocerz_addr_readable(fp) && ocerz_addr_readable(fp + 8); i++) {
-        ocerz_mlr_logf("  called from 0x%llx", (unsigned long long)ocerz_ld(fp + 8, 8));
-        const uint64_t up = ocerz_ld(fp, 8);
+    const int word = cpu->mode32 ? 4 : 8;
+    for (int i = 0; i < 24 && ocerz_addr_readable(fp) && ocerz_addr_readable(fp + (uint64_t)word); i++) {
+        ocerz_mlr_logf("  called from 0x%llx", (unsigned long long)ocerz_ld(fp + (uint64_t)word, word));
+        const uint64_t up = ocerz_ld(fp, word);
         if (up <= fp)
             break;
         fp = up;
@@ -541,7 +580,7 @@ static int step(OcerzVM *vm, OcerzCPU *cpu)
     return r;
 }
 
-static void run(OcerzVM *vm, OcerzCPU *cpu, Level *lv)
+static inline __attribute__((always_inline)) void run_until(OcerzVM *vm, OcerzCPU *cpu, Level *lv, uint64_t until)
 {
     lv->jit_mark = ocerz_jit_thread_mark();
     const int back = jump_set(&lv->jump);
@@ -562,7 +601,7 @@ static void run(OcerzVM *vm, OcerzCPU *cpu, Level *lv)
     for (;;) {
         if (__builtin_expect(r == OCERZ_STEP_FATAL, 0))
             fatal(cpu);
-        if (cpu->rip == RETURNED)
+        if (cpu->rip == until)
             return;
         t_rips[t_nrips++ & 31] = cpu->rip;
         if (__builtin_expect(cpu->interp_once, 0)) {
@@ -575,6 +614,8 @@ static void run(OcerzVM *vm, OcerzCPU *cpu, Level *lv)
             r = step(vm, cpu);
     }
 }
+
+static void run(OcerzVM *vm, OcerzCPU *cpu, Level *lv) { run_until(vm, cpu, lv, RETURNED); }
 
 static const uint8_t kept[7] = { OCERZ_RSP, OCERZ_RBP, OCERZ_RBX, OCERZ_R12, OCERZ_R13, OCERZ_R14, OCERZ_R15 };
 
@@ -635,6 +676,63 @@ int ocerz_vm_call_abi(OcerzVM *vm, uint64_t func, OcerzGuestCall *call, uint64_t
     call->xmm1 = cpu->xmm[1].lo;
     level_leave(&lv);
     return OCERZ_OK;
+}
+
+/* The same for an i386 function: its arguments are the words of call->stack, its result EAX and EDX, and what it left
+ * on the x87 stack as call->xmm0, a double. */
+int ocerz_vm_call32(OcerzVM *vm, uint32_t func, OcerzGuestCall *call, uint32_t stack_top, uint32_t sentinel)
+{
+    OcerzCPU *cpu = t_cpu;
+    Level lv;
+    level_enter(&lv, cpu);
+    lv.rsi = cpu->gpr[OCERZ_RSI];
+    lv.rdi = cpu->gpr[OCERZ_RDI];
+    lv.ftop = cpu->ftop;
+
+    uint32_t sp = ((stack_top & ~15u) - 4 * (uint32_t)call->nstack) & ~15u;
+    for (int i = 0; i < call->nstack; i++)
+        m32_wr(sp + 4 * (uint32_t)i, (uint32_t)call->stack[i]);
+    lv.rsp = sp;
+    sp -= 4;
+    m32_wr(sp, sentinel);
+    cpu->gpr[OCERZ_RSP] = sp;
+    cpu->rip = func;
+    t_level = &lv;
+    run_until(vm, cpu, &lv, sentinel);
+    call->rax = (uint32_t)cpu->gpr[OCERZ_RAX];
+    call->rdx = (uint32_t)cpu->gpr[OCERZ_RDX];
+    if (cpu->ftop != lv.ftop) {
+        memcpy(&call->xmm0, &cpu->fpr[cpu->ftop & 7], 8);
+        cpu->ftop = lv.ftop;
+    }
+    cpu->gpr[OCERZ_RSI] = lv.rsi;
+    cpu->gpr[OCERZ_RDI] = lv.rdi;
+    level_leave(&lv);
+    return OCERZ_OK;
+}
+
+/* An i386 program from cpu->rip on, whose stack is there already. It ends with the process, by exit(), unless the
+ * function it began with is left by pthread_exit (src/m32_thread.c). */
+int ocerz_vm_run(OcerzVM *vm)
+{
+    OcerzCPU *cpu = t_cpu;
+    Level lv;
+    level_enter(&lv, cpu);
+    lv.rsp = cpu->gpr[OCERZ_RSP];
+    cpu->rip = lv.rip;
+    t_level = &lv;
+    run_until(vm, cpu, &lv, M32_TRAP(M32_ID_SENTINEL));
+    const int code = (int)cpu->gpr[OCERZ_RAX];
+    level_leave(&lv);
+    return vm->exited ? vm->exit_code : code;
+}
+
+void ocerz_vm_set_main_stack(uint64_t lo, uint64_t hi)
+{
+    if (t_thread) {
+        t_thread->lo = lo;
+        t_thread->hi = hi;
+    }
 }
 
 uint64_t ocerz_vm_call(OcerzVM *vm, uint64_t func, const uint64_t *args, int nargs, uint64_t stack_top)
@@ -743,6 +841,78 @@ void ocerz_guest_land(void *level, const uint64_t regs[8], uint64_t rax, uint64_
     cpu->gpr[OCERZ_RAX] = rax;
     cpu->gpr[OCERZ_RDX] = rdx;
     jump_go(&lv->jump, BACK_JUMPED);
+}
+
+/* ---- the same for i386 programs ----------------------------------------------------------------------------------------------
+ *
+ * Their C++ library is their own, and so is the unwinder (src/m32_unwind.c), which goes over the guest's stack. Where a call
+ * from the host ends, it goes on in the level outside of it; the host's functions in between are left by the runtime's
+ * unwinder, so that what they hold is given back. Registers in the order of Darwin's i386 tables: eax, ecx, edx, ebx, ebp,
+ * esp, esi, edi, eip.
+ */
+void (*ocerz_unwind_host)(uint64_t host_sp, void (*then)(void *), void *arg);
+
+void *ocerz_level32(void) { return t_level; }
+
+void *ocerz_level32_outer(void *level, uint32_t regs[9])
+{
+    const Level *lv = level;
+    if (!lv || !lv->prev)
+        return NULL;
+    const uint32_t esp = (uint32_t)lv->save[0];
+    if (!ocerz_addr_readable(esp))
+        return NULL;
+    const uint32_t r[9] = { 0, 0, 0, (uint32_t)lv->save[2], (uint32_t)lv->save[1], esp + 4, (uint32_t)lv->rsi, (uint32_t)lv->rdi,
+                            m32_rd(esp) };
+    memcpy(regs, r, sizeof r);
+    return lv->prev;
+}
+
+static __thread struct { Level *level; uint32_t regs[9]; } t_land32;
+
+static void land32(void *unused)
+{
+    static const uint8_t gpr[8] = { OCERZ_RAX, OCERZ_RCX, OCERZ_RDX, OCERZ_RBX, OCERZ_RBP, OCERZ_RSP, OCERZ_RSI, OCERZ_RDI };
+    (void)unused;
+    Level *lv = t_land32.level;
+    OcerzCPU *cpu = lv->cpu;
+    t_level = lv;
+    for (int i = 0; i < 8; i++)
+        cpu->gpr[gpr[i]] = t_land32.regs[i];
+    cpu->rip = t_land32.regs[8];
+    ocerz_afp_guest();
+    ocerz_apply_mxcsr_round(cpu->mxcsr);
+    jump_go(&lv->jump, BACK_JUMPED);
+}
+
+void ocerz_level32_land(void *level, const uint32_t regs[9])
+{
+    t_land32.level = level;
+    memcpy(t_land32.regs, regs, sizeof t_land32.regs);
+    const int over = level != t_level;
+    while (t_level != level) {   /* before their stack is used by what the host's functions clean up */
+        t_level->cpu->ftop = t_level->ftop;
+        level_leave(t_level);
+    }
+    if (over && ocerz_unwind_host)
+        ocerz_unwind_host((uint64_t)(uintptr_t)level, land32, NULL);
+    land32(NULL);
+    __builtin_unreachable();
+}
+
+void ocerz_level32_resume(OcerzCPU *cpu)
+{
+    const uint64_t esp = cpu->gpr[OCERZ_RSP];
+    const Thread *t = t_thread;
+    Level *lv = t_level;
+    while (lv && lv->prev && esp > lv->rsp && esp <= t->hi && lv->rsp >= t->lo && lv->rsp <= t->hi)
+        lv = lv->prev;
+    if (lv == t_level)
+        return;
+    const uint32_t regs[9] = { (uint32_t)cpu->gpr[OCERZ_RAX], (uint32_t)cpu->gpr[OCERZ_RCX], (uint32_t)cpu->gpr[OCERZ_RDX],
+                               (uint32_t)cpu->gpr[OCERZ_RBX], (uint32_t)cpu->gpr[OCERZ_RBP], (uint32_t)esp,
+                               (uint32_t)cpu->gpr[OCERZ_RSI], (uint32_t)cpu->gpr[OCERZ_RDI], (uint32_t)cpu->rip };
+    ocerz_level32_land(lv, regs);
 }
 
 /* ---- setjmp and longjmp ------------------------------------------------------------------------------------------------------ */
@@ -860,9 +1030,10 @@ int ocerz_vm_fault(int sig, siginfo_t *si, void *ctx)
     if (!vm || !vm->jit || !ctx || (sig != SIGSEGV && sig != SIGBUS))
         return 0;
     mcontext_t *mc = OCERZ_MC((ucontext_t *)ctx);
-    const uint64_t pc = ocerz_uc_pc(mc), addr = (uint64_t)(uintptr_t)si->si_addr, esr = ocerz_uc_esr(mc);
+    const uint64_t pc = ocerz_uc_pc(mc), at = (uint64_t)(uintptr_t)si->si_addr, esr = ocerz_uc_esr(mc);
+    const uint64_t addr = at - ocerz_guest_base;   /* the program's address of it: the same one but for i386 programs */
     const uint32_t ec = (uint32_t)(esr >> 26) & 0x3f;
-    const int fetch = ec == 0x20 || ec == 0x21 || pc == addr;
+    const int fetch = ec == 0x20 || ec == 0x21 || pc == at;
     const int write = !fetch && (esr & (1u << 6));
     const int unaligned = sig == SIGBUS && si->si_code == BUS_ADRALN;
     if (ocerz_jit_decode_recover) {
@@ -890,7 +1061,7 @@ int ocerz_vm_fault(int sig, siginfo_t *si, void *ctx)
     }
 
     /* the program wrote where code of it has been translated from */
-    if (write) {
+    if (write && addr < ocerz_arena_hi) {
         static __thread uint64_t again;
         static __thread int times;
         const int armed = ocerz_mem_exec_write_fault(addr);
@@ -909,7 +1080,7 @@ int ocerz_vm_fault(int sig, siginfo_t *si, void *ctx)
 
     if (in_jit) {
         const uint32_t word = *(const uint32_t *)(uintptr_t)pc;
-        if ((word & 0xffff83e0u) == 0xa9bf03e0u && addr - (ocerz_uc_sp(mc) - 16) < 32) {
+        if ((word & 0xffff83e0u) == 0xa9bf03e0u && at - (ocerz_uc_sp(mc) - 16) < 32) {
             /* no room on the host's stack for another return address: from the loop on there is */
             if (!recover(vm, mc, hpc, cpu))
                 return 0;
@@ -940,7 +1111,7 @@ int ocerz_vm_fault(int sig, siginfo_t *si, void *ctx)
     }
 
     /* host code called one of the program's functions by its address */
-    if (fetch && pc == addr && ocerz_guest_code(addr)) {
+    if (fetch && pc == at && !ocerz_guest_base && ocerz_guest_code(addr)) {
         const uint64_t to = ocerz_guest_any(addr, ocerz_uc_lr(mc));
         if (to) {
             ocerz_uc_set_pc(mc, to);
@@ -1089,6 +1260,6 @@ int ocerz_guest_state(void *ctx, uint64_t *rip, uint64_t gpr[16])
         return 1;
     /* inside a host function: the registers a function keeps, and the place it returns to */
     memcpy(gpr, cpu->gpr, sizeof cpu->gpr);
-    *rip = ocerz_addr_readable(cpu->gpr[OCERZ_RSP]) ? ocerz_ld(cpu->gpr[OCERZ_RSP], 8) : cpu->rip;
+    *rip = ocerz_addr_readable(cpu->gpr[OCERZ_RSP]) ? ocerz_ld(cpu->gpr[OCERZ_RSP], cpu->mode32 ? 4 : 8) : cpu->rip;
     return 2;
 }

@@ -545,12 +545,24 @@ void register_core_haptics(loader::SymbolResolver& resolver) {
     });
 
     // --- CHHapticEventParameter / CHHapticDynamicParameter ---
+    static void (*const hold_id)(ParamObj*, void*) = +[](ParamObj* p, void* id) {
+        if (id) objc::retain_object(static_cast<objc::ObjcObject*>(id));
+        p->id = id;
+        objc::set_object_dtor(p, +[](objc::ObjcObject* o) {
+            if (void* const held = static_cast<ParamObj*>(o)->id) objc::release_object(static_cast<objc::ObjcObject*>(held));
+        });
+    };
+    // Whoever takes one of these copies what it says: the program's pools may have them (Lies of P makes 2000 to 3700
+    // parameters a minute, and none was ever freed).
+    if (objc::pool_rules()) {
+        for (ObjcClass* c : {cls_event, cls_eparam, cls_dparam}) objc::set_pool_managed(c, true);
+    }
     M(cls_eparam, "initWithParameterID:value:", +[](ParamObj* p, SEL, void* id, float v) -> void* {
-        if (p) { p->id = id; p->value = v; }
+        if (p) { hold_id(p, id); p->value = v; }
         return p;
     });
     M(cls_dparam, "initWithParameterID:value:relativeTime:", +[](ParamObj* p, SEL, void* id, float v, double t) -> void* {
-        if (p) { p->id = id; p->value = v; p->time = t; }
+        if (p) { hold_id(p, id); p->value = v; p->time = t; }
         return p;
     });
     for (ObjcClass* c : {cls_eparam, cls_dparam}) {

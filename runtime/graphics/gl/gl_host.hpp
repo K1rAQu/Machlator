@@ -46,6 +46,8 @@ constexpr EGLenum EGL_OPENGL_API = 0x30A2;
 constexpr EGLint EGL_CONTEXT_MAJOR_VERSION = 0x3098;
 constexpr EGLint EGL_CONTEXT_MINOR_VERSION = 0x30FB;
 constexpr EGLint EGL_CONTEXT_OPENGL_PROFILE_MASK = 0x30FD;
+constexpr EGLint EGL_CONTEXT_RELEASE_BEHAVIOR_KHR = 0x2097;
+constexpr EGLint EGL_CONTEXT_RELEASE_BEHAVIOR_NONE_KHR = 0;
 constexpr EGLint EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT = 0x0001;
 constexpr EGLint EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT = 0x0002;
 constexpr EGLint EGL_CONTEXT_FLAGS_KHR = 0x30FC;
@@ -122,6 +124,7 @@ struct Egl {
     bool surfaceless = false;   // EGL_KHR_surfaceless_context: a context current without a drawable
     bool colorspace = false;    // EGL_KHR_gl_colorspace: sRGB pbuffers
     bool dma_buf = false;       // EGL_EXT_image_dma_buf_import(_modifiers)
+    bool flush_control = false;  // EGL_KHR_context_flush_control: a context is left without a flush (hand_over)
 
     void* (*GetProcAddress)(const char*) = nullptr;
     EGLint (*GetError)() = nullptr;

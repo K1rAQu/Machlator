@@ -72,6 +72,25 @@ inline void encode_named_stub(uint32_t out[8], uint64_t name, uint64_t fn) {
     std::memcpy(&out[6], &fn, sizeof(fn));
 }
 
+// The same two for the code of an Intel program, which the translator reads.
+constexpr size_t kX86JumpBytes = 14;
+constexpr size_t kX86NamedStubBytes = 24;
+
+// jmp *(%rip) ; .quad target
+inline void encode_x86_jump(uint8_t out[kX86JumpBytes], uint64_t target) {
+    constexpr uint8_t kJump[6] = {0xFF, 0x25, 0, 0, 0, 0};
+    std::memcpy(out, kJump, sizeof(kJump));
+    std::memcpy(out + sizeof(kJump), &target, sizeof(target));
+}
+
+// movabs $name, %rdi ; jmp *(%rip) ; .quad fn
+inline void encode_x86_named_stub(uint8_t out[kX86NamedStubBytes], uint64_t name, uint64_t fn) {
+    out[0] = 0x48;
+    out[1] = 0xBF;
+    std::memcpy(out + 2, &name, sizeof(name));
+    encode_x86_jump(out + 10, fn);
+}
+
 // One entry point of the image: several exported names may be one function (vkCmdDrawIndirectCount, ...KHR, ...AMD).
 struct Entry {
     uint64_t off = 0;                 // from the image's base

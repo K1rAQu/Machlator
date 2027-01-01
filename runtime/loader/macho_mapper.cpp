@@ -967,9 +967,14 @@ void LoadedImage::run_initializers() {
     };
 
     boot::phase(boot::Phase::kRunningInitializers, dylib_basename(parsed.path).c_str());
-    // 1. __mod_init_func (64-bit pointers)
-    for (const char* seg_name : {"__DATA_CONST", "__DATA"}) {
-        if (const auto* sec = parsed.find_section(seg_name, "__mod_init_func"); sec && section_inside(sec)) {
+    // 1. Pointers to functions: a section of that type in any segment, as dyld goes by the type and not by the names. Up to
+    // 0.6.81 only __DATA_CONST and __DATA were looked into; a packed library has segments without a name, its code was never
+    // unpacked, and the first call into it met zeros (Unturned's BEClient_x64.dylib).
+    constexpr uint32_t kSectionType = 0xFF, kInitializers = 0x9;  // S_MOD_INIT_FUNC_POINTERS
+    for (const ParsedSegment& seg : parsed.segments) {
+        for (const ParsedSection& section : seg.sections) {
+            const ParsedSection* const sec = &section;
+            if ((sec->flags & kSectionType) != kInitializers || !section_inside(sec)) continue;
             auto* fns = reinterpret_cast<uintptr_t*>(vm_to_host(sec->addr));
             size_t count = sec->size / sizeof(uintptr_t);
             for (size_t i = 0; i < count; ++i) {

@@ -63,6 +63,10 @@ public:
         void (*discard)(Result value);                 // the owner went away while it was being built
         void (*start_threads)(CompilePool& pool);      // at the first background build: threads that call work()
         bool (*spare_time)() = nullptr;                // may a build nobody asked for run now? null = yes; under the pool's lock
+        // May this build begin now? null = yes; under the pool's lock. One that may not stays in its queue, and the threads do
+        // the others: four of six stood for half a minute before the compiler, waiting for memory for the largest shaders of
+        // Resident Evil Requiem, while 80 pipelines were queued (log 234544, 2026-12-31). Not asked for what a pass needs.
+        bool (*may_begin)(const Build& build) = nullptr;
     };
     struct Stats {
         std::atomic<uint64_t> submitted{0}, by_pool{0}, by_caller{0}, orphaned{0};
@@ -70,6 +74,7 @@ public:
         std::atomic<uint64_t> stood_ns{0};  // all the time inside wait() and wait_all(): such waits and builds done there
         std::atomic<uint32_t> queued{0}, wanted{0}, running{0};  // now; wanted = those with a rank above kCreated
         std::atomic<uint32_t> waiting{0};                        // threads inside wait() now
+        std::atomic<uint32_t> awaited{0};                        // of them: not building themselves, but waiting for a thread that does
         std::atomic<uint32_t> max_queued{0};
         // Of those a draw was left out for: how many are there now, and the time from the first such draw until then.
         std::atomic<uint64_t> wanted_done{0}, wanted_ns{0}, wanted_max_ns{0};
@@ -78,6 +83,7 @@ public:
         std::atomic<uint64_t> aside{0}, aside_wanted{0}, aside_built{0}, aside_gone{0};
         std::atomic<uint32_t> aside_now{0};
         std::atomic<uint64_t> beside{0};  // begun beside builds that took long, because they are much smaller
+        std::atomic<uint32_t> held{0};    // of those queued: may not begin now (Hooks::may_begin), as last seen
     };
     Stats stats;
 
@@ -127,9 +133,17 @@ public:
         return l;
     }
 
-    // Builds queued or begun.
+    // Builds queued or begun, without those that may not begin now.
     uint32_t unfinished() const {
-        return stats.queued.load(std::memory_order_relaxed) + stats.running.load(std::memory_order_relaxed);
+        const uint32_t queued = stats.queued.load(std::memory_order_relaxed), held = stats.held.load(std::memory_order_relaxed);
+        return (queued > held ? queued - held : 0) + stats.running.load(std::memory_order_relaxed);
+    }
+    // May the slot's build not begin now? Nobody should wait long for that one.
+    bool held(const Slot& slot) {
+        if (!slot.pending() || stats.held.load(std::memory_order_relaxed) == 0) return false;
+        std::lock_guard lock(mtx_);
+        const Job* job = job_of(slot);
+        return job && job->held;
     }
     bool busy() const { return unfinished() != 0; }
 
@@ -201,9 +215,11 @@ public:
         bool waited = false;
         for (size_t i = 0; i < n; ++i) {
             if (!slots[i]->pending()) continue;
+            if (!waited) stats.awaited.fetch_add(1, std::memory_order_relaxed);
             waited = true;
             done_cv_.wait(lock, [slot = slots[i]] { return !slot->pending(); });
         }
+        if (waited) stats.awaited.fetch_sub(1, std::memory_order_relaxed);
         stats.waiting.store(--waiting_, std::memory_order_relaxed);
         // The thread that does those set aside does none while somebody waits here, and nobody else tells it of the end.
         if (!waiting_ && !queue(BuildRank::kAside).empty()) work_cv_.notify_all();
@@ -301,6 +317,7 @@ public:
                 q.clear();
             }
             note_sizes();
+            stats.held.store(held_ = 0, std::memory_order_relaxed);
             for (Job* job : dropped) job->slot->job.store(nullptr, std::memory_order_release);
             work_cv_.notify_all();
             done_cv_.notify_all();
@@ -322,6 +339,7 @@ private:
         void* owner = nullptr;
         bool running = false;
         bool spare = false;  // begun in spare time: nobody has asked for it
+        bool held = false;   // Hooks::may_begin said no when it was asked last
         std::chrono::steady_clock::time_point wanted_at{};  // the first draw left out for want of it; zero = none
         std::chrono::steady_clock::time_point begun_at{};
     };
@@ -375,9 +393,18 @@ private:
         if (n < usual_ || least == UINT64_MAX) return {};
         return {least / 2, n == lanes_.size()};
     }
+    bool may_begin(Job* job) {
+        set_held(job, hooks_.may_begin && !hooks_.may_begin(job->build));
+        return !job->held;
+    }
+    void set_held(Job* job, bool held) {
+        if (job->held == held) return;
+        job->held = held;
+        stats.held.store(held ? ++held_ : --held_, std::memory_order_relaxed);
+    }
     // `under`: only one of a known size below that, but for what a pass needs; 0 = any.
     Job* next_job(uint64_t under = 0) {
-        const auto fits = [under](const Job* job) { return under == 0 || (job->size != 0 && job->size < under); };
+        const auto fits = [this, under](Job* job) { return (under == 0 || (job->size != 0 && job->size < under)) && may_begin(job); };
         if (auto& needed = queue(BuildRank::kNeeded); !needed.empty()) return needed.front();
         if (auto& wanted = queue(BuildRank::kWanted); !wanted.empty()) {
             Job* best = nullptr;
@@ -391,11 +418,11 @@ private:
                     u = job->slot->asks.load(std::memory_order_relaxed);
                     job->slot->asks.store(static_cast<uint32_t>(u / 2), std::memory_order_relaxed);
                 }
-                if (!fits(job) || (best && u <= most)) continue;
+                if ((best && u <= most) || !fits(job)) continue;
                 best = job;
                 most = u;
             }
-            if (best || !under) return best;
+            if (best) return best;
         }
         auto& created = queue(BuildRank::kCreated);
         const auto it = std::find_if(created.begin(), created.end(), fits);
@@ -427,6 +454,7 @@ private:
     }
     void take_out(Job* job) {
         remove(queue(job->slot->rank.load(std::memory_order_relaxed)), job);
+        set_held(job, false);
         note_sizes();
     }
     void begin(Job* job) {
@@ -499,6 +527,7 @@ private:
     std::chrono::nanoseconds long_ = std::chrono::seconds(1);
     uint32_t spare_left_ = 0, spare_most_ = 0;  // builds of those set aside that may still be done in spare time
     uint32_t waiting_ = 0;  // threads inside wait()
+    uint32_t held_ = 0;     // jobs with `held`
     uint32_t usual_ = UINT32_MAX, most_ = UINT32_MAX, ahead_ = UINT32_MAX;
     std::atomic<bool> hurry_{false};
     bool started_ = false, stopped_ = false;

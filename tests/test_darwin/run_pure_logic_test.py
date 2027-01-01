@@ -45,7 +45,7 @@ def this_returned() -> bool:
     wrapped_macro = wrapper is not None and "returning_this<" in wrapper.group(0)
     total, bad = 0, []
     for path, text in texts.items():
-        for m in re.finditer(r'\b(\w+)\(\s*(?:"_ZN\w+",\s*)?"(__ZN\w*?[CD][12][EI]\w*)"\s*(?:,\s*([^;]+?))?\);?\s*\n', text):
+        for m in re.finditer(r'\b(\w+)\(\s*(?:"_ZN\w+"(?:\s+MLR_MBSTATE\s+"\w+")?,\s*)?"(__ZN\w*?[CD][12][EI]\w*)"\s*(?:,\s*([^;]+?))?\);?\s*\n', text):
             macro, name, target = m.groups()
             total += 1
             if macro == "MLR_CXX_THIS":

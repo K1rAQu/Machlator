@@ -293,6 +293,10 @@ uint16_t cf_string_unit(const void* s, uint64_t i);
 inline constexpr double kReferenceDateUnix = 978307200.0;
 double reference_date_now();
 void* cf_make_string(const std::string& utf8);  // new host NSString, +1
+// The same for a method that hands a string out at +0, with the pool's rules on (objc::set_pool_rules); +1 with them off.
+void* cf_made_text(const std::string& utf8);    // made for this very call: the caller's pool has it
+void* cf_stored_text(const std::string& utf8);  // the asked object's own: one per text, for the whole run
+void* cf_given_to_pool(void* obj);              // any object made for this call
 // What the NSDictionary / CFDictionary shims store `key` under: a string's contents, any other object by identity
 // (Foundation would use -isEqual: / -hash; the game's keys are strings, others are logged once per class).
 std::string cf_dictionary_key(const void* key);  // numbers by value

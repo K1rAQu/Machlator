@@ -718,7 +718,7 @@ int frame_personality(int, int actions, uint64_t cls, void* exception, void* con
     auto* const exc = static_cast<_Unwind_Exception*>(exception);
     void* level = nullptr;
     uint64_t regs[8];
-    if (!g_lib.frame_of(_Unwind_GetCFA(ctx), &level, regs)) return _URC_CONTINUE_UNWIND;
+    if (!g_lib.frame_of || !g_lib.frame_of(_Unwind_GetCFA(ctx), &level, regs)) return _URC_CONTINUE_UNWIND;
     Frame fr;
     for (int i = 0; i < 8; ++i) fr.r[kKept[i]] = regs[i];
     const bool search = actions & _UA_SEARCH_PHASE;
@@ -777,12 +777,9 @@ void add_unwind_image(UnwindImage image)
     g_image_count.store(n + 1, std::memory_order_release);
 }
 
-void start_exceptions(const FrameLibrary& library)
+namespace {
+void describe_translated_code(const FrameLibrary& library)
 {
-    g_lib = library;
-    *library.personality = frame_personality;
-    *library.rbp_frame = rbp_frame;
-
     // Every block of translated code has the same frame, found by x29 (ocerz_jit_arena): one description for all of it.
     static std::vector<uint8_t> text;
     const auto bytes = [&](std::initializer_list<unsigned> v) {
@@ -821,6 +818,45 @@ void start_exceptions(const FrameLibrary& library)
     }
     ends(fde);
     loader::add_code_unwind(library.lo, library.hi - library.lo, reinterpret_cast<uintptr_t>(text.data()) + fde);
+}
+
+struct Leaving {
+    _Unwind_Exception exception;
+    uint64_t host_sp;
+    void (*then)(void*);
+    void* arg;
+};
+_Unwind_Reason_Code leave_until(int, _Unwind_Action actions, _Unwind_Exception_Class, _Unwind_Exception*, _Unwind_Context* context, void* p)
+{
+    const auto* const l = static_cast<const Leaving*>(p);
+    if (!(actions & _UA_END_OF_STACK) && _Unwind_GetCFA(context) <= l->host_sp) return _URC_NO_REASON;
+    const auto then = l->then;
+    void* const arg = l->arg;
+    delete l;
+    then(arg);
+    return _URC_NORMAL_STOP;
+}
+void leave_host_frames(uint64_t host_sp, void (*then)(void*), void* arg)
+{
+    auto* const l = new Leaving{{}, host_sp, then, arg};  // not on the stack, which is given up below it
+    const auto why = _Unwind_ForcedUnwind(&l->exception, leave_until, l);
+    MLR_LOGW(kTag, "a frame between an exception and its catcher cannot be read (%d): what lies above it is left as it is", static_cast<int>(why));
+    then(arg);
+}
+}  // namespace
+
+void start_exceptions(const FrameLibrary& library)
+{
+    g_lib = library;
+    *library.personality = frame_personality;
+    *library.rbp_frame = rbp_frame;
+    describe_translated_code(library);
+}
+
+void start_exceptions32(const FrameLibrary& library, void (**unwind_host)(uint64_t, void (*)(void*), void*))
+{
+    describe_translated_code(library);
+    *unwind_host = leave_host_frames;
 }
 
 // ---- what a program asks of the unwinder itself -----------------------------------------------------------------------

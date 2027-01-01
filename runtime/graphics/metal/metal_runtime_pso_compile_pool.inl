@@ -93,6 +93,7 @@ void pso_pool_start(PsoPool& pool) {
             // Normal priority: a frame may be waiting. The threads beyond the usual number only work while one is: on the
             // fastest core too, whose thread is the one that waits.
             darwin::apply_compile_thread_policy(extra ? CompileCores::kFast : CompileCores::kMiddle, name, 0);
+            t_own_compile_thread = true;
             pool.work(i);
         }).detach();
     }
@@ -110,6 +111,18 @@ VkPipeline gfx_build_from_cache(GfxBuild& b) {
     if (p != VK_NULL_HANDLE) g_gpl_cache_hits.fetch_add(1, std::memory_order_relaxed);
     b.not_cached = p == VK_NULL_HANDLE;
     return p;
+}
+
+// The driver does not have it: a large one is written down for the next start (psolib_record_large says why). On a background
+// thread, as it may write the functions' files. Mesh pipelines and draw variants have no line in the library.
+void pso_remember_large(const GfxBuild& b) {
+    if (b.mesh || b.tess || b.debug_vs || b.variant != DrawVariant::kOwn || b.topo != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST ||
+        b.sig.fetch || g_debug_opts.pso_library_dir.empty() || b.need_kib() < DriverCrowd::kBigKib) {
+        return;
+    }
+    const bool clamp = b.clamp && g_vk->depth_clamp_enabled();
+    auto record = [b, clamp] { psolib_record_large(b.vs.fn, b.fs.fn, b.raster, b.sig, b.blend, b.vin, clamp); };
+    if (!bg_submit(nullptr, BgRank::kRecord, record)) record();  // the queue is stopped: the game is ending
 }
 
 namespace meshdesc { VkPipeline compile(const GfxBuild& b); }  // metal_runtime_mesh_desc.inl
@@ -147,7 +160,13 @@ void gfx_build_discard(VkPipeline p) {
 // Not on a hot phone: nobody has asked for these.
 bool pso_spare_time() { return compile_gov::look() < kBgHotLevel; }
 
-PsoPool g_pso_pool{PsoPool::Hooks{&gfx_build_compile, &gfx_build_published, &gfx_build_discard, &pso_pool_start, &pso_spare_time}};
+// Is there memory for the driver to compile it? The draws that lack it are left out until there is.
+bool pso_may_begin(const GfxBuild& b) {
+    return g_driver_crowd.room_now(b.need_kib(), [] { return system_memory_left(); });
+}
+
+PsoPool g_pso_pool{PsoPool::Hooks{&gfx_build_compile, &gfx_build_published, &gfx_build_discard, &pso_pool_start, &pso_spare_time,
+                                  &pso_may_begin}};
 
 // Has the game drawn with it in an earlier run? kUnknown: the PSO library cannot tell. `recorded`: how many it knows of.
 enum class DrawnBefore : uint8_t { kNo, kYes, kUnknown };
@@ -194,6 +213,11 @@ bool pso_pool_busy() {
     return g_pso_pool.busy() || g_cs_game_waits.load(std::memory_order_relaxed) > 0 || mvk::late::busy();
 }
 
+// Does a thread of the game stand still for a compile another thread is at (DriverTurn)?
+bool compile_awaited() {
+    return g_pso_pool.stats.awaited.load(std::memory_order_relaxed) != 0 || g_compile_waiters.load(std::memory_order_relaxed) > 0;
+}
+
 // newRenderPipelineState with background builds on.
 void pso_create_in_background(MlrMTLRenderPipelineState* pso, GfxBuild&& b) {
     const bool draws = t_pass_frame != 0 && g_present_count.load(std::memory_order_relaxed) + 1 - t_pass_frame <= 1;
@@ -219,6 +243,7 @@ void pso_create_in_background(MlrMTLRenderPipelineState* pso, GfxBuild&& b) {
         pso->main.value = p;
         return;
     }
+    pso_remember_large(b);
     PsoCreateWait w;
     w.start = steady_now_ns();
     w.not_cached = b.not_cached;
@@ -229,6 +254,7 @@ void pso_create_in_background(MlrMTLRenderPipelineState* pso, GfxBuild&& b) {
         return;
     }
     bool early = false, loading = false;
+    const CompileWaiter waiter;
     for (;;) {
         const uint32_t fps_x10 = g_fps_x10.load(std::memory_order_relaxed);
         const int64_t frame = fps_x10 ? 10'000'000'000 / fps_x10 : 33'000'000;
@@ -236,7 +262,7 @@ void pso_create_in_background(MlrMTLRenderPipelineState* pso, GfxBuild&& b) {
         loading = w.loading(last);
         g_pso_pool.hurry(loading);  // until the next picture (note_frame_gap)
         const int64_t ns = w.more(steady_now_ns(), last, frame, g_pso_pool.unfinished() <= g_pso_pool_threads);
-        early = ns <= 0;
+        early = ns <= 0 || g_pso_pool.held(pso->main);
         if (early || g_pso_pool.wait_for(pso->main, ns)) break;
         if (loading && g_pso_pool.take_over(pso->main)) break;
     }
@@ -356,6 +382,10 @@ void log_pso_pool_window(double secs) {
                  "| smaller ones begun beside such: %llu", l.n, static_cast<double>(l.oldest.count()) * 1e-9,
                  static_cast<unsigned long long>(l.size), static_cast<unsigned long long>(beside - s_beside));
         s_beside = beside;
+    }
+    if (const uint32_t held = s.held.load(std::memory_order_relaxed)) {
+        MLR_LOGI(kTag, "Render pipelines that wait for memory: %u, their shaders are too large to be compiled with what is free now "
+                 "(MemAvailable %ld MiB); what is drawn with them is missing until then", held, system_memory_left() >> 10);
     }
     if (d.jobs + d.skipped + d.waits == 0) return;
     MLR_LOGI(kTag, "Render pipelines %.1fs: %llu to build, %llu built by %u background threads, %llu by the thread that needed "

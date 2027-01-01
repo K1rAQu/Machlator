@@ -121,7 +121,7 @@ VkPipeline compile_draw_variant(const GfxBuild& b) {
             inflight_set_stage(inflight, 1, merged ? b.fs.fn : nullptr);
         }
         {
-            const DriverTurn turn;
+            const DriverTurn turn(std::max(fn_words(b.vs.fn), merged ? fn_words(b.fs.fn) : 0));
             const int64_t t0 = steady_now_ns();
             res = vkCreateGraphicsPipelines(dev, g_vk->pipeline_cache(), 1, &gpci, nullptr, &out);
             g_pipeline_compile_ns.fetch_add(static_cast<uint64_t>(steady_now_ns() - t0), std::memory_order_relaxed);

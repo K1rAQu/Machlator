@@ -913,6 +913,7 @@ extern "C" void darwin_dispatch_group_notify_f(void* group, void* queue, void* c
 extern "C" long darwin_dispatch_group_wait(void* group, uint64_t timeout) {
     auto* g = static_cast<DispatchGroup*>(group);
     if (!g) return 0;
+    if (timeout != 0) let_go();
     const int64_t left = timeout == 0 || timeout == ~0ULL
                              ? 0 : dispatch_timeout_remaining_ns(timeout, __builtin_return_address(0));
     std::unique_lock lock(g->mtx);
@@ -1054,7 +1055,7 @@ struct DispatchSource : objc::ObjcObject {
     std::condition_variable cv;
     void* handler = nullptr;         // copied block, or nullptr
     void* cancel_handler = nullptr;  // copied block, or nullptr
-    void* context = nullptr;         // for the _f handlers (dispatch_set_context is kept elsewhere: see darwin_crt)
+    void* context = nullptr;         // for the _f handlers (dispatch_set_context keeps one for every object: see darwin_crt)
     void (*handler_f)(void*) = nullptr;
     int64_t next_ns = -1;            // CLOCK_MONOTONIC deadline; -1 = none (DISPATCH_TIME_FOREVER or not set)
     uint64_t interval_ns = 0;        // 0 or DISPATCH_TIME_FOREVER: one firing
@@ -1359,6 +1360,42 @@ extern "C" void darwin_dispatch_source_set_cancel_handler(void* obj, void* block
         src->cancel_handler = copy;
     }
     block_release_impl(old);
+}
+
+// Until 2026-12-31 nobody set it, and a source's own function (set_event_handler_f) was called with NULL.
+extern "C" void darwin_dispatch_source_set_context(void* obj, void* context) {
+    if (!is_source(obj)) return;
+    auto* src = static_cast<DispatchSource*>(obj);
+    std::lock_guard lock(src->mtx);
+    src->context = context;
+}
+
+namespace {
+struct SourceCancelBlock {
+    BlockLiteral lit;
+    DispatchSource* src;  // kept until it ran, as libdispatch keeps the source
+    void (*fn)(void*);
+};
+void source_cancel_invoke(void* raw) {
+    auto* const b = static_cast<SourceCancelBlock*>(raw);
+    void* context = nullptr;
+    {
+        std::lock_guard lock(b->src->mtx);
+        context = b->src->context;
+    }
+    b->fn(context);
+    objc::release_object(b->src);
+}
+BlockDescriptor g_source_cancel_descriptor{0, sizeof(SourceCancelBlock), nullptr, nullptr};
+}  // namespace
+
+extern "C" void darwin_dispatch_source_set_cancel_handler_f(void* obj, void (*fn)(void*)) {
+    if (!is_source(obj)) return;
+    if (!fn) return darwin_dispatch_source_set_cancel_handler(obj, nullptr);
+    auto* src = static_cast<DispatchSource*>(obj);
+    objc::retain_object(src);
+    SourceCancelBlock block{{darwin_NSConcreteStackBlock, 0, 0, &source_cancel_invoke, &g_source_cancel_descriptor}, src, fn};
+    darwin_dispatch_source_set_cancel_handler(obj, &block);  // copies it
 }
 
 extern "C" void darwin_dispatch_source_cancel(void* obj) {
@@ -1926,6 +1963,7 @@ void run_sync(void* queue_raw, const void* caller, bool barrier, Work&& work) {
         work();
         return;
     }
+    let_go();
     if (!q->serial && !barrier) {
         if (!run_concurrent_sync(q, work) && g_sync_timeout_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
             MLR_LOGW("MLR_GCD", "dispatch_sync on concurrent queue '%s' (caller=%p): a barrier did not end in %lld s: "

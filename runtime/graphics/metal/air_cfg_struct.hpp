@@ -102,4 +102,8 @@ struct PlanStats {
 bool build_structured_plan(const std::vector<BlockTerm>& terms, std::vector<PlanItem>& out, PlanStats& stats,
                            std::string& err, std::vector<uint32_t>* place_parent = nullptr);
 
+// Per loop header, the other blocks whose code stands in that loop or whose phis are written there. When a turn of the
+// loop begins, nothing is waiting in the variables of their phis: a phi is read right behind the edge that wrote it.
+std::vector<std::vector<uint32_t>> blocks_in_loops(const std::vector<PlanItem>& plan, uint32_t num_blocks);
+
 }  // namespace machlator::gfx::metal::cfg

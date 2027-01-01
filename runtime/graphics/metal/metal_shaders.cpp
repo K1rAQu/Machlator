@@ -1211,6 +1211,12 @@ namespace {
 constexpr uint32_t kDiskCacheMagic = 0x4353324Du;  // "M2SC"
 constexpr uint32_t kFallbackStub = 1u, kWordsElsewhere = 2u, kFromSource = 4u;  // DiskCacheHeader::flags
 
+// MLR_MENDS_BEGIN
+// Goes up when the translator learns to take functions it refused, while the others come out as before (and its number, which
+// would empty the whole cache, stays): what is on the disk as a stub is then tried again. In the upper half of a stub's flags.
+constexpr uint32_t kRefusedForm = 1u;  // 0.6.90: texel reads of texture buffers from Metal 4's compiler, atomics of texels
+
+// MLR_MENDS_END
 struct DiskCacheHeader {
     uint32_t magic;
     uint32_t version;
@@ -1417,6 +1423,12 @@ bool disk_cache_load(const std::string& path, const MetallibFunction& fn, const 
               h.key_check == keys.check &&
               h.bitcode_size == fn.bitcode.size() && h.spirv_words >= 5 && h.spirv_words < (64u << 20) &&
               h.reason_len < 4096;
+    // MLR_MENDS_BEGIN
+    if (ok && (h.flags & kFallbackStub) != 0 && (h.flags >> 16) != kRefusedForm) {
+        std::fclose(f);
+        return false;
+    }
+    // MLR_MENDS_END
     std::string reason;
     std::vector<uint32_t> words;
     const bool elsewhere = ok && (h.flags & kWordsElsewhere) != 0;
@@ -1484,6 +1496,9 @@ bool disk_cache_store(const std::string& path, const MetallibFunction& fn, const
     h.spirv_hash = words_hash(spirv);
     h.bitcode_size = static_cast<uint32_t>(fn.bitcode.size());
     h.flags = (info.fallback ? kFallbackStub : 0u) | (made_from_source(fn) ? kFromSource : 0u);
+    // MLR_MENDS_BEGIN
+    if (info.fallback) h.flags |= kRefusedForm << 16;
+    // MLR_MENDS_END
     h.spirv_words = static_cast<uint32_t>(spirv.size());
     std::string text = info.reason, with_words = path;
     uint64_t words_key = key;
@@ -2551,6 +2566,13 @@ uint32_t SpirvBuilder::import_ext_inst(const char* name) {
     return id;
 }
 
+void SpirvBuilder::add_remark(const char* set, uint32_t number) {
+    add_extension("SPV_KHR_non_semantic_info");
+    const uint32_t set_id = import_ext_inst(set);
+    const uint32_t t_void = type_void();
+    push_word(types_consts_, 12 /* OpExtInst */, {t_void, alloc_id(), set_id, number});
+}
+
 void SpirvBuilder::set_memory_model(uint32_t addr_model, uint32_t mem_model) {
     addr_model_ = addr_model;
     mem_model_ = mem_model;
@@ -2834,6 +2856,12 @@ uint32_t SpirvBuilder::const_undef(uint32_t type_id) {
     uint32_t id = alloc_id();
     push_word(types_consts_, 1 /* OpUndef */, {type_id, id});
     c_undef_[type_id] = id;
+    return id;
+}
+
+uint32_t SpirvBuilder::undef_of_its_own(uint32_t type_id) {
+    uint32_t id = alloc_id();
+    push_word(types_consts_, 1 /* OpUndef */, {type_id, id});
     return id;
 }
 

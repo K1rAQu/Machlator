@@ -2,6 +2,7 @@
 
 #include <dlfcn.h>
 #include <signal.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -345,6 +347,121 @@ void probe_client_state(void* steam_client) {
     }).detach();
 }
 
+// --- Add-ons, for a game that calls ISteamApps itself -------------------------------------------------------------------
+// Valve's client answers from its own installation records and it installed nothing here (see "Add-ons the launcher
+// installed" below, which covers libsteam_api's flat functions). A game in C++ calls the interface's virtual functions, so
+// the object the client hands out gets a copy of its vtable with two functions of ours:
+//   * BIsDlcInstalled: yes for an add-on the launcher installed, when Steam says the account owns it;
+//   * GetDlcDownloadProgress: an owned add-on whose files are not on the phone is "0 of its size downloaded". The client
+//     knows of no download and says no, and to a game that means there is nothing left to download: Deus Ex: Mankind Divided
+//     took the packs that were left out of the installation for installed, asked for the scene of one of them and ended
+//     itself (0.6.73). On a Mac Steam downloads an owned add-on by itself, and until then says how far it is.
+// Whether the account owns an add-on is always asked of Steam and never changed.
+std::vector<uint32_t> g_installed_dlc;                     // MACHLATOR_STEAM_DLC: app ids
+std::vector<std::pair<uint32_t, uint64_t>> g_absent_dlc;   // MACHLATOR_STEAM_DLC_ABSENT: app ids with the size of their files
+
+// Reads up to `n` words at `from` without a fault: how long the vtable is, is not known. The number read.
+size_t read_words(void* const* from, void** to, size_t n) {
+    iovec remote[80], local{to, n * sizeof(void*)};
+    if (n > 80) return 0;
+    for (size_t i = 0; i < n; ++i) remote[i] = {const_cast<void**>(from + i), sizeof(void*)};
+    const ssize_t got = process_vm_readv(getpid(), &local, 1, remote, n, 0);
+    return got > 0 ? static_cast<size_t>(got) / sizeof(void*) : 0;
+}
+// Gives `obj` another vtable; false when its memory cannot be written.
+bool set_vtable(void* obj, void** vtable) {
+    void* now = *static_cast<void**>(obj);
+    iovec local{&now, sizeof(now)}, remote{obj, sizeof(now)};
+    if (process_vm_writev(getpid(), &local, 1, &remote, 1, 0) != static_cast<ssize_t>(sizeof(now))) return false;
+    __atomic_store_n(static_cast<void***>(obj), vtable, __ATOMIC_RELEASE);
+    return true;
+}
+
+constexpr const char* kAppsVersion = "STEAMAPPS_INTERFACE_VERSION008";
+struct WrappedApps {
+    void* obj = nullptr;
+    void* words[2 + 64] = {};  // the two words in front of a vtable (offset to the top, type), then the vtable
+    void* orig[64] = {};
+};
+std::mutex g_apps_wrap_mtx;
+std::vector<std::unique_ptr<WrappedApps>> g_wrapped_apps;
+
+// The client's own function in a slot of the wrapped object.
+template <typename Fn>
+Fn client_apps(void* self, int slot) {
+    std::lock_guard<std::mutex> lock(g_apps_wrap_mtx);
+    for (auto& w : g_wrapped_apps) {
+        if (w->obj == self) return reinterpret_cast<Fn>(w->orig[slot]);
+    }
+    return nullptr;
+}
+bool said_already(uint32_t app, int what) {
+    static std::mutex s_mu;
+    static std::vector<std::pair<uint32_t, int>> s_said;
+    std::lock_guard<std::mutex> lock(s_mu);
+    if (std::find(s_said.begin(), s_said.end(), std::pair{app, what}) != s_said.end()) return true;
+    s_said.emplace_back(app, what);
+    return false;
+}
+constexpr int kSubscribedApp = 6, kDlcInstalled = 7, kDlcProgress = 22;  // the same in every SDK with this version
+using AppsAskFn = bool (*)(void* self, uint32_t app);
+using AppsProgressFn = bool (*)(void* self, uint32_t app, uint64_t* done, uint64_t* total);
+
+bool apps_dlc_installed(void* self, uint32_t app) {
+    const auto client = client_apps<AppsAskFn>(self, kDlcInstalled);
+    if (client && client(self, app)) return true;
+    if (std::find(g_installed_dlc.begin(), g_installed_dlc.end(), app) == g_installed_dlc.end()) return false;
+    const auto subscribed = client_apps<AppsAskFn>(self, kSubscribedApp);
+    const bool owned = subscribed && subscribed(self, app);
+    if (!said_already(app, kDlcInstalled)) {
+        MLR_LOGI(kTag, "Steam: ISteamApps::BIsDlcInstalled(%u): the launcher installed this add-on, and Steam says the account %s it "
+                 "-> %s", app, owned ? "owns" : "does not own", owned ? "yes" : "no");
+    }
+    return owned;
+}
+
+bool apps_dlc_progress(void* self, uint32_t app, uint64_t* done, uint64_t* total) {
+    const auto client = client_apps<AppsProgressFn>(self, kDlcProgress);
+    if (client && client(self, app, done, total)) return true;
+    const auto absent = std::find_if(g_absent_dlc.begin(), g_absent_dlc.end(), [app](const auto& a) { return a.first == app; });
+    if (absent == g_absent_dlc.end()) return false;
+    const auto subscribed = client_apps<AppsAskFn>(self, kSubscribedApp);
+    const bool owned = subscribed && subscribed(self, app);
+    if (!said_already(app, kDlcProgress)) {
+        MLR_LOGI(kTag, "Steam: ISteamApps::GetDlcDownloadProgress(%u): its files (%.1f MiB) are not on the phone, and Steam says the "
+                 "account %s it -> %s", app, static_cast<double>(absent->second) / (1 << 20), owned ? "owns" : "does not own",
+                 owned ? "not downloaded yet (it can be added in the launcher: the game's add-ons)" : "nothing to download");
+    }
+    if (!owned) return false;
+    if (done) *done = 0;
+    if (total) *total = std::max<uint64_t>(absent->second, 1);
+    return true;
+}
+
+void wrap_apps_interface(void* apps, const char* version) {
+    if (!apps || !version || std::strcmp(version, kAppsVersion) != 0 || (g_installed_dlc.empty() && g_absent_dlc.empty())) return;
+    std::lock_guard<std::mutex> lock(g_apps_wrap_mtx);
+    for (auto& w : g_wrapped_apps) {
+        if (w->obj == apps) return;
+    }
+    auto w = std::make_unique<WrappedApps>();
+    w->obj = apps;
+    void** vt = *static_cast<void***>(apps);
+    const size_t got = vt ? read_words(vt - 2, w->words, std::size(w->words)) : 0;
+    if (got < 2 + kDlcProgress + 1) {
+        MLR_LOGW(kTag, "Steam: %s (%p) has no table of functions as expected: its answers about add-ons stay the client's", version, apps);
+        return;
+    }
+    std::copy(w->words + 2, std::end(w->words), w->orig);
+    w->words[2 + kDlcInstalled] = ::machlator::x86::host_fn(&apps_dlc_installed);
+    w->words[2 + kDlcProgress] = ::machlator::x86::host_fn(&apps_dlc_progress);
+    const bool set = set_vtable(apps, w->words + 2);
+    MLR_LOGI(kTag, "Steam: %s (%p): BIsDlcInstalled and GetDlcDownloadProgress %s (%zu add-ons installed, %zu with files that "
+             "are not on the phone)", version, apps, set ? "know what the launcher installed" : "stay the client's: its memory is not writable",
+             g_installed_dlc.size(), g_absent_dlc.size());
+    if (set) g_wrapped_apps.push_back(std::move(w));
+}
+
 // --- Steam Input handheld controller type & origin translation (Steam Deck / Neptune -> XboxOne) --------------------
 // On ARM64 Linux handhelds running Steam Game Mode (e.g. Odin 3 / SteamOS), built-in ABXY controls reach Steam Input
 // as Steam Deck / Neptune (type 14, origins 333..405). Games whose macOS build lacks Steam Deck glyph atlases (or
@@ -516,7 +633,7 @@ constexpr ClientLayout kClientLayouts[] = {
 
 struct WrappedClient {
     void* obj = nullptr;
-    void* vtable[64] = {};
+    void* words[2 + 64] = {};  // as in WrappedApps
     void* orig[64] = {};
 };
 std::mutex g_client_wrap_mtx;
@@ -526,10 +643,12 @@ WrappedClient* find_wrapped_client(void* self) {
     void** cur = self ? *static_cast<void***>(self) : nullptr;
     std::lock_guard<std::mutex> lock(g_client_wrap_mtx);
     for (auto& w : g_wrapped_clients) {
-        if (w->obj == self || cur == w->vtable) return w.get();
+        if (w->obj == self || cur == w->words + 2) return w.get();
     }
     return nullptr;
 }
+
+constexpr int kGenericSlot = 12, kAppsSlot = 15;  // GetISteamGenericInterface, GetISteamApps: the same since SteamClient012
 
 template <int Slot>
 void* client_get_interface_thunk(void* self, int32_t user, int32_t pipe, const char* version) {
@@ -539,11 +658,14 @@ void* client_get_interface_thunk(void* self, int32_t user, int32_t pipe, const c
     if (out && version && std::strncmp(version, "SteamInput", 10) == 0) {
         wrap_input_interface(out, version);
     }
+    if (out) wrap_apps_interface(out, version);
     return out;
 }
 
+// For two things that need the interfaces the client hands out: the controller's type (known layouts only) and the add-ons.
 void wrap_client_vtable(void* client, const char* version) {
-    if (!client || pad_type_override() == 0) return;
+    const bool for_pad = pad_type_override() != 0, for_apps = !g_installed_dlc.empty() || !g_absent_dlc.empty();
+    if (!client || (!for_pad && !for_apps)) return;
     std::lock_guard<std::mutex> lock(g_client_wrap_mtx);
     for (auto& w : g_wrapped_clients) {
         if (w->obj == client) return;
@@ -555,30 +677,37 @@ void wrap_client_vtable(void* client, const char* version) {
     for (const ClientLayout& l : kClientLayouts) {
         if (l.version == ver_num) layout = &l;
     }
-    if (!layout) {
+    if (for_pad && !layout) {
         MLR_LOGI(kTag, "Steam: %s not wrapped for controller type translation (vtable layout not known)",
                  version ? version : "<null>");
-        return;
     }
-    void* input_thunk = nullptr;
-    switch (layout->input_slot) {
-        case 34: input_thunk = reinterpret_cast<void*>(&client_get_interface_thunk<34>); break;
-        case 36: input_thunk = reinterpret_cast<void*>(&client_get_interface_thunk<36>); break;
-        case 38: input_thunk = reinterpret_cast<void*>(&client_get_interface_thunk<38>); break;
-        default: return;
-    }
+    if (!(for_pad && layout) && !(for_apps && ver_num >= 12)) return;
     auto w = std::make_unique<WrappedClient>();
     w->obj = client;
-    for (int i = 0; i < layout->slots; ++i) {
-        w->vtable[i] = vt[i];
-        w->orig[i] = vt[i];
+    // The whole table, and what lies behind it: a later slot left empty would be called (DestroyAllInterfaces and others).
+    const size_t got = read_words(vt - 2, w->words, std::size(w->words));
+    if (got < 2 + static_cast<size_t>(layout ? layout->slots : kAppsSlot + 1)) return;
+    void** ours = w->words + 2;
+    std::copy(ours, std::end(w->words), w->orig);
+    ours[kGenericSlot] = ::machlator::x86::host_fn(&client_get_interface_thunk<kGenericSlot>);
+    if (for_apps) ours[kAppsSlot] = ::machlator::x86::host_fn(&client_get_interface_thunk<kAppsSlot>);
+    if (for_pad && layout) {
+        switch (layout->input_slot) {
+            case 34: ours[34] = ::machlator::x86::host_fn(&client_get_interface_thunk<34>); break;
+            case 36: ours[36] = ::machlator::x86::host_fn(&client_get_interface_thunk<36>); break;
+            case 38: ours[38] = ::machlator::x86::host_fn(&client_get_interface_thunk<38>); break;
+            default: break;
+        }
     }
-    w->vtable[12] = reinterpret_cast<void*>(&client_get_interface_thunk<12>);
-    w->vtable[layout->input_slot] = input_thunk;
-    *reinterpret_cast<void***>(client) = w->vtable;
-    g_wrapped_clients.push_back(std::move(w));
-    MLR_LOGI(kTag, "Steam: wrapped %s (%p, %d slots, GetISteamInput at %d) to intercept ISteamInput", version, client,
-             layout->slots, layout->input_slot);
+    WrappedClient* added = w.get();
+    g_wrapped_clients.push_back(std::move(w));  // first: another thread may call through the new table at once
+    if (!set_vtable(client, added->words + 2)) {
+        g_wrapped_clients.pop_back();
+        MLR_LOGW(kTag, "Steam: %s (%p) cannot be wrapped: its memory is not writable", version, client);
+        return;
+    }
+    MLR_LOGI(kTag, "Steam: wrapped %s (%p) for%s%s", version, client, for_pad && layout ? " the controller's type (ISteamInput)" : "",
+             for_apps ? " the add-ons (ISteamApps)" : "");
 }
 
 // --- steamclient.dylib's exports ------------------------------------------------------------------------------------
@@ -620,10 +749,18 @@ void sc_breakpad_comment(const char*) {}
 void sc_breakpad_write(uint32_t, void*, uint32_t) {}
 
 // --- the ipctool Mach service -------------------------------------------------------------------------------------
+// A game may ask whether Steam runs in every frame (Sleeping Dogs: SteamAPI_IsSteamRunning); each time is this whole exchange.
+bool log_this_time(std::atomic<uint32_t>& count) {
+    const uint32_t n = count.fetch_add(1, std::memory_order_relaxed) + 1;
+    return n <= 8 || (n & (n - 1)) == 0;
+}
 int bootstrap_look_up(uint32_t, const char* name, uint32_t* port) {
     if (name && std::strcmp(name, kIpcName) == 0) {
         if (port) *port = kIpcPort;
-        MLR_LOGI(kTag, "Steam: bootstrap_look_up(%s) -> the Steam host stands in", name);
+        static std::atomic<uint32_t> s_count{0};
+        if (log_this_time(s_count)) {
+            MLR_LOGI(kTag, "Steam: bootstrap_look_up(%s) -> the Steam host stands in (x%u)", name, s_count.load(std::memory_order_relaxed));
+        }
         return 0;
     }
     MLR_LOGI(kTag, "bootstrap_look_up(%s): no such service here", name ? name : "<null>");
@@ -639,10 +776,8 @@ void put32(std::vector<uint8_t>& b, size_t at, uint32_t v) { std::memcpy(b.data(
 // and The Long Dark 2.61 offered to download WINTERMUTE instead of starting it (owner, 2026-12-13; the game asks
 // GetDLCCount, BGetDLCDataByIndex and BIsDlcInstalled through libsteam_api's flat functions). The launcher names the
 // add-ons it installed (MACHLATOR_STEAM_DLC: their app ids). For those the answer is whether the account owns the
-// add-on, which stays Steam's own word (BIsSubscribedApp of the same client). Only the flat function is covered,
-// the one Steamworks.NET (Unity) calls; a game that calls the interface's virtual function itself still gets the
-// client's answer.
-std::vector<uint32_t> g_installed_dlc;
+// add-on, which stays Steam's own word (BIsSubscribedApp of the same client). Here is the flat function, the one
+// Steamworks.NET (Unity) calls; for a game that calls the interface's virtual function itself: apps_dlc_installed.
 loader::DyldRuntime* g_dyld_rt = nullptr;
 using AppsBoolFn = bool (*)(void* self, uint32_t app);
 AppsBoolFn g_client_dlc_installed = nullptr;
@@ -877,13 +1012,15 @@ bool steam_bridge_mach_msg(void* msg, int option, uint32_t send_size, uint32_t r
             reply.resize(0x28);
             put32(reply, 4, 0x28);
             put32(reply, 0x1c, kIpcVersion);
-            MLR_LOGI(kTag, "Steam: ipctool version query -> 0x%x", kIpcVersion);
+            static std::atomic<uint32_t> s_count{0};
+            if (log_this_time(s_count)) MLR_LOGI(kTag, "Steam: ipctool version query -> 0x%x", kIpcVersion);
         } else if (cmd == kCmdGetSteamPath) {
             put32(reply, 4, 0x228);
             put32(reply, 0x1c, static_cast<uint32_t>(getpid()));  // a live process: libsteam_api checks it with kill(pid, 0)
             const std::string path = g_lib_dir + "/steamclient.dylib";
             std::strncpy(reinterpret_cast<char*>(reply.data() + 0x20), path.c_str(), 0x200 - 1);
-            MLR_LOGI(kTag, "Steam: ipctool asks for the client's path -> %s", path.c_str());
+            static std::atomic<uint32_t> s_count{0};
+            if (log_this_time(s_count)) MLR_LOGI(kTag, "Steam: ipctool asks for the client's path -> %s", path.c_str());
         } else {
             put32(reply, 4, 0x28);
             reply.resize(0x28);
@@ -954,6 +1091,17 @@ bool register_steam_bridge(loader::SymbolResolver& resolver, loader::DyldRuntime
             p = *end == ',' ? end + 1 : end;
         }
     }
+    if (const char* absent = std::getenv("MACHLATOR_STEAM_DLC_ABSENT")) {  // "id:bytes,id:bytes"
+        for (const char* p = absent; *p;) {
+            char* end = nullptr;
+            const unsigned long id = std::strtoul(p, &end, 10);
+            if (end == p || *end != ':') break;
+            const unsigned long long bytes = std::strtoull(end + 1, &end, 10);
+            if (id > 0 && id <= UINT32_MAX) g_absent_dlc.emplace_back(static_cast<uint32_t>(id), bytes);
+            p = *end == ',' ? end + 1 : end;
+            if (*end && *end != ',') break;
+        }
+    }
     if (const char* apps = std::getenv("MACHLATOR_STEAM_APPS")) {
         const std::string all = apps;
         for (size_t at = 0; at < all.size();) {
@@ -965,6 +1113,16 @@ bool register_steam_bridge(loader::SymbolResolver& resolver, loader::DyldRuntime
             const unsigned long id = std::strtoul(line.c_str(), nullptr, 10);
             if (id > 0 && id <= UINT32_MAX) g_installed_apps.emplace_back(static_cast<uint32_t>(id), line.substr(eq + 1));
         }
+        // A game is in <Steam>/steamapps/common/<name> on a Mac, and what the player takes from the Workshop in
+        // <Steam>/steamapps/workshop: some games go there from the folder GetAppInstallDir names, not by GetItemInstallInfo.
+        // tModLoader found none of the mods it had downloaded, up to 0.6.81. The files are where Valve's client puts them.
+        if (const char* home = std::getenv("MACHLATOR_STEAM_HOME"); home && *home) {
+            for (const auto& app : g_installed_apps) {
+                const std::filesystem::path games = std::filesystem::path(app.second).parent_path();
+                const std::string folder = (games.parent_path() / "workshop").string();
+                if (games.has_relative_path()) darwin::add_moved_folder(folder, std::string(home) + "/Steam/steamapps/workshop");
+            }
+        }
     }
     // Always in Steam mode: the lobby list functions are only passed through and written down (steam_api_hook).
     darwin::set_dlsym_hook("libsteam_api.dylib", &steam_api_hook);
@@ -975,6 +1133,12 @@ bool register_steam_bridge(loader::SymbolResolver& resolver, loader::DyldRuntime
                  "the account owns)", ids.c_str());
     } else {
         MLR_LOGI(kTag, "Steam: the launcher names no installed add-on for this game");
+    }
+    if (!g_absent_dlc.empty()) {
+        std::string ids;
+        for (const auto& [id, bytes] : g_absent_dlc) ids += (ids.empty() ? "" : ", ") + std::to_string(id);
+        MLR_LOGI(kTag, "Steam: add-ons of this game whose files are not on the phone: %s (an owned one counts as not downloaded yet)",
+                 ids.c_str());
     }
     return true;
 }

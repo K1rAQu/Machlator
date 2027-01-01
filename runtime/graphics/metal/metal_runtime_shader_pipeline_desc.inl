@@ -587,7 +587,11 @@ void* lib_new_function_with_name(MlrMTLLibrary* lib, objc::SEL, void* nsstr_name
             MetallibFunction tmp;
             auto* fn_obj = make_function_object(function_with_bitcode(lib, f, tmp));
             if (!fn_obj) return nullptr;
-            shader_made(fn_obj);
+            if (const auto i = static_cast<size_t>(&f - lib->parsed.functions.data()); i < lib->constants.size()) {
+                fn_obj->constants = lib->constants[i];
+            }
+            // With constants it is what the program reads their list from; the one it draws with is made with the values.
+            if (fn_obj->constants.empty()) shader_made(fn_obj);
             if (fn_obj->is_fallback && g_debug_opts.dump_all_fallback_air) {
                 std::lock_guard lock(g_dump_mtx);
                 dump_function_locked(fn_obj, "fallback");
@@ -706,6 +710,7 @@ void* lib_new_function_with_constants(MlrMTLLibrary* lib, objc::SEL sel, void* n
                      shader_hash_hex(f, 6).c_str(), fn_const_values_text(*vals).c_str());
         }
         auto* fn_obj = make_function_object(spec);
+        if (fn_obj) fn_obj->specialised = true;
         shader_made(fn_obj);
         if (fn_obj && fn_obj->is_fallback && g_debug_opts.dump_all_fallback_air) {
             std::lock_guard lock(g_dump_mtx);

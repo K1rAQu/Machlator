@@ -11,7 +11,8 @@
 namespace machlator::x86 {
 
 namespace detail {
-inline void note(const void*, const char*, int) {}
+inline void note(const void*, const char*, int, std::uint64_t) {}
+inline std::uint64_t pointers_of(const void*) { return 0; }
 inline const void* guest_callable(const void* fn, const char*) { return fn; }
 }  // namespace detail
 inline void varargs(const void*, const char*, Varargs, int, bool) {}
@@ -19,10 +20,12 @@ inline void* program_fn(void* fn) { return fn; }
 inline void* callable_method(void* imp, const char*) { return imp; }
 inline void methods_changed() {}
 inline void set_store_dir(const std::string&) {}
-inline bool begin(Guest guest) { return guest != Guest::kIntel; }
+inline bool begin(Guest guest) { return guest != Guest::kIntel && guest != Guest::kIntel32; }
+inline bool is_program32(const std::string&) { return false; }
 inline void register_intel_symbols(loader::SymbolResolver&) {}
 inline void set_library_dir(const std::string&) {}
 inline void add_libraries(loader::DyldRuntime&) {}
+inline void set_library_dir32(const std::string&) {}
 inline void set_code(std::uintptr_t, std::uintptr_t, int) {}
 inline void add_image(std::uintptr_t, std::uintptr_t, std::uintptr_t) {}
 inline void image_gone(std::uintptr_t, std::uintptr_t) {}
@@ -39,11 +42,14 @@ inline bool not_now(int, const void*) { return false; }
 inline bool caller_registers(Registers&) { return false; }
 inline bool program_state(void*, std::uint64_t*, std::uint64_t[16]) { return false; }
 inline int program_place(void*, std::uint64_t*, std::uint64_t[16]) { return 0; }
+inline int program_calls32(void*, std::uint32_t[8], std::uint32_t*, int) { return 0; }
+inline void program_name32(std::uint32_t, char* out, std::size_t n) { if (n) *out = 0; }
 inline void translated_code(std::uintptr_t* lo, std::uintptr_t* hi) { *lo = *hi = 0; }
 inline bool program_stack(unsigned long, std::uintptr_t*, std::uintptr_t*) { return false; }
 inline void keep_for_parent() {}
 inline void back_to_parent() {}
 inline int run_main(std::uintptr_t, bool, int, char**, char**, char**) { std::abort(); }
+inline int run_program32(loader::SymbolResolver&, const std::string&, int, char**, char**) { std::abort(); }
 inline void add_unwind_image(UnwindImage) {}
 
 }  // namespace machlator::x86

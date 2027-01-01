@@ -199,7 +199,7 @@ static void the_descriptor_describes_the_report() {
     uint32_t page = 0, size = 0, count = 0, bit = 0;
     int32_t lmin = 0, lmax = 0;
     std::vector<uint32_t> usages;
-    size_t buttons = 0, axes = 0;
+    size_t buttons = 0, axes = 0, fillers = 0;
     // The collections it opens are those of the list of elements, and each input is in the same one.
     const std::vector<hid_pad::Node> tree = hid_pad::tree(Order::kDriver, false);
     std::vector<int> open{-1};
@@ -233,6 +233,11 @@ static void the_descriptor_describes_the_report() {
             case 0xC0: open.pop_back(); break;
             case 0x80:
                 CHECK((raw & 1u) || usages.size() == count);
+                if ((raw & 3u) == 1u && !usages.empty()) {  // constants with names, an array: IOKit makes elements of them
+                    CHECK(page == 1 && bit == 0 && hid_pad::kFillers[0].size == size && hid_pad::kFillers[0].count == count);
+                    fillers = 1 + (count > 1 ? count : 0);  // the array, its places, its names
+                    for (const uint32_t u : usages) CHECK(fillers < hid_pad::kFillerCount && hid_pad::kFillers[fillers++].usage == u);
+                }
                 for (uint32_t i = 0; i < count; ++i, bit += size) {
                     if (raw & 1u) continue;  // constant
                     if (page == 9) {
@@ -251,7 +256,7 @@ static void the_descriptor_describes_the_report() {
             default: break;
         }
     }
-    CHECK(p == end && buttons == hid_pad::kButtonCount && axes == hid_pad::kAxisCount);
+    CHECK(p == end && buttons == hid_pad::kButtonCount && axes == hid_pad::kAxisCount && fillers == hid_pad::kFillerCount);
     CHECK(open.size() == 1);
     CHECK(bit == hid_pad::kReportSize * 8);
 }
@@ -266,6 +271,7 @@ static void the_list_of_elements() {
             CHECK(t[i].parent >= 0 && t[i].parent < static_cast<int>(i) && t[t[i].parent].input == -1);
             // Depth first: what follows a collection's last element is not in it any more.
             CHECK(t[i].parent == static_cast<int>(i) - 1 || t[i].parent == t[i - 1].parent || t[i].parent == t[t[i - 1].parent].parent);
+            if (t[i].input <= hid_pad::kFirstFiller) buttons.push_back(0);  // of a button's type, and never pressed
             if (t[i].input < 0) continue;
             seen.push_back(t[i].input);
             const auto n = static_cast<size_t>(t[i].input);
@@ -280,7 +286,14 @@ static void the_list_of_elements() {
     const List pad{12, 13, 14, 15, 9, 10, 7, 8, 5, 6, 11, 1, 2, 3, 4};
     List axes, buttons;
     listed(Order::kDriver, false, axes, buttons);
-    CHECK((axes == List{0x30, 0x31, 0x33, 0x34, 0x32, 0x35}) && buttons == pad);  // the sticks, then the triggers
+    CHECK((axes == List{0x30, 0x31, 0x33, 0x34, 0x32, 0x35}));  // the sticks, then the triggers
+    // The numbers of an Xbox 360 pad in Unity on a Mac: d-pad 5 - 8, Start 9, Back 10, sticks 11, 12, LB 13, RB 14, the
+    // guide 15, A 16, B 17, X 18, Y 19. Its player counts to 20.
+    CHECK(buttons.size() == 20 && buttons[16] == 1 && buttons[17] == 2 && buttons[18] == 3 && buttons[19] == 4);
+    CHECK(buttons[5] == 12 && buttons[8] == 15 && buttons[9] == 9 && buttons[10] == 10 && buttons[13] == 5 && buttons[14] == 6);
+    for (size_t i = 0; i < 5; ++i) CHECK(buttons[i] == 0);
+    buttons.erase(buttons.begin(), buttons.begin() + 5);
+    CHECK(buttons == pad);
     axes.clear(), buttons.clear();
     listed(Order::kDriver, true, axes, buttons);
     CHECK((axes == List{0x32, 0x35, 0x30, 0x31, 0x33, 0x34, 0x39}) && buttons == pad);

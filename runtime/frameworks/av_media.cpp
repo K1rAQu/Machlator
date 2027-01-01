@@ -661,6 +661,13 @@ MediaInfo probe(const MediaLocation& where, const std::shared_ptr<std::atomic<bo
         const char* lang = nullptr;
         info.audio_language = AMediaFormat_getString(af, AMEDIAFORMAT_KEY_LANGUAGE, &lang) && lang && *lang ? lang : "und";
         info.audio_fourcc = audio_fourcc_for_mime(info.audio_mime);
+#ifdef __ANDROID__
+        void* setup = nullptr;
+        size_t setup_size = 0;
+        if (AMediaFormat_getBuffer(af, "csd-0", &setup, &setup_size) && setup && setup_size <= 65536) {
+            info.audio_setup.assign(static_cast<uint8_t*>(setup), static_cast<uint8_t*>(setup) + setup_size);
+        }
+#endif
         AMediaFormat_delete(af);
         AMediaCodec* adec = AMediaCodec_createDecoderByType(info.audio_mime.c_str());
         if (adec && rate > 0 && ch > 0) {
@@ -1374,6 +1381,15 @@ void make_i420(VideoFrame& f) {
     f.i420 = std::move(out);
 }
 
+void make_uyvy(VideoFrame& f) {
+    if (!f.uyvy.empty() || f.width <= 0 || f.height <= 0 || f.data.empty()) return;
+    PictureBytes out(static_cast<size_t>(f.width) * 2 * f.height);
+    for (int y = 0; y < f.height; ++y) {
+        uyvy_row(f.plane(0) + f.y_stride * y, f.plane(1) + f.uv_stride * (y / 2), f.width, out.data() + static_cast<size_t>(f.width) * 2 * y);
+    }
+    f.uyvy = std::move(out);
+}
+
 // --- TrackDecoder (AVAssetReaderTrackOutput) -----------------------------------------------------------------------
 // Frames of sound in one block of next_audio, i.e. in one CMSampleBuffer of a sound output (the last block of a track
 // is shorter). A decoder buffer is one packet (AAC: 1024 frames, 21 ms at 48000 Hz), and handing those out one by one
@@ -1412,6 +1428,7 @@ struct TrackDecoder::Impl {
     std::vector<float> pending;     // sound converted and not handed out yet, want_channels wide
     int64_t pending_pts_us = 0;     // media time of pending's first frame
     uint32_t blocks_out = 0;
+    bool packets_only = false;
 
     ~Impl() { close_codec(); if (fmt) AMediaFormat_delete(fmt); }
     void close_codec() {
@@ -1581,6 +1598,45 @@ struct TrackDecoder::Impl {
         return 0;
     }
 
+    bool open_packets() {
+        if (!src.open(where, stop, &error)) return fail(error.empty() ? "the movie did not open" : error);
+        if (src.select("audio/", &fmt, nullptr) < 0) return fail("no such track in the movie");
+        if (start_us > 0) AMediaExtractor_seekTo(src.ex, start_us, AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
+        packets_only = true;
+        MLR_LOGI(kTag, "asset reader '%s': sound %s, its packets as they are, from %.3f s", where.path.c_str(), info.audio_mime.c_str(),
+                 start_us / 1e6);
+        return true;
+    }
+    int next_packets(std::vector<uint8_t>* bytes, std::vector<audio::CodedPacket>* packets, int64_t* pts_out) {
+        bytes->clear();
+        packets->clear();
+        const bool pcm = info.audio_fourcc == audio::kSoundPcm;
+        while (!done) {
+            if (stop->load(std::memory_order_acquire)) return -1;
+            const int64_t at = AMediaExtractor_getSampleTime(src.ex);
+            const ssize_t n = AMediaExtractor_getSampleSize(src.ex);
+            if (AMediaExtractor_getSampleTrackIndex(src.ex) < 0 || n < 0 || at >= end_us) {
+                done = true;
+                break;
+            }
+            if (bytes->empty()) *pts_out = at;
+            else if (at - *pts_out >= 250000) break;
+            const size_t start = bytes->size();
+            bytes->resize(start + static_cast<size_t>(n));
+            const ssize_t got = AMediaExtractor_readSampleData(src.ex, bytes->data() + start, static_cast<size_t>(n));
+            if (got < 0) return fail("a sample of the sound was not read"), -1;
+            bytes->resize(start + static_cast<size_t>(got));
+            if (!pcm) packets->push_back({static_cast<int64_t>(start), 0, static_cast<uint32_t>(got)});
+            AMediaExtractor_advance(src.ex);
+        }
+        if (bytes->empty()) {
+            MLR_LOGI(kTag, "asset reader: sound track read to its end (%u groups of packets)", blocks_out);
+            return 0;
+        }
+        ++blocks_out;
+        return 1;
+    }
+
     // One decoder buffer of sound as interleaved float, in want_channels channels.
     void to_float(const uint8_t* in, size_t frames, std::vector<float>* outv) {
         const int ic = std::max(1, in_channels), oc = want_channels;
@@ -1719,6 +1775,14 @@ bool TrackDecoder::open(std::string* err) {
     if (!ok && err) *err = d_->error;
     return ok;
 }
+bool TrackDecoder::open_packets(std::string* err) {
+    const bool ok = !d_->video && d_->open_packets();
+    if (!ok && err) *err = d_->error;
+    return ok;
+}
+int TrackDecoder::next_packets(std::vector<uint8_t>* bytes, std::vector<audio::CodedPacket>* packets, int64_t* pts_us) {
+    return d_->packets_only ? d_->next_packets(bytes, packets, pts_us) : -1;
+}
 int TrackDecoder::next_video(std::shared_ptr<VideoFrame>* out) { return d_->video && d_->codec ? d_->next_video(out) : -1; }
 int TrackDecoder::next_audio(std::vector<float>* samples, int64_t* pts_us) {
     return !d_->video && d_->codec ? d_->next_audio(samples, pts_us) : -1;
@@ -1754,6 +1818,7 @@ struct SampleBufferObj : objc::ObjcObject {
     SampleView v;  // image_buffer / block_buffer: one reference each, released with the sample
     bool coded = false;
     CodedSample c;  // coded: c.block is v.block_buffer, c.format has a reference of its own
+    std::vector<audio::CodedPacket> packets;
 };
 }  // namespace
 
@@ -1804,6 +1869,41 @@ void* make_audio_sample(std::vector<float> samples, int channels, int rate, int6
     o->v.channels = channels;
     o->v.rate = rate;
     return o;
+}
+
+void* make_packet_sample(const std::vector<uint8_t>& bytes, std::vector<audio::CodedPacket> packets, const MediaInfo& info, int64_t pts_us) {
+    void* block = make_block_buffer(nullptr, 0, bytes.size(), false);
+    if (!g_sb_cls || !block) return nullptr;
+    uint8_t* to = nullptr;
+    size_t room = 0;
+    if (block_view(block, &to, &room) && !bytes.empty()) std::memcpy(to, bytes.data(), bytes.size());
+    auto* o = objc::make_object<SampleBufferObj>(g_sb_cls);
+    objc::set_object_dtor(o, +[](objc::ObjcObject* x) {
+        auto* s = static_cast<SampleBufferObj*>(x);
+        if (s->v.block_buffer) objc::release_object(static_cast<objc::ObjcObject*>(s->v.block_buffer));
+        s->~SampleBufferObj();
+    });
+    const int channels = std::max(1, info.audio_channels);
+    const auto pcm_frames = static_cast<int64_t>(bytes.size() / (2 * static_cast<size_t>(channels)));
+    const int64_t frames = packets.empty() ? pcm_frames : static_cast<int64_t>(packets.size()) * audio::frames_in_packet(info.audio_fourcc);
+    o->v.video = false;
+    o->v.pts_us = pts_us;
+    o->v.duration_us = info.audio_rate > 0 ? frames * 1000000 / info.audio_rate : 0;
+    o->v.num_samples = packets.empty() ? pcm_frames : static_cast<int64_t>(packets.size());
+    o->v.block_buffer = block;
+    o->v.channels = channels;
+    o->v.rate = info.audio_rate;
+    o->packets = std::move(packets);
+    return o;
+}
+
+bool sample_packets(const void* sb, const audio::CodedPacket** at, size_t* count) {
+    const auto* o = static_cast<const objc::ObjcObject*>(sb);
+    if (!o || !g_sb_cls || o->isa != g_sb_cls) return false;
+    const auto& packets = static_cast<const SampleBufferObj*>(o)->packets;
+    *at = packets.empty() ? nullptr : packets.data();
+    *count = packets.size();
+    return true;
 }
 
 bool sample_view(const void* sb, SampleView* out) {
@@ -1885,6 +1985,7 @@ void* make_pixel_buffer(std::shared_ptr<VideoFrame> frame, uint32_t pixel_format
     if (!frame->source) {
         if (pixel_format == kPixelFormatBgra) make_bgra(*frame);
         if (pixel_format == kPixelFormatI420) make_i420(*frame);
+        if (pixel_format == kPixelFormatUyvy) make_uyvy(*frame);
     }
     auto* o = objc::make_object<PixelBufferObj>(g_pb_cls);
     o->frame = std::move(frame);
@@ -1904,6 +2005,7 @@ void pixel_buffer_ready(const void* pb) {
     std::lock_guard<std::mutex> lock(s_convert);
     if (p->format == kPixelFormatBgra) make_bgra(*f);
     if (p->format == kPixelFormatI420) make_i420(*f);
+    if (p->format == kPixelFormatUyvy) make_uyvy(*f);
 }
 
 int pixel_buffer_named_matrix(const void* pb) {
@@ -1923,12 +2025,13 @@ bool pixel_buffer_view(const void* pb, PixelBufferView* out) {
     out->width = f->width;
     out->height = f->height;
     out->format = p->format;
-    if (p->format == kPixelFormatBgra) {
-        out->base[0] = f->bgra.data();
-        out->stride[0] = static_cast<size_t>(f->width) * 4;
+    if (p->format == kPixelFormatBgra || p->format == kPixelFormatUyvy) {
+        PictureBytes& at = p->format == kPixelFormatBgra ? f->bgra : f->uyvy;
+        out->base[0] = at.data();
+        out->stride[0] = static_cast<size_t>(f->width) * (p->format == kPixelFormatBgra ? 4 : 2);
         out->plane_width[0] = f->width;
         out->plane_height[0] = f->height;
-        out->bytes = f->bgra.size();
+        out->bytes = at.size();
         return true;
     }
     if (p->format == kPixelFormatI420) {
@@ -1970,8 +2073,17 @@ void* make_format_description(const MediaInfo& info, bool video) {
         AudioStreamDescription& a = o->d.audio.asbd;
         a.sample_rate = info.audio_rate;
         a.format_id = info.audio_fourcc;
-        a.frames_per_packet = info.audio_fourcc == 0x61616320 ? 1024 : 0;
+        a.frames_per_packet = audio::frames_in_packet(info.audio_fourcc);
         a.channels = static_cast<uint32_t>(info.audio_channels);
+        if (info.audio_fourcc == audio::kSoundPcm) {  // as the extractor gives it
+            a.format_flags = 0xC;  // signed, packed
+            a.bits = 16;
+            a.frames_per_packet = 1;
+            a.bytes_per_packet = a.bytes_per_frame = 2 * a.channels;
+        }
+        if (info.audio_fourcc == audio::kSoundAac) {
+            o->d.cookie = audio::aac_cookie(info.audio_setup, a.channels, static_cast<uint32_t>(info.audio_bit_rate));
+        }
         // kAudioChannelLayoutTag_Mono / _Stereo / _DiscreteInOrder | channels
         o->d.audio.layout_tag = a.channels == 1 ? (100u << 16) | 1 : a.channels == 2 ? (101u << 16) | 2 : (147u << 16) | a.channels;
     }

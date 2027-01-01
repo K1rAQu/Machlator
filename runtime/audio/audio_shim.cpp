@@ -41,6 +41,8 @@
 #include "audio_converter.hpp"
 #include "audio_mixer.hpp"
 #include "av_graph.hpp"
+#include "coded_sound.hpp"
+#include "format_unit.hpp"
 #include "hidden_sound.hpp"
 #include "pi_mutex.hpp"
 
@@ -99,7 +101,8 @@ struct OutputBuffer {
 // unit), and for a unit made with AudioComponentInstanceNew. `format` is the client-side format the guest
 // set on the input scope (kAudioUnitProperty_StreamFormat); the render callback is called with an
 // AudioBufferList laid out for it and its output is converted to the interleaved float AAudio stream.
-// A mixer node ('aumx') of a graph is an instance of its own with `mixer`; the output plays it once they are connected.
+// A mixer node ('aumx') of a graph is an instance of its own with `mixer`, every other node that is no output (converter,
+// varispeed, effect, matrix mixer) one with `format_unit`; the output plays the unit connected to it.
 struct AUGraphInstance;
 struct AudioComponentDescription {
     uint32_t type, subtype, manufacturer, flags, flags_mask;
@@ -112,6 +115,9 @@ struct GraphNode {
 struct AUGraphInstance {
     std::unique_ptr<MixerUnit> mixer;         // this is a mixer unit
     std::atomic<MixerUnit*> source{nullptr};  // the mixer this output plays instead of `callback`
+    std::unique_ptr<FormatUnit> format_unit;  // this is a converter, a varispeed, an effect
+    std::atomic<FormatUnit*> feeder{nullptr};  // the unit of that kind this output plays instead
+    std::atomic<bool> format_set{false};       // `format` is the game's word
     std::mutex nodes_mtx;
     std::vector<GraphNode> nodes;  // a graph's
     PiMutex notify_mtx;
@@ -135,6 +141,7 @@ struct AUGraphInstance {
     uint32_t gaps = 0;  // the audio thread's: callbacks whose sound ended early
 #endif
     std::atomic<int> in_callback{0};  // the render callback is running (AudioOutputUnitStop waits for it)
+    void* component = reinterpret_cast<void*>(1);
     std::atomic<bool> disposed{false};  // instances are never deleted: a second dispose or a late start finds this set
 };
 thread_local const AUGraphInstance* t_rendering = nullptr;
@@ -285,7 +292,8 @@ aaudio_data_callback_result_t aaudio_callback(
         return g->disposed.load() ? AAUDIO_CALLBACK_RESULT_STOP : AAUDIO_CALLBACK_RESULT_CONTINUE;
     }
     MixerUnit* const mixer = g ? g->source.load() : nullptr;
-    if (!g || (!g->callback && !mixer) || !g->running.load()) {
+    FormatUnit* const feeder = g ? g->feeder.load() : nullptr;
+    if (!g || (!g->callback && !mixer && !feeder) || !g->running.load()) {
         std::memset(audio_data, 0, out_bytes);
         return g && g->disposed.load() ? AAUDIO_CALLBACK_RESULT_STOP : AAUDIO_CALLBACK_RESULT_CONTINUE;
     }
@@ -332,7 +340,7 @@ aaudio_data_callback_result_t aaudio_callback(
         ts.mRateScalar = 1.0;
         ts.mFlags = 0x7;  // SampleTimeValid | HostTimeValid | RateScalarValid
         notify_output(g, kRenderFlagPreRender, ts, n, abl);
-        const int32_t err = g->callback(g->refcon, &flags, &ts, 0, n, abl);
+        const int32_t err = feeder ? feeder->render(fmt, &flags, &ts, n, abl) : g->callback(g->refcon, &flags, &ts, 0, n, abl);
         notify_output(g, kRenderFlagPostRender, ts, n, abl);
         ++g->render_calls;
         g->rendered_frames += n;
@@ -452,6 +460,15 @@ int32_t new_au_graph(AUGraphInstance** out_graph) {
     if (out_graph) *out_graph = new_au_instance();
     return 0;
 }
+void release_unit(AUGraphInstance* u) {
+    if (u->mixer) u->mixer->release();
+    if (u->format_unit) u->format_unit->release();
+}
+// The first lines about units and their formats; a game may make a chain of them for every sound.
+bool log_units() {
+    static std::atomic<uint32_t> s_lines{0};
+    return s_lines.fetch_add(1, std::memory_order_relaxed) < 160;
+}
 // FMOD disposes its output unit twice when its init fails (on the failure, then in System::release). Instances are
 // kept, so the second call finds the mark instead of freed memory or a new unit at the same address.
 int32_t dispose_au_graph(AUGraphInstance* g) {
@@ -467,8 +484,9 @@ int32_t dispose_au_graph(AUGraphInstance* g) {
         MLR_LOGW(kTag, "AUGraph / AudioUnit %p disposed again: ignored", static_cast<void*>(g));
         return -50;
     }
-    g->running.store(false);
-    MLR_LOGI(kTag, "AUGraph / AudioUnit %p disposed%s", static_cast<void*>(g), own_callback ? " from its own callback" : "");
+    if (g->running.exchange(false) || log_units()) {
+        MLR_LOGI(kTag, "AUGraph / AudioUnit %p disposed%s", static_cast<void*>(g), own_callback ? " from its own callback" : "");
+    }
     if (own_callback) return 0;
 #if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
     if (g->stream) {
@@ -478,11 +496,12 @@ int32_t dispose_au_graph(AUGraphInstance* g) {
     }
 #endif
     g->source.store(nullptr);
-    if (g->mixer) g->mixer->release();
+    g->feeder.store(nullptr);
+    release_unit(g);
     {
         std::lock_guard nodes_lock(g->nodes_mtx);
         for (const GraphNode& n : g->nodes) {
-            if (n.unit != g && !n.unit->disposed.exchange(true)) n.unit->mixer->release();
+            if (n.unit != g && !n.unit->disposed.exchange(true)) release_unit(n.unit);
         }
     }
     std::vector<float>().swap(g->planar);
@@ -511,7 +530,46 @@ std::unique_ptr<MixerUnit> make_mixer(const AudioComponentDescription& d) {
     if (d.subtype == fourcc("smxr")) return std::make_unique<MixerUnit>(MixerUnit::Kind::Stereo);
     return nullptr;
 }
-// The unit of a node; the graph itself for every node that is no mixer.
+// The same for the units that take one sound and give it on. An output is none: that is the graph's own instance.
+std::unique_ptr<FormatUnit> make_format_unit(const AudioComponentDescription& d) {
+    if (d.type == fourcc("aufc")) {
+        const bool rate = d.subtype == fourcc("vari") || d.subtype == fourcc("nutp") || d.subtype == fourcc("tmpt");
+        return std::make_unique<FormatUnit>(rate                          ? FormatUnit::Kind::Varispeed
+                                            : d.subtype == fourcc("conv") ? FormatUnit::Kind::Converter
+                                                                          : FormatUnit::Kind::Plain);
+    }
+    const bool passes = d.type == fourcc("aufx") || d.type == fourcc("aumf") || d.type == fourcc("aumx") || d.type == fourcc("aupn");
+    return passes ? std::make_unique<FormatUnit>(FormatUnit::Kind::Plain) : nullptr;
+}
+// An instance of its own for the unit a description names; null for an output and what is not known here.
+AUGraphInstance* make_unit(const AudioComponentDescription& d) {
+    auto mixer = make_mixer(d);
+    auto other = mixer ? nullptr : make_format_unit(d);
+    if (!mixer && !other) return nullptr;
+    if (mixer) mixer->set_bus_report(&log_mixer_bus);
+    AUGraphInstance* const u = new_au_instance();
+    u->mixer = std::move(mixer);
+    u->format_unit = std::move(other);
+    return u;
+}
+// `dst` plays `src` on its input `bus`; null: nothing any more.
+int32_t connect_units(AUGraphInstance* src, AUGraphInstance* dst, uint32_t bus) {
+    if (src == dst) return 0;
+    MixerUnit* const mixer = src ? src->mixer.get() : nullptr;
+    FormatUnit* const other = src ? src->format_unit.get() : nullptr;
+    if (src && !mixer && !other) return 0;  // an output gives nothing on
+    if (dst->mixer) {
+        return other ? dst->mixer->set_source(bus, other->as_bus_source()) : dst->mixer->set_source(bus, mixer);
+    }
+    if (dst->format_unit) {
+        dst->format_unit->set_source(mixer ? FormatUnit::mixer_source(mixer) : other ? other->as_source() : FormatUnit::Source{});
+        return 0;
+    }
+    dst->source.store(mixer);
+    dst->feeder.store(other);
+    return 0;
+}
+// The unit of a node; the graph itself for its output.
 AUGraphInstance* node_unit(AUGraphInstance* g, int32_t node) {
     std::lock_guard lock(g->nodes_mtx);
     for (const GraphNode& n : g->nodes) {
@@ -524,13 +582,11 @@ int32_t au_graph_add_node(AUGraphInstance* g, const AudioComponentDescription* d
     const int32_t id = s_node.fetch_add(1);
     if (g && desc) {
         GraphNode n{id, *desc, g};
-        if (auto mixer = make_mixer(*desc)) {
-            mixer->set_bus_report(&log_mixer_bus);
-            n.unit = new_au_instance();
-            n.unit->mixer = std::move(mixer);
+        if (AUGraphInstance* const own = make_unit(*desc)) n.unit = own;
+        if (log_units()) {
+            MLR_LOGI(kTag, "AUGraph node %d: '%s' '%s'%s", id, fourcc_str(desc->type).c_str(), fourcc_str(desc->subtype).c_str(),
+                     n.unit->mixer ? " (a mixer of its own)" : "");
         }
-        MLR_LOGI(kTag, "AUGraph node %d: '%s' '%s'%s", id, fourcc_str(desc->type).c_str(), fourcc_str(desc->subtype).c_str(),
-                 n.unit != g ? " (a mixer of its own)" : "");
         std::lock_guard lock(g->nodes_mtx);
         g->nodes.push_back(n);
     }
@@ -550,19 +606,11 @@ int32_t au_graph_node_info(AUGraphInstance* g, int32_t node, AudioComponentDescr
 }
 int32_t au_graph_connect(AUGraphInstance* g, int32_t from, uint32_t, int32_t to, uint32_t bus) {
     if (!g) return -50;
-    AUGraphInstance* const src = node_unit(g, from);
-    AUGraphInstance* const dst = node_unit(g, to);
-    if (!src->mixer) return 0;
-    if (dst->mixer) return dst->mixer->set_source(bus, src->mixer.get());
-    g->source.store(src->mixer.get());
-    return 0;
+    return connect_units(node_unit(g, from), node_unit(g, to), bus);
 }
 int32_t au_graph_disconnect(AUGraphInstance* g, int32_t node, uint32_t bus) {
     if (!g) return -50;
-    AUGraphInstance* const dst = node_unit(g, node);
-    if (dst->mixer) return dst->mixer->set_source(bus, nullptr);
-    g->source.store(nullptr);
-    return 0;
+    return connect_units(nullptr, node_unit(g, node), bus);
 }
 int32_t au_graph_stop(AUGraphInstance* g);
 int32_t au_graph_remove_node(AUGraphInstance* g, int32_t node) {
@@ -574,28 +622,44 @@ int32_t au_graph_remove_node(AUGraphInstance* g, int32_t node) {
         std::erase_if(g->nodes, [&](const GraphNode& n) { return n.id == node; });
         for (const GraphNode& n : g->nodes) others.push_back(n.unit);
     }
-    if (!unit->mixer) return 0;
+    if (unit == g) return 0;
     // Nothing plays it any more; the unit itself stays until the graph's end (the audio thread may be in it).
+    const void* const gone = unit->mixer ? static_cast<const void*>(unit->mixer.get()) : unit->format_unit.get();
     for (AUGraphInstance* o : others) {
-        if (o->mixer) o->mixer->forget_source(unit->mixer.get());
+        if (o->mixer) o->mixer->forget_source(gone);
+        if (o->format_unit) o->format_unit->forget_source(gone);
     }
     MixerUnit* was = unit->mixer.get();
-    g->source.compare_exchange_strong(was, nullptr);
+    if (was) g->source.compare_exchange_strong(was, nullptr);
+    FormatUnit* fed = unit->format_unit.get();
+    if (fed) g->feeder.compare_exchange_strong(fed, nullptr);
+    return 0;
+}
+// The callback comes in a structure: an Intel program's is not yet one that can be called.
+int32_t set_unit_callback(AUGraphInstance* u, uint32_t bus, const CallbackStruct& given, const char* how) {
+    const CallbackStruct s{::machlator::x86::callable(given.proc), given.refcon};
+    if (u->mixer) return u->mixer->set_callback(bus, s);
+    if (log_units()) MLR_LOGI(kTag, "%s: proc=%p", how, reinterpret_cast<void*>(given.proc));
+    if (u->format_unit) {
+        u->format_unit->set_callback(s);
+        return 0;
+    }
+    u->callback = s.proc;
+    u->refcon = s.refcon;
     return 0;
 }
 int32_t au_graph_set_input_cb(AUGraphInstance* g, int32_t node, uint32_t bus, const CallbackStruct* s) {
     if (!g || !s) return 0;
-    AUGraphInstance* const unit = node_unit(g, node);
-    if (unit->mixer) return unit->mixer->set_callback(bus, *s);
-    g->callback = s->proc;
-    g->refcon = s->refcon;
-    MLR_LOGI(kTag, "AUGraphSetNodeInputCallback registered: proc=%p", reinterpret_cast<void*>(g->callback));
-    return 0;
+    return set_unit_callback(node_unit(g, node), bus, *s, "AUGraphSetNodeInputCallback");
 }
 int32_t au_add_render_notify(AUGraphInstance* u, AURenderCallback proc, void* refcon) {
     if (!u || !proc) return -50;
     if (u->mixer) {
         u->mixer->add_notify({proc, refcon});
+        return 0;
+    }
+    if (u->format_unit) {
+        u->format_unit->add_notify({proc, refcon});
         return 0;
     }
     std::lock_guard lock(u->notify_mtx);
@@ -608,16 +672,22 @@ int32_t au_remove_render_notify(AUGraphInstance* u, AURenderCallback proc, void*
         u->mixer->remove_notify({proc, refcon});
         return 0;
     }
+    if (u->format_unit) {
+        u->format_unit->remove_notify({proc, refcon});
+        return 0;
+    }
     std::lock_guard lock(u->notify_mtx);
     std::erase_if(u->notifies, [&](const CallbackStruct& n) { return n.proc == proc && n.refcon == refcon; });
     return 0;
 }
 int32_t audio_unit_set_parameter(AUGraphInstance* u, uint32_t id, uint32_t scope, uint32_t elem, float value, uint32_t) {
+    if (u && u->format_unit) return u->format_unit->set_parameter(id, scope, value);
     return u && u->mixer ? u->mixer->set_parameter(id, scope, elem, value) : 0;
 }
 int32_t audio_unit_get_parameter(AUGraphInstance* u, uint32_t id, uint32_t scope, uint32_t elem, float* out) {
     if (!u || !out) return -50;
     if (u->mixer) return u->mixer->get_parameter(id, scope, elem, *out);
+    if (u->format_unit) return u->format_unit->get_parameter(id, scope, *out);
     if (id != 14) return kAUInvalidParameterError;
     *out = 1.0f;  // kHALOutputParam_Volume: the output's own volume is not changed here
     return 0;
@@ -626,6 +696,11 @@ int32_t au_graph_start(AUGraphInstance* g) {
     if (!g || g->disposed.load()) return -50;
     g->running.store(true);
     const MixerUnit* const mixer = g->source.load();
+    const FormatUnit* const feeder = g->feeder.load();
+    // Connected units hand their format on, as far as the game named none for the output.
+    if (feeder && !g->format_set.load()) {
+        if (const double r = feeder->out_rate(); r > 0.0) g->format.mSampleRate = r;
+    }
     const double client_rate = mixer ? mixer->out_rate() : g->format.mSampleRate;
     if (client_rate >= 8000.0 && client_rate <= 192000.0) {
         const auto rate = static_cast<uint32_t>(client_rate);
@@ -647,6 +722,7 @@ int32_t au_graph_start(AUGraphInstance* g) {
              g->format.mSampleRate, g->format.mChannelsPerFrame, g->format.mFormatFlags, g->format.mBitsPerChannel,
              reinterpret_cast<void*>(g->callback));
     if (mixer) MLR_LOGI(kTag, "AU start: the output plays a mixer unit at %.0f Hz", client_rate);
+    if (feeder) MLR_LOGI(kTag, "AU start: the output plays the unit connected to it");
 #if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
     {
         std::lock_guard lock(g_au_streams_mtx);
@@ -672,6 +748,33 @@ int32_t au_graph_stop(AUGraphInstance* g) {
     if (t_rendering == g) return 0;
     for (int i = 0; i < 500 && g->in_callback.load() != 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     if (g->in_callback.load() != 0) MLR_LOGW(kTag, "AudioOutputUnitStop: the render callback did not end in 0.5 s");
+    return 0;
+}
+
+// AudioUnitRender: the game itself asks a unit for sound, instead of an output that plays.
+int32_t au_render(AUGraphInstance* u, uint32_t* flags, const AudioTimeStamp* ts, uint32_t bus, uint32_t frames, AudioBufferList* abl) {
+    if (!u || !abl || frames == 0) return -50;
+    if (u->disposed.load() || g_audio_exit.load(std::memory_order_acquire)) return kAUNoConnectionError;
+    if (u->format_unit) return u->format_unit->render(u->format_unit->out_format(), flags, ts, frames, abl);
+    MixerUnit* const mixer = u->mixer ? u->mixer.get() : u->source.load();
+    if (mixer) {
+        const FormatUnit::Source s = FormatUnit::mixer_source(mixer);
+        StreamDesc want = default_stream_desc();
+        want.mSampleRate = mixer->out_rate();
+        for (uint32_t b = 0; b < std::min(abl->mNumberBuffers, 2U); ++b) {
+            auto* const at = reinterpret_cast<AudioBuffer*>(reinterpret_cast<uint8_t*>(abl) + 8) + b;
+            if (!at->mData || at->mDataByteSize < frames * sizeof(float)) return -50;
+        }
+        return s.render(s.self, want, flags, ts, frames, abl, 0);
+    }
+    if (bus != 0) return -10867;  // an output's other side: recording, which there is none of
+    if (FormatUnit* const feeder = u->feeder.load()) return feeder->render(u->format, flags, ts, frames, abl);
+    if (!u->callback) return kAUNoConnectionError;
+    uint32_t none = 0;
+    return u->callback(u->refcon, flags ? flags : &none, ts, 0, frames, abl);
+}
+int32_t au_reset(AUGraphInstance* u, uint32_t, uint32_t) {
+    if (u && u->format_unit) u->format_unit->reset();
     return 0;
 }
 
@@ -961,6 +1064,9 @@ static_assert(offsetof(AQBuffer, mAudioDataByteSize) == 16, "AudioQueueBuffer la
 using AQOutputCallback = void (*)(void* user, void* queue, AQBuffer* buffer);
 
 constexpr uint32_t kFmtLinearPCM = 0x6C70636D;  // 'lpcm'
+using AQPropertyListener = void (*)(void* user, void* queue, uint32_t property);
+constexpr uint32_t kAqIsRunning = 0x6171726E;    // 'aqrn'
+constexpr uint32_t kAqMagicCookie = 0x61716D63;  // 'aqmc'
 // kFmtFlagFloat / kFmtFlagSignedInt / kFmtFlagNonInterleaved: defined with StreamDesc above.
 
 struct AudioQueueObj {
@@ -968,7 +1074,7 @@ struct AudioQueueObj {
     AQOutputCallback cb = nullptr;
     void* user = nullptr;
     uint32_t id = 0;
-    enum class Sample { Unsupported, F32, S16, S32 } sample = Sample::Unsupported;
+    enum class Sample { Unsupported, F32, S16, S32, Coded } sample = Sample::Unsupported;
     uint32_t channels = 2;
     uint32_t bytes_per_frame = 0;
 
@@ -989,6 +1095,27 @@ struct AudioQueueObj {
     uint64_t underrun_frames = 0;
     uint64_t enqueued = 0;
     uint64_t returned = 0;
+    std::atomic<float> volume{1.0f}, pan{0.0f};
+    bool running = false;       // kAudioQueueProperty_IsRunning, and what its listeners were told last
+    bool running_told = false;
+    struct Listener {
+        uint32_t property;
+        AQPropertyListener fn;
+        void* user;
+    };
+    std::vector<Listener> listeners;
+    // Packets (Sample::Coded, coded_sound.hpp): the worker decodes them half a second ahead, and a buffer goes back to the
+    // program as soon as its packets are decoded. `queued` stays empty.
+    struct CodedBuffer {
+        AQBuffer* buffer;
+        std::vector<CodedPacket> packets;
+    };
+    std::deque<CodedBuffer> coded;
+    std::vector<uint8_t> cookie;
+    SoundFifo sound;
+    uint32_t dropped = 0;       // counts the resets: what was decoded before one is not played
+    bool ending = false;        // AudioQueueStop(false): stops once everything was played
+    bool ended = false;         // nothing more comes out of the decoder
 #if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
     AAudioStream* stream = nullptr;
 #endif
@@ -1036,6 +1163,13 @@ aaudio_data_callback_result_t aq_aaudio_callback(AAudioStream*, void* user, void
     bool returned_any = false;
     {
         std::lock_guard lock(q->mtx);
+        if (q->sample == AudioQueueObj::Sample::Coded && q->started && num_frames > 0) {
+            written = static_cast<uint32_t>(q->sound.take(out, static_cast<size_t>(num_frames)));
+            returned_any = !q->coded.empty() || q->ending;  // the worker has something to decode
+            if (written < static_cast<uint32_t>(num_frames) && q->ending && q->ended) {
+                q->started = q->running = q->ending = false;
+            }
+        }
         while (written < static_cast<uint32_t>(num_frames) && q->started && !q->queued.empty()) {
             AQBuffer* b = q->queued.front();
             const uint32_t size = std::min(b->mAudioDataByteSize, b->mAudioDataBytesCapacity);
@@ -1059,6 +1193,15 @@ aaudio_data_callback_result_t aq_aaudio_callback(AAudioStream*, void* user, void
     }
     if (written < static_cast<uint32_t>(num_frames)) {
         std::memset(out + written * ch, 0, (static_cast<size_t>(num_frames) - written) * ch * sizeof(float));
+    }
+    const float volume = q->volume.load(std::memory_order_relaxed), pan = q->pan.load(std::memory_order_relaxed);
+    if (volume != 1.0f || pan != 0.0f) {
+        for (uint32_t f = 0; f < written; ++f) {
+            for (uint32_t c = 0; c < ch; ++c) {
+                const float side = ch != 2 ? 1.0f : c == 0 ? std::min(1.0f, 1.0f - pan) : std::min(1.0f, 1.0f + pan);
+                out[f * ch + c] *= volume * side;
+            }
+        }
     }
     apply_output_gain(out, static_cast<size_t>(written) * ch);
     media::recorder::tap_sound(q, out, static_cast<uint32_t>(num_frames), ch, static_cast<uint32_t>(q->fmt.mSampleRate));
@@ -1128,12 +1271,81 @@ void aq_aaudio_error_callback(AAudioStream* stream, void* user, aaudio_result_t 
 }
 #endif
 
+// The next packets of a queue that is given packets. Called and left with q->mtx held, which is free while it decodes.
+void aq_decode(AudioQueueObj* q, std::unique_lock<std::mutex>& lock, std::unique_ptr<CodedDecoder>& decoder, uint32_t& decoder_dropped) {
+    const uint32_t dropped = q->dropped;
+    AudioQueueObj::CodedBuffer item{};
+    const bool last = q->coded.empty();  // the queue is ending: what the decoder still holds
+    if (!last) {
+        item = std::move(q->coded.front());
+        q->coded.pop_front();
+    }
+    const std::vector<uint8_t> cookie = q->cookie;
+    lock.unlock();
+    std::vector<float> sound;
+    if (!decoder && !last) {
+        std::string why;
+        decoder = make_coded_decoder(q->fmt.mFormatID, q->fmt.mSampleRate, q->channels, cookie, &why);
+        MLR_LOGI(kTag, "AudioQueue #%u: %s", q->id, decoder ? "its packets are decoded by the phone" : why.c_str());
+    } else if (decoder && decoder_dropped != dropped) {
+        decoder->flush();
+    }
+    decoder_dropped = dropped;
+    bool good = decoder != nullptr;
+    if (last && good) decoder->finish(&sound);
+    const uint32_t size = last ? 0 : std::min(item.buffer->mAudioDataByteSize, item.buffer->mAudioDataBytesCapacity);
+    size_t frames = 0;
+    for (const CodedPacket& p : item.packets) {
+        if (p.start < 0 || p.start > size || p.bytes > size - p.start) break;
+        frames += p.frames ? p.frames : frames_in_packet(q->fmt.mFormatID);
+        if (good && p.bytes) good = decoder->decode(static_cast<const uint8_t*>(item.buffer->mAudioData) + p.start, p.bytes, &sound);
+    }
+    // Without a decoder the time of the packets passes all the same, in silence.
+    if (!last && !good) sound.resize(std::max(sound.size(), frames * q->channels), 0.0f);
+    lock.lock();
+    if (q->dropped == dropped) {
+        q->sound.put(sound);
+        if (last) q->ended = true;
+    }
+    if (!last) q->done.push_back(item.buffer);
+}
+
 void aq_worker(AudioQueueObj* q) {
     machlator::darwin::apply_runtime_thread_policy("audio-queue");  // docs/runtime-audit.md D4
+    std::unique_ptr<CodedDecoder> decoder;
+    uint32_t decoder_dropped = 0;
     std::unique_lock lock(q->mtx);
+    const auto to_decode = [q] {
+        return q->sample == AudioQueueObj::Sample::Coded && q->started && (!q->coded.empty() || (q->ending && !q->ended)) &&
+               static_cast<double>(q->sound.frames()) < q->fmt.mSampleRate / 2.0;
+    };
     while (true) {
-        q->cv.wait(lock, [&] { return q->quit || !q->done.empty(); });
+        q->cv.wait(lock, [&] { return q->quit || !q->done.empty() || q->running != q->running_told || to_decode(); });
         if (q->quit) break;
+        if (q->running != q->running_told) {
+            const bool now = q->running_told = q->running;
+            const std::vector<AudioQueueObj::Listener> tell = q->listeners;
+            lock.unlock();
+#if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
+            if (!now) {  // it played to its end; a queue started again meanwhile starts its stream after this
+                std::lock_guard slock(g_aq_streams_mtx);
+                std::unique_lock again(q->mtx);
+                const bool stopped = !q->started;
+                again.unlock();
+                if (stopped && q->stream && g_aq_live.count(q)) AAudioStream_requestStop(q->stream);
+            }
+#endif
+            (void)now;
+            for (const AudioQueueObj::Listener& l : tell) {
+                if (l.property == kAqIsRunning && l.fn) l.fn(l.user, q, kAqIsRunning);
+            }
+            lock.lock();
+            continue;
+        }
+        if (q->done.empty()) {
+            aq_decode(q, lock, decoder, decoder_dropped);
+            continue;
+        }
         AQBuffer* b = q->done.front();
         q->done.pop_front();
         ++q->returned;
@@ -1157,6 +1369,9 @@ int32_t aq_new_output(const AQStreamDesc* fmt, AQOutputCallback cb, void* user, 
         if ((fmt->mFormatFlags & kFmtFlagFloat) && fmt->mBitsPerChannel == 32) q->sample = AudioQueueObj::Sample::F32;
         else if ((fmt->mFormatFlags & kFmtFlagSignedInt) && fmt->mBitsPerChannel == 16) q->sample = AudioQueueObj::Sample::S16;
         else if ((fmt->mFormatFlags & kFmtFlagSignedInt) && fmt->mBitsPerChannel == 32) q->sample = AudioQueueObj::Sample::S32;
+    } else if (frames_in_packet(fmt->mFormatID) && fmt->mSampleRate > 0.0) {
+        q->sample = AudioQueueObj::Sample::Coded;
+        q->sound = SoundFifo(q->channels);
     }
     if (q->bytes_per_frame == 0) q->bytes_per_frame = q->channels * std::max(1u, fmt->mBitsPerChannel / 8);
     MLR_LOGI(kTag, "AudioQueueNewOutput #%u: %.0f Hz fmt='%c%c%c%c' flags=0x%x %u ch %u bits %u B/frame cb=%p user=%p "
@@ -1210,9 +1425,41 @@ int32_t aq_allocate_buffer_with_packets(void* aq, uint32_t size, uint32_t num_pa
     return 0;
 }
 
+int32_t aq_free_buffer(void* aq, AQBuffer* b) {
+    auto* q = static_cast<AudioQueueObj*>(aq);
+    if (!q || !b) return -50;
+    {
+        std::lock_guard lock(q->mtx);
+        const auto at = std::find(q->owned.begin(), q->owned.end(), b);
+        if (at == q->owned.end()) return -50;
+        q->owned.erase(at);
+    }
+    std::free(b->mAudioData);
+    std::free(b->mPacketDescriptions);
+    std::free(b);
+    return 0;
+}
+
 int32_t aq_enqueue_buffer(void* aq, AQBuffer* b, uint32_t num_packet_descs, const void* packet_descs) {
     auto* q = static_cast<AudioQueueObj*>(aq);
     if (!q || !b) return -50;
+    if (q->sample == AudioQueueObj::Sample::Coded) {
+        // The places of the packets are the caller's own memory (CMSampleBufferGetAudioStreamPacketDescriptionsPtr), or lie
+        // in the buffer.
+        const void* from = num_packet_descs ? packet_descs : b->mPacketDescriptions;
+        const uint32_t n = num_packet_descs ? num_packet_descs : b->mPacketDescriptionCount;
+        if (!from || !n || n > 65536) return -50;
+        AudioQueueObj::CodedBuffer item{b, std::vector<CodedPacket>(n)};
+        std::memcpy(item.packets.data(), from, size_t{n} * sizeof(CodedPacket));
+        {
+            std::lock_guard lock(q->mtx);
+            if (q->ending) return -66632;  // kAudioQueueErr_EnqueueDuringReset
+            q->coded.push_back(std::move(item));
+            ++q->enqueued;
+        }
+        q->cv.notify_one();
+        return 0;
+    }
     if (num_packet_descs > 0 && packet_descs && b->mPacketDescriptions && b->mPacketDescriptionCapacity > 0) {
         const uint32_t n = std::min(num_packet_descs, b->mPacketDescriptionCapacity);
         std::memcpy(b->mPacketDescriptions, packet_descs, static_cast<size_t>(n) * 16);
@@ -1248,8 +1495,10 @@ int32_t aq_start(void* aq, const void*) {
 #endif
     {
         std::lock_guard lock(q->mtx);
-        q->started = true;
+        q->started = q->running = true;
+        q->ending = q->ended = false;
     }
+    q->cv.notify_one();
 #if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
     {
         std::lock_guard slock(g_aq_streams_mtx);
@@ -1263,6 +1512,15 @@ int32_t aq_start(void* aq, const void*) {
     return 0;
 }
 
+// The packets of a queue that was reset or stopped. The caller holds q->mtx.
+void aq_drop_coded(AudioQueueObj* q) {
+    for (const AudioQueueObj::CodedBuffer& c : q->coded) q->done.push_back(c.buffer);
+    q->coded.clear();
+    q->sound.clear();
+    ++q->dropped;
+    q->ending = q->ended = false;
+}
+
 // Discards the queued buffers; each goes back through the output callback (Apple: the callback is invoked for
 // every buffer the reset removed).
 int32_t aq_reset(void* aq) {
@@ -1271,7 +1529,8 @@ int32_t aq_reset(void* aq) {
     size_t n;
     {
         std::lock_guard lock(q->mtx);
-        n = q->queued.size();
+        n = q->queued.size() + q->coded.size();
+        aq_drop_coded(q);
         while (!q->queued.empty()) {
             q->done.push_back(q->queued.front());
             q->queued.pop_front();
@@ -1298,9 +1557,19 @@ int32_t aq_pause(void* aq) {
     return 0;
 }
 
-int32_t aq_stop(void* aq, uint8_t /*immediate*/) {
+int32_t aq_stop(void* aq, uint8_t immediate) {
     auto* q = static_cast<AudioQueueObj*>(aq);
     if (!q) return -50;
+    if (!immediate && q->sample == AudioQueueObj::Sample::Coded) {
+        {
+            std::lock_guard lock(q->mtx);
+            if (!q->started) return 0;
+            q->ending = true;
+        }
+        q->cv.notify_one();
+        MLR_LOGI(kTag, "AudioQueueStop #%u: once everything is played", q->id);
+        return 0;
+    }
 #if defined(__ANDROID__) || defined(MLR_LINUX_HOST)
     {
         std::lock_guard slock(g_aq_streams_mtx);
@@ -1310,8 +1579,9 @@ int32_t aq_stop(void* aq, uint8_t /*immediate*/) {
     size_t n;
     {
         std::lock_guard lock(q->mtx);
-        q->started = false;
-        n = q->queued.size();
+        q->started = q->running = false;
+        n = q->queued.size() + q->coded.size();
+        aq_drop_coded(q);
         while (!q->queued.empty()) {
             q->done.push_back(q->queued.front());
             q->queued.pop_front();
@@ -1327,8 +1597,84 @@ int32_t aq_flush(void* aq) {
     return aq ? 0 : -50;
 }
 
-int32_t aq_set_property(void* aq, uint32_t prop_id, const void*, uint32_t size) {
+// kAudioQueueProperty_...: what a player of its own asks for. -66684 = kAudioQueueErr_InvalidProperty.
+int32_t aq_property(void* aq, uint32_t id, void* out, uint32_t* size) {
+    auto* q = static_cast<AudioQueueObj*>(aq);
+    if (!q || !size) return -50;
+    uint8_t value[sizeof(AQStreamDesc)];
+    uint32_t n = 0;
+    const auto give = [&](const auto& v) {
+        static_assert(sizeof(v) <= sizeof(value));
+        std::memcpy(value, &v, n = sizeof(v));
+    };
+    std::lock_guard lock(q->mtx);
+    switch (id) {
+        case kAqIsRunning: give(uint32_t{q->running}); break;
+        case 0x786F7073:  // 'xops': the longest packet
+            give(q->sample == AudioQueueObj::Sample::Coded ? longest_packet(q->fmt.mFormatID, q->channels)
+                                                           : std::max(q->fmt.mBytesPerPacket, q->bytes_per_frame));
+            break;
+        case 0x61717372: give(q->fmt.mSampleRate); break;  // 'aqsr': the device's rate
+        case 0x61716463: give(uint32_t{q->channels}); break;  // 'aqdc': and its channels
+        case 0x61716674: give(q->fmt); break;  // 'aqft'
+        default: {
+            static std::atomic<uint32_t> s_logs{0};
+            if (s_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+                MLR_LOGW(kTag, "AudioQueueGetProperty '%s': not known here (-66684)", fourcc_str(id).c_str());
+            }
+            return -66684;
+        }
+    }
+    if (out) {
+        if (*size < n) return -66683;  // kAudioQueueErr_InvalidPropertySize
+        std::memcpy(out, value, n);
+    }
+    *size = n;
+    return 0;
+}
+
+int32_t aq_property_size(void* aq, uint32_t id, uint32_t* size) { return aq_property(aq, id, nullptr, size); }
+int32_t aq_get_property(void* aq, uint32_t id, void* out, uint32_t* size) { return out ? aq_property(aq, id, out, size) : -50; }
+
+// kAudioQueueParam_Volume 1, _Pan 13; the others (speed, pitch, a ramp) are taken and do nothing.
+int32_t aq_set_parameter(void* aq, uint32_t id, float value) {
+    auto* q = static_cast<AudioQueueObj*>(aq);
+    if (!q) return -50;
+    if (id == 1) q->volume.store(std::clamp(value, 0.0f, 1.0f), std::memory_order_relaxed);
+    if (id == 13) q->pan.store(std::clamp(value, -1.0f, 1.0f), std::memory_order_relaxed);
+    return 0;
+}
+
+int32_t aq_get_parameter(void* aq, uint32_t id, float* out) {
+    auto* q = static_cast<AudioQueueObj*>(aq);
+    if (!q || !out) return -50;
+    *out = id == 1 ? q->volume.load(std::memory_order_relaxed) : id == 13 ? q->pan.load(std::memory_order_relaxed) : id == 2 ? 1.0f : 0.0f;
+    return 0;
+}
+
+int32_t aq_add_listener(void* aq, uint32_t property, AQPropertyListener fn, void* user) {
+    auto* q = static_cast<AudioQueueObj*>(aq);
+    if (!q || !fn) return -50;
+    std::lock_guard lock(q->mtx);
+    q->listeners.push_back({property, fn, user});
+    return 0;
+}
+
+int32_t aq_remove_listener(void* aq, uint32_t property, AQPropertyListener fn, void* user) {
+    auto* q = static_cast<AudioQueueObj*>(aq);
+    if (!q) return -50;
+    std::lock_guard lock(q->mtx);
+    std::erase_if(q->listeners, [&](const AudioQueueObj::Listener& l) { return l.property == property && l.fn == fn && l.user == user; });
+    return 0;
+}
+
+int32_t aq_set_property(void* aq, uint32_t prop_id, const void* data, uint32_t size) {
     if (!aq) return -50;
+    if (prop_id == kAqMagicCookie && data && size && size <= 65536) {
+        auto* q = static_cast<AudioQueueObj*>(aq);
+        std::lock_guard lock(q->mtx);
+        q->cookie.assign(static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + size);
+    }
     static std::atomic<uint32_t> s_logs{0};
     if (s_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
         MLR_LOGI(kTag, "AudioQueueSetProperty: prop='%c%c%c%c' (0x%08x) size=%u -> ok",
@@ -2201,8 +2547,6 @@ void set_screen_hidden(HiddenSound sound) {
 }
 
 // --- AudioUnit properties (AUHAL output unit) ---
-constexpr uint32_t kAUPropLatency = 12;
-constexpr uint32_t kAUPropMaxFramesPerSlice = 14;
 constexpr uint32_t kAUPropShouldAllocateBuffer = 51;
 constexpr uint32_t kAUOutPropCurrentDevice = 2000;
 constexpr uint32_t kAUOutPropIsRunning = 2001;
@@ -2225,6 +2569,30 @@ void log_au_property_once(const char* what, uint32_t prop, uint32_t scope, uint3
 int32_t audio_unit_set_property(AUGraphInstance* u, uint32_t prop, uint32_t scope, uint32_t elem, const void* data,
                                 uint32_t size) {
     if (!u) return -50;
+    if (prop == kAUPropSetRenderCallback) {
+        CallbackStruct s{};
+        if (!data || size < sizeof(s)) return kAUInvalidPropertyValueError;
+        std::memcpy(&s, data, sizeof(s));
+        return set_unit_callback(u, elem, s, "AudioUnitSetProperty(SetRenderCallback)");
+    }
+    if (prop == kAUPropMakeConnection) {  // AudioUnitConnection
+        struct {
+            AUGraphInstance* from;
+            uint32_t from_bus, to_bus;
+        } c{};
+        if (!data || size < sizeof(c)) return kAUInvalidPropertyValueError;
+        std::memcpy(&c, data, sizeof(c));
+        return connect_units(c.from, u, c.to_bus);
+    }
+    if (u->format_unit) {
+        const int32_t r = u->format_unit->set_property(prop, scope, data, size);
+        if (r == FormatUnit::kNotHandled) {
+            log_au_property_once("AudioUnitSetProperty", prop, scope, elem, "accepted, not applied");
+            return 0;
+        }
+        if (r != 0) MLR_LOGW(kTag, "audio unit: property %u (scope %u, %u bytes) refused: %d", prop, scope, size, r);
+        return r;
+    }
     if (u->mixer) {
         const int32_t r = u->mixer->set_property(prop, scope, elem, data, size);
         if (r == MixerUnit::kNotHandled) {
@@ -2238,7 +2606,7 @@ int32_t audio_unit_set_property(AUGraphInstance* u, uint32_t prop, uint32_t scop
         if (!data || size < sizeof(StreamDesc)) return kAUInvalidPropertyValueError;
         StreamDesc d{};
         std::memcpy(&d, data, sizeof(d));
-        MLR_LOGI(kTag, "AudioUnitSetProperty(StreamFormat, scope %u, elem %u): %.0f Hz '%s' flags 0x%x, %u ch, %u bits, "
+        if (log_units()) MLR_LOGI(kTag, "AudioUnitSetProperty(StreamFormat, scope %u, elem %u): %.0f Hz '%s' flags 0x%x, %u ch, %u bits, "
                  "%u bytes/frame", scope, elem, d.mSampleRate, fourcc_str(d.mFormatID).c_str(), d.mFormatFlags,
                  d.mChannelsPerFrame, d.mBitsPerChannel, d.mBytesPerFrame);
         // The input scope is the side the render callback feeds; the output scope of an AUHAL is the device side.
@@ -2252,19 +2620,8 @@ int32_t audio_unit_set_property(AUGraphInstance* u, uint32_t prop, uint32_t scop
                 return kAUInvalidPropertyValueError;
             }
             u->format = d;
+            u->format_set.store(true);
         }
-        return 0;
-    }
-    if (prop == kAUPropSetRenderCallback) {
-        if (!data || size < sizeof(void*) * 2) return kAUInvalidPropertyValueError;
-        struct CallbackStruct {
-            AURenderCallback proc;
-            void* refcon;
-        } s{};
-        std::memcpy(&s, data, sizeof(s));
-        u->callback = s.proc;
-        u->refcon = s.refcon;
-        MLR_LOGI(kTag, "AudioUnitSetProperty(SetRenderCallback): proc=%p", reinterpret_cast<void*>(s.proc));
         return 0;
     }
     log_au_property_once("AudioUnitSetProperty", prop, scope, elem, "accepted, not applied");
@@ -2279,15 +2636,16 @@ int32_t audio_unit_get_property(AUGraphInstance* u, uint32_t prop, uint32_t scop
         v.resize(sizeof(x));
         std::memcpy(v.data(), &x, sizeof(x));
     };
-    if (u && u->mixer) {
+    if (u && (u->mixer || u->format_unit)) {
         v.resize(64);
         uint32_t n = 0;
-        const int32_t r = u->mixer->get_property(prop, scope, elem, v.data(), n);
+        const int32_t r = u->mixer ? u->mixer->get_property(prop, scope, elem, v.data(), n) : u->format_unit->get_property(prop, scope, v.data(), n);
         if (r == 0) {
             if (out_data) std::memcpy(out_data, v.data(), std::min(*io_size, n));
             *io_size = std::min(*io_size, n);
         }
         if (r != MixerUnit::kNotHandled) return r;
+        v.clear();
     }
     switch (prop) {
         case kAUPropStreamFormat:
@@ -2427,6 +2785,29 @@ void* host_output_open(uint32_t rate, void (*render)(void* user, float* out, uin
     return g;
 }
 
+// A component: 1 is the output, any other the number of the unit's kind in this list and 2 more.
+constexpr std::array<std::array<uint32_t, 2>, 16> kUnitKinds{{
+    {fourcc("aufc"), fourcc("conv")}, {fourcc("aufc"), fourcc("vari")}, {fourcc("aufc"), fourcc("nutp")}, {fourcc("aufc"), fourcc("tmpt")},
+    {fourcc("aumx"), fourcc("3dem")}, {fourcc("aumx"), fourcc("3dmx")}, {fourcc("aumx"), fourcc("mcmx")}, {fourcc("aumx"), fourcc("smxr")},
+    {fourcc("aumx"), fourcc("mxmx")}, {fourcc("aufx"), fourcc("lpas")}, {fourcc("aufx"), fourcc("hpas")}, {fourcc("aufx"), fourcc("lmtr")},
+    {fourcc("aufx"), fourcc("dcmp")}, {fourcc("aufx"), fourcc("rvb2")}, {fourcc("aufx"), fourcc("mrev")}, {fourcc("aufx"), fourcc("dely")},
+}};
+void* component_find(void* prev, const AudioComponentDescription* wanted) {
+    if (prev) return nullptr;  // one for each question; NULL ends the caller's loop over them
+    for (size_t i = 0; wanted && i < kUnitKinds.size(); ++i) {
+        if (kUnitKinds[i][0] == wanted->type && kUnitKinds[i][1] == wanted->subtype) return reinterpret_cast<void*>(i + 2);
+    }
+    return reinterpret_cast<void*>(1);
+}
+void* component_open(void* component) {
+    const auto n = reinterpret_cast<uintptr_t>(component);
+    AUGraphInstance* u = nullptr;
+    if (n >= 2 && n - 2 < kUnitKinds.size()) u = make_unit({kUnitKinds[n - 2][0], kUnitKinds[n - 2][1], fourcc("appl"), 0, 0});
+    if (!u) u = new_au_instance();
+    u->component = component;
+    return u;
+}
+
 void register_audio_shims(loader::SymbolResolver& resolver) {
     register_openal(resolver);
     auto reg_at = [&](const char* name, auto ptr) {
@@ -2454,6 +2835,8 @@ void register_audio_shims(loader::SymbolResolver& resolver) {
     reg_at("_AudioUnitInitialize", +[](void*) -> int32_t { return 0; });
     reg_at("_AudioUnitSetParameter", &audio_unit_set_parameter);
     reg_at("_AudioUnitGetParameter", &audio_unit_get_parameter);
+    reg_at("_AudioUnitRender", &au_render);
+    reg_at("_AudioUnitReset", &au_reset);
     reg_at("_AudioUnitAddRenderNotify", &au_add_render_notify);
     reg_at("_AudioUnitRemoveRenderNotify", &au_remove_render_notify);
     reg_at("_AUGraphAddRenderNotify", &au_add_render_notify);
@@ -2482,11 +2865,9 @@ void register_audio_shims(loader::SymbolResolver& resolver) {
     reg_at("_AudioUnitUninitialize", +[](void*) -> int32_t { return 0; });
     reg_at("_AudioOutputUnitStart", +[](AUGraphInstance* u) -> int32_t { return au_graph_start(u); });
     reg_at("_AudioOutputUnitStop", &au_graph_stop);
-    reg_at("_AudioComponentFindNext", +[](void* prev, const void*) -> void* {
-        return prev ? nullptr : reinterpret_cast<void*>(1);  // one component; NULL ends the caller's loop over them
-    });
-    reg_at("_AudioComponentInstanceNew", +[](void*, void** out_unit) -> int32_t {
-        if (out_unit) *out_unit = new_au_instance();
+    reg_at("_AudioComponentFindNext", &component_find);
+    reg_at("_AudioComponentInstanceNew", +[](void* component, void** out_unit) -> int32_t {
+        if (out_unit) *out_unit = component_open(component);
         return 0;
     });
     reg_at("_AudioComponentInstanceDispose", &dispose_au_graph);
@@ -2497,22 +2878,20 @@ void register_audio_shims(loader::SymbolResolver& resolver) {
     };
     reg_old("_FindNextComponent", +[](void* prev, const uint32_t* wanted) -> void* {
         const bool unit = wanted && (*wanted == 0 || *wanted >> 16 == 0x6175);
-        return prev || !unit ? nullptr : reinterpret_cast<void*>(1);
+        return prev || !unit ? nullptr : component_find(nullptr, reinterpret_cast<const AudioComponentDescription*>(wanted));
     });
     reg_old("_CountComponents", +[](const uint32_t* wanted) -> long {
         return wanted && (*wanted == 0 || *wanted >> 16 == 0x6175) ? 1 : 0;
     });
     reg_old("_OpenAComponent", +[](void* component, void** out_unit) -> int32_t {
         if (!component || !out_unit) return -50;
-        *out_unit = new_au_instance();
+        *out_unit = component_open(component);
         return 0;
     });
-    reg_old("_OpenComponent", +[](void* component) -> void* { return component ? new_au_instance() : nullptr; });
+    reg_old("_OpenComponent", +[](void* component) -> void* { return component ? component_open(component) : nullptr; });
     reg_old("_CloseComponent", &dispose_au_graph);
-    // The one component AudioComponentFindNext gives. Its version, 0xMMMMmmbb, is a plain 1.7.0.
-    reg_at("_AudioComponentInstanceGetComponent", +[](void* unit) -> void* {
-        return unit ? reinterpret_cast<void*>(1) : nullptr;
-    });
+    // The component a unit was made of. Its version, 0xMMMMmmbb, is a plain 1.7.0.
+    reg_at("_AudioComponentInstanceGetComponent", +[](AUGraphInstance* unit) -> void* { return unit ? unit->component : nullptr; });
     reg_at("_AudioComponentGetVersion", +[](void* component, uint32_t* version) -> int32_t {
         if (!component || !version) return -50;
         *version = 0x00010700u;
@@ -2535,6 +2914,13 @@ void register_audio_shims(loader::SymbolResolver& resolver) {
     reg_at("_AudioQueueReset", &aq_reset);
     reg_at("_AudioQueueDispose", &aq_dispose);
     reg_at("_AudioQueueSetProperty", &aq_set_property);
+    reg_at("_AudioQueueGetProperty", &aq_get_property);
+    reg_at("_AudioQueueGetPropertySize", &aq_property_size);
+    reg_at("_AudioQueueAddPropertyListener", &aq_add_listener);
+    reg_at("_AudioQueueRemovePropertyListener", &aq_remove_listener);
+    reg_at("_AudioQueueSetParameter", &aq_set_parameter);
+    reg_at("_AudioQueueGetParameter", &aq_get_parameter);
+    reg_at("_AudioQueueFreeBuffer", &aq_free_buffer);
     reg_at("_AudioQueueSetOfflineRenderFormat", &aq_set_offline_render_format);
     reg_at("_AudioQueueOfflineRender", &aq_offline_render);
     reg_at("_AudioFileOpenWithCallbacks", &af_open_with_callbacks);

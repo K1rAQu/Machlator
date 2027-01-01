@@ -61,6 +61,7 @@ struct PathRoots {
     std::string user_dir;
     std::string home_dir;              // user_dir + "/home": the home folder the game is told of
     std::vector<std::string> aliases;  // macOS install paths of the game ("/Applications/<name>/") -> bundle_dir
+    std::vector<std::pair<std::string, std::string>> moved;  // add_moved_folder
 };
 std::mutex g_path_mutex;  // writers of g_roots and g_file_overrides
 std::atomic<const PathRoots*> g_roots{nullptr};
@@ -767,6 +768,15 @@ void add_game_path_alias(const std::string& macos_dir) {
     MLR_LOGI(kTag, "Game path alias: '%s' -> the game folder", a.c_str());
 }
 
+void add_moved_folder(const std::string& folder, const std::string& host_folder) {
+    if (folder.size() < 2 || folder[0] != '/' || folder.back() == '/' || host_folder.empty()) return;
+    std::lock_guard lock(g_path_mutex);
+    const PathRoots* cur = g_roots.load(std::memory_order_relaxed);
+    if (cur && std::any_of(cur->moved.begin(), cur->moved.end(), [&](const auto& m) { return m.first == folder; })) return;
+    update_roots_locked([&](PathRoots& r) { r.moved.emplace_back(folder, host_folder); });
+    MLR_LOGI(kTag, "Folder '%s' is at '%s'", folder.c_str(), host_folder.c_str());
+}
+
 void add_virtual_dir_entry(const std::string& dir_suffix, const std::string& name, const std::string& host_path) {
     if (dir_suffix.empty() || name.empty() || host_path.empty()) return;
     std::lock_guard lock(g_path_mutex);
@@ -1008,6 +1018,14 @@ static std::string remap_path(const char* path, bool* unlisted) {
             p = user_dir + p.substr(4);
         } else if (p == "/System/Library/CoreServices/SystemVersion.plist") {
             if (std::string host = standard_system_version_file(user_dir); !host.empty()) return host;
+        }
+    }
+    if (!roots.moved.empty() && !p.empty() && p[0] == '/') {
+        const std::string whole = p.find("/..") == std::string::npos ? p : std::filesystem::path(p).lexically_normal().string();
+        for (const auto& [from, to] : roots.moved) {
+            if (whole.compare(0, from.size(), from) != 0 || (whole.size() > from.size() && whole[from.size()] != '/')) continue;
+            p = to + whole.substr(from.size());
+            break;
         }
     }
     // The home folder inside a path the game has rebuilt from it (rebuilt_home_at).

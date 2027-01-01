@@ -172,6 +172,9 @@ struct CounterBufferDesc : objc::ObjcObject {
     uint64_t storage_mode = 0;
     uint64_t sample_count = 0;
 };
+struct BinaryArchiveDesc : objc::ObjcObject {
+    void* url = nullptr;
+};
 struct CaptureDesc : objc::ObjcObject {
     void* object = nullptr;
     int64_t destination = 1;  // MTLCaptureDestinationDeveloperTools
@@ -225,6 +228,18 @@ void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) 
         ::machlator::x86::host_fn(+[](void*, SEL, void*, void** err) -> void* {
             MLR_LOGW(kTag, "newCounterSampleBufferWithDescriptor: no GPU counters here (nil and an error)");
             if (err) *err = make_ns_error("MTLCounterErrorDomain", 2, "GPU counters are not available");
+            return nullptr;
+        }));
+    // Binary archives: pipelines a program keeps in a file of its own. The runtime keeps all of them by itself, so there is
+    // none to be had: an error, as for a file that does not fit this GPU, and the program makes its pipelines without one.
+    objc::ObjcClass* archive = new_class("MTLBinaryArchiveDescriptor", sizeof(BinaryArchiveDesc));
+    Prop<&BinaryArchiveDesc::url>::add(archive, "url", "setUrl:");
+    objc::register_method(g_cls_device, "newBinaryArchiveWithDescriptor:error:",
+        ::machlator::x86::host_fn(+[](void*, SEL, void*, void** err) -> void* {
+            if (log_first_time("binary archive refused")) {
+                MLR_LOGI(kTag, "newBinaryArchiveWithDescriptor: nil and an error; the runtime keeps the pipelines itself");
+            }
+            if (err) *err = make_ns_error("MTLBinaryArchiveDomain", 1 /* MTLBinaryArchiveErrorInvalidFile */, "no binary archives here");
             return nullptr;
         }));
     // Tile functions: kernels that run in the middle of a render pass over the tiles of a tile-based GPU, with the

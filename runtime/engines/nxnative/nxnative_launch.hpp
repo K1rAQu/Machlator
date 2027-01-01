@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <utility>
@@ -44,8 +45,9 @@ struct LaunchPlan {
 bool is_shell(const std::string& exe_path);
 
 // `contents`: the app's Contents folder. `home`: the game's HOME. `get`: the environment, null for a variable not set.
+// `ram_bytes`: the phone's memory, 0 = not known.
 LaunchPlan plan_launch(const std::string& contents, const std::string& home,
-                       const std::function<const char*(const char*)>& get);
+                       const std::function<const char*(const char*)>& get, uint64_t ram_bytes = 0);
 
 // "env" / "default" of every entry of launcher.json's "settings", in the file's order; empty when it cannot be read.
 std::vector<std::pair<std::string, std::string>> setting_defaults(const std::string& json);

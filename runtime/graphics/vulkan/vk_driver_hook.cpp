@@ -174,6 +174,11 @@ int driver_ioctl_inner(int fd, int request, void* arg) {
                          : kgsl::watched_alloc(kernel, *w, fd, kgsl::kGpuobjAlloc, *static_cast<kgsl::GpuobjAlloc*>(arg));
         }
     }
+    if (static_cast<unsigned int>(request) == static_cast<unsigned int>(kgsl::kGpuobjImport) && arg) {
+        if (kgsl::AllocWatch* w = kgsl::find_watch(g_alloc_watches, gettid())) {
+            return kgsl::watched_import(kernel, *w, fd, *static_cast<kgsl::GpuobjImport*>(arg));
+        }
+    }
     if (g_fault_go_on && static_cast<unsigned int>(request) == kIoctlDeviceGetProperty && arg) {
         auto* p = static_cast<KgslDeviceGetProperty*>(arg);
         if (p->type == kgsl::kPropGpuResetStat && p->value && p->sizebytes == sizeof(uint32_t)) {

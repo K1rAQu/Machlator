@@ -99,11 +99,14 @@ inline uint32_t moved_mask(uint32_t mask, const VaryingLink& link) {
 
 // Marks the inputs of a fragment module that come from outputs per primitive: those at the Locations of `per_primitive`
 // (after the link) and the built-in ones the mesh function writes. The number of inputs marked; 0 = `spv` is as it was.
+// The marks go behind every other decoration: Mesa takes a variable's decorations from the last to the first, and once it has
+// met "BuiltIn PrimitiveId" the variable is a system value to it, for which it refuses PerPrimitiveEXT, and with it the whole
+// module (Resident Evil Requiem on Turnip, 2026-12-31: vkCreateGraphicsPipelines -1 for each such pipeline).
 inline uint32_t mark_per_primitive_inputs(std::vector<uint32_t>& spv, uint32_t per_primitive, const MeshOutputs& mesh) {
     using namespace mesh_stages_detail;
     if (spv.size() < 5) return 0;
     std::unordered_set<uint32_t> wanted, inputs, done;
-    size_t caps_end = 5, first_decoration = 0, first_type = 0;
+    size_t caps_end = 5, decorations_end = 0, first_type = 0;
     bool has_cap = false, has_ext = false;
     static constexpr char kName[] = "SPV_EXT_mesh_shader";
     constexpr size_t kNameWords = sizeof(kName) / 4;  // with its closing zero: 20 bytes
@@ -115,7 +118,7 @@ inline uint32_t mark_per_primitive_inputs(std::vector<uint32_t>& spv, uint32_t p
         } else if (op == 10 /* OpExtension */) {
             has_ext |= wc == 1 + kNameWords && std::memcmp(a, kName, sizeof(kName)) == 0;
         } else if (op == 71 /* OpDecorate */) {
-            if (!first_decoration) first_decoration = i;
+            decorations_end = i + wc;
             if (wc >= 4 && a[1] == kLocation && a[2] < 32 && (per_primitive >> a[2] & 1u)) wanted.insert(a[0]);
             if (wc >= 4 && a[1] == kBuiltIn &&
                 ((a[2] == kPrimitiveId && mesh.primitive_id) || (a[2] == kLayer && mesh.layer) || (a[2] == kViewport && mesh.viewport))) {
@@ -135,7 +138,7 @@ inline uint32_t mark_per_primitive_inputs(std::vector<uint32_t>& spv, uint32_t p
         marks.insert(marks.end(), {3u << 16 | 71u, v, kPerPrimitive});
         ++n;
     }
-    const size_t at = first_decoration ? first_decoration : first_type;
+    const size_t at = decorations_end ? decorations_end : first_type;
     if (n == 0 || at == 0) return 0;
     std::vector<uint32_t> head;
     if (!has_cap) head.insert(head.end(), {2u << 16 | 17u, kCapability});

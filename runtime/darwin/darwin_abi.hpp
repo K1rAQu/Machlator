@@ -336,6 +336,9 @@ int register_sqlite(void* lib, void* (*sym)(void*, const char*), void (*add)(voi
 // A macOS install path of the game ("/Applications/<name>/") that the game opens by its full name: served from the
 // game folder (set_path_mappings' app_bundle_dir). Profiles name it; logged once.
 void add_game_path_alias(const std::string& macos_dir);
+// A folder the game works out from another one and that is somewhere else here: `folder` and all in it are at `host_folder`,
+// for paths with ".." in them too. Told at start; logged once.
+void add_moved_folder(const std::string& folder, const std::string& host_folder);
 // Serves host_path (a file the runtime wrote into its own data folder) for every game path that ends with suffix
 // (ASCII case-insensitive), so a game file can be changed without touching the read-only game folder. Logged once per
 // suffix when first served.
@@ -352,6 +355,7 @@ void add_logged_dir_listing(const std::string& folder_part, const std::string& c
 // on the throwing thread, before the throw goes on. One observer; an engine module's (Unity's IL2CPP exceptions).
 using ThrowObserver = void (*)(void* thrown, const char* type_name);
 void set_throw_observer(ThrowObserver fn);
+ThrowObserver throw_observer();
 
 // dlsym on the library with this file name is answered by `fn` alone (the C name without '_'; null = no such symbol).
 // Before the game starts; one library (gog_services.cpp).

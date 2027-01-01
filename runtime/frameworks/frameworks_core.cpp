@@ -69,6 +69,7 @@
 #include "pad_tap_logic.hpp"
 #include "responder_logic.hpp"
 #include "secure_transport.hpp"
+#include "uniform_types.hpp"
 #include "url_session_task.hpp"
 #include "vsync_pacer.hpp"
 #include "zip_extract.hpp"
@@ -503,8 +504,18 @@ bool object_responds(void* obj, const char* sel) {
     return objc::method_of_class(objc::object_class(obj), sel) != nullptr;
 }
 
+// Holds the three, as Foundation's does (since the pool's rules, objc::set_pool_rules: they may be the pool's).
 NSNotificationObj* make_notification(void* name, void* object, void* user_info) {
     auto* n = static_cast<NSNotificationObj*>(objc::alloc_object(g_cls_notification, sizeof(NSNotificationObj)));
+    for (void* o : {name, object, user_info}) {
+        if (o) objc::retain_object(static_cast<objc::ObjcObject*>(o));
+    }
+    objc::set_object_dtor(n, +[](objc::ObjcObject* o) {
+        const auto* const gone = static_cast<NSNotificationObj*>(o);
+        for (void* held : {gone->name, gone->object, gone->user_info}) {
+            if (held) objc::release_object(static_cast<objc::ObjcObject*>(held));
+        }
+    });
     n->name = name;
     n->object = object;
     n->user_info = user_info;
@@ -1854,19 +1865,65 @@ void cf_release(void* obj) {
 }
 
 // --- NSString / NSData / NSArray / NSProcessInfo / NSApplication / NSScreen / NSWindow ObjC IMPs ---
-// A string a method of NSString makes out of its own for this very call: the pool's in an ARC program (autorelease_fresh);
-// elsewhere it stays with the one reference it has always been handed out with.
+// Strings that live for the whole run, one per text.
+struct LastingTexts {
+    explicit LastingTexts(size_t most_each) : most(most_each) {}
+    // nullptr: the table is full.
+    void* of(const std::string& s) {
+        Shard& sh = shards[std::hash<std::string>{}(s) % std::size(shards)];
+        std::lock_guard lock(sh.mtx);
+        if (const auto it = sh.texts.find(s); it != sh.texts.end()) return it->second;
+        if (sh.texts.size() >= most) return nullptr;
+        objc::ObjcObject* const o = make_nsstring(s);
+        objc::make_immortal(o);
+        sh.texts.emplace(s, o);
+        return o;
+    }
+    struct Shard {
+        std::mutex mtx;
+        std::unordered_map<std::string, void*> texts;
+    };
+    const size_t most;
+    Shard shards[16];
+};
+// The methods of ours that return an object at +0 end in one of the next functions, with the reference the object was
+// made with. With the pool's rules on (objc::set_pool_rules) the caller's pool gets it; with them off it stays, as up to
+// 0.6.74.
+//
+// A string made for this very call. A short one is a pointer without an object behind it on a Mac (up to 11 characters):
+// no pool, nothing to free, and a program may release it once too often without harm. Here it is one string per text.
 void* made_string(const std::string& s) {
+    constexpr size_t kShort = 11;
+    if (objc::pool_rules() && s.size() <= kShort) {
+        static auto* const s_short = new LastingTexts(2048);
+        if (void* const o = s_short->of(s)) return o;
+    }
     objc::ObjcObject* const o = make_nsstring(s);
     return objc::fresh_objects_freed() ? objc::autorelease_fresh(o) : o;
 }
-// The +stringWith... constructors hand their result to the caller's pool: objc::autorelease_owed (released when that
-// pool closes if the string was only used where nothing keeps it, e.g. as a Metal label; left alone otherwise).
-void* nsstr_stringWithUTF8String(objc::ObjcClass*, objc::SEL, const char* s) {
-    return objc::autorelease_owed(make_nsstring(s ? s : ""));
+// A string the object that is asked keeps, on a Mac: a bundle's path, the host's name. One per text, for the whole run.
+void* stored_text(const std::string& s) {
+    if (objc::pool_rules()) {
+        static auto* const s_stored = new LastingTexts(256);
+        if (void* const o = s_stored->of(s)) return o;
+        return made_string(s);
+    }
+    return make_nsstring(s);
 }
+// The +stringWith... constructors hand their result to the caller's pool: objc::autorelease_owed (without the rules it is
+// released when that pool closes only if the string was used where nothing keeps it, e.g. as a Metal label).
+void* owed_string(const std::string& s) {
+    return objc::pool_rules() ? made_string(s) : objc::autorelease_owed(make_nsstring(s));
+}
+// Any other object made for this call.
+template <typename T>
+T* plus_0(T* made) {
+    if (objc::pool_rules()) objc::autorelease_made(static_cast<objc::ObjcObject*>(made));
+    return made;
+}
+void* nsstr_stringWithUTF8String(objc::ObjcClass*, objc::SEL, const char* s) { return owed_string(s ? s : ""); }
 void* nsstr_stringWithCStringEncoding(objc::ObjcClass*, objc::SEL, const char* s, uint64_t /*enc*/) {
-    return objc::autorelease_owed(make_nsstring(s ? s : ""));
+    return owed_string(s ? s : "");
 }
 void* nsstr_initWithUTF8String(objc::ObjcObject* self, objc::SEL, const char* s) {
     if (!self) return nullptr;
@@ -2034,9 +2091,19 @@ void* make_owning_dict(void* raw) {
     objc::set_object_dtor(d, &owning_dict_dtor);
     return d;
 }
-// What a literal's factory method returns: see objc::mark_factory_ref.
+// A container filled with objects made for it: their references become the container's.
+CFArrayObj* takes_over(CFArrayObj* a) {
+    if (a && !std::exchange(a->owns_values, true)) objc::set_object_dtor(a, &owning_array_dtor);
+    return a;
+}
+CFDictObj* takes_over(CFDictObj* d) {
+    if (d && !std::exchange(d->owns_values, true)) objc::set_object_dtor(d, &owning_dict_dtor);
+    return d;
+}
+// What a literal's factory method returns: the pool's by the rules, else see objc::mark_factory_ref.
 template <typename T>
 T* literal(T* r) {
+    if (objc::pool_rules()) return plus_0(r);
     objc::mark_factory_ref(r);
     return r;
 }
@@ -2175,7 +2242,7 @@ void* nsmarr_init(CFArrayObj* self, objc::SEL s) {
 void* handed_out(void* made) { return objc::autorelease_made(static_cast<objc::ObjcObject*>(made)); }
 void* nsmarr_cls_array(objc::ObjcClass* cls, objc::SEL s) {
     void* const a = make_owning_array(nsarr_cls_array(cls, s));
-    return objc::arc_program() ? handed_out(a) : a;
+    return objc::arc_program() || objc::pool_rules() ? handed_out(a) : a;
 }
 
 void* nsdict_cls_dict(objc::ObjcClass* cls, objc::SEL) {
@@ -2209,7 +2276,7 @@ void* nsmdict_init(CFDictObj* self, objc::SEL s) {
 }
 void* nsmdict_cls_dict(objc::ObjcClass* cls, objc::SEL s) {
     void* const d = make_owning_dict(nsdict_cls_dict(cls, s));
-    return objc::arc_program() ? handed_out(d) : d;
+    return objc::arc_program() || objc::pool_rules() ? handed_out(d) : d;
 }
 
 void nsnc_addObserver(objc::ObjcObject*, objc::SEL, void* observer, objc::SEL sel, void* name, void* obj) {
@@ -2298,22 +2365,25 @@ void* nshost_cls_hostWithName(objc::ObjcClass* cls, objc::SEL, void* name) {
     if (!name) return nullptr;
     return nshost_currentHost(cls, nullptr);
 }
-void* nshost_name(objc::ObjcObject*, objc::SEL) { return make_nsstring("machlator"); }
-void* nshost_localizedName(objc::ObjcObject*, objc::SEL) { return make_nsstring("Machlator"); }
-void* nshost_address(objc::ObjcObject*, objc::SEL) { return make_nsstring("127.0.0.1"); }
+void* nshost_name(objc::ObjcObject*, objc::SEL) { return stored_text("machlator"); }
+void* nshost_localizedName(objc::ObjcObject*, objc::SEL) { return stored_text("Machlator"); }
+void* nshost_address(objc::ObjcObject*, objc::SEL) { return stored_text("127.0.0.1"); }
 void* nshost_addresses(objc::ObjcObject*, objc::SEL) {
-    auto* arr = static_cast<CFArrayObj*>(objc::alloc_object(g_cls_nsarray, sizeof(CFArrayObj)));
-    new (&arr->items) std::vector<void*>();
-    objc::set_object_dtor(arr, &cf_array_obj_dtor);
-    arr->items.push_back(make_nsstring("127.0.0.1"));
-    arr->items.push_back(make_nsstring("::1"));
-    // An NSArray holds a reference to each element (make_owning_array retains them): releasing the strings in this
-    // array's dtor without that reference freed them under the game, and the autorelease pool drain after a main-queue
-    // block then crashed in rt_objc_release (No Man's Sky, reaching the planet: the device identity asks for -addresses).
-    return make_owning_array(arr);
+    // An NSArray holds a reference to each element: without one the pool after a main-queue block freed the strings under
+    // the game (No Man's Sky, reaching the planet: the device identity asks for -addresses). One list for the whole run.
+    static void* const s_list = [] {
+        auto* arr = static_cast<CFArrayObj*>(objc::alloc_object(g_cls_nsarray, sizeof(CFArrayObj)));
+        new (&arr->items) std::vector<void*>();
+        arr->items.push_back(make_nsstring("127.0.0.1"));
+        arr->items.push_back(make_nsstring("::1"));
+        takes_over(arr);
+        objc::make_immortal(arr);
+        return arr;
+    }();
+    return s_list;
 }
 bool nshost_isEqualToHost(objc::ObjcObject*, objc::SEL, void* other) { return other != nullptr; }
-void* nshost_description(objc::ObjcObject*, objc::SEL) { return make_nsstring("<NSHost: machlator (127.0.0.1)>"); }
+void* nshost_description(objc::ObjcObject*, objc::SEL) { return stored_text("<NSHost: machlator (127.0.0.1)>"); }
 extern "C" uint64_t darwin_reported_memory_override();  // darwin_sysctl_env.cpp: 0 = no override
 
 uint64_t nspi_physicalMemory(objc::ObjcObject*, objc::SEL) {
@@ -2342,7 +2412,7 @@ void* nspi_operatingSystemVersionString(objc::ObjcObject*, objc::SEL) {
     static const std::string s_text = "Version 15.5 (Machlator Android " +
                                       (device::info().android_release.empty() ? std::string("?")
                                                                               : device::info().android_release) + ")";
-    return make_nsstring(s_text.c_str());
+    return stored_text(s_text);
 }
 
 void* nsfm_defaultManager(objc::ObjcClass*, objc::SEL) {
@@ -2436,6 +2506,7 @@ void nsapp_finishLaunching(objc::ObjcObject*, objc::SEL) {
 std::atomic<bool> g_quit_requested{false};
 std::atomic<int> g_quit_state{0};  // 0 none, 1 asked, 2 the game is done
 bool g_in_nsapp_run = false;       // main thread only
+bool g_run_stopped = false;        // -stop:; main thread only
 
 void finish_quit_on_main() {
     if (delegate_responds("applicationWillTerminate:")) {
@@ -2496,10 +2567,22 @@ void nsapp_postEvent(objc::ObjcObject*, objc::SEL, objc::ObjcObject* ev, bool at
     wake_main_run_loop();
 }
 
+void nsapp_terminate(objc::ObjcObject*, objc::SEL sel, void*);
 void nsapp_run(objc::ObjcObject* self, objc::SEL sel) {
     MLR_LOGI(kTag, "nsapp_run entered");
-    g_in_nsapp_run = true;
-    nsapp_finishLaunching(self, sel);
+    if (g_quit_state.load(std::memory_order_acquire) == 2) {
+        // The program was told that it ends. A Mac ends it inside -run; one that calls -run in a loop (Sleeping Dogs) came
+        // here 88,876 times in the second before its end, and wrote a line of the log each time.
+        MLR_LOGI(kTag, "nsapp_run after the quit: the main thread stops here");
+        for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+    struct Running {
+        const bool before = std::exchange(g_in_nsapp_run, true);
+        ~Running() { g_in_nsapp_run = before; }
+    } running;
+    g_run_stopped = false;
+    static bool s_ran = false;  // the program is told once that it has started, however often it runs
+    if (!std::exchange(s_ran, true)) nsapp_finishLaunching(self, sel);
     int64_t start_ms = now_steady_ms();
     uint64_t max_ms = g_run_loop_max_ms.load(std::memory_order_relaxed);
     MLR_LOGI(kTag, "nsapp_run loop start (should_quit=%d, max_ms=%llu)",
@@ -2508,7 +2591,7 @@ void nsapp_run(objc::ObjcObject* self, objc::SEL sel) {
     int64_t stats_ms = start_ms;
     uint64_t ticks = 0;
     static const objc::SEL s_send_event = objc::register_selector("sendEvent:");
-    while (!g_should_quit.load(std::memory_order_relaxed)) {
+    while (!g_should_quit.load(std::memory_order_relaxed) && !g_run_stopped) {
         quit_after_last_window();
         quit_if_asked_on_main();
         tick_run_loop_timers();
@@ -2544,6 +2627,14 @@ void nsapp_run(objc::ObjcObject* self, objc::SEL sel) {
     darwin_dispatch_set_main_queue_waker(nullptr);
     MLR_LOGI(kTag, "nsapp_run exited (should_quit=%d)", g_should_quit.load() ? 1 : 0);
     if (g_should_quit.load(std::memory_order_relaxed)) audio::audio_shutdown_for_exit();
+}
+// -stop: leaves -run, nothing else: the program goes on after it, may run its own loop (GLFW does) or -run again. Up to
+// 0.6.72 it was taken for -terminate:, after which waits for events ended at once and the sound was over.
+void nsapp_stop(objc::ObjcObject* self, objc::SEL sel, void* sender) {
+    if (!g_in_nsapp_run) return nsapp_terminate(self, sel, sender);
+    MLR_LOGI(kTag, "-[NSApplication stop:]: -run returns");
+    g_run_stopped = true;
+    wake_main_run_loop();
 }
 void nsapp_terminate(objc::ObjcObject*, objc::SEL sel, void*) {
     MLR_LOGW(kTag, "nsapp_terminate called via selector %s", sel ? sel : "?");
@@ -2896,8 +2987,22 @@ int64_t nsscreen_maximumFramesPerSecond(objc::ObjcObject*, objc::SEL) {
     return std::lround(g_display.refresh_hz);
 }
 
+// A file URL is a string with its path here. These two make one for the caller (+1); +fileURLWithPath: hands it out.
 void* nsurl_fileURLWithPath(objc::ObjcClass*, objc::SEL, void* path) {
     return make_nsstring(extract_cfstring(path));
+}
+void* file_url_of(const std::string& path) { return make_nsstring(path); }
+std::string percent_decoded(const std::string& t) {
+    std::string out;
+    for (size_t i = 0; i < t.size(); ++i) {
+        if (t[i] == '%' && i + 2 < t.size() && std::isxdigit(uint8_t(t[i + 1])) && std::isxdigit(uint8_t(t[i + 2]))) {
+            out += static_cast<char>(std::strtol(t.substr(i + 1, 2).c_str(), nullptr, 16));
+            i += 2;
+        } else {
+            out += t[i];
+        }
+    }
+    return out;
 }
 // A string, never the address itself, which answers no -UTF8String (Sniper Elite 4 makes the names of its files from
 // +URLWithString: addresses, issue 165). A web address gives what stands between the host and the query.
@@ -2905,15 +3010,14 @@ void* nsurl_path(objc::ObjcObject* self, objc::SEL) {
     if (!self) return nullptr;
     const std::string t = extract_cfstring(self);
     const size_t scheme = t.find("://");
-    if (scheme == std::string::npos) return objc::autorelease_owed(make_nsstring(t));
+    if (scheme == std::string::npos) return owed_string(t);
     const size_t from = std::min(t.find_first_of("/?#", scheme + 3), t.size());
     const size_t end = std::min(t.find_first_of("?#", from), t.size());
-    void* coded = objc::autorelease_owed(make_nsstring(t.substr(from, end - from)));
-    return objc::mlr_objc_msgSend(coded, objc::register_selector("stringByRemovingPercentEncoding"));
+    return made_string(percent_decoded(t.substr(from, end - from)));
 }
 
 void* nsbundle_bundlePath(objc::ObjcObject*, objc::SEL) {
-    return make_nsstring(g_bundle_dir);
+    return stored_text(g_bundle_dir);
 }
 
 // --- CoreGraphics Display Shims ---
@@ -3085,7 +3189,7 @@ void darwin_nslog(void* fmt, ...) {
     if (auto* fn = g_nslog_observer.load(std::memory_order_acquire)) fn(s);
 }
 
-void* foundation_temp_dir() { return make_nsstring(g_docs_dir + "/tmp/"); }
+void* foundation_temp_dir() { return stored_text(g_docs_dir + "/tmp/"); }
 
 // --- The GameController category constants -------------------------------------------------------------------------
 // On a Mac -[GCController productCategory] answers the GameController framework's own constant object, and a game may
@@ -3448,7 +3552,7 @@ void pump_virtual_gamepad() {
                      c, static_cast<long long>(g_vctrl->player_index));
             note_connected(kPadDevice, g_vctrl);
         }
-        const size_t n = post_notification(
+        const size_t n = post_new_notification(
             make_notification(framework_string_constant("GCControllerDidBecomeCurrentNotification"), g_vctrl, nullptr));
         MLR_LOGI(kTag, "GameController: GCControllerDidBecomeCurrentNotification posted (%zu observer(s))", n);
     }
@@ -3629,7 +3733,7 @@ void pump_virtual_mouse() {
     static bool s_connected = false;
     if (!s_connected) {
         s_connected = true;
-        const size_t n = post_notification(
+        const size_t n = post_new_notification(
             make_notification(framework_string_constant("GCMouseDidConnectNotification"), g_vmouse, nullptr));
         MLR_LOGI(kTag, "GameController: GCMouseDidConnectNotification posted (%zu observer(s))", n);
         note_connected(kMouseDevice, g_vmouse);
@@ -3738,7 +3842,7 @@ void pump_virtual_keyboard() {
     static bool s_connected = false;
     if (!s_connected) {
         s_connected = true;
-        const size_t n = post_notification(
+        const size_t n = post_new_notification(
             make_notification(framework_string_constant("GCKeyboardDidConnectNotification"), g_vkeyboard, nullptr));
         MLR_LOGI(kTag, "GameController: GCKeyboardDidConnectNotification posted (%zu observer(s))", n);
         note_connected(kKeyboardDevice, g_vkeyboard);
@@ -3859,10 +3963,10 @@ void register_virtual_game_controller() {
     using objc::IMP;
     // GCControllerElement / ButtonInput / AxisInput
     objc::register_method(cls_elem, "localizedName", ::machlator::x86::host_fn(+[](GCElementObj* e, objc::SEL) -> void* {
-        return make_nsstring(e && e->name ? e->name : "");
+        return stored_text(e && e->name ? e->name : "");
     }));
     objc::register_method(cls_elem, "unmappedLocalizedName", ::machlator::x86::host_fn(+[](GCElementObj* e, objc::SEL) -> void* {
-        return make_nsstring(e && e->name ? e->name : "");
+        return stored_text(e && e->name ? e->name : "");
     }));
     objc::register_method(cls_elem, "sfSymbolsName", ::machlator::x86::host_fn(+[](GCElementObj*, objc::SEL) -> void* { return nullptr; }));
     // Asked of buttons, direction pads and axes by Rewired (issue 29): no symbol, as sfSymbolsName.
@@ -4427,6 +4531,7 @@ std::string cf_string_utf8(const void* s) {
     if (!s) return {};
     if (!cf_is_string(s)) {
         if (is_url(s)) return static_cast<const CFStringObj*>(s)->utf8;
+        objc::note_freed_use(s, "read as a string");
         cf_log_once_per_class("CFString / NSString contents of a non-string (read as \"\")", s,
                               __builtin_return_address(0));
         return {};
@@ -4515,6 +4620,9 @@ std::u16string cf_string_utf16(const void* s) {
 }
 
 void* cf_make_string(const std::string& utf8) { return make_nsstring(utf8); }
+void* cf_made_text(const std::string& utf8) { return made_string(utf8); }
+void* cf_stored_text(const std::string& utf8) { return stored_text(utf8); }
+void* cf_given_to_pool(void* obj) { return obj ? plus_0(obj) : nullptr; }
 
 bool cf_is_foreign_kind(const void* obj, CfKind kind) {
     switch (kind) {
@@ -4614,6 +4722,7 @@ CfKind cf_kind_of(const void* obj) {
     if (instance_of(obj, g_cls_nsdata)) return CfKind::kData;
     if (instance_of(obj, g_cls_nsarray)) return CfKind::kArray;
     if (instance_of(obj, g_cls_nsdict)) return CfKind::kDictionary;
+    objc::note_freed_use(obj, "read");
     return CfKind::kOther;
 }
 
@@ -5197,7 +5306,9 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
 
     g_cls_nsarray = objc::register_class("NSArray", nsobj, sizeof(CFArrayObj));
     objc::set_storage_class(g_cls_nsarray, {"count", "objectAtIndex:"});
-    objc::register_class_method(g_cls_nsarray, "array", ::machlator::x86::host_fn(&nsarr_cls_array));
+    objc::register_class_method(g_cls_nsarray, "array", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL s) -> void* {
+        return plus_0(nsarr_cls_array(c, s));
+    }));
     MLR_CONTAINER_METHOD(g_cls_nsarray, "init", &nsarr_init);
     MLR_CONTAINER_METHOD(g_cls_nsarray, "count", &nsarr_count);
     MLR_CONTAINER_METHOD(g_cls_nsarray, "objectAtIndex:", &nsarr_objectAtIndex);
@@ -5248,13 +5359,18 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             out->items.assign(e->arr->items.begin() + static_cast<ptrdiff_t>(e->idx), e->arr->items.end());
             e->idx = e->arr->items.size();
         }
-        return out;
+        if (objc::pool_rules()) make_owning_array(out);
+        return plus_0(out);
     }));
     MLR_CONTAINER_METHOD(g_cls_nsarray, "objectEnumerator", +[](CFArrayObj* s, objc::SEL) -> void* {
         auto* e = static_cast<CFEnumeratorObj*>(objc::alloc_object(cls_nsenum, sizeof(CFEnumeratorObj)));
         e->arr = s;
         e->idx = 0;
-        return e;
+        if (objc::pool_rules() && s) {  // it holds what it walks, and goes with the pool
+            objc::retain_object(s);
+            objc::set_object_dtor(e, +[](objc::ObjcObject* o) { objc::release_object(static_cast<CFEnumeratorObj*>(o)->arr); });
+        }
+        return plus_0(e);
     });
     g_cls_nsmutable_array = objc::register_class("NSMutableArray", g_cls_nsarray, sizeof(CFArrayObj));
     objc::register_class_method(g_cls_nsmutable_array, "array", ::machlator::x86::host_fn(&nsmarr_cls_array));
@@ -5285,7 +5401,9 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::set_storage_class(g_cls_nsdict, {"count", "objectForKey:", "keyEnumerator"});
     // Released with its pool only after CoreHaptics read it (core_haptics.cpp, the one place that vouches for one).
     objc::set_owed_on_autorelease(g_cls_nsdict, true);
-    objc::register_class_method(g_cls_nsdict, "dictionary", ::machlator::x86::host_fn(&nsdict_cls_dict));
+    objc::register_class_method(g_cls_nsdict, "dictionary", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL s) -> void* {
+        return plus_0(nsdict_cls_dict(c, s));
+    }));
     objc::register_class_method(g_cls_nsdict, "dictionaryWithObjects:forKeys:count:",
         ::machlator::x86::host_fn(+[](objc::ObjcClass* cls, objc::SEL, void* const* vals, void* const* keys, uint64_t count) -> void* {
             auto* d = static_cast<CFDictObj*>(nsdict_cls_dict(cls, nullptr));
@@ -5336,16 +5454,13 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     g_cls_nsnumber = objc::register_class("NSNumber", nsobj, sizeof(CFNumberObj));
     objc::set_storage_class(g_cls_nsnumber, {"objCType", "getValue:"});
     objc::register_class_method(g_cls_nsnumber, "numberWithInt:", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL, int v) -> void* {
-        auto* n = static_cast<CFNumberObj*>(objc::alloc_object(c ? c : g_cls_nsnumber, sizeof(CFNumberObj)));
-        n->i64 = v; n->f64 = static_cast<double>(v); n->is_float = false; return n;
+        return made_number(c, v, static_cast<double>(v), false);
     }));
     objc::register_class_method(g_cls_nsnumber, "numberWithUnsignedInt:", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL, uint32_t v) -> void* {
-        auto* n = static_cast<CFNumberObj*>(objc::alloc_object(c ? c : g_cls_nsnumber, sizeof(CFNumberObj)));
-        n->i64 = static_cast<int64_t>(v); n->f64 = static_cast<double>(v); n->is_float = false; return n;
+        return made_number(c, static_cast<int64_t>(v), static_cast<double>(v), false);
     }));
     objc::register_class_method(g_cls_nsnumber, "numberWithInteger:", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL, int64_t v) -> void* {
-        auto* n = static_cast<CFNumberObj*>(objc::alloc_object(c ? c : g_cls_nsnumber, sizeof(CFNumberObj)));
-        n->i64 = v; n->f64 = static_cast<double>(v); n->is_float = false; return n;
+        return made_number(c, v, static_cast<double>(v), false);
     }));
     MLR_CONTAINER_METHOD(g_cls_nsnumber, "intValue", +[](CFNumberObj* n, objc::SEL) -> int { return n ? static_cast<int>(n->i64) : 0; });
     MLR_CONTAINER_METHOD(g_cls_nsnumber, "unsignedIntValue", +[](CFNumberObj* n, objc::SEL) -> uint32_t { return n ? static_cast<uint32_t>(n->i64) : 0; });
@@ -5393,7 +5508,9 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         (b ? g_cf_boolean_true_ptr : g_cf_boolean_false_ptr) = obj;
     }
     g_cls_nsurl = objc::register_class("NSURL", nsobj, sizeof(CFStringObj));
-    objc::register_class_method(g_cls_nsurl, "fileURLWithPath:", ::machlator::x86::host_fn(&nsurl_fileURLWithPath));
+    objc::register_class_method(g_cls_nsurl, "fileURLWithPath:", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL s, void* path) -> void* {
+        return plus_0(nsurl_fileURLWithPath(c, s, path));
+    }));
     objc::register_method(g_cls_nsurl, "path", ::machlator::x86::host_fn(&nsurl_path));
 
     g_cls_nserror = objc::register_class("NSError", nsobj);
@@ -5427,7 +5544,14 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::register_method(g_cls_nsnotification_center, "removeObserver:", ::machlator::x86::host_fn(&nsnc_removeObserver));
     objc::register_method(g_cls_nsnotification_center, "removeObserver:name:object:", ::machlator::x86::host_fn(&nsnc_removeObserverNamed));
 
-    g_cls_nsapp = objc::register_class("NSApplication", nsobj);
+    // The class applications, windows and views descend from. A program has classes of its own right below it (SDL 2's window
+    // listener), and an Intel one of 32 bits looks its superclass up by name: without it that class was left out.
+    objc::ObjcClass* const responder = objc::register_class("NSResponder", nsobj, sizeof(objc::ObjcObject));
+    objc::register_method(responder, "setNextResponder:", ::machlator::x86::host_fn(&set_next_responder));
+    objc::register_method(responder, "nextResponder", ::machlator::x86::host_fn(+[](objc::ObjcObject* r, objc::SEL) -> void* {
+        return r ? explicit_next_responder(r) : nullptr;
+    }));
+    g_cls_nsapp = objc::register_class("NSApplication", responder);
     objc::register_class_method(g_cls_nsapp, "sharedApplication", ::machlator::x86::host_fn(&nsapp_sharedApplication));
     objc::register_method(g_cls_nsapp, "setDelegate:", ::machlator::x86::host_fn(&nsapp_setDelegate));
     objc::register_method(g_cls_nsapp, "delegate", ::machlator::x86::host_fn(&nsapp_delegate));
@@ -5439,7 +5563,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     objc::register_method(g_cls_nsapp, "finishLaunching", ::machlator::x86::host_fn(&nsapp_finishLaunching));
     objc::register_method(g_cls_nsapp, "run", ::machlator::x86::host_fn(&nsapp_run));
     objc::register_method(g_cls_nsapp, "terminate:", ::machlator::x86::host_fn(&nsapp_terminate));
-    objc::register_method(g_cls_nsapp, "stop:", ::machlator::x86::host_fn(&nsapp_terminate));
+    objc::register_method(g_cls_nsapp, "stop:", ::machlator::x86::host_fn(&nsapp_stop));
     objc::register_method(g_cls_nsapp, "replyToApplicationShouldTerminate:", ::machlator::x86::host_fn(&nsapp_replyToShouldTerminate));
     objc::register_method(g_cls_nsapp, "nextEventMatchingMask:untilDate:inMode:dequeue:", ::machlator::x86::host_fn(&nsapp_nextEventMatchingMask));
     objc::register_method(g_cls_nsapp, "postEvent:atStart:", ::machlator::x86::host_fn(&nsapp_postEvent));
@@ -5569,7 +5693,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
 
     // Keep NSWindow & NSView instance_size == sizeof(ObjcObject) so guest subclasses
     // (GameWindow / GameView) never collide with host fields at +8/+16/+24.
-    g_cls_nswindow = objc::register_class("NSWindow", nsobj, sizeof(objc::ObjcObject));
+    g_cls_nswindow = objc::register_class("NSWindow", responder, sizeof(objc::ObjcObject));
     objc::register_method(g_cls_nswindow, "initWithContentRect:styleMask:backing:defer:",
         ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL, NSRect, uint64_t style, uint64_t, bool) -> void* {
             if (w) {
@@ -5772,16 +5896,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     // One the game makes itself and posts later (Lies of P). It holds what it was given.
     static void* (*const made_by_game)(void*, void*, void*) = +[](void* name, void* object, void* info) -> void* {
         if (!name) return nullptr;
-        for (void* o : {name, object, info}) {
-            if (o) objc::retain_object(static_cast<objc::ObjcObject*>(o));
-        }
         NSNotificationObj* const n = make_notification(name, object, info);
-        objc::set_object_dtor(n, +[](objc::ObjcObject* o) {
-            const auto* const gone = static_cast<NSNotificationObj*>(o);
-            for (void* held : {gone->name, gone->object, gone->user_info}) {
-                if (held) objc::release_object(static_cast<objc::ObjcObject*>(held));
-            }
-        });
         // Released with its pool, as on a Mac: nothing here keeps a notification by plain pointer.
         objc::autorelease_owed(n);
         objc::vouch_unkept(n);
@@ -5897,7 +6012,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         objc::register_method(g_cls_nswindow, "isOnActiveSpace", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> bool { return true; }));
         objc::register_method(g_cls_nswindow, "frameRectForContentRect:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSRect r) -> NSRect { return r; }));
         objc::register_method(g_cls_nswindow, "contentRectForFrameRect:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSRect r) -> NSRect { return r; }));
-        objc::register_method(g_cls_nswindow, "title", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* { return make_nsstring(""); }));
+        objc::register_method(g_cls_nswindow, "title", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* { return stored_text(""); }));
         objc::register_method(g_cls_nswindow, "setAlphaValue:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, double) {}));
         objc::register_method(g_cls_nswindow, "disableSnapshotRestoration", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) {}));
         objc::register_method(g_cls_nswindow, "setReleasedWhenClosed:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, bool) {}));
@@ -5905,7 +6020,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         objc::register_method(g_cls_nswindow, "registerForDraggedTypes:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, void*) {}));
     }
 
-    g_cls_nsview = objc::register_class("NSView", nsobj, sizeof(objc::ObjcObject));
+    g_cls_nsview = objc::register_class("NSView", responder, sizeof(objc::ObjcObject));
     objc::register_method(g_cls_nsview, "initWithFrame:", ::machlator::x86::host_fn(+[](objc::ObjcObject* v, objc::SEL, NSRect r) -> void* {
         if (v) { std::lock_guard lock(AppKitState::mtx()); AppKitState::views()[v].frame_rect = r; }
         return v;
@@ -6062,13 +6177,8 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         void* w = AppKitState::views()[v].window;
         return w ? w : AppKitState::main_window();
     }));
-    // -setNextResponder: (SDL2's Cocoa_WindowListener puts itself after the content view and the window: its
+    // -setNextResponder: is NSResponder's (SDL2's Cocoa_WindowListener puts itself after the content view and the window: its
     // mouseDown: / mouseMoved: / ... are where SDL's mouse input comes from; SDLView implements only a few of them).
-    objc::register_method(g_cls_nsview, "setNextResponder:", ::machlator::x86::host_fn(&set_next_responder));
-    objc::register_method(g_cls_nswindow, "setNextResponder:", ::machlator::x86::host_fn(&set_next_responder));
-    objc::register_method(g_cls_nswindow, "nextResponder", ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL) -> void* {
-        return w ? explicit_next_responder(w) : nullptr;
-    }));
     g_cls_nscursor = objc::register_class("NSCursor", nsobj);
     g_cls_nsworkspace = objc::register_class("NSWorkspace", nsobj);
     // CAMetalLayer is a CALayer, as in QuartzCore: ANGLE's Metal back end (Astro Duel 2, SDL 3 GLES) takes a window
@@ -6463,8 +6573,8 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         // Items alive (the end of a movie reaches its item on the main queue only while it lives).
         static std::mutex s_items_mu;
         static std::unordered_set<ItemObj*> s_items;
-        objc::ObjcClass* asset_cls = objc::register_class("AVURLAsset", nsobj, sizeof(AssetObj));
-        objc::register_class("AVAsset", nsobj);
+        objc::ObjcClass* any_asset_cls = objc::register_class("AVAsset", nsobj);
+        objc::ObjcClass* asset_cls = objc::register_class("AVURLAsset", any_asset_cls, sizeof(AssetObj));
         objc::ObjcClass* track_cls = objc::register_class("AVAssetTrack", nsobj, sizeof(TrackObj));
         objc::ObjcClass* item_cls = objc::register_class("AVPlayerItem", nsobj, sizeof(ItemObj));
         objc::ObjcClass* player_cls = objc::register_class("AVPlayer", nsobj, sizeof(PlayerObj));
@@ -6543,9 +6653,14 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         objc::register_class_method(asset_cls, "URLAssetWithURL:options:", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL, void* url, void*) -> void* {
             return objc::autorelease_object(static_cast<objc::ObjcObject*>(asset_init(objc::alloc_object(c, sizeof(AssetObj)), url)));
         }));
-        objc::register_class_method(asset_cls, "assetWithURL:", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL, void* url) -> void* {
-            return objc::autorelease_object(static_cast<objc::ObjcObject*>(asset_init(objc::alloc_object(c, sizeof(AssetObj)), url)));
-        }));
+        // An asset made of a URL is an AVURLAsset, whichever class was asked (Feral's movie player asks AVAsset, and
+        // waited for its nil asset to load: Sleeping Dogs showed nothing after its first pictures).
+        for (objc::ObjcClass* c : {any_asset_cls, asset_cls}) {
+            objc::register_class_method(c, "assetWithURL:", ::machlator::x86::host_fn(+[](objc::ObjcClass*, objc::SEL, void* url) -> void* {
+                return objc::autorelease_object(static_cast<objc::ObjcObject*>(
+                    asset_init(objc::alloc_object(objc::lookup_class("AVURLAsset"), sizeof(AssetObj)), url)));
+            }));
+        }
         objc::register_method(asset_cls, "initWithURL:options:", ::machlator::x86::host_fn(+[](objc::ObjcObject* self, objc::SEL, void* url, void*) -> void* {
             return asset_init(self, url);
         }));
@@ -6707,12 +6822,12 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             return t->video ? t->info.video_bit_rate : t->info.audio_bit_rate;
         }));
         objc::register_method(track_cls, "languageCode", ::machlator::x86::host_fn(+[](TrackObj* t, objc::SEL) -> void* {
-            return cf_make_string(t->video || t->info.audio_language.empty() ? std::string("und") : t->info.audio_language);
+            return stored_text(t->video || t->info.audio_language.empty() ? std::string("und") : t->info.audio_language);
         }));
         objc::register_method(track_cls, "isEnabled", ::machlator::x86::host_fn(+[](void*, objc::SEL) -> bool { return true; }));
         objc::register_method(track_cls, "isPlayable", ::machlator::x86::host_fn(+[](void*, objc::SEL) -> bool { return true; }));
         objc::register_method(track_cls, "mediaType", ::machlator::x86::host_fn(+[](TrackObj* t, objc::SEL) -> void* {
-            return cf_make_string(t && !t->video ? "soun" : "vide");
+            return stored_text(t && !t->video ? "soun" : "vide");
         }));
         // CMPersistentTrackID: a movie has one picture and one sound track here. UE4's player names the sound's volume by it.
         objc::register_method(track_cls, "trackID", ::machlator::x86::host_fn(+[](TrackObj* t, objc::SEL) -> int32_t {
@@ -6738,14 +6853,14 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             MLR_AV_TRACE("observeValueForKeyPath:\"%s\" sent (%s)", e.key.c_str(), value ? objc_class_name(value) : "nil");
             void* change = objc::mlr_objc_msgSend(objc::lookup_class("NSMutableDictionary"), objc::register_selector("dictionary"));
             if (change) {
-                objc::mlr_objc_msgSend(change, objc::register_selector("setObject:forKey:"), new_number(1, 1.0, false), cf_make_string("kind"));
+                objc::mlr_objc_msgSend(change, objc::register_selector("setObject:forKey:"), made_number(nullptr, 1, 1.0, false), stored_text("kind"));
                 if (e.options & 1) {
                     if (!value) value = objc::mlr_objc_msgSend(objc::lookup_class("NSNull"), objc::register_selector("null"));
-                    objc::mlr_objc_msgSend(change, objc::register_selector("setObject:forKey:"), value, cf_make_string("new"));
+                    objc::mlr_objc_msgSend(change, objc::register_selector("setObject:forKey:"), value, stored_text("new"));
                 }
             }
             objc::mlr_objc_msgSend(e.observer, objc::register_selector("observeValueForKeyPath:ofObject:change:context:"),
-                                   cf_make_string(e.key), e.target, change, e.context);
+                                   stored_text(e.key), e.target, change, e.context);
         };
         // Sends `key` to the observers of `target` there are now (each retained while it is told).
         static auto kvo_changed = +[](objc::ObjcObject* target, const char* key, void* value) {
@@ -6800,7 +6915,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
                         if (there) objc::retain_object(n->observer);
                     }
                     if (there) {  // not removed in the meantime
-                        kvo_send(*n, new_number(1, 1.0, false));
+                        kvo_send(*n, made_number(nullptr, 1, 1.0, false));
                         objc::release_object(n->observer);
                     }
                     objc::release_object(n->target);
@@ -6870,7 +6985,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
                         std::lock_guard<std::mutex> lk(s_items_mu);
                         if (!s_items.count(item) || !objc::try_retain_object(item)) return;
                     }
-                    auto* n = make_notification(cf_make_string("AVPlayerItemDidPlayToEndTimeNotification"), item, nullptr);
+                    auto* n = make_notification(stored_text("AVPlayerItemDidPlayToEndTimeNotification"), item, nullptr);
                     const size_t observers = post_new_notification(n);
                     MLR_LOGI(kTag, "AVPlayerItem: played to the end (AVPlayerItemDidPlayToEndTimeNotification to %zu observer(s))", observers);
                     objc::release_object(item);
@@ -7195,6 +7310,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             uint32_t pixel_format = av::kPixelFormatBgra;
             int rate = 0, channels = 0;            // sound asked for (0: the track's)
             bool always_copies = true;
+            bool packets = false;                  // sound without settings: the track's packets as they are
             ReaderObj* reader = nullptr;           // not retained: the reader retains its outputs
             std::shared_ptr<av::TrackDecoder> dec;
             std::atomic<bool> ended{false};
@@ -7346,7 +7462,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
                 auto* t = static_cast<TrackObj*>(o->track);
                 auto dec = std::make_shared<av::TrackDecoder>(m->where, m->info, t->video, start, end, o->rate, o->channels);
                 std::string err;
-                if (!dec->open(&err)) {
+                if (!(o->packets ? dec->open_packets(&err) : dec->open(&err))) {
                     reader_fail(r, (t->video ? "video track: " : "sound track: ") + err);
                     return false;
                 }
@@ -7383,7 +7499,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             double v = 0.0;
             if (o->video) {
                 const uint32_t fmt = setting(settings, "PixelFormatType", &v) ? static_cast<uint32_t>(v) : 0u;
-                if (fmt == av::kPixelFormatI420 || fmt == av::kPixelFormatBgra || fmt == av::kPixelFormatNv12 || fmt == av::kPixelFormatNv12Full) {
+                if (fmt == av::kPixelFormatI420 || fmt == av::kPixelFormatBgra || fmt == av::kPixelFormatUyvy || fmt == av::kPixelFormatNv12 || fmt == av::kPixelFormatNv12Full) {
                     o->pixel_format = fmt == av::kPixelFormatNv12Full ? av::kPixelFormatNv12 : fmt;
                 } else {
                     MLR_LOGE(kTag, "AVAssetReaderTrackOutput: pixel format 0x%08x is not made here (%s): BGRA", fmt,
@@ -7408,8 +7524,8 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
                 if (setting(settings, "AVSampleRateKey", &v)) o->rate = static_cast<int>(std::lround(v));
                 if (setting(settings, "AVNumberOfChannelsKey", &v)) o->channels = static_cast<int>(v);
                 if (!settings) {
-                    MLR_LOGE(kTag, "AVAssetReaderTrackOutput (sound): no output settings (the track's packets as they are stored "
-                             "asked for); 32-bit float interleaved PCM at the track's rate and channel count is made here");
+                    o->packets = true;
+                    MLR_LOGI(kTag, "AVAssetReaderTrackOutput (sound): no output settings, the track's packets as they are stored");
                 } else if (static_cast<uint32_t>(id) != 0x6c70636du /* 'lpcm' */ || bits != 32.0 || is_float == 0.0 || non_interleaved != 0.0 || big != 0.0) {
                     MLR_LOGE(kTag, "AVAssetReaderTrackOutput (sound): format 0x%08x, %g bits, float %g, non-interleaved %g, big-endian %g "
                              "asked for; only 32-bit float interleaved little-endian PCM is made here",
@@ -7477,6 +7593,12 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
                     const int64_t pts = f->pts_us;
                     sample = av::make_video_sample(av::make_pixel_buffer(std::move(f), o->pixel_format), pts, o->dec->frame_us());
                 }
+            } else if (o->packets) {
+                std::vector<uint8_t> bytes;
+                std::vector<audio::CodedPacket> packets;
+                int64_t pts = 0;
+                got = o->dec->next_packets(&bytes, &packets, &pts);
+                if (got == 1) sample = av::make_packet_sample(bytes, std::move(packets), static_cast<TrackObj*>(o->track)->info, pts);
             } else {
                 std::vector<float> pcm;
                 int64_t pts = 0;
@@ -7486,7 +7608,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             if (got == 1 && sample) {
                 const uint32_t index = o->served.fetch_add(1, std::memory_order_relaxed);
                 if (index == 0) MLR_LOGI(kTag, "AVAssetReaderTrackOutput (%s): first sample buffer", o->video ? "video" : "sound");
-                if (!o->video) sound_served(o, sample, index);
+                if (!o->video && !o->packets) sound_served(o, sample, index);
                 return sample;
             }
             if (got < 0 && r->status.load() == 1) {
@@ -8179,7 +8301,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     for (const char* cname : {
              "NSString", "NSData", "NSMutableData", "NSArray", "NSMutableArray",
              "NSDictionary", "NSMutableDictionary", "NSNumber", "NSURL", "NSError",
-             "NSProcessInfo", "NSFileManager", "NSNotificationCenter", "NSApplication",
+             "NSProcessInfo", "NSFileManager", "NSNotificationCenter", "NSResponder", "NSApplication",
              "NSScreen", "NSWindow", "NSView", "NSCursor", "NSWorkspace", "CAMetalLayer", "NSTrackingArea",
              "NSNotification",
              // register_virtual_game_controller's classes (Control imports GCXboxGamepad and GCMouse)
@@ -8254,7 +8376,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     // above never name one, so only a program with a script of its own gets here.
     reg_net("_CFNetworkCopyProxiesForAutoConfigurationScript", +[](void*, void*, void** error) -> void* {
         MLR_LOGW(kTag, "CFNetworkCopyProxiesForAutoConfigurationScript: no scripts here, answered with an error");
-        if (error) *error = make_error(framework_string_constant("kCFErrorDomainCFNetwork"), 308 /* kCFErrorPACFileError */, nullptr);
+        if (error) *error = make_error(framework_string_constant("kCFErrorDomainCFNetwork"), 308 /* kCFErrorPACFileError */, nullptr);  // the caller's
         return nullptr;
     });
 
@@ -8506,18 +8628,18 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     }));
     objc::register_method(cls_bundle, "bundlePath", ::machlator::x86::host_fn(&nsbundle_bundlePath));
     objc::register_method(cls_bundle, "resourcePath", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* {
-        return make_nsstring(g_bundle_dir + "/Contents/Resources");
+        return stored_text(g_bundle_dir + "/Contents/Resources");
     }));
     // Project Zomboid (appbundler's JavaAppLauncher, 0.2.42): the bundled JRE is <bundle>/Contents/PlugIns/<JVMRuntime>;
     // with nil here the launcher dlopen'ed nothing and called strlen on a nil path.
     objc::register_method(cls_bundle, "builtInPlugInsPath", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* {
-        return make_nsstring(g_bundle_dir + "/Contents/PlugIns");
+        return stored_text(g_bundle_dir + "/Contents/PlugIns");
     }));
     objc::register_method(cls_bundle, "executablePath",::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* {
-        return make_nsstring(g_bundle_dir + "/Contents/MacOS/" + g_executable_name);
+        return stored_text(g_bundle_dir + "/Contents/MacOS/" + g_executable_name);
     }));
     objc::register_method(cls_bundle, "bundleIdentifier", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> void* {
-        return make_nsstring(g_bundle_id);
+        return stored_text(g_bundle_id);
     }));
     reg_cls("NSBundle");
 }

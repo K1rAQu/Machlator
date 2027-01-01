@@ -110,7 +110,7 @@ void* fields_of(const HttpMessage* m) {
 }
 void* new_url(const std::string& text) {
     void* const s = cf_make_string(text);
-    void* const url = kept(msg(url_class(), "URLWithString:", s));
+    void* const url = KEPT(msg(url_class(), "URLWithString:", s));
     objc::release_object(static_cast<objc::ObjcObject*>(s));
     return url;
 }
@@ -436,7 +436,7 @@ void* stream_property(Stream* s, const void* key) {
         if (is("HTTPFinalURL")) return new_url(answer.url.empty() ? s->request->url : answer.url);
     }
     if (is("HTTPFinalRequest")) return kept(static_cast<void*>(s->request));
-    if (is("FileCurrentOffset") && s->file) return kept(msg(objc::lookup_class("NSNumber"), "numberWithLongLong:", static_cast<int64_t>(std::ftell(s->file))));
+    if (is("FileCurrentOffset") && s->file) return KEPT(msg(objc::lookup_class("NSNumber"), "numberWithLongLong:", static_cast<int64_t>(std::ftell(s->file))));
     return nullptr;
 }
 uint8_t set_stream_property(Stream* s, const void* key, const void* value) {
@@ -509,7 +509,7 @@ void register_streams(auto& reg) {
                 darwin::sync_darwin_errno_from_host();
                 code = *darwin::darwin_errno_ptr();
             }
-            return kept(msg(objc::lookup_class("NSError"), "errorWithDomain:code:userInfo:", cf_make_string(domain), code, nullptr));
+            return KEPT(msg(objc::lookup_class("NSError"), "errorWithDomain:code:userInfo:", cf_make_string(domain), code, nullptr));
         });
     }
     for (const char* name : {"_CFReadStreamCopyProperty", "_CFWriteStreamCopyProperty"}) reg(cf, name, &stream_property);
@@ -539,6 +539,49 @@ void register_streams(auto& reg) {
         return nullptr;
     });
     reg(cf, "_CFWriteStreamWrite", +[](Stream* s, const uint8_t* from, long length) -> long { return s ? s->put(from, length) : -1; });
+    // CFPropertyListWrite(list, stream, format, options, error): the bytes written, 0 when there were none.
+    reg(cf, "_CFPropertyListWrite", +[](const void* list, Stream* s, uint64_t format, uint64_t options, void** error) -> long {
+        if (error) *error = nullptr;
+        if (!list || !s) return 0;
+        objc::AutoreleasePoolScope pool;
+        void* why = nullptr;
+        void* const data = msg(objc::lookup_class("NSPropertyListSerialization"), "dataWithPropertyList:format:options:error:", list,
+                               format, options, &why);
+        if (!data) {
+            if (error) *error = kept(why);
+            return 0;
+        }
+        const auto* const from = static_cast<const uint8_t*>(msg(data, "bytes"));
+        const long length = msg<long>(data, "length");
+        long done = 0;
+        while (done < length) {
+            const long n = s->put(from + done, length - done);
+            if (n <= 0) return 0;
+            done += n;
+        }
+        return done;
+    });
+    // CFPropertyListCreateWithStream(allocator, stream, length or 0, options, format, error)
+    reg(cf, "_CFPropertyListCreateWithStream",
+        +[](void*, Stream* s, long length, uint64_t options, uint64_t* format, void** error) -> void* {
+            if (error) *error = nullptr;
+            if (!s) return nullptr;
+            objc::AutoreleasePoolScope pool;
+            std::vector<uint8_t> bytes;
+            uint8_t some[4096];
+            while (length <= 0 || static_cast<long>(bytes.size()) < length) {
+                const long left = length <= 0 ? static_cast<long>(sizeof some) : length - static_cast<long>(bytes.size());
+                const long n = s->read(some, std::min(left, static_cast<long>(sizeof some)));
+                if (n <= 0) break;
+                bytes.insert(bytes.end(), some, some + n);
+            }
+            void* const data = msg(objc::lookup_class("NSData"), "dataWithBytes:length:", bytes.data(), bytes.size());
+            void* why = nullptr;
+            void* const list = msg(objc::lookup_class("NSPropertyListSerialization"), "propertyListWithData:options:format:error:", data,
+                                   options, format, &why);
+            if (!list && error) *error = kept(why);
+            return kept(list);
+        });
     // A script that names the proxies is not run. The answer would come through this source.
     reg(net_lib, "_CFNetworkExecuteProxyAutoConfigurationURL", +[](const void*, const void*, void*, void*) -> void* {
         UE4_ONCE("CFNetworkExecuteProxyAutoConfigurationURL", "scripts that choose a proxy are not run here: NULL");

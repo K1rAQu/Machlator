@@ -1371,6 +1371,68 @@ bool zero_constant(const AirModule& m, uint32_t v) {
     return !c.elems.empty() || !c.data_words.empty() || c.u_val == 0;
 }
 
+// An offset among the arguments goes into the coordinate, unless it is 0.
+void take_offset(AirModule& m, AirInst& in, size_t coord, size_t offset, std::vector<AirInst>& out) {
+    if (!zero_constant(m, in.args[offset])) {
+        AirInst add;
+        add.bb_idx = in.bb_idx;
+        add.rec_code = 2 /* BINOP */;
+        add.op_kind = 0 /* add */;
+        add.explicit_type = m.values[in.args[coord]].type_id;
+        add.args = {in.args[coord], in.args[offset]};
+        AirValue sum;
+        sum.kind = AirValue::Inst;
+        sum.type_id = add.explicit_type;
+        add.val_idx = static_cast<uint32_t>(m.values.size());
+        m.values.push_back(std::move(sum));
+        in.args[coord] = add.val_idx;
+        out.push_back(std::move(add));
+    }
+    in.args.erase(in.args.begin() + static_cast<std::ptrdiff_t>(offset));
+}
+
+// The same compiler's texture atomics have such an offset too:
+//   air.atomic_fetch_max_explicit_texture_2d(texture, coordinate, [layer,] offset, value, order, scope)
+// Until 0.6.79 the offset was taken for the value: the atomic then wrote 0, or was invalid SPIR-V with a 64-bit value
+// (Resident Evil Requiem's kernels that write its visibility buffer).
+void canonical_atomics(AirModule& m) {
+    std::unordered_map<uint32_t, size_t> plain;  // function -> its number of arguments without an offset
+    for (uint32_t v = 0; v < m.values.size(); ++v) {
+        const std::string& n = m.values[v].name;
+        const size_t at = n.find("_explicit_texture_");
+        // MLR_MENDS_BEGIN
+        // (texture, coordinate, [layer,] [offset,] thread expected*, value, order, order of a failure, scope): refused until 0.6.89.
+        if (n.rfind("air.atomic_compare_exchange_weak_explicit_texture_", 0) == 0 &&
+            n.find("_texture_buffer_") == std::string::npos && rt_is_function(m, m.values[v])) {
+            plain[v] = 7 + (n.find("_array.") != std::string::npos ? 1 : 0);
+            continue;
+        }
+        // MLR_MENDS_END
+        if (n.rfind("air.atomic_", 0) != 0 || at == std::string::npos || n.find("_texture_buffer_") != std::string::npos ||
+            n.find("compare_exchange") != std::string::npos || n.find("cmpxchg") != std::string::npos ||
+            !rt_is_function(m, m.values[v])) {
+            continue;
+        }
+        const bool load = n.compare(11, at - 11, "load") == 0;
+        plain[v] = (load ? 4 : 5) + (n.find("_array.") != std::string::npos ? 1 : 0);
+    }
+    if (plain.empty()) return;
+    std::vector<AirInst> out;
+    out.reserve(m.insts.size() + 8);
+    for (AirInst& in : m.insts) {
+        const auto f = in.rec_code == 34 /* CALL */ ? plain.find(in.callee_val_idx) : plain.end();
+        if (f != plain.end() && in.args.size() == f->second + 1) {
+            const size_t layer = m.values[f->first].name.find("_array.") != std::string::npos ? 1 : 0;
+            const auto type_of = [&](size_t i) { return m.values[in.args[i]].type_id; };
+            size_t offset = 2 + layer;
+            if (layer && type_of(offset) != type_of(1) && type_of(2) == type_of(1)) offset = 2;
+            if (type_of(offset) == type_of(1)) take_offset(m, in, 1, offset, out);
+        }
+        out.push_back(std::move(in));
+    }
+    m.insts = std::move(out);
+}
+
 // Metal 4's compiler (AIR 2.8, target air64_v28; the programs packed by nxnative) reads texels with two arguments more:
 //   air.read_texture_2d(texture, air.get_read_sampler(), [i32 1 of a depth texture,] coordinate, [layer,] offset, level, access)
 //   air.read_texture_2d_ms(texture, air.get_read_sampler(), coordinate, sample, access)
@@ -1391,6 +1453,15 @@ void canonical_reads(AirModule& m) {
     bool all = true;
     for (AirInst& in : m.insts) {
         const bool call = in.rec_code == 34 && in.callee_val_idx < m.values.size();
+        // MLR_MENDS_BEGIN
+        // air.read_texture_buffer_1d(texture, air.get_read_sampler(), coordinate, access): refused until 0.6.89.
+        if (call && in.args.size() == 4 && samplers.contains(in.args[1]) &&
+            m.values[in.callee_val_idx].name.rfind("air.read_texture_buffer_1d", 0) == 0) {
+            in.args.erase(in.args.begin() + 1);
+            out.push_back(std::move(in));
+            continue;
+        }
+        // MLR_MENDS_END
         if (!call || in.args.size() < 5 || !samplers.contains(in.args[1])) {
             // A block with the sampler's number is no use of it (18 of Zelda's upscaling kernels were refused for that).
             for (size_t i = 0; i < in.args.size(); ++i) all = all && (in.names_block(i) || !samplers.contains(in.args[i]));
@@ -1421,24 +1492,7 @@ void canonical_reads(AirModule& m) {
             out.push_back(std::move(in));
             continue;
         }
-        if (offset != 0) {
-            if (!zero_constant(m, in.args[offset])) {
-                AirInst add;
-                add.bb_idx = in.bb_idx;
-                add.rec_code = 2 /* BINOP */;
-                add.op_kind = 0 /* add */;
-                add.explicit_type = type_of(coord);
-                add.args = {in.args[coord], in.args[offset]};
-                AirValue sum;
-                sum.kind = AirValue::Inst;
-                sum.type_id = add.explicit_type;
-                add.val_idx = static_cast<uint32_t>(m.values.size());
-                m.values.push_back(std::move(sum));
-                in.args[coord] = add.val_idx;
-                out.push_back(std::move(add));
-            }
-            in.args.erase(in.args.begin() + static_cast<std::ptrdiff_t>(offset));
-        }
+        if (offset != 0) take_offset(m, in, coord, offset, out);
         in.args.erase(in.args.begin() + 1);
         out.push_back(std::move(in));
     }
@@ -1452,6 +1506,7 @@ void canonical_reads(AirModule& m) {
 
 void canonical_calls(AirModule& m) {
     canonical_reads(m);
+    canonical_atomics(m);
     static const std::pair<const char*, const char*> kNames[] = {
         {"air.sample_depth_2d.f32", "air.sample_texture_2d.v4f32"},
         {"air.sample_depth_2d_array.f32", "air.sample_texture_2d_array.v4f32"},

@@ -29,7 +29,10 @@ constexpr uint64_t kTypeIdNull = 16, kTypeIdBundle = 28, kTypeIdUrl = 29, kTypeI
 struct Range {
     long at, length;
 };
-void* kept(void* obj) {  // what a "Create" or "Copy" function hands out: the caller releases it
+// What a "Create" or "Copy" function hands out: the caller releases it. KEPT: of a message, whose own reference does not
+// stay in the caller's pool.
+#define KEPT(...) [&]() -> void* { objc::AutoreleasePoolScope pool; return kept(__VA_ARGS__); }()
+void* kept(void* obj) {
     if (obj) objc::retain_object(static_cast<objc::ObjcObject*>(obj));
     return obj;
 }
@@ -115,6 +118,10 @@ struct GregorianDate {
     int32_t year;
     int8_t month, day, hour, minute;
     double second;
+};
+struct GregorianUnits {
+    int32_t years, months, days, hours, minutes;
+    double seconds;
 };
 void* (*g_zone_name)(void*) = nullptr;
 bool utc(void* zone) {
@@ -284,7 +291,10 @@ std::string bundle_path(const void* bundle) {
 void register_strings(auto& reg) {
     const char* const cf = "CoreFoundation";
     reg(cf, "_CFStringAppendCharacters", +[](void* s, const uint16_t* text, long n) {
-        if (s && text && n > 0) msg<void>(s, "appendString:", msg(objc::lookup_class("NSString"), "stringWithCharacters:length:", text, static_cast<uint64_t>(n)));
+        if (!s || !text || n <= 0) return;
+        void* const more = cf_make_string(utf16_to_utf8(reinterpret_cast<const char16_t*>(text), static_cast<size_t>(n)));
+        msg<void>(s, "appendString:", more);
+        objc::release_object(static_cast<objc::ObjcObject*>(more));
     });
     reg(cf, "_CFStringAppend", +[](void* s, const void* more) {
         if (s && more) msg<void>(s, "appendString:", more);
@@ -301,10 +311,14 @@ void register_strings(auto& reg) {
     reg(cf, "_CFStringCreateMutableCopy", +[](void*, long, const void* s) -> void* { return mutable_copy(s); });
     reg(cf, "_CFStringCreateWithFileSystemRepresentation",
         +[](void*, const char* path) -> void* { return path ? cf_make_string(path) : nullptr; });
+    // CoreFoundation leaves nothing in the caller's pool, and a program's own threads may have none (Deus Ex handles the
+    // names of its files with these).
     reg(cf, "_CFStringLowercase", +[](void* s, const void*) {
+        objc::AutoreleasePoolScope pool;
         if (s) msg<void>(s, "setString:", msg(s, "lowercaseString"));
     });
     reg(cf, "_CFStringUppercase", +[](void* s, const void*) {
+        objc::AutoreleasePoolScope pool;
         if (s) msg<void>(s, "setString:", msg(s, "uppercaseString"));
     });
     reg(cf, "_CFStringCompareWithOptions", +[](const void* a, const void* b, Range r, uint64_t options) -> long {
@@ -345,6 +359,11 @@ void register_dates(auto& reg) {
     reg(cf, "_CFAbsoluteTimeGetGregorianDate", &gregorian);
     reg(cf, "_CFGregorianDateGetAbsoluteTime", +[](GregorianDate d, void* zone) -> double {
         return time_of(zone, d.year, d.month, d.day, d.hour, d.minute, d.second);
+    });
+    reg(cf, "_CFAbsoluteTimeAddGregorianUnits", +[](double at, void* zone, GregorianUnits add) -> double {
+        const GregorianDate d = gregorian(at, zone);
+        return time_of(zone, int64_t{d.year} + add.years, int64_t{d.month} + add.months, int64_t{d.day} + add.days,
+                       int64_t{d.hour} + add.hours, int64_t{d.minute} + add.minutes, d.second + add.seconds);
     });
     reg(cf, "_CFAbsoluteTimeGetDayOfWeek", +[](double at, void* zone) -> int32_t {
         const int day = parts_of(zone, at).tm_wday;
@@ -409,11 +428,11 @@ void register_dates(auto& reg) {
         return f;
     });
     reg(cf, "_CFNumberFormatterCreateStringWithNumber",
-        +[](void*, void* f, const void* number) -> void* { return f && number ? kept(msg(f, "stringFromNumber:", number)) : nullptr; });
+        +[](void*, void* f, const void* number) -> void* { return f && number ? KEPT(msg(f, "stringFromNumber:", number)) : nullptr; });
     reg(cf, "_CFNumberFormatterCreateStringWithValue", +[](void*, void* f, long type, const void* value) -> void* {
         void* const number = f && value && s_number ? s_number(nullptr, type, value) : nullptr;
         if (!number) return nullptr;
-        void* const text = kept(msg(f, "stringFromNumber:", number));
+        void* const text = KEPT(msg(f, "stringFromNumber:", number));
         objc::release_object(static_cast<objc::ObjcObject*>(number));
         return text;
     });
@@ -430,9 +449,9 @@ void register_dates(auto& reg) {
 
 void register_urls(auto& reg) {
     const char* const cf = "CoreFoundation";
-    reg(cf, "_CFURLCopyAbsoluteURL", +[](void* url) -> void* { return url ? kept(msg(url, "absoluteURL")) : nullptr; });
-    reg(cf, "_CFURLCopyHostName", +[](void* url) -> void* { return url ? kept(msg(url, "host")) : nullptr; });
-    reg(cf, "_CFURLCopyScheme", +[](void* url) -> void* { return url ? kept(msg(url, "scheme")) : nullptr; });
+    reg(cf, "_CFURLCopyAbsoluteURL", +[](void* url) -> void* { return url ? KEPT(msg(url, "absoluteURL")) : nullptr; });
+    reg(cf, "_CFURLCopyHostName", +[](void* url) -> void* { return url ? KEPT(msg(url, "host")) : nullptr; });
+    reg(cf, "_CFURLCopyScheme", +[](void* url) -> void* { return url ? KEPT(msg(url, "scheme")) : nullptr; });
     reg(cf, "_CFURLGetString", +[](void* url) -> void* {
         if (!url || msg<bool>(url, "isKindOfClass:", url_class())) return url ? msg(url, "relativeString") : nullptr;
         // Some of the runtime's functions hand out a file's place as plain text.
@@ -440,22 +459,17 @@ void register_urls(auto& reg) {
         return at.empty() || at[0] != '/' ? url : msg(msg(url_class(), "fileURLWithPath:", url), "absoluteString");
     });
     reg(cf, "_CFURLCreateFromFSRef", +[](void*, const uint8_t* ref) -> void* {
-        uint32_t tag = 0, at = 0;
-        if (ref) {
-            std::memcpy(&tag, ref, 4);
-            std::memcpy(&at, ref + 4, 4);
-        }
-        if (tag != old_mac::kPathRefTag) return nullptr;
-        return kept(path_to_url(cf_make_string(old_mac::path_of_ref(at))));
+        const std::string path = files::path_of(ref);
+        return path.empty() ? nullptr : new_file_url(path);
     });
-    reg(cf, "_CFURLCreateWithFileSystemPathRelativeToBase", +[](void*, const void* path, long style, uint8_t folder, void* base) -> void* {
+    reg(cf, "_CFURLCreateWithFileSystemPathRelativeToBase", +[](void*, const void* path, long style, uint8_t, void* base) -> void* {
         if (!path) return nullptr;
         std::string at = plain_path(text_of(path), style);
         if (base && (at.empty() || at[0] != '/')) {
             const std::string from = text_of(msg(base, "path"));
             at = from + (from.empty() || from.back() == '/' ? "" : "/") + at;
         }
-        return kept(msg(url_class(), "fileURLWithPath:isDirectory:", cf_make_string(at), folder != 0));
+        return new_file_url(at);
     });
     reg(cf, "_CFURLCreateStringByAddingPercentEscapes",
         +[](void*, const void* s, const void* leave, const void* also, uint32_t) -> void* { return s ? escaped(s, leave, also) : nullptr; });
@@ -474,11 +488,24 @@ void register_urls(auto& reg) {
     reg(cf, "_CFBundleCopyAuxiliaryExecutableURL", +[](void* bundle, const void* name) -> void* {
         const std::string at = bundle_path(bundle) + "/Contents/MacOS/" + text_of(name);
         std::error_code ec;
-        return name && std::filesystem::exists(at, ec) ? kept(path_to_url(cf_make_string(at))) : nullptr;
+        return name && std::filesystem::exists(at, ec) ? new_file_url(at) : nullptr;
     });
-    reg(cf, "_CFBundleCopyBundleLocalizations", +[](void*) -> void* { return kept(msg(main_bundle(), "localizations")); });
+    reg(cf, "_CFBundleCopyBundleLocalizations", +[](void*) -> void* { return KEPT(msg(main_bundle(), "localizations")); });
     reg(cf, "_CFBundleCopyPreferredLocalizationsFromArray", +[](void* names) -> void* {
-        return names ? kept(msg(objc::lookup_class("NSBundle"), "preferredLocalizationsFromArray:", names)) : nullptr;
+        return names ? KEPT(msg(objc::lookup_class("NSBundle"), "preferredLocalizationsFromArray:", names)) : nullptr;
+    });
+    // CFBundleCopyResourceURLForLocalization(bundle, name, type, folder, language): that language's folder, then the common one.
+    reg(cf, "_CFBundleCopyResourceURLForLocalization", +[](void*, void* name, void* type, void* folder, const void* language) -> void* {
+        if (language) {
+            objc::AutoreleasePoolScope pool;
+            std::string in = text_of(language) + ".lproj";
+            if (folder) in += "/" + text_of(folder);
+            void* const place = cf_make_string(in);
+            void* const found = resource_path_for(name, type, place);
+            objc::release_object(static_cast<objc::ObjcObject*>(place));
+            if (found) return found;
+        }
+        return resource_path_for(name, type, folder);
     });
     reg(cf, "_CFBundleCopyResourceURLsOfType", +[](void* bundle, const void* type, const void* folder) -> void* {
         const std::string at = bundle_path(bundle) + "/Contents/Resources" + (folder ? "/" + text_of(folder) : std::string());
@@ -491,8 +518,10 @@ void register_urls(auto& reg) {
         }
         std::sort(names.begin(), names.end());
         std::vector<void*> urls;
-        for (const std::string& p : names) urls.push_back(path_to_url(cf_make_string(p)));
-        return make_array(urls);
+        for (const std::string& p : names) urls.push_back(new_file_url(p));
+        void* const list = make_array(urls);  // holds them
+        for (void* u : urls) objc::release_object(static_cast<objc::ObjcObject*>(u));
+        return list;
     });
 }
 
@@ -502,7 +531,7 @@ void register_carbon(auto& reg) {
     const char* const as = "ApplicationServices";
     constexpr int32_t kParam = -50, kNotFound = -43, kDenied = -5000;
     reg(as, "_GetProcessBundleLocation", +[](const uint32_t* number, uint8_t* ref) -> int32_t {
-        return number ? old_mac::path_make_ref(bundle_dir().c_str(), ref, nullptr) : kParam;
+        return number ? files::make_ref(bundle_dir().c_str(), ref, nullptr) : kParam;
     });
     reg(as, "_GetFrontProcess", +[](uint32_t* number) -> int32_t {
         if (!number) return kParam;
@@ -518,55 +547,13 @@ void register_carbon(auto& reg) {
     reg(as, "_LaunchApplication", +[](void*) -> int32_t { return kNotFound; });
     reg(cs, "_AEInstallEventHandler", +[](uint32_t, uint32_t, void*, void*, uint8_t) -> int32_t { return 0; });
     reg(cs, "_AERemoveEventHandler", +[](uint32_t, uint32_t, void*, uint8_t) -> int32_t { return 0; });
-    reg(cs, "_FSCompareFSRefs", +[](const uint8_t* a, const uint8_t* b) -> int32_t {
-        if (!a || !b) return kParam;
-        return std::memcmp(a, b, 8) == 0 ? 0 : -1303;  // diffVolErr: not the same file
-    });
-    reg(cs, "_FSIsAliasFile", +[](const uint8_t* ref, uint8_t* alias, uint8_t* folder) -> int32_t {
-        if (!ref) return kParam;
-        if (alias) *alias = 0;
-        uint32_t at = 0;
-        std::memcpy(&at, ref + 4, 4);
-        std::error_code ec;
-        if (folder) *folder = std::filesystem::is_directory(old_mac::path_of_ref(at), ec);
-        return 0;
-    });
-    reg(cs, "_FSResolveAliasFile", +[](const uint8_t* ref, uint8_t, uint8_t* folder, uint8_t* alias) -> int32_t {
-        if (!ref) return kParam;
-        if (alias) *alias = 0;
-        uint32_t at = 0;
-        std::memcpy(&at, ref + 4, 4);
-        std::error_code ec;
-        if (folder) *folder = std::filesystem::is_directory(old_mac::path_of_ref(at), ec);
-        return 0;
-    });
-    reg(cs, "_FSGetCatalogInfo", +[](const uint8_t* ref, uint32_t, void* info, void* name, void*, uint8_t* parent) -> int32_t {
-        uint32_t tag = 0, at = 0;
-        if (ref) {
-            std::memcpy(&tag, ref, 4);
-            std::memcpy(&at, ref + 4, 4);
-        }
-        const std::filesystem::path path = tag == old_mac::kPathRefTag ? old_mac::path_of_ref(at) : std::string();
-        if (path.empty()) return kNotFound;
-        if (info) {
-            UE4_ONCE("FSGetCatalogInfo", "only the name and the folder of a file are told: the record is zeros");
-            std::memset(info, 0, 144);  // FSCatalogInfo
-        }
-        if (name) {  // HFSUniStr255
-            const std::u16string u = cf_string_utf16(cf_make_string(path.filename().string()));
-            const auto n = static_cast<uint16_t>(std::min<size_t>(u.size(), 255));
-            std::memcpy(name, &n, 2);
-            std::memcpy(static_cast<uint8_t*>(name) + 2, u.data(), n * size_t{2});
-        }
-        return parent ? old_mac::path_make_ref(path.parent_path().c_str(), parent, nullptr) : 0;
-    });
     reg(cs, "_FSPathMoveObjectToTrashSync", +[](const char*, char** out, uint32_t) -> int32_t {
         if (out) *out = nullptr;
         return kDenied;
     });
     reg(cs, "_LSCopyDisplayNameForURL", +[](const void* url, void** name) -> int32_t {
         if (!url || !name) return kParam;
-        *name = kept(msg(url, "lastPathComponent"));
+        *name = KEPT(msg(url, "lastPathComponent"));
         return 0;
     });
     // LSItemInfoRecord: flags, filetype, creator, extension, iconFileName, kindID, all left out

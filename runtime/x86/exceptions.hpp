@@ -35,6 +35,9 @@ struct FrameLibrary {
     int (**rbp_frame)(uint64_t);
 };
 void start_exceptions(const FrameLibrary& library);
+// A 32-bit program unwinds its own frames (runtime/third_party/aarchx/src/m32_unwind.c); this describes the translated code to
+// the unwinder of ours, and leaves the runtime's functions such an exception comes through.
+void start_exceptions32(const FrameLibrary& library, void (**unwind_host)(uint64_t host_sp, void (*then)(void*), void* arg));
 
 // _Unwind_* as the program calls them
 enum class UnwindAsk { kIp, kCfa, kRegister, kLsda, kRegion };

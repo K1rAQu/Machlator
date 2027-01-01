@@ -468,21 +468,40 @@ void inflight_end(InflightPipeline* s) {
 }
 
 // Around a call of the driver that compiles (not around one that only asks the pipeline cache): the workers of the
-// game's concurrent queues take turns, metal_runtime_driver_crowd.hpp.
+// game's concurrent queues take turns, and very large shaders wait for memory, metal_runtime_driver_crowd.hpp.
 DriverCrowd g_driver_crowd;
 long system_memory_left();
+// Words of the largest module this thread read back since its last turn: the size of a function from the PSO library is not
+// known before (its spirv_words is 0).
+thread_local size_t t_words_read_back = 0;
+// A thread of the runtime's own that builds what the frame can do without for a while (mlr-pso-N, mlr-bgpso-N).
+thread_local bool t_own_compile_thread = false;
+// Threads of the game that stand now until another thread has finished a compile, but for those inside g_pso_pool's own wait:
+// in newRenderPipelineState, for a kernel's variant, for a part of a pipeline. compile_awaited() counts both.
+std::atomic<int32_t> g_compile_waiters{0};
+struct CompileWaiter {
+    const bool counts = !t_own_compile_thread;
+    CompileWaiter() { g_compile_waiters.fetch_add(counts, std::memory_order_relaxed); }
+    ~CompileWaiter() { g_compile_waiters.fetch_sub(counts, std::memory_order_relaxed); }
+    CompileWaiter(const CompileWaiter&) = delete;
+    CompileWaiter& operator=(const CompileWaiter&) = delete;
+};
+bool compile_awaited();  // metal_runtime_pso_compile_pool.inl
 struct DriverTurn {
-    DriverTurn()
-        : queue_worker(darwin_dispatch_on_concurrent_worker() &&
-                       !::machlator::darwin::placement::is_frame_thread(static_cast<int>(gettid()))),
-          waited_ns(g_driver_crowd.enter(queue_worker, [] {
+    // `words`: of the largest stage that is compiled, 0 = not known.
+    explicit DriverTurn(size_t words = 0)
+        : drawing(::machlator::darwin::placement::is_frame_thread(static_cast<int>(gettid()))),
+          queue_worker(darwin_dispatch_on_concurrent_worker() && !drawing),
+          need_kib(DriverCrowd::room_kib(std::max(words, std::exchange(t_words_read_back, 0)))),
+          waited_ns(g_driver_crowd.enter(queue_worker, need_kib, !drawing, [] {
               return DriverCrowd::limit(::machlator::darwin::bulk_compile_core_count(), system_memory_left());
-          })) {}
-    ~DriverTurn() { g_driver_crowd.leave(queue_worker); }
+          }, [] { return system_memory_left(); }, DriverCrowd::Alone{&compile_awaited, t_own_compile_thread})) {}
+    ~DriverTurn() { g_driver_crowd.leave(queue_worker, need_kib); }
     DriverTurn(const DriverTurn&) = delete;
     DriverTurn& operator=(const DriverTurn&) = delete;
 
-    const bool queue_worker;
+    const bool drawing, queue_worker;
+    const uint64_t need_kib;
     const int64_t waited_ns;
 };
 std::atomic<uint64_t> g_total_draw_count{0};

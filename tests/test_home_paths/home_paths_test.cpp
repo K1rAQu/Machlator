@@ -190,6 +190,16 @@ int main(int argc, char** argv) {
     check_path("/Users/someone/Library", home + "/Library", "/Users/<name>");
     check_path("~/Library", home + "/Library", "~");
 
+    // Steam's folder of the Workshop, as a game works it out from its own folder.
+    const std::string shop = root + "/steam/workshop";
+    put(shop + "/content/12/34/Mod.bin", "mod");
+    machlator::darwin::add_moved_folder(root + "/workshop", shop);
+    check_path(root + "/workshop/content/12/34/Mod.bin", shop + "/content/12/34/Mod.bin", "a file of a folder that is elsewhere");
+    check_path(root + "/Games/A Game/../../workshop/content/12", shop + "/content/12", "... with .. in its path");
+    check_path(root + "/workshop", shop, "... the folder itself");
+    check_path(root + "/workshops/x", root + "/workshops/x", "a name that only begins like it stays");
+    check_path(root + "/Games/../other/x", root + "/Games/../other/x", "another path with .. stays as it is");
+
     std::printf("%d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

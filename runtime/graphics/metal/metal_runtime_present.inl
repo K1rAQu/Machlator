@@ -781,10 +781,15 @@ void let_present_go();  // metal_runtime_submit_event_order.inl
 namespace queue_ahead {
 void let_go();  // metal_runtime_submit_queue_ahead.inl
 }
+namespace enqueue_order {  // metal_runtime_submit_enqueue_order.inl
+bool let_present_go(int64_t waited_ns);
+void got_image(bool let_go);
+}
 
 // `sem` may come back changed (a returned image brings its own, or none).
 bool acquire_drawable_image(uint32_t& idx, VkSemaphore& sem, VkResult& res, AcquiredFrom& from) {
     const int64_t begin = mono_now_ns(), give_up = begin + kAcquireGiveUpNs;
+    bool let_go = false;  // a present that -enqueue held back went for this image
     for (;;) {
         const int64_t t0 = mono_now_ns();
         {
@@ -798,16 +803,19 @@ bool acquire_drawable_image(uint32_t& idx, VkSemaphore& sem, VkResult& res, Acqu
                 sem = r.sem;
                 res = VK_SUCCESS;
                 note_acquired_from(idx, from);
+                enqueue_order::got_image(let_go);
                 return true;
             }
             if (g_vk->acquire_next_image(idx, sem, &res, 0)) {
                 note_acquired_from(idx, from);
+                enqueue_order::got_image(let_go);
                 return true;
             }
         }
         if (res != VK_TIMEOUT && res != VK_NOT_READY) return false;
         if (g_surface_lost.load(std::memory_order_acquire)) return false;
         if (t0 > give_up) return false;
+        let_go |= enqueue_order::let_present_go(t0 - begin);
         if (t0 > begin + kAcquireLetGoNs) {
             mtl_events::let_present_go();
             queue_ahead::let_go();

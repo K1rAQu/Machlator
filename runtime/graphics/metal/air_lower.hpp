@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -26,6 +27,7 @@
 
 #include "air_cfg_struct.hpp"
 #include "air_field_checks.hpp"
+#include "air_group_same.hpp"
 #include "air_module.hpp"
 #include "metal_shaders.hpp"
 #include "varying_link.hpp"
@@ -432,6 +434,7 @@ private:
         uint32_t hdr = 0, merge = 0, cont = 0;
         uint32_t fall = cfg::kNoBlock;
         bool sel = false;  // BlockBegin: selection-merge block; IfBegin: the If whose merge is that block's
+        size_t spills = 0;  // LoopBegin: how many spill variables there were when it began
         std::vector<uint32_t> pending;
         std::vector<uint32_t> lbls;  // If: {true, false}; Switch: per target
     };
@@ -784,6 +787,22 @@ private:
     std::vector<uint8_t> spill_defined{};  // def already emitted
     std::vector<uint32_t> spill_var{};  // Function variable holding the value (0 = none)
     std::vector<uint32_t> spill_var_type{};  // SPIR-V type stored in spill_var
+    // Where a variable's value ends. A variable of ours is written on the way to its reader and never again, so to a
+    // driver its old value lives on around every loop it stands in: each turn has to bring it along, in a register or,
+    // when those run out, in memory. The lighting pass of Resident Evil Requiem has 10 to 14 values that go from turn to
+    // turn; its driver saw about 200, wrote and read 3500 words a pixel, and one pass took a second. So a loop's turn
+    // begins by making the variables of the phis inside it undefined (not those of its own first block: they bring the
+    // values it was entered with), and ends by doing so with the variables of the values spilled in it. Ending a phi's
+    // variable where the phi reads it is not enough: a way to the phi that stores nothing, as the driver sees it, still
+    // leads back to the turn before, and Mesa makes numbers of undefined values before it looks whether anyone reads them.
+    std::vector<std::pair<uint32_t, uint32_t>> spill_made{};  // {variable, type}, in the order they were made
+    std::map<uint32_t, std::vector<uint32_t>> loop_phis{};  // loop header -> the phis (value indices) inside that loop
+    std::map<uint32_t, uint32_t> ended{};  // type -> the undefined value that is stored (only stored, never read)
+    void end_value(uint32_t var, uint32_t type) {
+        uint32_t& none = ended[type];
+        if (none == 0) none = spv.undef_of_its_own(type);
+        spv.emit_op(62 /* OpStore */, {var, none});
+    }
     std::vector<uint32_t> entry_var_words{};  // late OpVariable declarations for the entry block
     bool struct_spill{};
 
@@ -816,6 +835,21 @@ private:
     std::unordered_map<uint32_t, LocalPtrRef> local_ptrs{};
     std::unordered_map<uint32_t, LocalPtrPath> local_paths{};
     std::unordered_map<uint32_t, MultiLocalPtr> multi_ptrs{};
+    // An array of 32-bit words addressed in other steps than its elements: `getelementptr i16, ptr addrspace(3) @words, i64 n`,
+    // halves packed two to a word (Resident Evil Requiem's kernels, refused until 0.6.79). SPIR-V has no pointer to half a
+    // word: such a pointer is the array and a byte in it, and is known to loads, stores, further GEPs and pointer casts only.
+    struct NarrowLocal {
+        LocalPtrPath path;     // of an element; its last index is replaced by the byte's word
+        uint32_t byte = 0;     // u32 id, inside the array
+        uint32_t word_t = 0;   // SPIR-V type of an element
+        uint32_t storage = kSpvStorageFunction;
+    };
+    std::unordered_map<uint32_t, NarrowLocal> narrow_ptrs{};
+    bool narrow_view(uint32_t pvi, NarrowLocal& n);
+    bool narrow_gep(const AirInst& gi);
+    uint32_t narrow_chain(const NarrowLocal& n, uint32_t bits, uint32_t& bit, std::vector<uint32_t>& idxs, std::vector<uint32_t>& types);
+    bool narrow_load(const AirInst& inst, const NarrowLocal& n);
+    bool narrow_store(uint32_t pvi, uint32_t val, uint32_t val_t, const NarrowLocal& n);
     // Phis of pointers whose incomings are all the same pointer (one value, or GEPs with the same type, base and
     // indices): phi value idx -> the incoming it stands for (structured CFG; plan_local_phis).
     std::unordered_map<uint32_t, uint32_t> same_ptr_phis{};
@@ -1068,6 +1102,9 @@ private:
     bool call_texture_levels_3d(const AirInst& inst, const std::string& cname);
     bool call_texture_atomic_2d(const AirInst& inst, const std::string& cname);
     bool call_texture_atomic64_2d(const AirInst& inst, const std::string& cname);
+    // MLR_MENDS_BEGIN
+    void texel_atomic(const AirInst& inst, const std::string& cname, uint16_t op, uint32_t texel, size_t first_arg);
+    // MLR_MENDS_END
     bool call_texture_buffer(const AirInst& inst, const std::string& cname);
     bool call_texture_buffer_width(const AirInst& inst, const std::string& cname);
     void declare_images();
@@ -1083,6 +1120,7 @@ private:
     uint32_t sg_ballot_vec(uint32_t pred);
     uint32_t sg_cluster_read(uint32_t val, uint32_t rt, uint32_t air_t, uint32_t c0, uint32_t c1);
     uint32_t sg_read_first_of(uint32_t val, uint32_t rt, uint32_t air_t, uint32_t bal);
+    uint32_t sg_read_lane_of_all(uint32_t val, uint32_t rt, uint32_t air_t, uint32_t lane);
     bool waterfall_bf(const AirInst& bf);
     uint32_t glsl1(const AirInst& inst, uint32_t ext_op, uint32_t a);
     void lower_derivative(const AirInst& inst, uint16_t op);
@@ -1164,6 +1202,9 @@ private:
     bool call_load_coherent(const AirInst& inst, const std::string& cname);
     bool call_render_command(const AirInst& inst, const std::string& cname);
     uint32_t constant_lane(uint32_t vid);
+    int32_t lane_step(uint32_t vid);
+    bool lane_for_all(const AirInst& shuffle);
+    std::unique_ptr<GroupSame> group_same;  // made when first asked
     bool call_simd_shuffle(const AirInst& inst, const std::string& cname);
     bool call_quad_broadcast(const AirInst& inst, const std::string& cname);
     void lower_call(const AirInst& inst);

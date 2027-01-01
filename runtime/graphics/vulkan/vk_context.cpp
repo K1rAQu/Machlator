@@ -3252,15 +3252,16 @@ void VkContext::trim_memory() {
 #endif
 }
 
-bool VkContext::allocate_block(VkDeviceSize size, uint32_t mem_type, VkDeviceMemory& out) {
+bool VkContext::allocate_block(VkDeviceSize size, uint32_t mem_type, VkDeviceMemory& out, const void* more) {
     out = VK_NULL_HANDLE;
     if (device_ == VK_NULL_HANDLE || size == 0 || mem_type >= mem_props_.memoryTypeCount) return false;
     VkMemoryAllocateFlagsInfo flags_info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+    flags_info.pNext = more;
     flags_info.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     mai.allocationSize = size;
     mai.memoryTypeIndex = mem_type;
-    if (has_bda_) mai.pNext = &flags_info;
+    mai.pNext = has_bda_ ? &flags_info : more;
     if (alloc_memory(mai, out, kAllocBlock) != VK_SUCCESS) {
         out = VK_NULL_HANDLE;
         return false;
@@ -3329,11 +3330,48 @@ void VkContext::free_range(HeapRange& r) {
     r = {};
 }
 
-bool VkContext::allocate_piece(VkDeviceSize size, uint32_t mem_type, VkDeviceMemory& out, uint32_t& id) {
+bool VkContext::allocate_piece(VkDeviceSize size, uint32_t mem_type, VkDeviceMemory& out, uint32_t& id, uint64_t* object_size) {
     WatchedAlloc watch(/*as_range=*/false);
     if (!watch.on || !allocate_block(size, mem_type, out)) return false;
     if (watch.w.seen == 1 && watch.w.size >= size) {
         id = watch.w.id;
+        if (object_size) *object_size = watch.w.size;
+        return true;
+    }
+    free_block(out, size, false);
+    out = VK_NULL_HANDLE;
+    return false;
+}
+
+bool VkContext::allocate_exported(VkDeviceSize size, uint32_t mem_type, VkDeviceMemory& out, int& fd, const char*& why) {
+    out = VK_NULL_HANDLE;
+    fd = -1;
+    const auto get_fd = reinterpret_cast<PFN_vkGetMemoryFdKHR>(
+        has_dmabuf_export_ && device_ != VK_NULL_HANDLE ? vkGetDeviceProcAddr(device_, "vkGetMemoryFdKHR") : nullptr);
+    WatchedAlloc watch(/*as_range=*/false);
+    if (!get_fd || !watch.on) {
+        why = "the graphics driver hands no memory out as dma-bufs";
+        return false;
+    }
+    VkExportMemoryAllocateInfo exp{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
+    exp.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    if (!allocate_block(size, mem_type, out, &exp)) {
+        why = "the graphics driver has no such memory";
+        return false;
+    }
+    kgsl::GpumemGetInfo info{};
+    info.id = watch.w.id;
+    VkMemoryGetFdInfoKHR gfi{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
+    gfi.memory = out;
+    gfi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    if (watch.w.seen != 1 || kgsl::ask(kernel_call, watch.w.fd, kgsl::kGpumemGetInfo, &info) != 0 || info.size < size) {
+        why = "the kernel driver does not know it";
+    } else if (!(info.flags & kgsl::kMemCoherent)) {
+        why = "the caches of the GPU and the CPU are not kept the same for it";
+    } else if (get_fd(device_, &gfi, &fd) != VK_SUCCESS || fd < 0) {
+        why = "the graphics driver gave no file for it";
+        fd = -1;
+    } else {
         return true;
     }
     free_block(out, size, false);

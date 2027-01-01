@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <thread>
 
@@ -19,7 +20,12 @@ namespace machlator::darwin {
 static thread_local int t_errno;
 int guest_fd_adopt(int fd) { return fd; }
 int* darwin_errno_ptr() { return &t_errno; }
+int reported_cpu_count() { return 8; }
+bool reported_cpu_count_is_override() { return true; }
 }  // namespace machlator::darwin
+namespace machlator::device {
+int usable_cpu_count() { return 8; }
+}  // namespace machlator::device
 
 using machlator::darwin::DarwinTimespec;
 extern "C" int darwin_kqueue();
@@ -363,6 +369,22 @@ void test_sysctl_width() {
     CHECK(darwin_sysctlbyname("hw.memsize", narrow, &n, nullptr, 0) == -1 && machlator::darwin::t_errno == 34);  // ERANGE
     n = 2;
     CHECK(darwin_sysctlbyname("hw.cachelinesize", narrow, &n, nullptr, 0) == -1 && machlator::darwin::t_errno == 12);  // ENOMEM
+
+    // The caches by level: into a larger buffer than needed, as Feral's games ask, and in agreement with the single names.
+    uint64_t shared[32], sizes[32];
+    std::memset(shared, 0x5a, sizeof(shared));
+    std::memset(sizes, 0x5a, sizeof(sizes));
+    n = sizeof(shared);
+    CHECK(darwin_sysctlbyname("hw.cacheconfig", shared, &n, nullptr, 0) == 0 && n == 80);
+    int32_t cpus = 0;
+    size_t four = 4;
+    CHECK(darwin_sysctlbyname("hw.ncpu", &cpus, &four, nullptr, 0) == 0 && shared[0] == static_cast<uint64_t>(cpus));
+    CHECK(shared[1] == 1 && shared[2] >= 1 && shared[2] <= shared[0] && shared[3] == 0 && shared[9] == 0 && shared[10] == 0x5a5a5a5a5a5a5a5a);
+    n = sizeof(sizes);
+    CHECK(darwin_sysctlbyname("hw.cachesize", sizes, &n, nullptr, 0) == 0 && n == 80);
+    CHECK(sizes[0] == (8ull << 30) && sizes[1] == 65536 && sizes[2] == 4u << 20 && sizes[3] == 0 && sizes[10] == 0x5a5a5a5a5a5a5a5a);
+    n = 0;
+    CHECK(darwin_sysctlbyname("hw.cachesize", nullptr, &n, nullptr, 0) == 0 && n == 80);
 }
 
 }  // namespace

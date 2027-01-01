@@ -28,6 +28,7 @@ struct FakeKernel {
     uint64_t next = 0x100000;
     int interrupted = 0, calls = 0;
     bool no_address = false;
+    bool no_coherence = false;  // a kernel that knows no such flag
 
     int fail(int e) {
         errno = e;
@@ -66,6 +67,12 @@ struct FakeKernel {
             a->id = add({a->size, 0, a->flags, true, false, 1, {}});
             return 0;
         }
+        if (request == kgsl::kGpuobjImport) {
+            auto* a = static_cast<kgsl::GpuobjImport*>(arg);
+            if (no_coherence && (a->flags & kgsl::kMemCoherent)) return fail(EINVAL);
+            a->id = add({a->priv, 0, a->flags, false, false, 1, {}});  // here `priv` is the size
+            return 0;
+        }
         if (request == kgsl::kGpumemAllocId) {
             auto* a = static_cast<kgsl::GpumemAllocId*>(arg);
             a->id = add({a->size, 0, a->flags, false, false, 1, {}});
@@ -77,6 +84,8 @@ struct FakeKernel {
             auto* i = static_cast<kgsl::GpumemGetInfo*>(arg);
             if (!objects.count(i->id)) return fail(EINVAL);
             i->gpuaddr = no_address ? 0 : objects.at(i->id).addr;
+            i->flags = static_cast<uint32_t>(objects.at(i->id).flags);
+            i->size = objects.at(i->id).size;
             return 0;
         }
         if (request == kgsl::kGpumemFreeId) {
@@ -213,6 +222,23 @@ int main() {
         check(kgsl::watched_alloc(k, w, 5, kgsl::kGpuobjAlloc, b) == 0 && !w.range && w.seen == 2 && w.id == b.id && w.size == kPiece &&
                   b.mmapsize == kPiece && k.objects.at(b.id).flags == b.flags, "and a piece as the driver asked for it");
         check(kgsl::bind_child(k, 5, a.id, kPiece, b.id, kPiece) && k.at(a.id, kPiece) == b.id, "bound");
+    }
+    {   // Memory that comes to the driver as a dma-buf: its number is known, and both see the same bytes in it.
+        FakeKernel k;
+        kgsl::AllocWatch w{};
+        kgsl::GpuobjImport a{4 << 20, 0, 20u << 16, 3, 0};
+        k.interrupted = 1;
+        check(kgsl::watched_import(k, w, 5, a) == 0 && w.seen == 1 && !w.range && w.fd == 5 && w.id == a.id && a.id != 0, "an import");
+        kgsl::GpumemGetInfo info{};
+        info.id = w.id;
+        check(k(5, kgsl::kGpumemGetInfo, &info) == 0 && (info.flags & kgsl::kMemCoherent) && info.size == 4 << 20, "coherent");
+        check(a.flags == 20u << 16, "the driver finds its request as it was");
+        k.no_coherence = true;
+        kgsl::GpuobjImport b{4 << 20, 0, 20u << 16, 3, 0};
+        check(kgsl::watched_import(k, w, 5, b) == 0 && w.seen == 2 && w.id == b.id && b.id != a.id, "a kernel without the flag");
+        info.id = w.id;
+        check(k(5, kgsl::kGpumemGetInfo, &info) == 0 && !(info.flags & kgsl::kMemCoherent), "which says so");
+        check(kgsl::watched_import(k, w, 4, b) != 0 && errno == EBADF && w.seen == 3, "the kernel's refusal reaches the driver");
     }
     {   // Refusals.
         FakeKernel k;

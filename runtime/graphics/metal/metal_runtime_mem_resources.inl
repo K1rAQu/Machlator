@@ -877,7 +877,7 @@ void* mtl_copy_all_devices() {
     MLR_LOGI(kTag, "MTLCopyAllDevices() called");
     void* dev = mtl_create_system_default_device();
     auto* arr_cls = objc::lookup_class("NSMutableArray");
-    void* arr = objc::mlr_objc_msgSend(arr_cls, objc::register_selector("array"));
+    void* arr = objc::mlr_objc_msgSend(arr_cls, objc::register_selector("new"));  // a "Copy" function: the caller releases
     if (arr && dev) {
         objc::mlr_objc_msgSend(arr, objc::register_selector("addObject:"), dev);
         objc::release_object(static_cast<objc::ObjcObject*>(dev));

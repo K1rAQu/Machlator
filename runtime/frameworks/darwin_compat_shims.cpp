@@ -58,6 +58,7 @@
 #include "../core/controller_use.hpp"
 #include "../core/logger.hpp"
 #include "../core/memory_fault_hook.hpp"
+#include "../core/own_memory.hpp"
 #include "../core/uncached_memory.hpp"
 #include "../darwin/cold_memory.hpp"
 #include "../darwin/darwin_abi.hpp"
@@ -65,8 +66,10 @@
 #include "../darwin/darwin_commoncrypto.hpp"
 #include "../darwin/darwin_crt.hpp"
 #include "../darwin/freed_memory.hpp"
+#include "../darwin/net_interfaces.hpp"
 #include "../darwin/darwin_libsystem_ext.hpp"
 #include "../darwin/darwin_swift_support.hpp"
+#include "../darwin/darwin_sync.hpp"
 #include "../graphics/gl/gl_video_texture.hpp"
 #include "../loader/lazy_code.hpp"
 #include "carbon_keylayout.hpp"
@@ -83,6 +86,7 @@
 #include "runloop_observer_registry.hpp"
 #include "steam_input.hpp"
 #include "steam_bridge.hpp"
+#include "uniform_types.hpp"
 #include "vsync_pacer.hpp"
 #include "../darwin/thread_placement.hpp"
 #include "av_media.hpp"
@@ -105,6 +109,7 @@ extern "C" int unw_set_fpreg(void*, int, double);
 extern "C" int unw_is_signal_frame(void*);
 extern "C" void darwin_note_vm_allocate(void* p, size_t len, const void* caller);  // darwin_memory.cpp
 extern "C" void darwin_set_en0_address(const uint8_t* address);                      // darwin_sysctl_env.cpp
+extern "C" const uint8_t* darwin_en0_address();                                      // darwin_sysctl_env.cpp
 extern "C" void darwin_note_vm_deallocate(void* p, size_t len);
 extern "C" int darwin_mprotect(void* addr, size_t len, int prot);
 extern "C" void darwin_os_unfair_lock_lock_with_flags(uint32_t* lock, uint32_t options);
@@ -444,6 +449,18 @@ extern "C" int compat_ioctl_impl(int fd, unsigned long request, void* arg) {
         case 0x20006601: host = FIOCLEX; break;
         case 0x20006602: host = FIONCLEX; break;
         default: {
+            if (darwin::netif::is_request(static_cast<uint32_t>(request))) {  // the network interfaces, as getifaddrs lists them
+                int error = darwin::kDarwinENOTTY;
+                if (::fcntl(fd, F_GETFD) < 0) {
+                    error = darwin::kDarwinEBADF;
+                } else if (darwin::netif::Ifaddrs* list = darwin::netif::current_list(darwin_en0_address())) {
+                    error = darwin::netif::request(static_cast<uint32_t>(request), arg, list);
+                    darwin::netif::free_list(list);
+                }
+                if (error == 0) return 0;
+                *darwin::darwin_errno_ptr() = error;
+                return -1;
+            }
             static std::atomic<int> s_logs{0};
             if (s_logs.fetch_add(1) < 16) {
                 MLR_LOGW("MLR_COMPAT", "ioctl(fd %d, request 0x%lx): Darwin request not mapped, returns ENOTTY", fd,
@@ -749,18 +766,17 @@ int compat_pthread_getschedparam(pthread_t, int* policy, int* param) {
 }
 
 // --- backtrace: frame-pointer walk (every Darwin arm64 frame keeps x29) ------------------------------------------------
-int walk_frames(uintptr_t* fp, void** buf, int n, int size) {
-    for (int guard = 0; n < size && fp && guard < 256; ++guard) {
-        const uintptr_t* next = reinterpret_cast<uintptr_t*>(fp[0]);
-        const uintptr_t lr = fp[1];
-        if (!next || next <= fp || (reinterpret_cast<uintptr_t>(next) & 0xf) != 0 ||
-            reinterpret_cast<uintptr_t>(next) - reinterpret_cast<uintptr_t>(fp) > (64u << 20)) {
-            break;
-        }
-        fp = const_cast<uintptr_t*>(next);
-        if (fp[1] == 0) break;
-        buf[n++] = reinterpret_cast<void*>(fp[1]);
-        (void)lr;
+// Each frame is read through the kernel: where a stack begins, x29 may hold anything, and an address just past the stack's end
+// passes for the next frame. RE2's own crash report crashed there (0.6.90, 2027-01-01).
+int walk_frames(const uintptr_t* from, void** buf, int n, int size) {
+    uintptr_t fp = reinterpret_cast<uintptr_t>(from), frame[2]{};
+    if (core::read_own_memory(frame, from, sizeof frame) != sizeof frame) return n;
+    for (int guard = 0; n < size && guard < 256; ++guard) {
+        const uintptr_t next = frame[0];
+        if (next <= fp || (next & 0xf) != 0 || next - fp > (64u << 20)) break;
+        if (core::read_own_memory(frame, reinterpret_cast<const void*>(next), sizeof frame) != sizeof frame || frame[1] == 0) break;
+        fp = next;
+        buf[n++] = reinterpret_cast<void*>(frame[1]);
     }
     return n;
 }
@@ -772,8 +788,12 @@ int compat_backtrace(void** buf, int size) {
 // backtrace_from_fp(frame, buf, size): the return addresses from that frame's own up.
 int compat_backtrace_from_fp(void* frame, void** buf, int size) {
     auto* fp = static_cast<uintptr_t*>(frame);
-    if (!buf || size <= 0 || !fp || (reinterpret_cast<uintptr_t>(fp) & 0xf) != 0 || fp[1] == 0) return 0;
-    buf[0] = reinterpret_cast<void*>(fp[1]);
+    uintptr_t first[2]{};
+    if (!buf || size <= 0 || !fp || (reinterpret_cast<uintptr_t>(fp) & 0xf) != 0 ||
+        core::read_own_memory(first, fp, sizeof first) != sizeof first || first[1] == 0) {
+        return 0;
+    }
+    buf[0] = reinterpret_cast<void*>(first[1]);
     return walk_frames(fp, buf, 1, size);
 }
 
@@ -865,6 +885,7 @@ void compat_osspinlock_lock(int32_t* lock) {
     for (int spins = 0;; ++spins) {
         int32_t expected = 0;
         if (uncached ? core::uncached::cas(lock, 0, 1) : a->compare_exchange_weak(expected, 1, std::memory_order_acquire)) return;
+        if (spins == 64) darwin::let_go();
         if (spins > 64) sched_yield();
     }
 }
@@ -1045,8 +1066,12 @@ uint32_t compat_mach_thread_self() { return static_cast<uint32_t>(gettid()); }
 int compat_mach_port_allocate(uint32_t, uint32_t right, uint32_t* name) {
     if (!name) return kKernInvalidArgument;
     *name = new_port_name();
-    MLR_LOGI(kTag, "mach_port_allocate(right %u) -> 0x%x (no Mach IPC here) from %s", right, *name,
-             caller_text(__builtin_return_address(0)).c_str());
+    static std::atomic<uint32_t> s_count{0};
+    const uint32_t n = s_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 16 || (n & (n - 1)) == 0) {
+        MLR_LOGI(kTag, "mach_port_allocate(right %u) -> 0x%x (no Mach IPC here) from %s (x%u)", right, *name,
+                 caller_text(__builtin_return_address(0)).c_str(), n);
+    }
     return kKernSuccess;
 }
 int compat_mach_port_ok2(uint32_t, uint32_t) { return kKernSuccess; }
@@ -1401,13 +1426,12 @@ int compat_mach_make_memory_entry_64(uint32_t, uint64_t* size, uint64_t, int, ui
 }
 // mach_vm_read_overwrite(task, addr, size, data, *outsize): PLCrashReporter's fault-safe memory read.
 int compat_mach_vm_read_overwrite(uint32_t, uint64_t addr, uint64_t size, uint64_t data, uint64_t* outsize) {
-    iovec local{reinterpret_cast<void*>(data), static_cast<size_t>(size)};
-    iovec remote{reinterpret_cast<void*>(addr), static_cast<size_t>(size)};
     // The kernel reads: code of the game that has not come from its file yet would be "no memory" to it.
     loader::lazy_code::make_present(reinterpret_cast<const void*>(addr), static_cast<size_t>(size));
-    const ssize_t n = ::process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
-    if (n < 0 || static_cast<uint64_t>(n) != size) {
-        if (outsize) *outsize = n > 0 ? static_cast<uint64_t>(n) : 0;
+    const size_t n = core::read_own_memory(reinterpret_cast<void*>(data), reinterpret_cast<const void*>(addr),
+                                           static_cast<size_t>(size));
+    if (n != size) {
+        if (outsize) *outsize = n;
         return kKernInvalidAddress;
     }
     if (outsize) *outsize = size;
@@ -2586,7 +2610,7 @@ void nsthread_set_name(objc::ObjcObject* self, objc::SEL, void* name) {
         pthread_setname_np(pthread_self(), n);
     }
 }
-void* nsthread_name(objc::ObjcObject* self, objc::SEL) { return cf_make_string(thread_info(self)->name); }
+void* nsthread_name(objc::ObjcObject* self, objc::SEL) { return cf_made_text(thread_info(self)->name); }
 // -[NSThread threadDictionary]: one NSMutableDictionary per thread object, made on first use. Mono's
 // mono-threads-mach keeps its MonoDeadLetter there for every thread it registers (SoC 0.1.100: unanswered, the
 // message went to nil). The dictionary lives as long as the thread object, which here is never freed for threads
@@ -2597,7 +2621,7 @@ void* nsthread_thread_dictionary(objc::ObjcObject* self, objc::SEL) {
     ThreadInfo* i = thread_info(self);
     if (void* d = i->dictionary.load(std::memory_order_acquire)) return d;
     objc::ObjcClass* cls = objc::lookup_class("NSMutableDictionary");
-    void* made = cls ? msg(cls, "dictionary") : nullptr;  // +1: kept by the thread object
+    void* made = cls ? msg(cls, "new") : nullptr;  // +1: kept by the thread object
     void* expected = nullptr;
     if (made && !i->dictionary.compare_exchange_strong(expected, made, std::memory_order_acq_rel)) {
         objc::release_object(static_cast<objc::ObjcObject*>(made));
@@ -2735,15 +2759,13 @@ void* resource_path_for(void* name, void* type, void* subdir) {
     return cf_make_string(path);
 }
 void* nsbundle_path_for_resource(objc::ObjcObject*, objc::SEL, void* name, void* type) {
-    return resource_path_for(name, type, nullptr);
+    return cf_given_to_pool(resource_path_for(name, type, nullptr));
 }
 void* nsbundle_path_for_resource_dir(objc::ObjcObject*, objc::SEL, void* name, void* type, void* dir) {
-    return resource_path_for(name, type, dir);
+    return cf_given_to_pool(resource_path_for(name, type, dir));
 }
-void* path_to_url(void* path) {
-    objc::ObjcClass* url_cls = objc::lookup_class("NSURL");
-    return (path && url_cls) ? msg(url_cls, "fileURLWithPath:", path) : nullptr;
-}
+// A file URL at +1, for the "Create" and "Copy" functions: a string with its path here (+[NSURL fileURLWithPath:]).
+void* new_file_url(const std::string& path) { return cf_make_string(path); }
 
 // -[NSBundle URLForResource:withExtension:] of the main bundle: a file URL in Contents/Resources, nil when the file is
 // not there. Every name asked is logged once (Unity asks one early in PlayerMain, SoC 0.1.100, which was unanswered).
@@ -2762,13 +2784,13 @@ void* nsbundle_url_for_resource(objc::ObjcObject*, objc::SEL, void* name, void* 
                  path ? "found in Contents/Resources" : "not in Contents/Resources (nil)",
                  caller_text(__builtin_return_address(0)).c_str());
     }
-    return path_to_url(path);
+    return cf_given_to_pool(path);  // as new_file_url
 }
 
 void* compat_cf_bundle_get_main() { return main_bundle(); }
 void* compat_cf_bundle_get_info_value(void*, void* key) { return info_value(key); }
 void* compat_cf_bundle_copy_resource_url(void*, void* name, void* type, void* subdir) {
-    return path_to_url(resource_path_for(name, type, subdir));
+    return resource_path_for(name, type, subdir);  // +1, as new_file_url
 }
 // Loadable bundles of the game (Contents/PlugIns/<name>.bundle, native plugins of Unity and Mono's P/Invoke):
 // CFBundleCreate gives a bundle object for a folder that holds Contents/MacOS/<CFBundleExecutable>; the executable
@@ -3110,9 +3132,9 @@ std::string home_dir() {
     const char* h = getenv("HOME");
     return h ? h : "/data/local/tmp";
 }
-void* compat_ns_home_directory() { return cf_make_string(home_dir()); }
-void* compat_ns_user_name() { return cf_make_string("player"); }
-void* compat_ns_string_from_selector(objc::SEL sel) { return sel ? cf_make_string(sel) : nullptr; }
+void* compat_ns_home_directory() { return cf_stored_text(home_dir()); }
+void* compat_ns_user_name() { return cf_stored_text("player"); }
+void* compat_ns_string_from_selector(objc::SEL sel) { return sel ? cf_made_text(sel) : nullptr; }
 objc::SEL compat_ns_selector_from_string(void* str) {
     if (!str) return nullptr;
     const std::string name = cf_string_utf8(str);
@@ -3142,7 +3164,12 @@ std::string user_search_dir(uint64_t dir) {
     }
 }
 // NSSearchPathForDirectoriesInDomains(directory, domainMask, expandTilde): the user domain under HOME.
-void* compat_ns_search_path(uint64_t dir, uint64_t, bool) { return make_array({cf_make_string(user_search_dir(dir))}); }
+void* compat_ns_search_path(uint64_t dir, uint64_t, bool) {
+    void* const path = cf_make_string(user_search_dir(dir));
+    void* const list = make_array({path});  // holds it
+    objc::release_object(static_cast<objc::ObjcObject*>(path));
+    return cf_given_to_pool(list);
+}
 // The user-domain folder of a Folder Manager type (FSFindFolder), empty for a type not known here.
 std::string folder_type_path(uint32_t type) {
     switch (type) {
@@ -3163,7 +3190,7 @@ std::string folder_type_path(uint32_t type) {
 }
 void compat_ns_accessibility_noop(void*, void*) {}
 void compat_ns_accessibility_noop3(void*, void*, void*) {}
-void* compat_ns_accessibility_role_description(void*, void*) { return cf_make_string(""); }
+void* compat_ns_accessibility_role_description(void*, void*) { return cf_stored_text(""); }
 long compat_ns_run_informational_alert_panel(void* title, void* fmt, void*, void*, void*) {
     MLR_LOGW(kTag, "NSRunInformationalAlertPanel('%s': '%s') from %s: logged, answers the default button",
              title ? cf_string_utf8(title).c_str() : "", fmt ? cf_string_utf8(fmt).c_str() : "",
@@ -3252,6 +3279,7 @@ struct DisplayLinkObj : objc::ObjcObject {
     std::atomic<void*> context{nullptr};
     std::atomic<bool> running{false};
     std::atomic<uint32_t> run{0};  // which start the pacing thread belongs to
+    std::atomic<int> calling{0};   // pacing threads inside the callback, or about to look whether they may call it
     uint32_t display = 1;
 };
 objc::ObjcClass* g_cls_display_link = nullptr;
@@ -3399,6 +3427,11 @@ int32_t compat_cv_display_link_start(void* link) {
                 win_skipped += static_cast<uint32_t>((tick.at_ns - last + tick.period_ns / 2) / tick.period_ns - 1);
             }
             last = tick.at_ns;
+            l->calling.fetch_add(1);  // before `running` is read: end_display_link writes that one first, then reads this
+            struct Called {
+                std::atomic<int>& n;
+                ~Called() { n.fetch_sub(1); }
+            } called{l->calling};
             if (!l->running.load() || l->run.load() != mine) break;
             CVOutputCallback cb = l->callback.load();
             if (!cb) continue;
@@ -3443,8 +3476,15 @@ int32_t compat_cv_display_link_start(void* link) {
     }).detach();
     return 0;
 }
+// No tick comes after this, and one that is on its way is over, as on a Mac: what the callback uses may be freed next. Not for
+// ever: a callback that waits for the caller would hold a Mac still.
+void end_display_link(DisplayLinkObj* l) {
+    l->running.store(false);
+    if (on_display_link_thread()) return;
+    for (int i = 0; i < 500 && l->calling.load() > 0; ++i) usleep(200);
+}
 int32_t compat_cv_display_link_stop(void* link) {
-    if (link) static_cast<DisplayLinkObj*>(link)->running.store(false);
+    if (link) end_display_link(static_cast<DisplayLinkObj*>(link));
     return 0;
 }
 double compat_cv_display_link_period(void*) { return 1.0 / refresh_hz(); }
@@ -3471,6 +3511,14 @@ int32_t compat_cv_display_link_set_display(void* link, uint32_t d) {
     return 0;
 }
 void compat_cv_release(void* obj) { objc::release_object(static_cast<objc::ObjcObject*>(obj)); }
+// The program's last reference: the link stops with it. The pacing thread has one of its own, and up to 0.6.81 it went on
+// calling a program that had let the link go without a stop (SDL 2: tModLoader crashed on the way out).
+void cv_display_link_release(void* link) {
+    if (!link) return;
+    auto* l = static_cast<DisplayLinkObj*>(link);
+    if (l->running.load() && objc::retain_count(l) <= 2) end_display_link(l);
+    objc::release_object(l);
+}
 
 // =====================================================================================================================
 // IOKit: power management, registry (errors); HID is iokit_hid.cpp
@@ -4056,7 +4104,6 @@ int32_t compat_au_graph_update(void*, int32_t* out) {
     return 0;
 }
 void* compat_audio_component_register(const void*, void*, uint32_t, void*) { return nullptr; }
-int32_t compat_audio_unit_render(void*, uint32_t*, const void*, uint32_t, uint32_t, void*) { return -10867; }
 int32_t compat_audio_device_create_ioproc(uint32_t, void*, void*, void** out) {
     if (out) *out = nullptr;
     UE4_ONCE("AudioDeviceCreateIOProcID", "not supported (audio goes through the AudioUnit path)");
@@ -4507,7 +4554,28 @@ void rl_source_schedule_host(void* run_loop, void* source, void* mode, bool add)
 }
 void rl_source_signal_host(void* source) { compat_cf_runloop_source_signal(source); }
 
+extern "C" {
+int* darwin___error();
+int darwin_open_mode(const char* path, int oflag, int mode);
+int darwin_close(int fd);
+ssize_t darwin_pread(int fd, void* buf, size_t n, off_t off);
+ssize_t darwin_pwrite(int fd, const void* buf, size_t n, off_t off);
+int darwin_ftruncate(int fd, off_t length);
+int darwin_fsync(int fd);
+int darwin_fstat(int fd, machlator::darwin::DarwinStat* out);
+int darwin_stat(const char* path, machlator::darwin::DarwinStat* out);
+int darwin_mkdir(const char* path, mode_t mode);
+int darwin_unlink(const char* path);
+int darwin_rmdir(const char* path);
+int darwin_rename(const char* from, const char* to);
+int darwin_chmod(const char* path, mode_t mode);
+int darwin_utimensat(int dir, const char* path, const machlator::darwin::DarwinTimespec* times, int flags);
+void* darwin_opendir(const char* path);
+machlator::darwin::DarwinDirent* darwin_readdir(void* dir);
+int darwin_closedir(void* dir);
+}
 namespace {
+#include "file_manager.inl"
 #include "old_mac_api.inl"
 }
 #include "core_foundation_more.inl"
@@ -4515,6 +4583,7 @@ namespace {
 // =====================================================================================================================
 void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::DyldRuntime& dyld) {
     g_dyld = &dyld;
+    files::register_all(resolver);
     old_mac::register_all(resolver);
     old_mac::register_classes(resolver);
     // CoreCLR's globalization shim opens macOS's /usr/lib/libicucore.dylib; answer it from Android's system ICU
@@ -4603,6 +4672,9 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg_str("Foundation", "_NSFilePosixPermissions", "NSFilePosixPermissions");
     reg_str("Foundation", "_NSFileModificationDate", "NSFileModificationDate");
     reg_str("Foundation", "_NSFileCreationDate", "NSFileCreationDate");
+    reg_str("Foundation", "_NSFileTypeRegular", "NSFileTypeRegular");
+    reg_str("Foundation", "_NSFileTypeDirectory", "NSFileTypeDirectory");
+    reg_str("Foundation", "_NSFileTypeSymbolicLink", "NSFileTypeSymbolicLink");
     reg_str("Foundation", "_NSFileSystemSize", "NSFileSystemSize");
     reg_str("Foundation", "_NSFileSystemFreeSize", "NSFileSystemFreeSize");
     reg_str("Foundation", "_NSKeyValueChangeNewKey", "new");
@@ -4611,8 +4683,6 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg_str_named("CoreFoundation", "_NSURLIsAliasFileKey");
     reg_str("CoreServices", "_kUTTagClassMIMEType", "public.mime-type");
     reg_str("CoreServices", "_kUTTagClassFilenameExtension", "public.filename-extension");
-    reg_str("CoreServices", "_kUTTypeFileURL", "public.file-url");
-    reg_str("CoreServices", "_kUTTypeUTF8PlainText", "public.utf8-plain-text");
     reg_str("AppKit", "_NSModalPanelRunLoopMode", "NSModalPanelRunLoopMode");
     reg_str("AppKit", "_NSPasteboardTypeString", "public.utf8-plain-text");
     reg_str("AppKit", "_NSPasteboardTypeFileURL", "public.file-url");
@@ -4771,16 +4841,12 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
             if (!exe.empty()) {
                 MLR_LOGI(kTag, "CFBundleCopyExecutableURL(plugin bundle %p) from %s -> %s", bundle,
                          caller_text(__builtin_return_address(0)).c_str(), exe.c_str());
-                void* url = path_to_url(cf_make_string(exe));
-                if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));
-                return url;
+                return new_file_url(exe);
             }
         }
         const std::string exe = cf_info_string(info_dictionary(), "CFBundleExecutable");
         if (exe.empty()) return nullptr;
-        void* url = path_to_url(cf_make_string(bundle_dir() + "/Contents/MacOS/" + exe));
-        if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));  // a "Copy" function: the caller releases
-        return url;
+        return new_file_url(bundle_dir() + "/Contents/MacOS/" + exe);
     });
     // The bundle's own folder (Assassin's Creed Shadows asks it of the main bundle at its start, 2026-12-18): a plugin
     // bundle's .bundle folder, otherwise the game's .app.
@@ -4791,9 +4857,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
             if (PluginBundle* p = plugin_of(bundle)) dir = p->path;
         }
         if (dir.empty()) dir = bundle_dir();
-        void* url = path_to_url(cf_make_string(dir));
-        if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));  // a "Copy" function: the caller releases
-        return url;
+        return new_file_url(dir);
     });
     reg("CoreFoundation", "_CFBundleCopyResourcesDirectoryURL", +[](void* bundle) -> void* {
         std::string dir;
@@ -4801,9 +4865,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
             std::lock_guard lock(g_plugin_mtx);
             if (PluginBundle* p = plugin_of(bundle)) dir = p->path;
         }
-        void* url = path_to_url(cf_make_string((dir.empty() ? bundle_dir() : dir) + "/Contents/Resources"));
-        if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));  // a "Copy" function: the caller releases
-        return url;
+        return new_file_url((dir.empty() ? bundle_dir() : dir) + "/Contents/Resources");
     });
     reg("CoreFoundation", "_CFPreferencesGetAppBooleanValue", +[](void* key, void*, uint8_t* exists) -> uint8_t {
         void* ud = msg(objc::lookup_class("NSUserDefaults"), "standardUserDefaults");
@@ -4856,7 +4918,9 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg("CoreFoundation", "_CFPreferencesCopyKeyList", +[](void*, void*, void*) -> void* {
         void* ud = msg(objc::lookup_class("NSUserDefaults"), "standardUserDefaults");
         void* dict = ud ? msg(ud, "dictionaryRepresentation") : nullptr;
-        return dict ? msg(dict, "allKeys") : nullptr;  // a new array: the caller's "Copy" reference
+        void* const keys = dict ? msg(dict, "allKeys") : nullptr;  // a new array: the caller's "Copy" reference
+        if (keys && (objc::pool_rules() || objc::arc_program())) objc::retain_object(static_cast<objc::ObjcObject*>(keys));
+        return keys;
     });
     reg("CoreFoundation", "_CFPreferencesGetAppIntegerValue", +[](void* key, void*, uint8_t* exists) -> long {
         void* ud = msg(objc::lookup_class("NSUserDefaults"), "standardUserDefaults");
@@ -4932,12 +4996,9 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         if (!bytes || location >= size) return;
         std::memcpy(buffer, bytes + location, static_cast<size_t>(std::min(length, size - location)));
     });
-    reg("CoreFoundation", "_CFURLCreateWithFileSystemPath", +[](void*, void* path, long style, uint8_t folder) -> void* {
-        void* url = !style || !path ? path_to_url(path)
-                                    : msg(objc::lookup_class("NSURL"), "fileURLWithPath:isDirectory:",
-                                          cf_make_string(plain_path(cf_string_utf8(path), style)), folder != 0);
-        if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));  // "Create": the caller releases
-        return url;
+    reg("CoreFoundation", "_CFURLCreateWithFileSystemPath", +[](void*, void* path, long style, uint8_t) -> void* {
+        if (!path) return nullptr;
+        return new_file_url(style ? plain_path(cf_string_utf8(path), style) : cf_string_utf8(path));
     });
     // CFURLCreateWithBytes(allocator, bytes, length, encoding, baseURL): a URL from its text ("https://host/..."), as
     // +[NSURL URLWithString:] makes it. Unity's web request job builds the server URL with it before the proxy lookup
@@ -4956,6 +5017,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         void* text = cf_make_string(std::string(reinterpret_cast<const char*>(bytes), static_cast<size_t>(length)));
         void* url = (url_cls && text) ? msg(url_cls, "URLWithString:", text) : nullptr;
         if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));  // "Create": the caller releases
+        objc::release_object(static_cast<objc::ObjcObject*>(text));
         return url;
     });
     // CFURLCreateAbsoluteURLWithBytes(allocator, bytes, length, encoding, baseURL, useCompatibilityMode).
@@ -4967,6 +5029,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         void* url = base ? msg(url_cls, "URLWithString:relativeToURL:", text, base) : msg(url_cls, "URLWithString:", text);
         if (url && base) url = msg(url, "absoluteURL");
         if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));  // "Create": the caller releases
+        objc::release_object(static_cast<objc::ObjcObject*>(text));
         return url;
     });
     // CFURLGetBytes(url, buffer, room): the length of the URL's text, which is copied when there is a buffer; -1: no room.
@@ -4988,9 +5051,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         return url;
     });
     reg("CoreFoundation", "_CFDateCreate", +[](void*, double at) -> void* {
-        void* const date = msg(objc::lookup_class("NSDate"), "dateWithTimeIntervalSinceReferenceDate:", at);
-        if (date) objc::retain_object(static_cast<objc::ObjcObject*>(date));
-        return date;
+        return msg(msg(objc::lookup_class("NSDate"), "alloc"), "initWithTimeIntervalSinceReferenceDate:", at);
     });
     reg("CoreFoundation", "_CFDateGetAbsoluteTime", +[](void* date) -> double {
         return date ? msg<double>(date, "timeIntervalSinceReferenceDate") : 0.0;
@@ -5067,9 +5128,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
             return 1;
         });
     reg("CoreFoundation", "_CFBundleCopyPrivateFrameworksURL", +[](void*) -> void* {
-        void* url = path_to_url(cf_make_string(bundle_dir() + "/Contents/Frameworks"));
-        if (url) objc::retain_object(static_cast<objc::ObjcObject*>(url));
-        return url;
+        return new_file_url(bundle_dir() + "/Contents/Frameworks");
     });
     // NSClassFromString: a class this runtime knows (host or the game's), nil otherwise. Unity's Metal setup asks for
     // ~30 classes by name (UnityPlayer.dylib +0xd18d4c ...); each class that is not there is logged once.
@@ -5098,6 +5157,12 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
             case 0x73797332: v = 5; break;       // 'sys2' minor
             case 0x73797333: v = 0; break;       // 'sys3' bug fix
             case 0x73797376: v = 0x1090; break;  // 'sysv'
+            case 0x72616d20:                     // 'ram ' in bytes, as far as the number goes; 'ramm' in megabytes
+            case 0x72616d6d: {
+                const auto bytes = msg<uint64_t>(msg(objc::lookup_class("NSProcessInfo"), "processInfo"), "physicalMemory");
+                v = static_cast<int32_t>(selector == 0x72616d6d ? bytes >> 20 : std::min<uint64_t>(bytes, 0x7fffffff));
+                break;
+            }
             default: {
                 const char sel[5] = {static_cast<char>(selector >> 24), static_cast<char>(selector >> 16),
                                      static_cast<char>(selector >> 8), static_cast<char>(selector), 0};
@@ -5106,42 +5171,6 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
             }
         }
         if (response) *response = v;
-        return 0;
-    });
-    // FSFindFolder / FSRefMakePath (CoreServices): the user's folders under HOME for every domain, made if missing
-    // (Astral Ascent's Chowdren runtime finds its save folder with them; unresolved, its saves went under /). The
-    // 80-byte FSRef holds a tag and the folder type, not the path.
-    static constexpr uint32_t kFolderRefTag = 0x4d4c5266;  // 'MLRf'
-    reg("CoreServices", "_FSFindFolder", +[](int16_t, uint32_t type, uint8_t, uint8_t* ref) -> int32_t {
-        if (!ref) return -50;  // paramErr
-        const std::string path = folder_type_path(type);
-        if (path.empty()) {
-            const char t[5] = {static_cast<char>(type >> 24), static_cast<char>(type >> 16),
-                               static_cast<char>(type >> 8), static_cast<char>(type), 0};
-            log_once((std::string("FSFindFolder '") + t + "'").c_str(), __builtin_return_address(0),
-                     "folder type not known here: fnfErr");
-            return -43;  // fnfErr
-        }
-        std::error_code ec;
-        std::filesystem::create_directories(path, ec);
-        std::memset(ref, 0, 80);
-        std::memcpy(ref, &kFolderRefTag, 4);
-        std::memcpy(ref + 4, &type, 4);
-        return 0;
-    });
-    reg("CoreServices", "_FSRefMakePath", +[](const uint8_t* ref, char* path, uint32_t max) -> int32_t {
-        uint32_t tag = 0, type = 0;
-        if (ref) {
-            std::memcpy(&tag, ref, 4);
-            std::memcpy(&type, ref + 4, 4);
-        }
-        if (!path || (tag != kFolderRefTag && tag != old_mac::kPathRefTag)) {
-            log_once("FSRefMakePath", __builtin_return_address(0), "not an FSRef made by FSFindFolder or FSPathMakeRef: paramErr");
-            return -50;  // paramErr
-        }
-        const std::string p = tag == kFolderRefTag ? folder_type_path(type) : old_mac::path_of_ref(type);
-        if (p.size() >= max) return -2110;  // pathTooLongErr
-        std::memcpy(path, p.c_str(), p.size() + 1);
         return 0;
     });
     reg("CoreGraphics", "_CGRectGetHeight", +[](NSRectD r) -> double { return r.h < 0 ? -r.h : r.h; });
@@ -5516,6 +5545,15 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
                 return sample(sb, &v) ? cm_us(v.duration_us) : CMTime{0, 0, 0, 0};
             });
         }
+        // Where the packets of a sample lie in its data (AudioStreamPacketDescription); none for PCM.
+        reg("CoreMedia", "_CMSampleBufferGetAudioStreamPacketDescriptionsPtr", +[](void* sb, const void** at, size_t* size) -> int32_t {
+            const audio::CodedPacket* packets = nullptr;
+            size_t n = 0;
+            const bool ours = av::sample_packets(sb, &packets, &n);
+            if (at) *at = packets;
+            if (size) *size = n * sizeof(audio::CodedPacket);
+            return ours ? 0 : -12731;  // kCMSampleBufferError_RequiredParameterMissing
+        });
         reg("CoreMedia", "_CMSampleBufferGetTotalSampleSize", +[](void* sb) -> size_t {
             av::SampleView v;
             uint8_t* d = nullptr;
@@ -5584,6 +5622,9 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         return CGSizeD{static_cast<double>(v.width), static_cast<double>(v.height)};
     };
     reg("CoreVideo", "_CVImageBufferGetEncodedSize", +[](const void* ib) -> CGSizeD { return image_size(ib); });
+    // No picture here carries a colour space of its own.
+    reg("CoreVideo", "_CVImageBufferGetColorSpace", +[](const void*) -> void* { return nullptr; });
+    reg("CoreGraphics", "_CGColorSpaceCopyICCProfile", +[](const void*) -> void* { return nullptr; });
     reg("CoreVideo", "_CVImageBufferGetDisplaySize", +[](const void* ib) -> CGSizeD { return image_size(ib); });
     struct ImageRect { double x, y, w, h; };  // CGRect
     reg("CoreVideo", "_CVImageBufferGetCleanRect", +[](const void* ib) -> ImageRect {
@@ -5700,8 +5741,8 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         info[0] = cpus;                                           // max_cpus
         info[1] = cpus;                                           // avail_cpus
         info[2] = static_cast<int32_t>(std::min<uint64_t>(mem, 0x7FFFFFFFu));  // memory_size (32 bits; max_mem below)
-        info[3] = x86::active() ? 7 : 0x0100000C;                                     // cpu_type: CPU_TYPE_ARM64
-        info[4] = x86::active() ? 4 : 2;                                              // cpu_subtype: ARM64E-less "ARM64_V8"
+        info[3] = x86::intel() ? 7 : 0x0100000C;                                     // cpu_type: CPU_TYPE_ARM64
+        info[4] = x86::intel() ? 4 : 2;                                              // cpu_subtype: ARM64E-less "ARM64_V8"
         info[6] = cpus;                                           // physical_cpu
         info[7] = cpus;                                           // physical_cpu_max
         info[8] = cpus;                                           // logical_cpu
@@ -6093,6 +6134,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         if (entity) key += "/" + cf_string_utf8(entity);
         return cf_make_string(key);
     });
+    reg(sc, "_SCDynamicStoreKeyCreateProxies", +[](void*) -> void* { return cf_make_string("State:/Network/Global/Proxies"); });
     // FSEvents: what changes in folders. A stream is made and says nothing: nobody but the game itself writes into its folders.
     struct FsStream {
         std::atomic<int> refs{1};
@@ -6492,11 +6534,10 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     static double s_rect_null[4] = {HUGE_VAL, HUGE_VAL, 0.0, 0.0};
     static double s_rect_infinite[4] = {-8.98846567431158e307, -8.98846567431158e307, 1.7976931348623157e308,
                                               1.7976931348623157e308};
-    static double s_point_zero[2] = {0.0, 0.0};
+    static double s_zero[4] = {};
     reg(cg, "_CGRectNull", s_rect_null);
     reg(cg, "_CGRectInfinite", s_rect_infinite);
-    reg(cg, "_CGPointZero", s_point_zero);
-    reg(cg, "_CGSizeZero", s_point_zero);  // two zeros as well, and constant
+    for (const char* name : {"_CGPointZero", "_CGSizeZero", "_CGRectZero"}) reg(cg, name, s_zero);  // constants, all of them zeros
     reg(cg, "_CGRectIsNull", +[](RectD r) -> bool { return r.x == HUGE_VAL || r.y == HUGE_VAL; });
 
     // --- CoreVideo --------------------------------------------------------------------------------------------------
@@ -6505,7 +6546,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(cv, "_CVDisplayLinkSetOutputCallback", &compat_cv_display_link_set_callback);
     reg(cv, "_CVDisplayLinkStart", &compat_cv_display_link_start);
     reg(cv, "_CVDisplayLinkStop", &compat_cv_display_link_stop);
-    reg(cv, "_CVDisplayLinkRelease", &compat_cv_release);
+    reg(cv, "_CVDisplayLinkRelease", &cv_display_link_release);
     reg(cv, "_CVDisplayLinkGetActualOutputVideoRefreshPeriod", &compat_cv_display_link_period);
     reg(cv, "_CVDisplayLinkCreateWithCGDisplay", &cv_display_link_create_with_display);
     reg(cv, "_CVDisplayLinkGetNominalOutputVideoRefreshPeriod", &cv_display_link_nominal_period);
@@ -6679,28 +6720,19 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         return -10814;
     });
     // The types a clipboard names, MIME <-> UTI (SDL 3). An unknown one gets a "dyn." name of its own, as on macOS.
-    struct UtiMime {
-        const char* uti;
-        const char* mime;
-    };
-    static constexpr UtiMime kUtiMimes[] = {
-        {"public.utf8-plain-text", "text/plain;charset=utf-8"}, {"public.plain-text", "text/plain"}, {"public.html", "text/html"},
-        {"public.png", "image/png"}, {"public.jpeg", "image/jpeg"}, {"public.tiff", "image/tiff"},
-        {"com.microsoft.bmp", "image/bmp"}, {"com.compuserve.gif", "image/gif"}, {"public.json", "application/json"}};
-    reg("CoreServices", "_UTTypeCreatePreferredIdentifierForTag", +[](void*, void* tag, void*) -> void* {
+    reg("CoreServices", "_UTTypeCreatePreferredIdentifierForTag", +[](void* tag_class, void* tag, void*) -> void* {
         if (!tag) return nullptr;
         const std::string t = cf_string_utf8(tag);
-        for (const UtiMime& m : kUtiMimes) {
-            if (t == m.mime) return cf_make_string(m.uti);
-        }
-        return cf_make_string(("dyn." + t).c_str());
+        const bool extension = tag_class && cf_string_utf8(tag_class) == "public.filename-extension";
+        const types::Type* const known = extension ? types::by_extension(t) : types::by_mime(t);
+        return cf_make_string(known ? known->id : ("dyn." + t).c_str());
     });
     reg("CoreServices", "_UTTypeCopyPreferredTagWithClass", +[](void* uti, void* tag_class) -> void* {
-        if (!uti || !tag_class || cf_string_utf8(tag_class) != "public.mime-type") return nullptr;
-        const std::string u = cf_string_utf8(uti);
-        for (const UtiMime& m : kUtiMimes) {
-            if (u == m.uti) return cf_make_string(m.mime);
-        }
+        if (!uti || !tag_class) return nullptr;
+        const std::string u = cf_string_utf8(uti), cls = cf_string_utf8(tag_class);
+        const types::Type* const known = types::by_id(u);
+        const char* const tag = !known ? "" : cls == "public.mime-type" ? known->mime : cls == "public.filename-extension" ? known->extension : "";
+        if (*tag) return cf_make_string(tag);
         return u.rfind("dyn.", 0) == 0 ? cf_make_string(u.c_str() + 4) : nullptr;
     });
     reg("CoreServices", "_UCKeyTranslate", &compat_uc_key_translate);
@@ -6736,6 +6768,12 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg("CoreMedia", "_CMAudioFormatDescriptionGetStreamBasicDescription", +[](const void* fd) -> const void* {
         const auto* d = av::format_description(fd);
         return d && !d->video ? &d->audio.asbd : nullptr;
+    });
+    reg("CoreMedia", "_CMAudioFormatDescriptionGetMagicCookie", +[](const void* fd, size_t* size) -> const void* {
+        const auto* d = av::format_description(fd);
+        const bool has = d && !d->video && !d->cookie.empty();
+        if (size) *size = has ? d->cookie.size() : 0;
+        return has ? d->cookie.data() : nullptr;
     });
     reg("CoreMedia", "_CMAudioFormatDescriptionGetRichestDecodableFormat", +[](const void* fd) -> const void* {
         const auto* d = av::format_description(fd);
@@ -6879,7 +6917,6 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     const char* at = "AudioToolbox";
     reg(at, "_AUGraphUpdate", &compat_au_graph_update);
     reg(at, "_AudioComponentRegister", &compat_audio_component_register);
-    reg(at, "_AudioUnitRender", &compat_audio_unit_render);
     const char* ca = "CoreAudio";
     reg(ca, "_AudioDeviceCreateIOProcID", &compat_audio_device_create_ioproc);
     reg(ca, "_AudioDeviceDestroyIOProcID", &compat_audio_device_ok2);
@@ -6893,6 +6930,13 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     // Steam mode (the launcher's per-game choice, steam_bridge.cpp): the game's own libsteam_api.dylib is mapped and
     // talks to Valve's Android client. Otherwise the offline shim below stands in for it.
     if (!register_steam_bridge(resolver, dyld)) {
+    // Without Steam's client there is no such service: launchd's answer, BOOTSTRAP_UNKNOWN_SERVICE.
+    static uint32_t s_bootstrap_port = 0x0707;
+    reg(sys, "_bootstrap_port", &s_bootstrap_port);
+    reg(sys, "_bootstrap_look_up", +[](uint32_t, const char*, uint32_t* port) -> int {
+        if (port) *port = 0;
+        return 1102;
+    });
     dyld.add_host_provided_dylib("libsteam_api.dylib");
     const char* st = "libsteam_api.dylib";
     reg(st, "_SteamAPI_RestartAppIfNecessary", &compat_steam_restart_app);

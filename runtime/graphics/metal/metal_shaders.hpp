@@ -780,7 +780,7 @@ constexpr uint32_t kGpuFaultCarryFromVersion = 20;
 // on Turnip only. Hours of race hunting followed before the stub was noticed (docs/optimization-audit-4.md, P6).
 // Epoch 10 (cache v44): every entry retried after the translator correctness round (layout, alignment, decoder);
 // a fault the old translation caused should not keep its shader a stub.
-constexpr uint32_t kGpuFaultRetryEpoch = 10;
+constexpr uint32_t kGpuFaultRetryEpoch = 11;
 // A shader runs as a stub only after this many DEVICE_LOSTs blamed on it on one driver within the current epoch.
 // The breadcrumb blame is a guess (the first unfinished unit; the heaviest shaders are the likeliest to be caught in
 // flight), and one wrong guess disabled the fog for good. A shader that really faults costs one more crash.
@@ -920,6 +920,8 @@ public:
     void add_capability(uint32_t cap);
     void add_extension(const char* ext);
     uint32_t import_ext_inst(const char* name);
+    // An instruction of a "NonSemantic." set, beside the types: a remark for drivers that know the set, nothing for others.
+    void add_remark(const char* set, uint32_t number);
     void set_memory_model(uint32_t addr_model, uint32_t mem_model);
     void add_entry_point(uint32_t exec_model, uint32_t fn_id, const char* name, const std::vector<uint32_t>& iface);
     void add_execution_mode(uint32_t fn_id, uint32_t mode, std::initializer_list<uint32_t> params = {});
@@ -961,6 +963,7 @@ public:
     uint32_t const_f16_bits(uint16_t bits);
     uint32_t const_null(uint32_t type_id);
     uint32_t const_undef(uint32_t type_id);
+    uint32_t undef_of_its_own(uint32_t type_id);  // never deduplicated: spirv_undef.hpp turns the shared one into zero
     uint32_t const_composite(uint32_t type_id, const std::vector<uint32_t>& constituents);
     // OpSpecConstant (32-bit scalar) decorated with SpecId; never deduplicated.
     uint32_t spec_const_u32(uint32_t type_id, uint32_t default_value, uint32_t spec_id);

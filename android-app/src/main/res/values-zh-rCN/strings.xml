@@ -160,6 +160,16 @@
     <string name="free_game_add">添加到账户</string>
     <string name="free_game_not_added">Steam 未能将 %1$s 添加到您的账户：%2$s</string>
     <string name="free_game_to_account">%1$s 在 Steam 上免费，但您的账户中还没有它。Machlator 会像 Steam 的“安装”按钮那样将其添加到账户，然后下载。</string>
+    <string name="intel32_can_be_tried">可以尝试此类游戏：设置 → Intel Mac 游戏 → 32 位游戏。</string>
+    <string name="intel32_is_off">旧的 32 位程序：此类游戏已在设置中关闭</string>
+    <string name="intel32_note">只含 Intel Mac 32 位代码的旧程序，新的 Mac 也无法运行：代码在运行时翻译。此支持刚刚加入，游戏可能无法启动。</string>
+    <string name="intel32_store_mark">32 位，适用于旧的 Intel Mac：代码经翻译运行，实验性</string>
+    <string name="intel32_switch">32 位游戏（实验性）</string>
+    <string name="intel32_switch_note">同时显示并启动只含 Intel Mac 32 位代码的旧游戏。新的 Mac 也无法运行它们。此支持刚刚加入：许多游戏暂时还无法启动。</string>
+    <string name="intel32_verdict">32 位，实验性</string>
+    <string name="list_part_intel32">32 位，适用于旧的 Intel Mac，实验性</string>
+    <string name="store_program_32_bit_off">刚刚检查过：商店中的文件 %1$s 是旧的 32 位程序（%2$s）。此类游戏已关闭：设置 → Intel Mac 游戏 → 32 位游戏。</string>
+    <string name="switch_x86_32_log">将 32 位游戏请求的 macOS 函数以及未能获得的函数写入日志。用于无法启动的游戏。</string>
     <string name="intel_can_be_tried">可以尝试此类游戏：设置 → Intel Mac 游戏。</string>
     <string name="intel_games">Intel Mac 游戏</string>
     <string name="intel_note">仅为 Intel Mac 制作：代码在运行时翻译。此功能为实验性。</string>
@@ -171,6 +181,11 @@
     <string name="intel_speed_note">用手机自身代码和 Intel 代码执行相同任务。约需 20 秒。</string>
     <string name="intel_speed_running">正在测量…</string>
     <string name="intel_speed_start">开始</string>
+    <string name="list_part_native">适用于 Apple 芯片</string>
+    <string name="list_part_intel">适用于 Intel Mac，实验性</string>
+    <string name="list_part_not_known">不确定能否运行</string>
+    <string name="list_part_not_here">无法在此运行</string>
+    <string name="old_32_bit_program_will_not_run">旧的 32 位程序：无法在此运行</string>
     <string name="intel_store_mark">适用于 Intel Mac：代码经翻译运行，实验性</string>
     <string name="intel_switch">Intel Mac 游戏（实验性）</string>
     <string name="intel_switch_note">显示并启动只为 Intel Mac 制作的游戏。其代码在运行时翻译，因此速度较慢，有些游戏无法启动。Apple 芯片游戏不受影响。</string>
@@ -198,9 +213,15 @@
     <string name="switch_shaders_ahead">由 nxnative 打包的游戏：着色器一旦被游戏加载就立即编译，早于用它进行的任何绘制。“0” = 只在首次绘制时编译，画面会等它编译完成。</string>
     <string name="switch_shaders_steady">由 nxnative 打包的游戏：提前编译的着色器一次编译一两个，并且避开最快的核心，因此手机发热更少。“0” = 最多同时编译四个，可使用任意核心。</string>
     <string name="switch_limit_at_present">由 nxnative 打包的游戏：帧率上限在画面呈现时执行，让帧间隔更均匀。“0” = 沿用以前的做法，在游戏请求下一帧时执行。</string>
+    <string name="switch_pool_objects">所有游戏：为单次调用创建的字符串、数字、列表和数据在使用后即被释放，与 Mac 上一致。“0” = 它们会一直保留到游戏结束，内存不断增长。如果游戏开始崩溃，可取消勾选并对比。</string>
+    <string name="switch_frame_first">所有游戏：当写入 GPU 命令的线程需要等待处理器核心时，它们会排在游戏的其他线程之前。“0” = 所有线程同等等待。可取消勾选并比较帧率。</string>
+    <string name="switch_freed_objects">用于查找崩溃：在日志中记录游戏仍在使用哪个已释放的字符串、列表或数字。会占用更多内存。</string>
     <string name="switch_factory_objects">由 nxnative 打包的游戏：运行时为游戏读取的文件、文本和着色器描述在使用后即被释放。“0” = 它们会一直留在内存中，直到游戏结束。</string>
     <string name="switch_fetch_readers">默认开启，仅适用于 Turnip：有些游戏的着色器会读取正在绘制的画面（Sniper Elite 4、Paralives、Saleblazers），此时只有读取画面的绘制才会等待之前的绘制完成。不勾选时，该渲染通道中的所有绘制都会等待，与 0.6.51 及更早版本一样，速度较慢。如果光照、天空或物体看起来不对，可取消勾选并进行对比。对其他游戏无影响。</string>
     <string name="switch_gl_wait">默认开启，适用于 OpenGL 游戏：图形芯片还在绘制当前画面时，游戏就开始准备下一帧。不勾选时，每帧结束都会等待芯片完成，与 0.6.62 及更早版本一样，速度较慢。如果画面闪烁或出现上一帧的残留，可取消勾选。</string>
+    <string name="switch_gl_keep">多个线程轮流使用同一上下文的 OpenGL 游戏（Feral Interactive 的 Mac 版）：单独工作的线程在两次轮换之间保留上下文，而不是每帧归还数千次。“0” = 每次都归还，与 0.6.75 及更早版本相同。如果此类游戏卡死或画面错误，请取消勾选。</string>
+    <string name="switch_feral_turns">Feral Interactive 的 Intel 版 OpenGL 游戏（《热血无赖》、《杀出重围：人类分裂》）：其 Direct3D 的每次调用都要获取 OpenGL 上下文，运行环境一步完成，而游戏自身需要十次调用。“0” = 使用游戏自己的代码。如果此类游戏卡死或画面错误，请取消勾选。</string>
+    <string name="switch_hold_clock">所有受处理器限制的游戏，适用于不允许应用提高频率的手机（Oppo 等）：当游戏的线程轮流互相等待时，系统会降低核心频率，一切都会变慢。运行时会填满两个核心的空闲时间以保持频率，先用半分钟交替开关比较，只有开启时帧时间更短才保留；手机发热时关闭。耗电会略有增加。“0” = 从不。可取消勾选并比较帧率和发热。</string>
     <string name="switch_mesh_shaders">默认开启：游戏用网格着色器绘制的内容（某些游戏中的草、树叶、地面）会交给图形驱动自带的网格着色器处理，前提是驱动支持 VK_EXT_mesh_shader。“0” = 改用计算着色器实现，与不支持网格着色器的驱动上的做法相同（参见 MACHLATOR_MESH_FALLBACK）。</string>
     <string name="switch_mesh_fallback">默认开启：如果图形驱动没有网格着色器（VK_EXT_mesh_shader），或 MACHLATOR_MESH_SHADERS 为“0”，游戏用网格着色器绘制的内容会在渲染通道之前由计算着色器实现。“0” = 这些绘制会被略去，与 0.6.10 及更早版本相同。</string>
     <string name="switch_metal4_scaler">由 nxnative 打包、且设置中要求使用 MetalFX 的游戏：画面由 MetalFX 放大。“0” = 游戏找不到 MetalFX，会用自己的方式放大画面。</string>
@@ -233,6 +254,7 @@
     <string name="switch_x86_order">游戏翻译代码的内存访问不保持顺序。更快，但游戏可能崩溃或卡死。</string>
     <string name="switch_x86_store">每次启动都重新翻译游戏代码，不保存。用于判断错误是否由已保存的翻译引起。</string>
     <string name="switch_x86_tier">游戏翻译代码中运行最多的部分不会集中放在一起。用于比较速度，或在游戏开始崩溃时使用。</string>
+    <string name="switch_x86_loads">游戏翻译代码按 0.6.77 及更早版本的方式读取内存。用于在带有 Cortex-X3、X4、X925 或 C1 核心的手机上比较速度；其他手机没有区别。</string>
     <string name="translated_code_ask">要删除已翻译的代码吗？</string>
     <string name="translated_code_delete">删除已翻译的代码</string>
     <string name="translated_code_deleted">已翻译的代码已删除</string>
@@ -1459,7 +1481,7 @@
     <string name="show_for_editing">在编辑器中显示</string>
     <string name="show_for_editing_note">只显示游戏画面上或菜单中出现的控件。</string>
     <string name="show_more_lines">显示更多</string>
-    <string name="show_only_games_that_run_here">只显示可在此运行的游戏（ARM64）</string>
+    <string name="show_only_games_that_run_here">只显示可能在此运行的游戏</string>
     <string name="show_the_code">显示二维码</string>
     <string name="show_their_tiles">显示它们的磁贴</string>
     <string name="sign_in">%1$s 登录</string>
@@ -1634,7 +1656,7 @@
     <string name="that_did_not_work">没有成功</string>
     <string name="the_account_has_no_add_ons">该账号没有这个游戏的 DLC，游戏也没有语言包。</string>
     <string name="the_account_has_no_games_for">该账号没有 Mac 游戏。</string>
-    <string name="the_account_has_no_games_with">该账号没有带 arm64 Mac 版本的游戏。</string>
+    <string name="the_account_has_no_games_with">该账号没有可能在此运行的游戏。</string>
     <string name="the_account_has_no_licence_for">该账号没有这个游戏 Mac 文件的授权</string>
     <string name="the_account_has_no_licence_for_2">该账号没有这个游戏 Mac 文件的授权。</string>
     <string name="the_app_cannot_write_there">应用无法写入该位置</string>

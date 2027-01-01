@@ -4,6 +4,9 @@
 extern "C" {
 void qsort(void*, size_t, size_t, int (*)(const void*, const void*));
 long bench_call_back(long (*fn)(long, void*), long n, void* arg);
+long bench_throws();  // seen by the runtime's observer (an engine module of a game has one)
+const char* bench_thrown_type();
+long bench_thrown_rbx();
 int pthread_create(void**, const void*, void* (*)(void*), void*);
 int pthread_join(void*, void**);
 }
@@ -215,8 +218,33 @@ static int no_way_out() noexcept
     return deep(3, 1);
 }
 
+#ifdef __x86_64__
+// Throws with a value of its own in rbx, where Deus Ex keeps the scene that did not load.
+__attribute__((noinline)) static void throw_with_rbx(long v)
+{
+    register long kept asm("rbx") = v;
+    asm volatile("" : "+r"(kept));
+    void* thing = __builtin_malloc(1);
+    asm volatile("" : "+r"(kept) : "r"(thing));
+    __builtin_free(thing);
+    if (kept) throw Mine(static_cast<int>(kept & 0xff));
+    asm volatile("" : : "r"(kept));
+}
+#else
+static void throw_with_rbx(long v) { throw Mine(static_cast<int>(v & 0xff)); }
+#endif
+
 extern "C" int main()
 {
+    const long throws = bench_throws();
+    try {
+        throw_with_rbx(0x1234567);
+    } catch (const Mine&) {
+    }
+    check(bench_throws() == throws + 1 && strcmp(bench_thrown_type(), "4Mine") == 0, "an observer in the runtime sees the throw");
+#ifdef __x86_64__
+    check(bench_thrown_rbx() == 0x1234567, "and the registers of the function that threw");
+#endif
     check(catcher(9) >= 9, "nothing thrown");
     g_destroyed = 0;
     check(catcher(1) == 42, "an int through seven frames");

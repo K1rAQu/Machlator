@@ -4,7 +4,7 @@
 // A game that reads the pad element by element (Unity's player) numbers buttons and axes by their place in the list, so the
 // list comes in two orders:
 //  - kDriver: the 360Controller driver's on a Mac, what a game made for the Mac knows. The left stick, the right stick, the
-//    buttons (the d-pad first, A B X Y last), both triggers (tree());
+//    buttons (what the report begins with, the d-pad, ..., A B X Y last), both triggers (tree());
 //  - kXInput: that of an Xbox 360 pad on Windows as Unity numbers it there, for a Windows game converted to a Mac build,
 //    whose input library still has the numbers of Windows. A B X Y LB RB Back Start LS RS; the left stick, both triggers
 //    as one axis, the right stick, the d-pad as two axes.
@@ -150,19 +150,33 @@ inline Report report(const VirtualGamepadState& st) {
     return r;
 }
 
+// The driver names the two bytes its report begins with (kDescriptor), as an array of constants, and IOKit makes five elements
+// of the type of a button from them: one for the array, one for each of its two places, one for each name. Nothing is ever
+// pressed there and they are not of the Button page, but Unity's player counts by the type alone, in every version (read in
+// 5.3, 2018 and 2022). So A is its button 16 on a Mac and the d-pad begins at 5, and that is what the tables of games for the
+// Mac say. Without these five a game took A for the left stick's button, X for LB (Hue, up to 0.6.80).
+struct FillerDef {
+    uint32_t usage;  // Generic Desktop
+    uint32_t size;   // bits
+    uint32_t count;  // of the report, in one element
+};
+constexpr FillerDef kFillers[] = {{0xFFFFFFFFu, 8, 2}, {0xFFFFu, 8, 1}, {0xFFFFu, 8, 1}, {0x3F, 1, 1}, {0x3B, 1, 1}};
+constexpr size_t kFillerCount = sizeof(kFillers) / sizeof(kFillers[0]);
+
 // IOHIDElementCollectionType.
 constexpr uint32_t kPhysical = 0, kApplication = 1, kLogical = 2;
 
 // One element of the device, in the order IOKit lists them: a collection, then what is in it.
+constexpr int kIsCollection = -1, kFirstFiller = -2;  // Node::input; the fillers go on downwards
 struct Node {
     int parent;           // its place in the list; -1: the first one has none
-    int input;            // its place in values(); -1: a collection
+    int input;            // its place in values(), or one of the above
     uint32_t collection;  // the type of a collection
     uint32_t usage;       // and its usage (Generic Desktop)
 };
 // The driver's collections (kDescriptor): each stick is in one of its own and they come before the buttons, the triggers after
 // them. A library that numbers the axes by their place gets X, Y, Rx, Ry, Z, Rz: Unity's player (read in its code: the buttons are
-// counted by themselves, collections not at all) and InControl, whose profile of this driver took the resting triggers for
+// counted by themselves, see kFillers, collections not at all) and InControl, whose profile of this driver took the resting triggers for
 // a stick pushed to its corner as long as they were listed first (DREDGE turned by itself).
 // The order of Windows, and Java's, which reads the pad through GLFW: all in the one collection, as values() has them.
 inline std::vector<Node> tree(Order o, bool java) {
@@ -180,6 +194,7 @@ inline std::vector<Node> tree(Order o, bool java) {
         t.push_back({at, axis + stick, 0, 0});
         t.push_back({at, axis + stick + 1, 0, 0});
     }
+    for (int i = 0; i < static_cast<int>(kFillerCount); ++i) t.push_back({1, kFirstFiller - i, 0, 0});
     for (int i = 0; i < axis; ++i) t.push_back({1, i, 0, 0});
     t.push_back({1, axis, 0, 0});
     t.push_back({1, axis + 1, 0, 0});
@@ -191,7 +206,8 @@ inline std::vector<Node> tree(Order o, bool java) {
 constexpr uint8_t kDescriptor[] = {
     0x05, 0x01, 0x09, 0x05, 0xA1, 0x01,              // Generic Desktop, Game Pad, Collection (Application)
     0x05, 0x01, 0x09, 0x3A, 0xA1, 0x02,              //   Generic Desktop, Counted Buffer, Collection (Logical)
-    0x75, 0x08, 0x95, 0x02, 0x81, 0x01,              //     2 bytes constant: report type, length
+    0x75, 0x08, 0x95, 0x02, 0x05, 0x01,              //     2 bytes, Generic Desktop
+    0x09, 0x3F, 0x09, 0x3B, 0x81, 0x01,              //     Reserved, Byte Count: constant (report type, length)
     0x05, 0x09, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01,  //     Button page, logical 0..1, 1 bit
     0x09, 0x0C, 0x09, 0x0D, 0x09, 0x0E, 0x09, 0x0F,  //     dpad up, down, left, right
     0x09, 0x09, 0x09, 0x0A, 0x09, 0x07, 0x09, 0x08,  //     start, back, left stick, right stick

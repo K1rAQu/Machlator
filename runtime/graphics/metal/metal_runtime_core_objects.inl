@@ -248,6 +248,11 @@ struct MlrMTLFunction : objc::ObjcObject, ShaderFacts {
     // What -name and -label answer: one NSString made on the first call and kept (+1) for the function's life. Up to
     // 0.4.2 each call made a new string that nobody released (issue 28).
     std::atomic<void*> name_string{nullptr};
+    // What -functionConstantsDictionary answers, kept the same way, and what it is made of: the constants the library lists for
+    // the function. One made with values (specialised) lists none, as in Metal.
+    std::atomic<void*> constants_dictionary{nullptr};
+    fnconst::List constants;
+    bool specialised = false;
     // `list` (+1) becomes the answer kept in `slot`, unless another thread made it first. Returns the kept one (+0).
     static void* keep_list(std::atomic<void*>& slot, void* list) {
         void* first = nullptr;
@@ -257,7 +262,7 @@ struct MlrMTLFunction : objc::ObjcObject, ShaderFacts {
     }
     ~MlrMTLFunction() {
         forget_fn_trace_tag(this);
-        for (auto* slot : {&vertex_attributes, &stage_input_attributes, &reflection_arguments, &name_string}) {
+        for (auto* slot : {&vertex_attributes, &stage_input_attributes, &reflection_arguments, &name_string, &constants_dictionary}) {
             if (void* list = slot->load(std::memory_order_acquire)) objc::release_object(static_cast<objc::ObjcObject*>(list));
         }
         // Pipelines built from the module keep working without it; nothing compiles from a function that has no
@@ -316,6 +321,7 @@ struct MappedMetallib {
 
 struct MlrMTLLibrary : objc::ObjcObject {  // objc::make_object: `parsed` and `file` are destroyed with the library
     ParsedMetallib parsed;
+    std::vector<fnconst::List> constants;  // of each function of `parsed`; empty when none has any
     // Set: `parsed` holds no bitcode (parse_metallib copy_bitcode false); a function's bytes are read from here when
     // the game creates it (function_with_bitcode).
     std::shared_ptr<const MappedMetallib> file;
@@ -484,6 +490,7 @@ struct MlrMTLRenderPipelineDescriptor : objc::ObjcObject {
     bool rasterization_enabled = true;
     bool alpha_to_coverage = false;  // alphaToCoverageEnabled (BlendStates::alpha_to_coverage)
     bool alpha_to_one = false;       // alphaToOneEnabled: kept for the getter, not applied (logged when a game sets it)
+    uint64_t topology_class = 0;     // inputPrimitiveTopology: kept for the getter
     MlrMTLVertexDescriptor* vertex_desc = nullptr;  // owned copy (setVertexDescriptor: copies, like Metal)
     // Retained MTLLinkedFunctions of setVertexLinkedFunctions: / setFragmentLinkedFunctions: (nil = none). The vertex
     // ones hold the stage-in function of a Metal Shader Converter vertex function (links_stage_in); the fragment ones

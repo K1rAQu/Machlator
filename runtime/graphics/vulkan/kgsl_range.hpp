@@ -39,6 +39,10 @@ struct GpuobjAlloc {
     uint32_t id, metadata_len;
     uint64_t metadata;
 };
+struct GpuobjImport {
+    uint64_t priv, priv_len, flags;
+    uint32_t type, id;
+};
 struct BindRange {  // struct kgsl_gpumem_bind_range
     uint64_t child_offset, target_offset, length;
     uint32_t child_id, op;
@@ -50,15 +54,18 @@ struct BindRanges {
     uint32_t pad;
 };
 static_assert(sizeof(GpumemAllocId) == 48 && sizeof(GpumemFreeId) == 8 && sizeof(GpumemGetInfo) == 72);
+static_assert(sizeof(GpuobjImport) == 32);
 static_assert(sizeof(GpuobjAlloc) == 48 && sizeof(BindRange) == 32 && sizeof(BindRanges) == 32);
 
 constexpr unsigned long kGpumemAllocId = _IOWR(kIoctlType, 0x34, GpumemAllocId);
 constexpr unsigned long kGpumemFreeId = _IOWR(kIoctlType, 0x35, GpumemFreeId);
 constexpr unsigned long kGpumemGetInfo = _IOWR(kIoctlType, 0x36, GpumemGetInfo);
 constexpr unsigned long kGpuobjAlloc = _IOWR(kIoctlType, 0x45, GpuobjAlloc);
+constexpr unsigned long kGpuobjImport = _IOWR(kIoctlType, 0x48, GpuobjImport);
 constexpr unsigned long kGpumemBindRanges = _IOWR(kIoctlType, 0x56, BindRanges);
 
 constexpr uint64_t kMemVirtual = 1ULL << 34;  // KGSL_MEMFLAGS_VBO
+constexpr uint32_t kMemCoherent = 1u << 31;   // KGSL_MEMFLAGS_IOCOHERENT
 constexpr uint32_t kMemAlignShift = 16, kMemAlignMask = 0x00FF0000u;
 constexpr uint32_t kRangeAlign = 20;  // log2: a range begins at a whole MiB
 constexpr uint32_t kOpBind = 1, kOpUnbind = 2;
@@ -122,6 +129,28 @@ int watched_alloc(Kernel&& kernel, AllocWatch& w, int fd, unsigned long request,
     w.id = a.id;
     w.gpuaddr = gpuaddr;
     w.size = a.size;
+    return 0;
+}
+
+// The driver's import of a dma-buf while a watch is on for its thread. The driver asks for no coherence between the caches of
+// the GPU and the CPU there and leaves it to the kernel's own setting; memory that both use at a time needs it, so it is asked
+// for (VkContext::allocate_exported looks whether it was given).
+template <class Kernel>
+int watched_import(Kernel&& kernel, AllocWatch& w, int fd, GpuobjImport& a) {
+    ++w.seen;
+    w.range = false;
+    const uint64_t flags = a.flags;
+    a.flags = flags | kMemCoherent;
+    int r = ask(kernel, fd, kGpuobjImport, &a);
+    if (r != 0) {
+        a.flags = flags;
+        r = ask(kernel, fd, kGpuobjImport, &a);
+    }
+    a.flags = flags;
+    if (r != 0) return r;
+    w.fd = fd;
+    w.id = a.id;
+    w.gpuaddr = w.size = 0;
     return 0;
 }
 

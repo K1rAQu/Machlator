@@ -176,7 +176,8 @@ constexpr uint64_t kTypeIdSet = 0x111, kTypeIdManager = 0x112, kTypeIdDevice = 0
 struct ElementObj : objc::ObjcObject {
     uint32_t cookie = 0, type = 0, collection_type = 0, page = 0, usage = 0;
     int32_t lmin = 0, lmax = 0;
-    uint32_t report_size = 0;
+    uint32_t report_size = 0, report_count = 1;
+    bool array = false;
     ElementObj* parent = nullptr;
     void* children = nullptr;               // CFArray (collection), Get rule
     std::map<std::string, void*> props;     // IOHIDElementSetProperty (calibration), retained
@@ -345,9 +346,18 @@ DeviceObj* device_locked() {
     d->elements.resize(tree.size());
     uint32_t cookie = 1;  // the collections first, then the inputs
     for (size_t i = 0; i < tree.size(); ++i) {
-        if (tree[i].input >= 0) continue;
+        if (tree[i].input != hid_pad::kIsCollection) continue;
         d->elements[i] = new_element(cookie++, kTypeCollection, kUsagePageDesktop, tree[i].usage, 0, 0, 0);
         d->elements[i]->collection_type = tree[i].collection;
+    }
+    for (size_t i = 0; i < tree.size(); ++i) {
+        if (tree[i].input > hid_pad::kFirstFiller) continue;
+        const hid_pad::FillerDef& f = hid_pad::kFillers[hid_pad::kFirstFiller - tree[i].input];
+        ElementObj* e = new_element(cookie++, kTypeButton, kUsagePageDesktop, f.usage, 0, f.size == 1 ? 1 : 0, f.size);
+        e->report_count = f.count;
+        e->array = true;
+        e->value_obj = new_value(e, 0, darwin_mach_absolute_time());
+        d->elements[i] = e;
     }
     for (size_t i = 0; i < hid_pad::kButtonCount; ++i) {
         d->inputs.push_back(new_element(cookie++, kTypeButton, kUsagePageButton, hid_pad::buttons(d->order)[i].usage, 0, 1, 1));
@@ -367,7 +377,7 @@ DeviceObj* device_locked() {
         kids[static_cast<size_t>(tree[i].parent)].push_back(d->elements[i]);
     }
     for (size_t i = 0; i < tree.size(); ++i) {
-        if (tree[i].input < 0) d->elements[i]->children = cf_array(kids[i]);
+        if (tree[i].input == hid_pad::kIsCollection) d->elements[i]->children = cf_array(kids[i]);
     }
     const uint64_t ts = darwin_mach_absolute_time();
     for (ElementObj* e : d->inputs) {
@@ -1200,7 +1210,8 @@ uint32_t el_usage(void* p) { ElementObj* e = as_element(p); return e ? e->usage 
 long el_lmin(void* p) { ElementObj* e = as_element(p); return e ? e->lmin : 0; }
 long el_lmax(void* p) { ElementObj* e = as_element(p); return e ? e->lmax : 0; }
 uint32_t el_report_size(void* p) { ElementObj* e = as_element(p); return e ? e->report_size : 0; }
-uint32_t el_report_count(void* p) { ElementObj* e = as_element(p); return (e && e->type != kTypeCollection) ? 1 : 0; }
+uint32_t el_report_count(void* p) { ElementObj* e = as_element(p); return (e && e->type != kTypeCollection) ? e->report_count : 0; }
+bool el_is_array(void* p) { ElementObj* e = as_element(p); return e && e->array; }
 uint32_t el_zero_u32(void*) { return 0; }
 bool el_false(void*) { return false; }
 bool el_true(void*) { return true; }
@@ -1645,7 +1656,7 @@ void register_iokit_hid(loader::SymbolResolver& resolver) {
     reg(io, "_IOHIDElementIsVirtual", &el_false);
     reg(io, "_IOHIDElementIsRelative", &el_false);
     reg(io, "_IOHIDElementIsWrapping", &el_false);
-    reg(io, "_IOHIDElementIsArray", &el_false);
+    reg(io, "_IOHIDElementIsArray", &el_is_array);
     reg(io, "_IOHIDElementIsNonLinear", &el_false);
     reg(io, "_IOHIDElementHasPreferredState", &el_true);
     reg(io, "_IOHIDElementHasNullState", &el_false);

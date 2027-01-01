@@ -10,7 +10,8 @@
 // How: the piece is mapped a second time at some free place in one mapping, every page of it touched there (see
 // metal_runtime_second_view.hpp for why), its parts get the protection they have at the program's address, and each part
 // moves there in place of the old ones. It is the same memory at both places, so nothing the program or the GPU writes
-// meanwhile is lost, and no moment comes at which a write-protected page can be written unnoticed.
+// meanwhile is lost, and no moment comes at which a write-protected page can be written unnoticed. Of a dma-buf
+// (MemoryObject::direct) each part is mapped at the program's address with its protection at once.
 //
 // Only POSIX calls here, tested on the PC with a shared file (tests/test_metal_logic/one_piece_test.cpp).
 
@@ -64,7 +65,11 @@ private:
 // [from, from + len) of an object, mapped in one mapping at a place of its own with all its pages there.
 class OnePiece {
 public:
-    OnePiece(const MemoryObject& o, size_t from, size_t len, size_t page) : len_(len) {
+    OnePiece(const MemoryObject& o, size_t from, size_t len, size_t page) : object_(o), from_(from), len_(len) {
+        if (o.direct) {
+            ready_ = o.fd >= 0 && len != 0 && from + len <= o.size && from % page == 0 && len % page == 0;
+            return;
+        }
         void* const p = map_piece(o, from, len, nullptr, page);
         if (p != MAP_FAILED) base_ = static_cast<uint8_t*>(p);
     }
@@ -74,16 +79,27 @@ public:
     OnePiece(const OnePiece&) = delete;
     OnePiece& operator=(const OnePiece&) = delete;
 
-    bool ready() const { return base_ != nullptr; }
+    bool ready() const { return base_ != nullptr || ready_; }
 
     // To the parts' addresses, which are one range as long as the piece and hold the same memory now. false: errno says
     // why; what has not moved is there as it was.
     bool move_to(const std::vector<PageProtections::Part>& parts) {
-        if (!base_ || moved_ != 0 || parts.empty() || parts.back().hi - parts.front().lo != len_) {
+        if (!ready() || moved_ != 0 || parts.empty() || parts.back().hi - parts.front().lo != len_) {
             errno = EINVAL;
             return false;
         }
         const uintptr_t lo = parts.front().lo;
+        if (object_.direct) {
+            for (const auto& p : parts) {
+                const size_t n = p.hi - p.lo;
+                if (::mmap(reinterpret_cast<void*>(p.lo), n, p.prot, MAP_SHARED | MAP_FIXED, object_.fd,
+                           object_.at + static_cast<off_t>(from_ + (p.lo - lo))) == MAP_FAILED) {
+                    return false;
+                }
+                moved_ += n;
+            }
+            return true;
+        }
         for (const auto& p : parts) {
             if (p.prot != (PROT_READ | PROT_WRITE) && ::mprotect(base_ + (p.lo - lo), p.hi - p.lo, p.prot) != 0) return false;
         }
@@ -98,6 +114,9 @@ public:
     }
 
 private:
+    MemoryObject object_;
+    size_t from_ = 0;
+    bool ready_ = false;  // of a direct one: nothing is mapped before move_to
     uint8_t* base_ = nullptr;
     size_t len_ = 0, moved_ = 0;
 };

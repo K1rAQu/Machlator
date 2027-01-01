@@ -399,12 +399,15 @@ object SteamStore {
 
     // ---------------------------------------------------------------- which games the stores' lists show
 
-    /** Every Mac game of the account (with a mark on those that will not run), or only what runs on arm64 (the default). */
-    fun showAll(ctx: Context): Boolean = settings(ctx).getBoolean("show_all_mac", false)
+    /**
+     * Every Mac game of the account, with a mark on those that will not run (the default since 2026-12-31, user; the
+     * earlier setting, "show_all_mac", is not looked at), or only what may run here.
+     */
+    fun showAll(ctx: Context): Boolean = !settings(ctx).getBoolean("only_running_mac", false)
 
     fun setShowAll(ctx: Context, all: Boolean) {
-        settings(ctx).edit().putBoolean("show_all_mac", all).apply()
-        log("list: shown are ${if (all) "all Mac games" else "only the games that run on arm64"}")
+        settings(ctx).edit().putBoolean("only_running_mac", !all).apply()
+        log("list: shown are ${if (all) "all Mac games" else "only the games that may run here"}")
     }
 
     // ---------------------------------------------------------------- the saves
@@ -550,7 +553,7 @@ object SteamStore {
         if (!g.hasMac) return StoreListing.State.NO_FILES
         if (mustBeAdded(g)) return StoreListing.State.ARM  // its files cannot be read yet, but are known
         val c = checkedOf(g)
-        return StoreListing.state(c?.result, c?.wrapper.orEmpty(), c?.evidence.orEmpty(), declaredArm(g), failures.containsKey(g.appId), MachO.intelRuns)
+        return StoreListing.state(c?.result, c?.wrapper.orEmpty(), c?.evidence.orEmpty(), declaredArm(g), failures.containsKey(g.appId), MachO.intelRuns, MachO.runs32)
     }
 
     /** The online services the game carries libraries of ([StoreListing.notes]); "" when none or not looked at. */
@@ -842,6 +845,18 @@ object SteamStore {
         val kept = p.getString("installed_addons_$appId", null)
         val text = kept ?: p.getString("choice_$appId", null)?.split('|')?.getOrNull(1).orEmpty()
         return text.split(',').mapNotNull { it.trim().toIntOrNull() }.filter { it > 0 }.distinct()
+    }
+
+    /**
+     * The add-ons of a game installed here whose files were left out, as "id:bytes,id:bytes" for the runtime
+     * (steam_bridge.cpp): a game that asks how far an owned one is downloaded is told "nothing yet". Nothing is said about a
+     * game whose installation was not kept in [noteInstalledAddOns].
+     */
+    fun absentAddOns(ctx: Context, appId: Int): String {
+        val game = games.firstOrNull { it.appId == appId } ?: return ""
+        if (!prefs(ctx).contains("installed_addons_$appId")) return ""
+        val here = installedAddOnIds(ctx, appId).toSet()
+        return SteamDownload.addOnsNotHere(game, addOns.filter { it.parent == appId }, choiceFor(ctx, game), here).entries.joinToString(",") { "${it.key}:${it.value}" }
     }
 
     /** The owned add-ons of [game], each with what it adds to a download (0: its content is part of the game). */

@@ -1,0 +1,169 @@
+// What a small game needs beside pictures, from an i386 program: sound through an output unit (found the way of before 10.6
+// and the way of after it) whose callback is the program's, a queue of sound buffers, OpenAL, and zlib with its stream of
+// 4-byte pointers.
+#include "mac32.h"
+
+typedef struct { uint32_t type, subtype, maker, flags, mask; } Description;
+typedef struct { double rate; uint32_t format, flags, packet, frames, frame, channels, bits, reserved; } Format;
+typedef struct { uint32_t channels, bytes; void* data; } Buffer;
+typedef struct { uint32_t count; Buffer b[1]; } List;
+typedef struct { double sample; uint64_t host; double scalar; uint64_t word; unsigned char smpte[24]; uint32_t flags, reserved; } Stamp;
+typedef int (*Render)(void* user, uint32_t* flags, const Stamp* t, uint32_t bus, uint32_t frames, List* out);
+typedef struct { Render proc; void* user; } Callback;
+_Static_assert(sizeof(Format) == 40 && sizeof(Callback) == 8 && sizeof(Buffer) == 12 && sizeof(Stamp) == 64, "i386 layouts");
+void* FindNextComponent(void*, Description*);
+int OpenAComponent(void*, void**);
+short CloseComponent(void*);
+void* AudioComponentFindNext(void*, const Description*);
+int AudioComponentInstanceNew(void*, void**);
+int AudioComponentInstanceDispose(void*);
+int AudioUnitInitialize(void*);
+int AudioUnitSetProperty(void*, uint32_t, uint32_t, uint32_t, const void*, uint32_t);
+int AudioOutputUnitStart(void*);
+int AudioOutputUnitStop(void*);
+
+typedef struct { uint32_t capacity; void* data; uint32_t size; void* user; uint32_t packets; void* p; uint32_t n; } QueueBuffer;
+int AudioQueueNewOutput(const Format*, void (*)(void*, void*, QueueBuffer*), void*, void*, void*, uint32_t, void**);
+int AudioQueueAllocateBuffer(void*, uint32_t, QueueBuffer**);
+int AudioQueueEnqueueBuffer(void*, QueueBuffer*, uint32_t, const void*);
+int AudioQueueStart(void*, const Stamp*);
+int AudioQueueDispose(void*, unsigned char);
+
+void* alcOpenDevice(const char*);
+char alcCloseDevice(void*);
+void* alcCreateContext(void*, const int*);
+char alcMakeContextCurrent(void*);
+void alcDestroyContext(void*);
+const char* alcGetString(void*, int);
+void* alGetProcAddress(const char*);
+int alGetError(void);
+void alGenBuffers(int, uint32_t*);
+void alBufferData(uint32_t, int, const void*, int, int);
+void alGenSources(int, uint32_t*);
+void alSource3f(uint32_t, int, float, float, float);
+void alGetSource3f(uint32_t, int, float*, float*, float*);
+void alSourcei(uint32_t, int, int);
+void alGetSourcei(uint32_t, int, int*);
+
+typedef struct {
+    const unsigned char* next_in;
+    uint32_t avail_in, total_in;
+    unsigned char* next_out;
+    uint32_t avail_out, total_out;
+    const char* msg;
+    void *state, *zalloc, *zfree, *opaque;
+    int data_type;
+    uint32_t adler, reserved;
+} Stream;
+_Static_assert(sizeof(Stream) == 56, "zlib's stream on i386");
+int deflateInit_(Stream*, int, const char*, int);
+int deflate(Stream*, int);
+int deflateEnd(Stream*);
+int inflateInit2_(Stream*, int, const char*, int);
+int inflate(Stream*, int);
+int inflateEnd(Stream*);
+uint32_t crc32(uint32_t, const unsigned char*, uint32_t);
+const char* zlibVersion(void);
+int usleep(uint32_t);
+
+enum { STREAM_FORMAT = 8, SET_CALLBACK = 23, INPUT = 1 };
+static const Format kFloats = {48000, 'lpcm', 0x9, 8, 1, 8, 2, 32, 0};
+static const Format kShorts = {44100, 'lpcm', 0xC, 4, 1, 4, 2, 16, 0};
+static volatile int g_calls, g_bad, g_refills;
+
+static int render(void* user, uint32_t* flags, const Stamp* t, uint32_t bus, uint32_t frames, List* out)
+{
+    if (user != &g_calls || !flags || !t || bus || !frames || out->count != 1 || out->b[0].bytes != frames * 8) g_bad++;
+    float* s = out->b[0].data;
+    for (uint32_t i = 0; i < frames * 2; i++) s[i] = 0.0f;
+    g_calls++;
+    return 0;
+}
+static int plays(void* unit)
+{
+    const Callback cb = {render, (void*)&g_calls};
+    g_calls = g_bad = 0;
+    int bad = AudioUnitSetProperty(unit, STREAM_FORMAT, INPUT, 0, &kFloats, sizeof(kFloats));
+    bad |= AudioUnitSetProperty(unit, SET_CALLBACK, INPUT, 0, &cb, sizeof(cb));
+    bad |= AudioUnitInitialize(unit) | AudioOutputUnitStart(unit);
+    for (int i = 0; i < 200 && g_calls < 3; i++) usleep(10000);
+    bad |= AudioOutputUnitStop(unit);
+    return !bad && !g_bad && g_calls >= 3;
+}
+static void refill(void* user, void* queue, QueueBuffer* b)
+{
+    if (user != (void*)&g_refills || b->capacity != 4096) g_bad++;
+    memset(b->data, 0, 4096);
+    b->size = 4096;
+    AudioQueueEnqueueBuffer(queue, b, 0, NULL);
+    g_refills++;
+}
+
+int main(int argc, char** argv, char** envp)
+{
+    Description want = {'auou', 'def ', 'appl', 0, 0};
+    void *unit = NULL, *queue = NULL;
+    void* old = FindNextComponent(NULL, &want);
+    check(old && OpenAComponent(old, &unit) == 0 && unit, "an output unit from the Component Manager");
+    check(plays(unit), "it asks the program for its samples");
+    check(CloseComponent(unit) == 0, "closed");
+    unit = NULL;
+    check(AudioComponentInstanceNew(AudioComponentFindNext(NULL, &want), &unit) == 0 && unit, "an output unit as an audio component");
+    check(plays(unit) && AudioComponentInstanceDispose(unit) == 0, "it plays as well");
+
+    g_bad = 0;
+    check(AudioQueueNewOutput(&kShorts, refill, (void*)&g_refills, NULL, NULL, 0, &queue) == 0 && queue, "a queue");
+    QueueBuffer* b[2] = {NULL, NULL};
+    for (int i = 0; i < 2; i++) {
+        check(AudioQueueAllocateBuffer(queue, 4096, &b[i]) == 0 && b[i] && b[i]->capacity == 4096, "a buffer of it");
+        refill((void*)&g_refills, queue, b[i]);
+    }
+    check(AudioQueueStart(queue, NULL) == 0, "started");
+    for (int i = 0; i < 200 && g_refills < 5; i++) usleep(10000);
+    check(g_refills >= 5 && !g_bad, "its buffers come back to be filled");
+    check(AudioQueueDispose(queue, 1) == 0, "ended");
+
+    void* device = alcOpenDevice(NULL);
+    void* context = alcCreateContext(device, NULL);
+    check(device && context && alcMakeContextCurrent(context) && strlen(alcGetString(NULL, 0x1004)) > 0, "OpenAL");
+    uint32_t source = 0, buffer = 0;
+    float x = 0, y = 0, z = 0;
+    int bound = 0;
+    static short sound[64];
+    alGenSources(1, &source);
+    alGenBuffers(1, &buffer);
+    alBufferData(buffer, 0x1101, sound, sizeof(sound), 22050);
+    alSource3f(source, 0x1004, 1.5f, -2.0f, 3.25f);
+    alGetSource3f(source, 0x1004, &x, &y, &z);
+    alSourcei(source, 0x1009, (int)buffer);
+    alGetSourcei(source, 0x1009, &bound);
+    check(alGetError() == 0 && x == 1.5f && y == -2.0f && z == 3.25f && bound == (int)buffer, "a source with its place and buffer");
+    int (*error)(void) = (int (*)(void))alGetProcAddress("alGetError");
+    alSourcei(0xdead, 0x1009, 0);
+    check(error && error() == 0xA001 && !alGetProcAddress("alNoSuchThing"), "a function by its name");
+    alcMakeContextCurrent(NULL);
+    alcDestroyContext(context);
+    check(alcCloseDevice(device), "closed");
+
+    static unsigned char text[5000], packed[6000], back[5000];
+    for (int i = 0; i < 5000; i++) text[i] = (unsigned char)("a mac program of thirty-two bits "[i % 33] + (i % 257 == 0));
+    Stream s;
+    memset(&s, 0, sizeof(s));
+    check(zlibVersion()[0] == '1' && deflateInit_(&s, 6, zlibVersion(), sizeof(s)) == 0, "zlib");
+    s.next_in = text; s.avail_in = sizeof(text); s.next_out = packed; s.avail_out = sizeof(packed);
+    check(deflate(&s, 4) == 1 && s.total_in == 5000 && s.next_out == packed + s.total_out && deflateEnd(&s) == 0, "packed");
+    uint32_t size = s.total_out;
+    memset(&s, 0, sizeof(s));
+    check(inflateInit2_(&s, 15, zlibVersion(), sizeof(s)) == 0, "a stream to unpack");
+    int r = 0, rounds = 0;
+    s.next_in = packed;
+    while (r == 0 && rounds++ < 1000) {  // in small pieces: the state lies in the host's stream between the calls
+        s.avail_in = size - s.total_in < 7 ? size - s.total_in : 7;
+        s.next_out = back + s.total_out;
+        s.avail_out = 5000 - s.total_out;
+        r = inflate(&s, 0);
+    }
+    check(r == 1 && s.total_out == 5000 && inflateEnd(&s) == 0, "unpacked piece by piece");
+    check(crc32(0, back, 5000) == crc32(0, text, 5000), "the same bytes");
+    return done();
+}

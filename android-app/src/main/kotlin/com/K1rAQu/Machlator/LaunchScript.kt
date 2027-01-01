@@ -12,12 +12,15 @@ import java.io.File
  * What is understood, the common shapes of these bootstraps:
  *  - comments, a shebang, blank lines, `set -e` and similar no-op builtins;
  *  - `cd DIR`, `cd "$(dirname "$0")"`, `` cd "`dirname "$0"`" ``, `cd "$(cd "$(dirname "$0")" && pwd)"`;
- *  - `NAME=value`, `export NAME=value`, `export NAME`, `${NAME}`, `${NAME:-default}`, `$NAME`, `$0`, `$@`, `$*`;
- *  - command substitution of `dirname`, `basename`, `pwd`, `uname` (Darwin), `uname -m` (arm64), `cd X && pwd`;
+ *  - `NAME=value`, `export NAME=value`, `export NAME`, `${NAME}`, `${NAME:-default}`, `${NAME%pattern}`, `${NAME##pattern}`,
+ *    `$NAME`, `$0`, `$@`, `$*`;
+ *  - command substitution of `dirname`, `basename`, `pwd`, `uname` (Darwin), `uname -m` (arm64), `cd X && pwd`, and
+ *    `command -v` / `which` of those;
  *  - `if [ a == b ]; then ... elif ...; else ... fi` with `=`, `==`, `!=`, `-z`, `-n`, `-d`, `-f`, `-e` tests,
  *    `&&` / `||` between tests and `!`; a test it cannot decide counts as false (and is noted);
  *  - the command that starts the game: `exec X ...`, or the last line that runs a file (`./X`, `"$DIR/X"`, `/abs/X`).
- *    "$@" / $@ / "$*" stand for the launcher's own arguments: none.
+ *    "$@" / $@ / "$*" stand for the launcher's own arguments: none. Unset variables in front of it (`${DEBUGGER} ./X`) are
+ *    no word, as in a shell.
  * Anything else is noted in [Parsed.notes] and skipped.
  */
 object LaunchScript {
@@ -44,7 +47,10 @@ object LaunchScript {
         f.inputStream().use { val b = ByteArray(2); it.read(b) == 2 && b[0] == '#'.code.toByte() && b[1] == '!'.code.toByte() }
     }.getOrDefault(false)
 
-    fun parse(script: File): Parsed = parse(script.readText(), script.absolutePath.replace('\\', '/'))
+    fun parse(script: File): Parsed = parse(script.readText(), plainPath(script))
+
+    /** An absolute path with "/" (and without the drive letter it has on the PC, where the tests run). */
+    fun plainPath(f: File): String = f.absolutePath.replace('\\', '/').dropWhile { it != '/' }
 
     /** [script] is where the script lives ($0); relative paths start from its folder. */
     fun parse(text: String, scriptPath: String): Parsed {
@@ -84,9 +90,8 @@ object LaunchScript {
                 // Assignments before a command (NAME=v cmd) or alone.
                 var i = 0
                 val local = LinkedHashMap<String, String>()
-                while (i < words.size && ASSIGN.matches(words[i].raw)) {
-                    val name = words[i].raw.substringBefore('=')
-                    local[name] = words[i].value.substringAfter('=')
+                while (i < words.size && (ASSIGN.matches(words[i].raw) || words[i].isNothing)) {
+                    if (!words[i].isNothing) local[words[i].raw.substringBefore('=')] = words[i].value.substringAfter('=')
                     i++
                 }
                 if (i == words.size) {
@@ -94,7 +99,7 @@ object LaunchScript {
                     continue
                 }
                 val cmd = words[i].value
-                val rest = words.drop(i + 1)
+                val rest = words.drop(i + 1).let { r -> if (cmd == "exec") r.dropWhile { it.isNothing } else r }
                 when (cmd) {
                     "export" -> for (w in rest) {
                         if (ASSIGN.matches(w.raw)) st.set(w.raw.substringBefore('='), w.value.substringAfter('='), export = true)
@@ -197,10 +202,22 @@ object LaunchScript {
             i++
         }
         out += sb.toString()
-        return out.map { it.trim() }.filter { it.isNotEmpty() }
+        return out.flatMap { apart(it.trim()) }.filter { it.isNotEmpty() }
     }
 
-    private class Word(val raw: String, val value: String, val quoted: Boolean, val isAllArgs: Boolean)
+    /** "then ./X" on one line is two statements. */
+    private fun apart(s: String): List<String> {
+        val head = s.takeWhile { !it.isWhitespace() }
+        return if (head.length < s.length && head in setOf("then", "else", "do")) listOf(head) + apart(s.substring(head.length).trim()) else listOf(s)
+    }
+
+    private class Word(val raw: String, val value: String, val quoted: Boolean, val isAllArgs: Boolean) {
+        /** An expansion that came out empty, outside of quotes: to a shell there is no word here. */
+        val isNothing get() = value.isEmpty() && !quoted
+    }
+
+    /** The commands whose output is known here ([State.substitute]): the ones `command -v` finds. */
+    private val KNOWN = setOf("dirname", "basename", "pwd", "uname", "echo", "realpath", "readlink")
 
     private fun dirname(p: String): String {
         val s = p.trimEnd('/')
@@ -251,7 +268,8 @@ object LaunchScript {
                 cwd = saved
                 return r
             }
-            return when (ws[0].value) {
+            return when (ws[0].value.substringAfterLast('/')) {  // also by its path, /usr/bin/uname
+                "command", "which", "type" -> ws.drop(1).firstOrNull { !it.value.startsWith("-") && it.value in KNOWN }?.let { "/usr/bin/${it.value}" } ?: ""
                 "dirname" -> ws.getOrNull(1)?.value?.let { dirname(it) } ?: "."
                 "basename" -> ws.getOrNull(1)?.value?.trimEnd('/')?.substringAfterLast('/') ?: ""
                 "pwd" -> cwd
@@ -267,6 +285,21 @@ object LaunchScript {
             "HOME" -> vars["HOME"] ?: ""
             "PWD" -> cwd
             else -> vars[name] ?: ""
+        }
+
+        /**
+         * ${NAME%x} and ${NAME%%x} take the shortest and the longest ending that matches x off [v], ${NAME#x} and ${NAME##x}
+         * a beginning. Of the patterns `*` and `?` are known.
+         */
+        private fun without(v: String, op: String): String {
+            val ending = op[0] == '%'
+            val longest = op.length > 1 && op[1] == op[0]
+            val pattern = Regex(op.substring(if (longest) 2 else 1).map { if (it == '*') ".*" else if (it == '?') "." else Regex.escape(it.toString()) }
+                .joinToString(""), RegexOption.DOT_MATCHES_ALL)
+            for (at in if (ending == longest) 0..v.length else v.length downTo 0) {
+                if (pattern.matches(if (ending) v.substring(at) else v.substring(0, at))) return if (ending) v.substring(0, at) else v.substring(at)
+            }
+            return v
         }
 
         /** Shell words with quotes removed and expansions done (no globbing, no field splitting of expansions). */
@@ -340,6 +373,7 @@ object LaunchScript {
                         op.startsWith(":-") -> v.ifEmpty { op.substring(2) }
                         op.startsWith("-") -> if (vars.containsKey(name)) v else op.substring(1)
                         op.startsWith(":+") -> if (v.isNotEmpty()) op.substring(2) else ""
+                        op.startsWith("%") || op.startsWith("#") -> without(v, op)
                         else -> v
                     }
                     Triple(r, e + 1, false)

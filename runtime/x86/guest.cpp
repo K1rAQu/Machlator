@@ -6,20 +6,26 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "../core/logger.hpp"
+#include "../darwin/thread_placement_logic.hpp"
 #include "../loader/dyld_compat.hpp"
 #include "../loader/symbol_resolver.hpp"
 #include "../loader/tls_manager.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "../third_party/aarchx/include/ocerz/mlr.h"
+#include "../third_party/aarchx/include/ocerz/m32_port.h"
 #include "exceptions.hpp"
+#include "guest32.hpp"
 
 extern "C" machlator::objc::IMP mlr_objc_lookup_imp(machlator::objc::ObjcObject* self, machlator::objc::SEL op);
 extern "C" machlator::objc::IMP mlr_objc_lookup_super_imp(machlator::objc::ObjcSuper* sup, machlator::objc::SEL op);
@@ -45,7 +51,7 @@ constexpr const char* kTag = "MLR_X86";
     X(ocerz_this_cpu) X(ocerz_notation_of_types) X(ocerz_jit_arena) X(ocerz_guest_frame) X(ocerz_guest_leave)         \
     X(ocerz_guest_in_signal) X(ocerz_guest_alt_stack) X(ocerz_guest_to_alt_stack) X(ocerz_guest_reset) X(ocerz_registers_read) X(ocerz_registers_write)                    \
     X(ocerz_guest_land) X(ocerz_vm_call_sentinel) X(ocerz_host_setjmp) X(ocerz_host_longjmp) X(ocerz_host_nothing)    \
-    X(ocerz_host_fenv) X(ocerz_mlr_store) X(ocerz_mlr_image) X(ocerz_mlr_store_flush) X(ocerz_mlr_store_report) X(ocerz_guest_run) \
+    X(ocerz_m32_main) X(ocerz_m32_calls) X(ocerz_m32_name) X(ocerz_host_code) X(ocerz_host_fenv) X(ocerz_mlr_store) X(ocerz_mlr_image) X(ocerz_mlr_store_flush) X(ocerz_mlr_store_report) X(ocerz_guest_run) \
     X(ocerz_host_msgsend) X(ocerz_host_msgsend_stret) X(ocerz_host_msgsend_fpret) X(ocerz_host_msgsend_super2)        \
     X(ocerz_host_msgsend_super2_stret) X(ocerz_host_msgsend_super) X(ocerz_host_msgsend_super_stret)                  \
     X(ocerz_host_msgsend_fixup) X(ocerz_host_msgsend_stret_fixup) X(ocerz_host_msgsend_super2_fixup)
@@ -60,6 +66,7 @@ struct Pending {
     const void* fn;
     const char* notation;
     int variadic;
+    std::uint64_t pointers;
 };
 std::mutex g_pending_mtx;
 std::vector<Pending>& pending()
@@ -68,8 +75,20 @@ std::vector<Pending>& pending()
     return v;
 }
 
-void add(const void* fn, const char* notation, int variadic)
+// What the pointers of a function lead to (PointerKind), for a 32-bit program.
+std::mutex g_pointers_mtx;
+std::unordered_map<const void*, std::uint64_t>& pointers()
 {
+    static std::unordered_map<const void*, std::uint64_t> m;
+    return m;
+}
+
+void add(const void* fn, const char* notation, int variadic, std::uint64_t kinds)
+{
+    if (kinds != 0 && g_guest.load(std::memory_order_relaxed) == Guest::kIntel32) {
+        std::lock_guard lock(g_pointers_mtx);
+        pointers().insert_or_assign(fn, kinds);
+    }
     if (variadic == detail::kNotVariadic) g_lib.ocerz_host_add(fn, notation, nullptr, nullptr, 0);
     else g_lib.ocerz_host_add_va(fn, notation, nullptr, variadic & 0xff, variadic >> 8, 0);
 }
@@ -266,6 +285,7 @@ struct Variadic {
 };
 const Variadic kVariadic[] = {
     {"_sscanf", "i(pp)", Varargs::kScanf, 1},
+    {"_sscanf_l", "i(ppp)", Varargs::kScanf, 2},
     {"_fscanf", "i(pp)", Varargs::kScanf, 1},
     {"_swscanf", "i(pp)", Varargs::kWords, 0},
     {"_execl", "i(pp)", Varargs::kNilEnded, 0},
@@ -284,6 +304,9 @@ const Variadic kVariadic[] = {
     {"_vsnprintf", "i(pLpp)", Varargs::kPrintf, 2, true},
     {"_vsnprintf_l", "i(pLppp)", Varargs::kPrintf, 3, true},
     {"_vswprintf", "i(pLpp)", Varargs::kWidePrintf, 2, true},
+    {"_vswprintf_l", "i(pLppp)", Varargs::kWidePrintf, 3, true},
+    {"_vasprintf_l", "i(pppp)", Varargs::kPrintf, 2, true},
+    {"_vsscanf_l", "i(pppp)", Varargs::kScanf, 2, true},
     {"_vfscanf", "i(ppp)", Varargs::kScanf, 1, true},
     {"_vsscanf", "i(ppp)", Varargs::kScanf, 1, true},
     {"_vswscanf", "i(ppp)", Varargs::kWords, 0, true},
@@ -431,7 +454,7 @@ const Special kSpecial[] = {
 
 namespace detail {
 
-void note(const void* fn, const char* notation, int variadic)
+void note(const void* fn, const char* notation, int variadic, std::uint64_t pointers)
 {
     if (!fn) return;
     const Guest guest = g_guest.load(std::memory_order_acquire);
@@ -439,13 +462,20 @@ void note(const void* fn, const char* notation, int variadic)
     if (guest == Guest::kUnknown) {
         std::lock_guard lock(g_pending_mtx);
         if (g_guest.load(std::memory_order_acquire) == Guest::kUnknown) {
-            pending().push_back({fn, notation, variadic});
+            pending().push_back({fn, notation, variadic, pointers});
             return;
         }
     }
-    if (g_guest.load(std::memory_order_acquire) != Guest::kIntel || !g_lib.ocerz_host_add) return;
+    if (!g_lib.ocerz_host_add) return;
     if (std::strchr(notation, '?')) MLR_LOGW(kTag, "a function with an argument of a type without a description: %s", notation);
-    add(fn, notation, variadic);
+    add(fn, notation, variadic, pointers);
+}
+
+std::uint64_t pointers_of(const void* fn)
+{
+    std::lock_guard lock(g_pointers_mtx);
+    const auto it = pointers().find(fn);
+    return it == pointers().end() ? 0 : it->second;
 }
 
 const void* guest_callable(const void* fn, const char* notation)
@@ -458,7 +488,7 @@ const void* guest_callable(const void* fn, const char* notation)
 
 void varargs(const void* fn, const char* named, Varargs how, int format, bool list)
 {
-    if (!active() || !fn) return;
+    if (!fn || !g_lib.ocerz_host_add_va || g_guest.load(std::memory_order_relaxed) == Guest::kArm64) return;
     g_lib.ocerz_host_add_va(fn, named, nullptr, static_cast<int>(how), format, list ? 1 : 0);
 }
 
@@ -492,7 +522,7 @@ void set_store_dir(const std::string& dir) { g_store_dir = dir; }
 bool begin(Guest guest)
 {
     std::lock_guard lock(g_pending_mtx);
-    if (guest != Guest::kIntel) {
+    if (guest != Guest::kIntel && guest != Guest::kIntel32) {
         g_guest.store(Guest::kArm64, std::memory_order_release);
         std::vector<Pending>().swap(pending());
         return true;
@@ -509,19 +539,39 @@ bool begin(Guest guest)
     // atomic; 2: from the start
     const char* const order = std::getenv("MACHLATOR_X86_ORDER");
     const char* const store = std::getenv("MACHLATOR_X86_STORE");
-    const bool keep = !g_store_dir.empty() && !(store && std::strcmp(store, "0") == 0);
+    const bool small = guest == Guest::kIntel32;  // its addresses are no addresses of the process: nothing is kept
+    const bool keep = !small && !g_store_dir.empty() && !(store && std::strcmp(store, "0") == 0);
     if (keep) g_lib.ocerz_mlr_store(g_store_dir.c_str(), kStoreMaxMiB, kStoreLeaveFreeMiB);
+    // MACHLATOR_X86_32_LOG=1: what a 32-bit program asks for by name and does not get, what it throws, and who ends it
+    if (const char* const log = std::getenv("MACHLATOR_X86_32_LOG"); small && log && std::strcmp(log, "0") != 0) {
+        setenv("OCERZ_M32LOG", "imports,dlsym,throws,exit,images,steam", 0);
+    }
     if (const char* const tier = std::getenv("MACHLATOR_X86_TIER"); tier && std::strcmp(tier, "0") == 0) {
         setenv("OCERZ_TIER_SAMPLES", "0", 0);  // mlr_vm.c, tier_start
         setenv("OCERZ_NO_HUGE", "1", 0);
+    }
+    // MACHLATOR_X86_LOADS: 0 = ldapur on every processor, 1 = on none
+    const char* const loads = std::getenv("MACHLATOR_X86_LOADS");
+    if (loads ? std::strcmp(loads, "0") != 0 : darwin::placement::slow_ldapur(darwin::placement::core_parts())) {
+        setenv("OCERZ_NO_LDAPUR", "1", 0);  // jit.c, no_ldapur
     }
     if (!g_lib.ocerz_mlr_start(order ? std::atoi(order) : 0)) {
         MLR_LOGE(kTag, "the translator of Intel programs did not start");
         return false;
     }
-    g_guest.store(Guest::kIntel, std::memory_order_release);
-    for (const Pending& p : pending()) add(p.fn, p.notation, p.variadic);
+    g_guest.store(guest, std::memory_order_release);
+    for (const Pending& p : pending()) add(p.fn, p.notation, p.variadic, p.pointers);
     std::vector<Pending>().swap(pending());
+
+    if (small) {
+        prepare_guest32({g_lib.ocerz_m32_main, g_lib.ocerz_host_find, g_lib.ocerz_host_code,
+                         MLR_X86_VARIABLE(ocerz_m32_symbol), MLR_X86_VARIABLE(ocerz_m32_describe),
+                         MLR_X86_VARIABLE(ocerz_m32_method), MLR_X86_VARIABLE(ocerz_m32_object_kind)});
+        FrameLibrary frames{};
+        g_lib.ocerz_jit_arena(&frames.lo, &frames.hi, &frames.frame);
+        start_exceptions32(frames, MLR_X86_VARIABLE(ocerz_unwind_host));
+        return true;
+    }
 
     FrameLibrary frames{};
     g_lib.ocerz_jit_arena(&frames.lo, &frames.hi, &frames.frame);
@@ -534,16 +584,42 @@ bool begin(Guest guest)
     start_exceptions(frames);
     // .NET writes the code it makes through a second mapping of the same pages, which nothing here can watch.
     setenv("DOTNET_EnableWriteXorExecute", "0", 0);
-    MLR_LOGI(kTag, "an Intel program: its code is translated (memory order %s, %llu MiB for the translations, %s)",
-             order ? order : "0", static_cast<unsigned long long>((frames.hi - frames.lo) >> 20),
+    MLR_LOGI(kTag, "an Intel program: its code is translated (memory order %s, loads by %s, %llu MiB for the translations, %s)",
+             order ? order : "0", std::getenv("OCERZ_NO_LDAPUR") ? "ldapr" : "ldapur",
+             static_cast<unsigned long long>((frames.hi - frames.lo) >> 20),
              keep ? "kept for the next start" : "not kept");
     return true;
+}
+
+bool is_program32(const std::string& path)
+{
+    uint32_t head[2 + 5 * 8] = {};  // a file for several processors: the first eight
+    std::FILE* const f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    const size_t got = std::fread(head, 4, std::size(head), f);
+    std::fclose(f);
+    constexpr uint32_t kIntel32Cpu = 7, kIntel64Cpu = 0x01000007, kArm64Cpu = 0x0100000c;
+    if (got >= 7 && head[0] == 0xfeedface) return head[1] == kIntel32Cpu;
+    if (got < 7 || head[0] != __builtin_bswap32(0xcafebabe)) return false;
+    bool found = false;
+    for (uint32_t i = 0, n = std::min(__builtin_bswap32(head[1]), 8u); i < n; ++i) {
+        const uint32_t cpu = __builtin_bswap32(head[2 + 5 * i]);
+        if (cpu == kIntel64Cpu || cpu == kArm64Cpu) return false;
+        found |= cpu == kIntel32Cpu;
+    }
+    return found;
 }
 
 namespace {
 std::string g_library_dir;
 }
 void set_library_dir(const std::string& dir) { g_library_dir = dir; }
+
+void set_library_dir32(const std::string& dir)
+{
+    if (dir.empty()) return;
+    setenv("OCERZ_GUEST32_ROOT", dir.c_str(), 1);  // read by the loader of such programs (m32_dyld.c)
+}
 
 void add_libraries(loader::DyldRuntime& dyld)
 {
@@ -662,7 +738,7 @@ int program_rights(uintptr_t at, int host, uintptr_t* lo, uintptr_t* hi)
 
 bool fault(int sig, void* siginfo, void* ucontext)
 {
-    return active() && g_lib.ocerz_vm_fault(sig, static_cast<siginfo_t*>(siginfo), ucontext) == 1;
+    return g_lib.ocerz_vm_fault && g_lib.ocerz_vm_fault(sig, static_cast<siginfo_t*>(siginfo), ucontext) == 1;
 }
 bool caller_registers(Registers& r)
 {
@@ -682,6 +758,15 @@ int program_place(void* ucontext, uint64_t* rip, uint64_t gpr[16])
 {
     return active() ? g_lib.ocerz_guest_state(ucontext, rip, gpr) : 0;
 }
+int program_calls32(void* ucontext, uint32_t gpr[8], uint32_t* eip, int max)
+{
+    return intel() && !active() ? g_lib.ocerz_m32_calls(ucontext, gpr, eip, max) : 0;
+}
+void program_name32(uint32_t at, char* out, size_t n)
+{
+    if (intel() && !active()) g_lib.ocerz_m32_name(at, out, n);
+    else if (n) *out = 0;
+}
 void translated_code(uintptr_t* lo, uintptr_t* hi)
 {
     uint64_t from = 0, to = 0;
@@ -692,7 +777,7 @@ void translated_code(uintptr_t* lo, uintptr_t* hi)
 }
 bool not_now(int sig, const void* siginfo)
 {
-    return active() && siginfo && g_lib.ocerz_guest_not_now(sig, static_cast<const siginfo_t*>(siginfo)) != 0;
+    return intel() && siginfo && g_lib.ocerz_guest_not_now(sig, static_cast<const siginfo_t*>(siginfo)) != 0;
 }
 void set_fault_handler(bool (*has)(int), bool (*handle)(int, uint64_t, int, uint32_t, Registers&))
 {
@@ -712,7 +797,7 @@ void left_by_jump()
 bool program_stack(unsigned long pthread, uintptr_t* lo, uintptr_t* hi)
 {
     uint64_t l = 0, h = 0;
-    if (!active() || !g_lib.ocerz_guest_stack(pthread, &l, &h)) return false;
+    if (!intel() || !g_lib.ocerz_guest_stack(pthread, &l, &h)) return false;
     *lo = l;
     *hi = h;
     return true;

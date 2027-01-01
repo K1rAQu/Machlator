@@ -108,6 +108,7 @@ struct ObjcClass {
     bool from_game = false;  // registered from a game image (register_macho_objc_metadata)
     bool game_memory = false;  // its instances lie in memory of the game's own allocator (add_game_memory_root)
     bool dealloc_always = false;  // the last release sends -dealloc whatever the life cycle switch says (add_dealloc_root)
+    bool pool_by_rules = false;   // set_pool_rules made it pool-managed
     // Programs written in Swift (set_raw_class_identity): the class object in the image, which is what the program sees
     // of this class; whether its objects count their references themselves (Swift's own do); a class made at run time
     // whose name is asked for when it is needed.
@@ -334,6 +335,9 @@ private:
 // semaphore its constructor makes: Paralives crashed on a null one). What they make is not destroyed with the switch off.
 void set_object_lifecycle(bool on);
 bool object_lifecycle();
+// The same for classes made with objc_allocateClassPair: a -dealloc they are given runs when their objects go. For 32-bit
+// programs (runtime/x86/guest32.cpp), all of whose classes are made that way; off in every other program.
+void set_made_dealloc(bool on);
 // A program built with ARC that has no allocator of its own (0.5.69; nxnative's dmhost): the reference counts of its
 // objects are the compiler's and the only thing that frees anything, so all of them have to be honoured. On:
 //  - the life cycle above, for every class of its images;
@@ -356,6 +360,25 @@ ObjcObject* autorelease_made(ObjcObject* obj);
 void set_fresh_objects_freed(bool on);
 bool fresh_objects_freed();
 ObjcObject* autorelease_fresh(ObjcObject* obj);
+// The pool's rules for what a program handles by value (after 0.6.74): strings, data, numbers, dates, URLs, errors and the
+// containers. Up to then such an object that a method of ours handed out at +0, or that the program autoreleased, stayed
+// for good unless a use that keeps nothing had vouched for it (autorelease_owed), because host code might have kept it by
+// plain pointer: three million strings after ten minutes of Deus Ex, and tens of thousands a minute in Control, Lies of P
+// or Tomb Raider (the "ObjC objects" lines of 183 runs). Host code holds what it stores now, so with the rules on
+//  - those classes are pool-managed (kPooledByRules in objc_runtime.cpp), whoever autoreleases;
+//  - autorelease_made / _fresh / _owed honour the reference in every program, not in an ARC one alone.
+// A method of ours therefore returns an object at +0 through one of these, and at +1 only from alloc / init / new / copy
+// and the Create / Copy functions. Whatever stores an object that it was given takes a reference.
+// Off until set (the ObjC runtime alone, its own tests); the program's start turns it on unless MACHLATOR_POOL_OBJECTS=0.
+// Call it before the program's code runs.
+void set_pool_rules(bool on);
+bool pool_rules();
+// Diagnostic (MACHLATOR_FREED_OBJECTS=1): an object of such a class whose last reference went is kept aside for a while as
+// one of the class "freed <its class>", which has no methods: a message to it, a retain, a release or an autorelease of it
+// is logged with its caller. note_freed_use: for host code that reads an object without a message; true = it was freed.
+void set_watch_freed(bool on);
+bool watch_freed();
+bool note_freed_use(const void* obj, const char* what);
 
 // --- Objects in memory of the game's own allocator (0.5.28) ---------------------------------------------------------
 // An engine may place the instances of its classes itself: Unreal's FApplePlatformObject takes memory from the engine's
@@ -426,6 +449,7 @@ size_t set_pool_managed_by_prefix(std::initializer_list<const char*> prefixes);
 // (NSAutoreleasePool objects reused, objc_msgSendSuper2 cache, isKindOfClass, return-value handshake).
 // `frames` = frames presented in the window.
 void log_object_stats(double secs, uint64_t frames);
+std::vector<std::pair<std::string, int64_t>> live_by_class();  // host objects alive now, for the tests
 
 // Context for log lines elsewhere in the runtime. game_vm_address: the game vm address of a host address inside the
 // main executable, 0 outside it (or before register_macho_objc_metadata). object_class: the host class of an object

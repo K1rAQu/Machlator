@@ -39,12 +39,12 @@
 #include <ctime>
 #include <dlfcn.h>
 #include <fenv.h>
+#include "darwin_fenv.hpp"
 #include <fnmatch.h>
 #include <iconv.h>
 #include <ifaddrs.h>
 #include <libgen.h>
 #include <locale.h>
-#include <net/if.h>
 #include <netdb.h>
 #include <poll.h>
 #include <pthread.h>
@@ -355,6 +355,8 @@ void darwin_dispatch_source_set_timer(void*, uint64_t, uint64_t, uint64_t);
 void darwin_dispatch_source_set_event_handler(void*, void*);
 void darwin_dispatch_source_set_event_handler_f(void*, void (*)(void*));
 void darwin_dispatch_source_set_cancel_handler(void*, void*);
+void darwin_dispatch_source_set_cancel_handler_f(void*, void (*)(void*));
+void darwin_dispatch_source_set_context(void*, void*);
 void darwin_dispatch_source_cancel(void*);
 long darwin_dispatch_source_testcancel(void*);
 uintptr_t darwin_dispatch_source_get_data(void*);
@@ -805,6 +807,10 @@ int mlr_vdprintf_stk(int fd, const char* raw_fmt, void* stk) {
     va_list ap = make_stack_va(stk);
     return ::vdprintf(fd, fmt, ap);
 }
+// The same with a locale in front of the format, which is not looked at.
+int mlr_vsscanf_l_stk(const char* s, void*, const char* fmt, void* stk) { return mlr_vsscanf_stk(s, fmt, stk); }
+int mlr_vasprintf_l_stk(char** out, void*, const char* fmt, void* stk);
+int mlr_vswprintf_l_stk(wchar_t* dst, size_t n, void*, const wchar_t* fmt, void* stk) { return mlr_vswprintf_stk(dst, n, fmt, stk); }
 int mlr_vswscanf_stk(const wchar_t* s, const wchar_t* raw_fmt, void* stk) {
     const DarwinFormat<wchar_t> fmt(raw_fmt);
     va_list ap = make_stack_va(stk);
@@ -850,6 +856,10 @@ int mlr_vasprintf_stk(char** out, const char* raw_fmt, void* stk) {
     return r;
 }
 
+int mlr_vasprintf_l_stk(char** out, void*, const char* fmt, void* stk) { return mlr_vasprintf_stk(out, fmt, stk); }
+
+int mlr_darwin_sscanf_l(const char*, void*, const char*, ...);
+int mlr_darwin_asprintf_l(char**, void*, const char*, ...);
 int mlr_darwin_printf(const char*, ...);
 int mlr_darwin_fprintf(FILE*, const char*, ...);
 int mlr_darwin_dprintf(int, const char*, ...);
@@ -909,6 +919,14 @@ __asm__(
     "mlr_darwin_sscanf:\n"
     "  mov x2, sp\n"
     "  b mlr_vsscanf_stk\n"
+    ".global mlr_darwin_sscanf_l\n"
+    "mlr_darwin_sscanf_l:\n"
+    "  mov x3, sp\n"
+    "  b mlr_vsscanf_l_stk\n"
+    ".global mlr_darwin_asprintf_l\n"
+    "mlr_darwin_asprintf_l:\n"
+    "  mov x3, sp\n"
+    "  b mlr_vasprintf_l_stk\n"
     ".global mlr_darwin_fscanf\n"
     "mlr_darwin_fscanf:\n"
     "  mov x2, sp\n"
@@ -1000,6 +1018,11 @@ int darwin_maskrune(int c, unsigned long f) {
     return (g_default_rune_locale.runetype[c] & f) != 0;
 }
 
+// The mask itself, not whether a bit of it is there: a digit's value is in it (__maskrune's own answer).
+unsigned long darwin_maskrune_l(int c, unsigned long f, void*) {
+    return c < 0 || c >= 256 ? 0 : g_default_rune_locale.runetype[c] & f;
+}
+
 int darwin_tolower(int c) { return (c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c; }
 int darwin_toupper(int c) { return (c >= 'a' && c <= 'z') ? (c - 'a' + 'A') : c; }
 
@@ -1041,11 +1064,22 @@ void darwin_assert_rtn(const char* func, const char* file, int line, const char*
 // (darwin_errno_fs.cpp). Until phase 1 a failing socket(), strtol(), fseek(), ... left the game reading a stale
 // value. ErrnoSync<fn, mode>::call clears bionic's errno, calls fn and, when the call failed by `mode` and set
 // errno, stores the translated value as the Darwin errno. Success leaves the Darwin errno alone, as Apple's libc does.
+unsigned counted_sleep(unsigned seconds) {
+    machlator::darwin::let_go();
+    machlator::darwin::WaitNote note(machlator::darwin::WaitFor::kTime);
+    return sleep(seconds);
+}
+int counted_poll(pollfd* fds, nfds_t n, int ms) {
+    machlator::darwin::let_go();
+    return poll(fds, n, ms);
+}
 int counted_usleep(useconds_t us) {
+    machlator::darwin::let_go();
     machlator::darwin::WaitNote note(machlator::darwin::WaitFor::kTime);
     return usleep(us);
 }
 int counted_nanosleep(const timespec* want, timespec* left) {
+    machlator::darwin::let_go();
     machlator::darwin::WaitNote note(machlator::darwin::WaitFor::kTime);
     return nanosleep(want, left);
 }
@@ -1238,6 +1272,7 @@ void darwin_perror(const char* s) {
 // pthread calls that return an error number: the number is translated (Linux EAGAIN 11 is Darwin EDEADLK).
 // The game's pthread_t is a handle of darwin_threads.cpp (guest_pthread.hpp).
 int darwin_pthread_join(pthread_t th, void** ret) {
+    machlator::darwin::let_go();
     MLR_LOGI("MLR_CRT", "pthread_join(th=%p)", reinterpret_cast<void*>(th));
     return darwin_pthread_join_handle(th, ret);
 }
@@ -1350,6 +1385,7 @@ const char* g_sys_signame[32] = {
 // (nullptr) crashed Unity Mono games at start (Floppy Knights 2.0.5: strcmp in libc on the first string
 // conversion). The answer matches nl_langinfo(CODESET).
 extern "C" const char* darwin_locale_charset() { return "UTF-8"; }
+extern "C" char* darwin_if_indextoname(unsigned index, char* name);  // darwin_sysctl_env.cpp
 // Darwin's getc_unlocked / putc_unlocked are macros on the FILE itself: _p, _r and _w (offsets 0, 8, 12; _lbfsize 40)
 // and, when the buffer runs out, a call to __srget / __swbuf. A game's FILE* is bionic's, which has the same first
 // fields and whose own getc_unlocked / putc_unlocked work on them the same way, so the two calls hand on to those (the
@@ -1755,7 +1791,6 @@ uint32_t g_mach_task_self = 0x103u;
 FILE* g_stdinp = nullptr;
 FILE* g_stdoutp = nullptr;
 FILE* g_stderrp = nullptr;
-fenv_t g_fe_dfl_env{};
 
 // write_file_io_report's lines into the log (without their newline).
 void log_io_report_line(const char* s) {
@@ -1850,7 +1885,6 @@ void register_darwin_symbols(
     g_stdinp = stdin;
     g_stdoutp = stdout;
     g_stderrp = stderr;
-    fegetenv(&g_fe_dfl_env);
 
     auto reg = [&](const char* name, auto ptr) {
         resolver.register_host_library_symbol("libSystem.B.dylib", name, ::machlator::x86::host_fn(ptr));
@@ -1877,7 +1911,8 @@ void register_darwin_symbols(
     reg("___stdoutp", &g_stdoutp);
     reg("___stderrp", &g_stderrp);
     reg("__DefaultRuneLocale", &g_default_rune_locale);
-    reg("__FE_DFL_ENV", &g_fe_dfl_env);
+    reg("__FE_DFL_ENV", const_cast<fenv::Environment*>(&fenv::kDefault));
+    reg("__FE_DFL_DISABLE_DENORMS_ENV", const_cast<fenv::Environment*>(&fenv::kNoDenormals));
     reg("_mach_task_self_", &g_mach_task_self);
     // Function wrapper alongside the global variable (dlsym("mach_task_self") from JNA/OSHI).
     reg("_mach_task_self", +[]() -> uint32_t { return g_mach_task_self; });
@@ -2096,6 +2131,11 @@ void register_darwin_symbols(
         return reinterpret_cast<int (*)(char*, size_t, const char*, void*)>(&mlr_vsnprintf_stk)(out, n, fmt, args);
     });
     reg("_sscanf", &mlr_darwin_sscanf);
+    reg("_sscanf_l", &mlr_darwin_sscanf_l);
+    reg("_vsscanf_l", &mlr_vsscanf_l_stk);
+    reg("_asprintf_l", &mlr_darwin_asprintf_l);
+    reg("_vasprintf_l", &mlr_vasprintf_l_stk);
+    reg("_vswprintf_l", &mlr_vswprintf_l_stk);
     reg("_fscanf", &mlr_darwin_fscanf);
     reg("_vfscanf", &mlr_vfscanf_stk);
     reg("_vsscanf", &mlr_vsscanf_stk);
@@ -2140,6 +2180,11 @@ void register_darwin_symbols(
     reg("___maskrune", &darwin_maskrune);
     reg("___tolower", &darwin_tolower);
     reg("___toupper", &darwin_toupper);
+    // C++'s own library is built on these (libv8_libcpp of Dota 2). Letters outside ASCII are left as they are, as above.
+    reg("___maskrune_l", &darwin_maskrune_l);
+    reg("____tolower_l", +[](int c, void*) -> int { return darwin_tolower(c); });
+    reg("____toupper_l", +[](int c, void*) -> int { return darwin_toupper(c); });
+    reg("____mb_cur_max_l", +[](void*) -> int { return 4; });  // UTF-8 in every locale
     reg("___strcpy_chk", &darwin_strcpy_chk);
     reg("___strncpy_chk", &darwin_strncpy_chk);
     reg("___strcat_chk", &darwin_strcat_chk);
@@ -2238,6 +2283,45 @@ void register_darwin_symbols(
     // The locale argument is left out: multibyte text is UTF-8 in every locale here, as in a Mac's UTF-8 ones.
     reg("_wcstombs_l", +[](char* d, const wchar_t* s, size_t n, void*) -> size_t { return std::wcstombs(d, s, n); });
     reg("_mbstowcs_l", +[](wchar_t* d, const char* s, size_t n, void*) -> size_t { return std::mbstowcs(d, s, n); });
+    reg("_wctomb_l", +[](char* d, wchar_t c, void*) -> int { return std::wctomb(d, c); });
+    reg("_mbtowc_l", +[](wchar_t* d, const char* s, size_t n, void*) -> int { return std::mbtowc(d, s, n); });
+    reg("_mblen_l", +[](const char* s, size_t n, void*) -> int { return std::mblen(s, n); });
+    reg("_mbrlen", errno_synced<&std::mbrlen, Fails::kErrnoSet>);
+    reg("_mbrlen_l", +[](const char* s, size_t n, mbstate_t* ps, void*) -> size_t {
+        return errno_synced<&std::mbrlen, Fails::kErrnoSet>(s, n, ps);
+    });
+    reg("_mbrtowc_l", +[](wchar_t* d, const char* s, size_t n, mbstate_t* ps, void*) -> size_t {
+        return errno_synced<&std::mbrtowc, Fails::kErrnoSet>(d, s, n, ps);
+    });
+    reg("_wcrtomb_l", +[](char* d, wchar_t c, mbstate_t* ps, void*) -> size_t {
+        return errno_synced<&std::wcrtomb, Fails::kMinusOne>(d, c, ps);
+    });
+    reg("_mbsrtowcs_l", +[](wchar_t* d, const char** s, size_t n, mbstate_t* ps, void*) -> size_t {
+        return errno_synced<&std::mbsrtowcs, Fails::kMinusOne>(d, s, n, ps);
+    });
+    reg("_wcsrtombs_l", +[](char* d, const wchar_t** s, size_t n, mbstate_t* ps, void*) -> size_t {
+        return errno_synced<&std::wcsrtombs, Fails::kMinusOne>(d, s, n, ps);
+    });
+    reg("_mbsnrtowcs_l", +[](wchar_t* d, const char** s, size_t from, size_t n, mbstate_t* ps, void*) -> size_t {
+        return errno_synced<&::mbsnrtowcs, Fails::kMinusOne>(d, s, from, n, ps);
+    });
+    reg("_wcsnrtombs_l", +[](char* d, const wchar_t** s, size_t from, size_t n, mbstate_t* ps, void*) -> size_t {
+        return errno_synced<&::wcsnrtombs, Fails::kMinusOne>(d, s, from, n, ps);
+    });
+    reg("_btowc_l", +[](int c, void*) -> wint_t { return std::btowc(c); });
+    reg("_wctob_l", +[](wint_t c, void*) -> int { return std::wctob(c); });
+    // Not null: a locale the program made (guest_newlocale), or LC_GLOBAL_LOCALE, which is the same number in both systems.
+    reg("_strcoll_l", +[](const char* a, const char* b, locale_t l) -> int { return l ? ::strcoll_l(a, b, l) : std::strcoll(a, b); });
+    reg("_wcscoll_l", +[](const wchar_t* a, const wchar_t* b, locale_t l) -> int {
+        return l ? ::wcscoll_l(a, b, l) : std::wcscoll(a, b);
+    });
+    reg("_wcsxfrm", &std::wcsxfrm);
+    reg("_wcsxfrm_l", +[](wchar_t* d, const wchar_t* s, size_t n, locale_t l) -> size_t {
+        return l ? ::wcsxfrm_l(d, s, n, l) : std::wcsxfrm(d, s, n);
+    });
+    reg("_strftime_l", +[](char* d, size_t n, const char* format, const tm* t, locale_t l) -> size_t {
+        return l ? ::strftime_l(d, n, format, t, l) : std::strftime(d, n, format, t);
+    });
     reg("_wmemset", &std::wmemset);
     reg("_wmemmove", &std::wmemmove);
     reg("_wcsncat", &std::wcsncat);
@@ -2301,6 +2385,7 @@ void register_darwin_symbols(
     reg("_freelocale", errno_synced<&guest_freelocale, Fails::kMinusOne>);
     reg("_uselocale", &uselocale);  // LC_GLOBAL_LOCALE is -1 in both systems
     reg("_localeconv", &localeconv);
+    reg("_localeconv_l", +[](void*) -> lconv* { return ::localeconv(); });
     reg("_abort", &std::abort);
     reg("_exit", +[](int code) {
         end_fork_child_on_exit("exit", code);  // the child's part of a fork ends here, the process does not
@@ -2388,7 +2473,7 @@ void register_darwin_symbols(
     reg("_getegid", &getegid);
     reg("_getpwuid_r", &darwin_getpwuid_r);
     reg("_getlogin", &darwin_getlogin);
-    reg("_sleep", &sleep);
+    reg("_sleep", &counted_sleep);
     reg("_usleep", errno_synced<&counted_usleep, Fails::kMinusOne>);
     reg("_nanosleep", errno_synced<&counted_nanosleep, Fails::kMinusOne>);
     reg("_time", errno_synced<&std::time, Fails::kMinusOne>);
@@ -2486,11 +2571,11 @@ void register_darwin_symbols(
     reg("___udivti3", +[](unsigned __int128 a, unsigned __int128 b) -> unsigned __int128 { return b ? (a / b) : 0; });
     reg("___floattidf", +[](__int128 a) -> double { return static_cast<double>(a); });
 #endif
-    reg("_fegetenv", &fegetenv);
-    reg("_fesetenv", &fesetenv);
+    reg("_fegetenv", &fenv::get);
+    reg("_fesetenv", &fenv::set);
     // Control (Northlight, 0.1.58 log 150033): libm and libc functions the UE games never imported (their compilers
-    // inline them). Same signatures and value layouts on both systems. The arm64 FPCR / FPSR bits behind FE_* rounding
-    // modes and exception flags are the architecture's, so Darwin's constants equal Bionic's.
+    // inline them). Same signatures and value layouts on both systems. The exception flags are the FPSR's own bits on both;
+    // the rounding modes are not the same numbers (darwin_fenv.hpp).
     reg("_ceil", static_cast<double (*)(double)>(&std::ceil));
     reg("_ceilf", &std::ceilf);
     reg("_floor", static_cast<double (*)(double)>(&std::floor));
@@ -2568,10 +2653,21 @@ void register_darwin_symbols(
     reg("___isnormald", +[](double x) -> int { return std::isnormal(x) ? 1 : 0; });
     reg("___isnormalf", +[](float x) -> int { return std::isnormal(x) ? 1 : 0; });
     reg("_feclearexcept", &feclearexcept);
-    reg("_feholdexcept", &feholdexcept);
+    reg("_feholdexcept", &fenv::hold);
     reg("_fetestexcept", &fetestexcept);
-    reg("_fegetround", &fegetround);
-    reg("_fesetround", &fesetround);
+    reg("_fegetround", &fenv::rounding);
+    reg("_fesetround", &fenv::set_rounding);
+    // A Mac's fexcept_t is an unsigned short, Bionic's a 32-bit number. The flags themselves are the processor's.
+    reg("_fegetexceptflag", +[](unsigned short* flags, int which) -> int {
+        *flags = static_cast<unsigned short>(fetestexcept(which));
+        return 0;
+    });
+    reg("_fesetexceptflag", +[](const unsigned short* flags, int which) -> int {
+        const fexcept_t f = *flags;
+        return fesetexceptflag(&f, which);
+    });
+    reg("_feraiseexcept", &feraiseexcept);
+    reg("_feupdateenv", &fenv::update);
 #if defined(__SIZEOF_INT128__)
     reg("___divti3", +[](__int128 a, __int128 b) -> __int128 { return b ? (a / b) : 0; });
 #endif
@@ -2579,6 +2675,8 @@ void register_darwin_symbols(
     reg("_rand_r", &rand_r);
     reg("_random", &random);
     reg("_srandom", &srandom);
+    reg("_initstate", &::initstate);
+    reg("_setstate", +[](char* state) -> char* { return ::setstate(state); });
     reg("_srand", &std::srand);
     reg("_srandomdev", +[]() { uint32_t s = arc4random(); srandom(s); });
     reg("_putchar", &std::putchar);
@@ -2642,6 +2740,7 @@ void register_darwin_symbols(
     });
     reg("_strlcat", +[](char* d, const char* s, size_t n) -> size_t { return strlcat(d, s, n); });
     reg("_strcoll", +[](const char* a, const char* b) -> int { return std::strcoll(a, b); });
+    reg("_strxfrm", +[](char* to, const char* from, size_t n) -> size_t { return std::strxfrm(to, from, n); });
     reg("_strtoumax", errno_synced<&std::strtoumax, Fails::kErrnoSet>);
     reg("_lldiv", +[](long long a, long long b) -> std::lldiv_t { return std::lldiv(a, b); });
     // memset_pattern4: fills len bytes with the 4-byte pattern, the last copy cut short.
@@ -2742,6 +2841,9 @@ void register_darwin_symbols(
     reg("_pthread_mutex_unlock", &darwin_pthread_mutex_unlock);
     reg("_pthread_condattr_init", &darwin_pthread_condattr_init);
     reg("_pthread_condattr_destroy", &darwin_pthread_condattr_destroy);
+    reg("_pthread_condattr_setpshared", +[](DarwinPthreadCondAttr* attr, int shared) -> int {  // as for a mutex
+        return attr && (shared == 1 || shared == 2) ? 0 : 22;  // EINVAL
+    });
     reg("_pthread_cond_init", &darwin_pthread_cond_init);
     reg("_pthread_cond_destroy", &darwin_pthread_cond_destroy);
     reg("_pthread_cond_wait", &darwin_pthread_cond_wait);
@@ -2840,6 +2942,7 @@ void register_darwin_symbols(
         };
         static Contexts contexts;
         reg("_dispatch_set_context", +[](void* obj, void* context) {
+            darwin_dispatch_source_set_context(obj, context);  // a source's own functions get it
             std::lock_guard lock(contexts.mtx);
             contexts.map[obj] = context;
         });
@@ -2866,6 +2969,7 @@ void register_darwin_symbols(
     reg("_dispatch_source_set_event_handler", &darwin_dispatch_source_set_event_handler);
     reg("_dispatch_source_set_event_handler_f", &darwin_dispatch_source_set_event_handler_f);
     reg("_dispatch_source_set_cancel_handler", &darwin_dispatch_source_set_cancel_handler);
+    reg("_dispatch_source_set_cancel_handler_f", &darwin_dispatch_source_set_cancel_handler_f);
     reg("_dispatch_source_cancel", &darwin_dispatch_source_cancel);
     reg("_dispatch_source_testcancel", &darwin_dispatch_source_testcancel);
     reg("_dispatch_source_get_data", &darwin_dispatch_source_get_data);
@@ -2997,6 +3101,7 @@ void register_darwin_symbols(
     // struct timeval has a 32-bit tv_usec on macOS (the four bytes after it are padding, anything may be there), and
     // select leaves it as it was; fd_set is laid out the same.
     static const auto darwin_select = +[](int n, fd_set* r, fd_set* w, fd_set* e, const void* darwin_tv) -> int {
+        machlator::darwin::let_go();
         struct DarwinTimeval {
             int64_t sec;
             int32_t usec;
@@ -3025,7 +3130,7 @@ void register_darwin_symbols(
     reg("_recv", errno_synced<&recv, Fails::kMinusOne>);
     reg("_recvfrom", errno_synced<&recvfrom, Fails::kMinusOne>);
     reg("_shutdown", errno_synced<&shutdown, Fails::kMinusOne>);
-    reg("_poll", errno_synced<&poll, Fails::kMinusOne>);
+    reg("_poll", errno_synced<&counted_poll, Fails::kMinusOne>);
     reg("_getaddrinfo", &getaddrinfo);  // EAI_* codes are returned (bionic uses the BSD numbers Darwin has)
     reg("_freeaddrinfo", &freeaddrinfo);
     reg("_gethostname", errno_synced<&gethostname, Fails::kMinusOne>);
@@ -3033,10 +3138,9 @@ void register_darwin_symbols(
     reg("_inet_ntop", errno_synced<&darwin_inet_ntop, Fails::kNull>);
     // Imports left unresolved in the Hollow Knight: Silksong log of 2026-12-13 (GOG Galaxy's libGalaxy.dylib, Mono's
     // libmono-native.dylib, UnityPlayer) that bionic has with the same arguments and meaning: an in_addr is four bytes
-    // in a register on both sides, an interface index and a name buffer of IF_NAMESIZE (16) are the same, sync takes
-    // nothing. getline's buffer is malloc's, which the game frees with the same free.
+    // in a register on both sides, sync takes nothing. getline's buffer is malloc's, which the game frees with the same free.
     reg("_inet_ntoa", &inet_ntoa);
-    reg("_if_indextoname", errno_synced<&if_indextoname, Fails::kNull>);
+    reg("_if_indextoname", &darwin_if_indextoname);
     reg("_getdomainname", errno_synced<&getdomainname, Fails::kMinusOne>);
     reg("_getline", errno_synced<&getline, Fails::kMinusOne>);
     reg("_sync", &sync);
@@ -3087,6 +3191,7 @@ void register_darwin_symbols(
     reg("_mktemp", &darwin_mktemp);
     // Locale, strings, conversion.
     reg("_nl_langinfo", &darwin_nl_langinfo);
+    reg("_nl_langinfo_l", +[](int item, void*) -> const char* { return darwin_nl_langinfo(item); });
     reg("_locale_charset", &darwin_locale_charset);  // libiconv; Mono g_get_charset (Floppy Knights)
     reg("___srget", &darwin___srget);  // Darwin's getc_unlocked macro (Ren'Py's Python)
     reg("___swbuf", &darwin___swbuf);  // Darwin's putc_unlocked macro

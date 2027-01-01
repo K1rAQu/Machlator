@@ -276,7 +276,7 @@ std::string fill_programs(const std::string& table, const std::string& resources
 }
 
 LaunchPlan plan_launch(const std::string& contents, const std::string& home,
-                       const std::function<const char*(const char*)>& get) {
+                       const std::function<const char*(const char*)>& get, uint64_t ram_bytes) {
     LaunchPlan p;
     const std::string res = contents + "/Resources", dm = res + "/dm";
     const std::string plist = read_text(contents + "/Info.plist");
@@ -398,6 +398,17 @@ LaunchPlan plan_launch(const std::string& contents, const std::string& home,
     vars.set("DM_NVN_SUB_MERGE", "0");
     // Gives back what no frame needs at the first warning, as on an iPhone: a phone has no swap to speak of.
     vars.set("DM_NVN_MEM_PRESSURE", "1");
+    // A Switch 2 game of the RE Engine sizes its GPU pool, and with it what it keeps of its textures, by the room for mappings:
+    // 6.9 GB of a Mac's 128. Resident Evil Requiem has 5.5 GB mapped in its first streets there, and was ended for memory on a
+    // phone with 12 GB while they loaded (2026-12-31). With 8 GB of room the program gives it 3.6 GB for the GPU and 4.1 GB for
+    // the rest. Less does not do: with 6.25 GB (2.8 and 3.2) the game's own allocator gave up in the scene before the streets
+    // and the game ended itself (log of 2027-01-01, 011251). The title and the pack's name are those of a Switch 2 (0400...)
+    // and of the engine.
+    constexpr uint64_t kSmallPhone = 14ULL << 30;  // one with 16 GB has some 15.2
+    if (ram_bytes != 0 && ram_bytes < kSmallPhone && p.title.rfind("0400", 0) == 0 &&
+        game::xml_plist_string(plist, "DMRomfsMarker") == "re_chunk_000.pak") {
+        vars.set("DM_ALIAS_SIZE", "0x200000000");
+    }
     p.ok = true;
     return p;
 }

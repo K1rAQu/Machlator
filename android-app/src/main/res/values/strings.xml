@@ -161,6 +161,16 @@
     <string name="free_game_add">Add to account</string>
     <string name="free_game_not_added">Steam did not add %1$s to your account: %2$s</string>
     <string name="free_game_to_account">%1$s is free on Steam, but it is not on your account yet. Machlator will add it there, as the Install button of Steam does, and then download it.</string>
+    <string name="intel32_can_be_tried">Such games can be tried: Settings → Games for Intel Macs → 32-bit games.</string>
+    <string name="intel32_is_off">An old 32-bit program: such games are switched off in the settings</string>
+    <string name="intel32_note">An old program with 32-bit code for Intel Macs, which new Macs do not run either: its code is translated while it runs. This support is new, and the game may not start.</string>
+    <string name="intel32_store_mark">32-bit, for old Intel Macs: the code is translated, experimental</string>
+    <string name="intel32_switch">32-bit games (experimental)</string>
+    <string name="intel32_switch_note">Also shows and starts old games that have only 32-bit code for Intel Macs. New Macs do not run them either. This support is new: many of them will not start yet.</string>
+    <string name="intel32_verdict">32-bit, experimental</string>
+    <string name="list_part_intel32">32-bit, for old Intel Macs, experimental</string>
+    <string name="store_program_32_bit_off">Checked just now: the store\'s file %1$s is an old 32-bit program (%2$s). Such games are switched off: Settings → Games for Intel Macs → 32-bit games.</string>
+    <string name="switch_x86_32_log">Writes into the log which functions of macOS a 32-bit game asks for and what it does not get. For a game that does not start.</string>
     <string name="intel_can_be_tried">Such games can be tried: Settings → Games for Intel Macs.</string>
     <string name="intel_games">Games for Intel Macs</string>
     <string name="intel_note">Built for Intel Macs only: its code is translated while it runs. This is experimental.</string>
@@ -172,6 +182,11 @@
     <string name="intel_speed_note">Runs the same tasks as the phone\'s own code and as Intel code. Takes about 20 seconds.</string>
     <string name="intel_speed_running">Measuring…</string>
     <string name="intel_speed_start">Start</string>
+    <string name="list_part_native">For Apple silicon</string>
+    <string name="list_part_intel">For Intel Macs, experimental</string>
+    <string name="list_part_not_known">Not known whether they run</string>
+    <string name="list_part_not_here">Will not run here</string>
+    <string name="old_32_bit_program_will_not_run">An old 32-bit program: will not run here</string>
     <string name="intel_store_mark">For Intel Macs: the code is translated, experimental</string>
     <string name="intel_switch">Games for Intel Macs (experimental)</string>
     <string name="intel_switch_note">Shows and starts games that were built only for Intel Macs. Their code is translated while they run, so they are slower, and some will not start. Games for Apple silicon run as before.</string>
@@ -199,9 +214,15 @@
     <string name="switch_shaders_ahead">Games packed by nxnative: a shader is compiled as soon as the game has loaded it, before anything is drawn with it. \"0\" = only at the first draw, and the picture waits for it.</string>
     <string name="switch_shaders_steady">Games packed by nxnative: shaders compiled ahead go one or two at a time and stay off the fastest cores, so the phone heats up less. \"0\" = up to four at once on any core.</string>
     <string name="switch_limit_at_present">Games packed by nxnative: the frame rate limit is held where the picture is shown, for even frames. \"0\" = held where the game asks for the next picture, as before.</string>
+    <string name="switch_pool_objects">All games: strings, numbers, lists and data made for one call are freed after use, as on a Mac. \"0\" = they stay until the game ends and memory grows. Untick if a game began to crash, and compare.</string>
+    <string name="switch_frame_first">All games: where the threads that write the GPU\'s commands have to wait for a processor core, they go before the game\'s other threads. \"0\" = all of them wait alike. Untick and compare the frame rate.</string>
+    <string name="switch_freed_objects">For finding a crash: writes to the log which freed string, list or number a game still uses. Takes more memory.</string>
     <string name="switch_factory_objects">Games packed by nxnative: files, texts and shader descriptions the runtime has read for the game are freed after use. \"0\" = they stay in memory until the game ends.</string>
     <string name="switch_fetch_readers">On by default, Turnip only: in games whose shaders read back the frame they are drawing (Sniper Elite 4, Paralives, Saleblazers), only the draws that read it wait for the drawing before them. Without the tick every draw of such a pass does, as up to 0.6.51, which is slower. Untick if light, sky or objects look wrong, and compare. Has no effect in other games.</string>
     <string name="switch_gl_wait">On by default, for OpenGL games: the game goes on with its next frame while the graphics chip is still drawing this one. Without the tick it waits for the chip at the end of every frame, as up to 0.6.62, which is slower. Untick if the picture flickers or shows parts of an older frame.</string>
+    <string name="switch_gl_keep">OpenGL games whose threads take turns with one context (the Mac versions by Feral Interactive): a thread that works alone keeps it between its turns instead of giving it back thousands of times a frame. \"0\" = given back each time, as up to 0.6.75. Untick if such a game hangs or draws wrongly.</string>
+    <string name="switch_feral_turns">Intel games by Feral Interactive on OpenGL (Sleeping Dogs, Deus Ex: Mankind Divided): the runtime takes the OpenGL context for each call of their Direct3D in one step, where the game itself makes ten calls. \"0\" = by the game\'s own code. Untick if such a game hangs or draws wrongly.</string>
+    <string name="switch_hold_clock">All games the processor holds back, on phones that do not let an app raise its clock (Oppo and others): when threads of the game wait for each other in turn, the system lowers the clock and everything gets slower. The runtime fills the idle time of two cores so that the clock stays up, turns it off and on for half a minute and keeps it only if frames are shorter with it; off when the phone is hot. It takes a little more power. \"0\" = never. Untick and compare the frame rate and the heat.</string>
     <string name="switch_mesh_shaders">On by default: what a game draws with mesh shaders (grass, leaves, ground in some games) goes through the graphics driver\'s own mesh shaders, if it offers VK_EXT_mesh_shader. \"0\" = it is worked out by compute shaders, as on drivers without them (see MACHLATOR_MESH_FALLBACK).</string>
     <string name="switch_mesh_fallback">On by default: where the graphics driver has no mesh shaders (VK_EXT_mesh_shader), or MACHLATOR_MESH_SHADERS is \"0\", what a game draws with them is worked out by compute shaders in front of the render pass. \"0\" = those draws are left out, as up to 0.6.10.</string>
     <string name="switch_metal4_scaler">Games packed by nxnative whose settings ask for MetalFX: the picture is enlarged by MetalFX. \"0\" = the game does not find it and enlarges the picture its own way.</string>
@@ -234,6 +255,7 @@
     <string name="switch_x86_order">Memory accesses of the game\'s translated code are not kept in order. Faster, but the game may crash or hang.</string>
     <string name="switch_x86_store">The game\'s code is translated anew at every start, and nothing of it is stored. To find out whether stored code is to blame for an error.</string>
     <string name="switch_x86_tier">The busiest parts of the game\'s translated code are not brought together. To compare the speed, or if a game has begun to crash.</string>
+    <string name="switch_x86_loads">Memory reads of the game\'s translated code as they were up to 0.6.77. To compare the speed on phones with a Cortex-X3, X4, X925 or C1 core; other phones see no difference.</string>
     <string name="translated_code_ask">Delete the translated code?</string>
     <string name="translated_code_delete">Delete translated code</string>
     <string name="translated_code_deleted">Translated code deleted</string>
@@ -1468,7 +1490,7 @@
     <string name="show_for_editing">Show in the editor</string>
     <string name="show_for_editing_note">Only the controls that are on screen in the game, or in its menus.</string>
     <string name="show_more_lines">Show more</string>
-    <string name="show_only_games_that_run_here">Show only games that run here (ARM64)</string>
+    <string name="show_only_games_that_run_here">Show only games that may run here</string>
     <string name="show_the_code">Show the code</string>
     <string name="show_their_tiles">Show their tiles</string>
     <string name="sign_in">%1$s sign-in</string>
@@ -1643,7 +1665,7 @@
     <string name="that_did_not_work">That did not work</string>
     <string name="the_account_has_no_add_ons">The account has no add-ons for this game, and the game has no language packs.</string>
     <string name="the_account_has_no_games_for">The account has no games for Mac.</string>
-    <string name="the_account_has_no_games_with">The account has no games with an arm64 Mac build.</string>
+    <string name="the_account_has_no_games_with">The account has no games that may run here.</string>
     <string name="the_account_has_no_licence_for">The account has no licence for the Mac files of this game</string>
     <string name="the_account_has_no_licence_for_2">The account has no licence for the Mac files of this game.</string>
     <string name="the_app_cannot_write_there">the app cannot write there</string>

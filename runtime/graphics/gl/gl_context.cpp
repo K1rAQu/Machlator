@@ -33,6 +33,7 @@
 #include "../../objc/objc_runtime.hpp"
 #include "../metal/metal_api.hpp"
 #include "../metal/metal_runtime_program.hpp"
+#include "gl_answers.hpp"
 #include "gl_api.hpp"
 #include "gl_frame_shot.hpp"
 #include "gl_frames.hpp"
@@ -132,31 +133,47 @@ struct Presenter {
     bool failed = false;  // logged once, not tried again until the drawable changes
 };
 
+// The contexts that share objects.
+struct Group {
+    std::atomic<int32_t> current{0};          // how many of them threads have current, helpers too
+    std::atomic<const void*> last{nullptr};   // the last one that became current
+    std::atomic<int64_t> changed_ns{0};       // when that was another one than before (turn_ns)
+};
+
 struct Context {
     std::atomic<int32_t> refs{1};
     PixelFormat* pf = nullptr;  // retained
     EGLConfig config = nullptr;
-    EGLContext egl_context = nullptr;  // changes hands in take_over
-    std::shared_ptr<char> group;       // one for all contexts that share objects (current_share_group)
-    std::recursive_mutex game_lock;  // CGLLockContext: the game's own lock, nothing of the runtime takes it
+    std::atomic<EGLContext> egl_context{nullptr};  // changes hands in take_over
+    std::shared_ptr<Group> group;      // one for all contexts that share objects (current_share_group)
+    std::mutex game_lock;  // CGLLockContext: the game's own lock, nothing of the runtime takes it; lock_owner may take it again
     std::atomic<pthread_t> lock_owner{};  // the thread that has it; 0: none
     uint32_t lock_depth = 0;              // that thread's
     std::atomic<int32_t> helpers{0};  // threads that have it current through a helper (make_current)
     std::atomic<bool> shown{false};   // a frame was given to be shown
     std::mutex mtx;                  // the fields below
     void* view = nullptr;            // NSView (AppKit keeps no reference)
-    EGLSurface pbuffer = nullptr;
+    std::atomic<EGLSurface> pbuffer{nullptr};
     uint32_t width = 0, height = 0;
     uint32_t failed_w = 0, failed_h = 0;  // the size no pbuffer could be made for (not tried again)
     uint32_t drawable_serial = 0;         // bumped by setView: and each new pbuffer: the presenter is made again
     bool bound = false;
     bool errors_reported = false;  // report_gl_errors was called
     pthread_t bound_thread{};
-    EGLSurface bound_surface = nullptr;  // what is current with it on bound_thread
+    std::atomic<EGLSurface> bound_surface{nullptr};  // what is current with it on bound_thread
     std::condition_variable left;        // bound_thread has left it, or waits for the game's lock with it
-    bool left_after_lock = false;        // the threads leave it after CGLUnlockContext (wait_until_left)
-    bool kept_after_lock = false;        // one did not
+    std::atomic<bool> left_after_lock{false};  // the threads leave it after CGLUnlockContext (wait_until_left)
+    std::atomic<bool> kept_after_lock{false};  // one did not
     bool holder_waits = false;           // bound_thread is in CGLLockContext
+    // What a parked turn reads and writes without the lock (park, take_parked), on bound_thread alone except for `wanted`.
+    std::atomic<bool> parked{false};     // the program has left it on bound_thread, EGL has not been told (park)
+    std::atomic<int32_t> wanted{0};      // threads that wait for bound_thread to leave it
+    uint32_t turns_alone = 0;            // one thread's turns in a row
+    std::atomic<uint32_t> turns_parked{0};  // for log_turns
+    bool may_park = false;               // set once, in new_context
+    pthread_t last_thread{};             // the one that had it last
+    std::atomic<int64_t> no_park_until_ns{0};  // another thread had to wait long for a parked one (turn_ns)
+    std::atomic<int64_t> flushed_ns{0};  // hand_over's last flush (turn_ns)
     int32_t swap_interval = 1;
     int32_t opacity = 1;
     void* ns = nullptr;  // its NSOpenGLContext, if any (not retained: the object owns the context)
@@ -172,7 +189,35 @@ struct Mine {
 };
 thread_local Mine t_mine;
 thread_local const Context* t_unlocked = nullptr;  // the context this thread has left the game's lock of last (put_down)
+thread_local Context* t_parked = nullptr;          // t_mine is still this one's, although t_current is none (park)
 pthread_key_t g_thread_key;
+
+// Another thread's waits for a parked context (log_turns).
+std::atomic<uint32_t> g_parked_waits{0};
+std::atomic<int64_t> g_parked_longest_ns{0};
+
+int64_t mono_ns() {
+    timespec t{};
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return int64_t{t.tv_sec} * 1'000'000'000 + t.tv_nsec;
+}
+
+// The clock of the turns, read thousands of times a frame: the processor's counter itself. clock_gettime waits for everything
+// before it first (isb), 0.1 us on a phone. Only to be compared with itself.
+#if defined(__aarch64__)
+const uint64_t g_tick_ns = [] {  // nanoseconds a tick, << 32
+    uint64_t hz = 0;
+    asm("mrs %0, cntfrq_el0" : "=r"(hz));
+    return (uint64_t{1'000'000'000} << 32) / (hz ? hz : 1'000'000'000);
+}();
+int64_t turn_ns() {
+    uint64_t ticks = 0;
+    asm volatile("mrs %0, cntvct_el0" : "=r"(ticks));
+    return static_cast<int64_t>(static_cast<unsigned __int128>(ticks) * g_tick_ns >> 32);
+}
+#else
+int64_t turn_ns() { return mono_ns(); }
+#endif
 
 std::mutex g_tables_mtx;
 std::unordered_map<const void*, PixelFormat*> g_ns_formats;  // NSOpenGLPixelFormat -> its pixel format
@@ -310,6 +355,9 @@ EGLContext new_egl_context(const Egl* e, const PixelFormat* pf, EGLConfig cfg, E
     } else {
         attrs = {EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT};
     }
+    if (e->flush_control) {
+        attrs.insert(attrs.end(), {EGL_CONTEXT_RELEASE_BEHAVIOR_KHR, EGL_CONTEXT_RELEASE_BEHAVIOR_NONE_KHR});  // hand_over
+    }
     attrs.push_back(EGL_NONE);
     e->BindAPI(EGL_OPENGL_API);  // per thread
     return e->CreateContext(e->dpy, cfg, share, attrs.data());
@@ -341,7 +389,12 @@ Context* new_context(PixelFormat* pf, Context* share, CGLError& err) {
     pf->refs.fetch_add(1, std::memory_order_relaxed);
     c->config = cfg;
     c->egl_context = ctx;
-    c->group = share ? share->group : std::make_shared<char>();
+    static const bool s_keep = [] {
+        const char* const v = std::getenv("MACHLATOR_GL_KEEP");  // Debug, Runtime switches
+        return !(v && std::strcmp(v, "0") == 0);
+    }();
+    c->may_park = s_keep && e->flush_control;
+    c->group = share ? share->group : std::make_shared<Group>();
     EGLint bits[7] = {};
     constexpr EGLint kSizes[7] = {EGL_RED_SIZE, EGL_GREEN_SIZE, EGL_BLUE_SIZE, EGL_ALPHA_SIZE, EGL_DEPTH_SIZE, EGL_STENCIL_SIZE,
                                   EGL_SAMPLES};
@@ -437,18 +490,119 @@ void wait_until_left(Context* c, std::unique_lock<std::mutex>& lock) {
     if (c->kept_after_lock || !pthread_equal(c->lock_owner.load(std::memory_order_relaxed), pthread_self())) return;
     darwin::WaitNote note(darwin::WaitFor::kPicture);
     const auto most = std::chrono::milliseconds(c->left_after_lock ? 5000 : 250);
-    if (c->left.wait_for(lock, most, [c] { return !c->bound || c->holder_waits; }) && !c->bound) return;
+    ++c->wanted;
+    const bool left = c->left.wait_for(lock, most, [c] { return !c->bound || c->holder_waits; }) && !c->bound;
+    --c->wanted;
+    if (left) return;
+    if (c->parked) {  // left on that thread a moment before this one came, which goes on without a call here
+        c->no_park_until_ns = INT64_MAX;
+        MLR_LOGW(kTag, "Context %p: the thread that left it as this one came did not give it up in 5 s: not kept on threads any more",
+                 static_cast<void*>(c));
+        return;
+    }
     c->kept_after_lock = true;
     MLR_LOGI(kTag, "Context %p: the thread before keeps it after CGLUnlockContext: each works with a state of its own",
              static_cast<void*>(c));
 }
 
+// The context is another thread's that the program has left it on (park): that thread gives it up at its next call here or
+// before it sleeps. One that works for long without either is not left with a context for a while.
+void wait_for_parked(Context* c, std::unique_lock<std::mutex>& lock) {
+    darwin::WaitNote note(darwin::WaitFor::kPicture);
+    constexpr int64_t kLong = 20'000'000, kPause = 5'000'000'000;
+    const pthread_t from = c->bound_thread;
+    const int64_t began = turn_ns();
+    ++c->wanted;
+    const bool left =
+        c->left.wait_for(lock, std::chrono::seconds(5), [&] { return !c->bound || !pthread_equal(c->bound_thread, from); });
+    --c->wanted;
+    const int64_t now = turn_ns(), took = now - began;
+    g_parked_waits.fetch_add(1, std::memory_order_relaxed);
+    if (took > g_parked_longest_ns.load(std::memory_order_relaxed)) g_parked_longest_ns.store(took, std::memory_order_relaxed);
+    if (took > kLong) c->no_park_until_ns = now + kPause;
+    if (!left) {
+        c->no_park_until_ns = INT64_MAX;
+        MLR_LOGW(kTag, "Context %p: the thread the program has left it on did not give it up in 5 s: not kept on threads any more",
+                 static_cast<void*>(c));
+    }
+}
+
+std::atomic<uint32_t> g_left{0}, g_left_flushed{0};  // hand_over's, for log_turns
+
+// This thread is one of those that take turns with `c` (wait_until_left).
+bool takes_turns(const Context* c, const Mine& had) {
+    constexpr auto kNow = std::memory_order_relaxed;
+    return had.context == c->egl_context.load(kNow) && t_unlocked == c && c->left_after_lock.load(kNow) && !c->kept_after_lock.load(kNow);
+}
+// Whether to send the commands off now (hand_over says why not each time); it counts as done.
+bool flush_due(Context* c, bool turns, int64_t now) {
+    constexpr int64_t kEvery = 5'000'000, kAlone = 1'000'000'000;
+    const Group& g = *c->group;
+    if (turns && g.current.load(std::memory_order_acquire) <= 1 &&
+        now - g.changed_ns.load(std::memory_order_relaxed) > kAlone && now - c->flushed_ns.load(std::memory_order_relaxed) < kEvery) {
+        return false;
+    }
+    c->flushed_ns.store(now, std::memory_order_relaxed);
+    return true;
+}
+
+// This thread is about to leave what it has for `c`, which is current here: its commands go to the GPU, so that the other
+// contexts have what it made. EGL would do it each time. Threads that take turns with one context (wait_until_left) leave it
+// after every few calls, more than a thousand times in a frame of Sleeping Dogs, and a flush is a submission: 1.5 - 2.5 s a
+// frame with the GPU 0 % busy. The next one has the same context, whose commands stay in order without it, as on a Mac. So
+// there it is done from time to time only: the GPU has work meanwhile, and a program that asks for a fence without a flush
+// gets its answer. While another context of the group is in use it is done each time.
+void hand_over(const Egl* e, Context* c, const Mine& had) {
+    if (!e->flush_control || !had.context) return;
+    g_left.fetch_add(1, std::memory_order_relaxed);
+    if (!flush_due(c, takes_turns(c, had), turn_ns())) return;
+    g_left_flushed.fetch_add(1, std::memory_order_relaxed);
+    e->Flush();
+}
+
+// The program leaves `c` on this thread, and nearly always the same thread takes it again a few microseconds later: a level of
+// Sleeping Dogs does so 8000 times a frame, for each call of the Direct3D it was written for. Each time EGL and Mesa bind the
+// framebuffers anew and the next draw sets them again. So with a thread that has had many turns in a row the context stays as it
+// is, and only the program is told that there is none. EGL can take a context from no other thread than the one that has it: that
+// one gives it up (leave_parked) at its next call here if somebody waits for it (Context::wanted), when it asks for a lock or a
+// context somebody else has, and before it sleeps or stands in line for anything (darwin::let_go).
+//
+// All of it happens thousands of times a frame, so nothing is locked here. This thread is the one EGL has the context on, and
+// Context::bound, which says so to the others, does not change: a thread that asks meanwhile waits as before, `wanted` is
+// seen at the next turn at the latest.
+bool park(Context* c) {
+    constexpr uint32_t kAlone = 64;
+    constexpr auto kNow = std::memory_order_relaxed;
+    if (!c->may_park || c->helpers.load(kNow) > 0 || !takes_turns(c, t_mine) || c->turns_alone < kAlone || c->wanted.load(kNow) > 0) return false;
+    const int64_t now = turn_ns();
+    if (now < c->no_park_until_ns.load(kNow)) return false;
+    c->parked.store(true, std::memory_order_release);
+    c->turns_parked.store(c->turns_parked.load(kNow) + 1, kNow);
+    if (flush_due(c, true, now)) {
+        g_left_flushed.fetch_add(1, kNow);
+        egl()->Flush();
+    }
+    t_parked = c;
+    t_current = nullptr;  // the thread's reference and g_thread_key's value stay
+    darwin::set_keeps(true);
+    return true;
+}
+
+// `c` is current on this thread now, or not any more.
+void count_current(Context* c, bool here) {
+    Group& g = *c->group;
+    g.current.fetch_add(here ? 1 : -1, std::memory_order_acq_rel);
+    if (here && g.last.exchange(c, std::memory_order_relaxed) != c) g.changed_ns.store(turn_ns(), std::memory_order_relaxed);
+}
+
 // What this thread had for `c` is not current any more.
 void put_down(const Egl* e, Context* c, const Mine& had) {
+    count_current(c, false);
     {
         std::lock_guard lock(c->mtx);
         if (had.context == c->egl_context) {
             c->bound = false;
+            c->parked = false;
             c->bound_surface = nullptr;
             if (t_unlocked == c) {
                 c->left_after_lock = true;
@@ -463,6 +617,31 @@ void put_down(const Egl* e, Context* c, const Mine& had) {
     c->helpers.fetch_sub(1, std::memory_order_relaxed);
 }
 
+void leave_parked() {
+    Context* const c = std::exchange(t_parked, nullptr);
+    if (!c) return;
+    darwin::set_keeps(false);
+    const Egl* e = egl();
+    const Mine had = std::exchange(t_mine, Mine{});
+    hand_over(e, c, had);
+    e->MakeCurrent(e->dpy, nullptr, nullptr, nullptr);
+    put_down(e, c, had);
+    pthread_setspecific(g_thread_key, nullptr);
+    release_context(c);
+}
+
+// The program takes the context it left on this thread: nothing to do, unless somebody waits for it or its framebuffer 0 is
+// another one by now.
+bool take_parked(Context* c) {
+    constexpr auto kNow = std::memory_order_relaxed;
+    if (c->wanted.load(kNow) > 0 || c->bound_surface.load(kNow) != c->pbuffer.load(kNow)) return false;
+    c->parked.store(false, std::memory_order_release);
+    t_parked = nullptr;
+    t_current = c;
+    darwin::set_keeps(false);
+    return true;
+}
+
 // Makes `c` (or none) current on this thread. macOS lets two threads have one context current (they take turns under
 // CGLLockContext or a lock of their own), EGL does not: the second thread gets a helper, a context of its own that shares
 // the objects. So a game's loader threads compile shaders and fill textures and buffers through it (Divinity: Original
@@ -471,7 +650,8 @@ void put_down(const Egl* e, Context* c, const Mine& had) {
 // leaves the context current on the main thread and draws on another (ENDLESS Legend). Once the first thread has left
 // `c`, the next makeCurrent here takes the real one. Threads that take turns by CGLLockContext and leave the context after it
 // get the context itself, each in its turn (wait_until_left).
-CGLError make_current(Context* c) {
+[[gnu::noinline]] CGLError change_current(Context* c) {
+    if (c) leave_parked();
     Context* const old = t_current;
     if (!c && !old) return kCGLNoError;  // without making EGL's display: a Metal game may clear the current context
     const Egl* e = egl();
@@ -482,14 +662,16 @@ CGLError make_current(Context* c) {
         if (c) {
             std::unique_lock lock(c->mtx);
             const auto others = [c] { return c->bound && !pthread_equal(c->bound_thread, pthread_self()); };
+            if (others() && c->parked) wait_for_parked(c, lock);
             if (old != c && others()) wait_until_left(c, lock);
             helper = others();
             if (old == c && (had.context != c->egl_context ? helper : c->bound_surface == c->pbuffer)) return kCGLNoError;
             if (!helper) {
-                now = {c->egl_context, nullptr, 0, 0};
+                now = {c->egl_context.load(), nullptr, 0, 0};
                 c->bound = true;  // taken before EGL is asked: no other thread tries
-                c->bound_thread = pthread_self();
-                c->bound_surface = c->pbuffer;
+                c->turns_alone = pthread_equal(c->last_thread, pthread_self()) ? c->turns_alone + 1 : 0;
+                c->bound_thread = c->last_thread = pthread_self();
+                c->bound_surface = c->pbuffer.load();
             } else {
                 now = {new_egl_context(e, c->pf, c->config, c->egl_context), nullptr, 0, 0};
                 bool srgb = false;
@@ -513,7 +695,9 @@ CGLError make_current(Context* c) {
             std::lock_guard lock(c->mtx);
             surface = c->bound_surface;
         }
+        if (old) hand_over(e, old, had);
         if (e->MakeCurrent(e->dpy, surface, surface, now.context)) {
+            if (now.context && had.context != now.context) count_current(c, true);
             if (had.context && had.context != now.context) put_down(e, old, had);
             if (helper) {
                 c->helpers.fetch_add(1, std::memory_order_relaxed);
@@ -559,14 +743,20 @@ CGLError make_current(Context* c) {
     return kCGLNoError;
 }
 
+CGLError make_current(Context* c) {
+    if (c ? t_parked == c && take_parked(c) : t_current && park(t_current)) return kCGLNoError;
+    return change_current(c);
+}
+
 // This thread shows a frame of `c` it drew through its helper: the helper is the context from now on. What was the context
 // is the helper of the thread that has it, or goes if no thread does.
 void take_over(const Egl* e, Context* c) {
     std::lock_guard lock(c->mtx);
     if (t_mine.context == c->egl_context) return;
-    const EGLContext before = std::exchange(c->egl_context, t_mine.context);
+    const EGLContext before = c->egl_context.exchange(t_mine.context);
     if (c->pbuffer) e->DestroySurface(e->dpy, c->pbuffer);  // alive while the other thread has it current
-    c->pbuffer = c->bound_surface = std::exchange(t_mine.surface, nullptr);
+    c->bound_surface = t_mine.surface;
+    c->pbuffer = std::exchange(t_mine.surface, nullptr);
     c->width = t_mine.width;
     c->height = t_mine.height;
     c->failed_w = c->failed_h = 0;
@@ -589,10 +779,12 @@ void take_over(const Egl* e, Context* c) {
 // A thread ends with a context current: it is released, as macOS does.
 void thread_exit(void* p) {
     auto* c = static_cast<Context*>(p);
-    t_current = nullptr;  // nothing is current from here: the last release must not delete GL objects
+    t_current = t_parked = nullptr;  // nothing is current from here: the last release must not delete GL objects
+    darwin::set_keeps(false);
     const Mine had = std::exchange(t_mine, Mine{});
     const Egl* e = egl();
     if (!c || !e) return;
+    hand_over(e, c, had);
     e->MakeCurrent(e->dpy, nullptr, nullptr, nullptr);
     put_down(e, c, had);
     e->ReleaseThread();
@@ -600,6 +792,7 @@ void thread_exit(void* p) {
 }
 
 void set_view(Context* c, void* view) {
+    if (t_parked == c) leave_parked();
     bool rebind = false;
     {
         std::lock_guard lock(c->mtx);
@@ -617,12 +810,6 @@ void set_view(Context* c, void* view) {
 }
 
 // --- present ----------------------------------------------------------------------------------------------------------
-
-int64_t mono_ns() {
-    timespec t{};
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return int64_t{t.tv_sec} * 1'000'000'000 + t.tv_nsec;
-}
 
 template <typename F>
 F vkd(const char* name) {
@@ -921,6 +1108,26 @@ void log_frame_look(const Egl* e, Context* c, uint32_t n, const LinearImage& sho
     if (drawn.lit > 0 && !dark) g_frame_seen.store(true, std::memory_order_relaxed);
 }
 
+// Every 10 s in a game whose threads leave the context often: how often, and how often with a flush.
+void log_turns(Context* c) {
+    static std::atomic<int64_t> s_from{0};
+    static std::atomic<uint32_t> s_frames{0};
+    const uint32_t frames = s_frames.fetch_add(1, std::memory_order_relaxed) + 1;
+    const int64_t now = mono_ns();
+    int64_t from = s_from.load(std::memory_order_relaxed);
+    if (now - from < 10'000'000'000 || !s_from.compare_exchange_strong(from, now)) return;
+    s_frames.store(0, std::memory_order_relaxed);
+    const uint32_t parked = c->turns_parked.exchange(0, std::memory_order_relaxed);
+    const uint32_t left = g_left.exchange(0, std::memory_order_relaxed) + parked;
+    const uint32_t flushed = g_left_flushed.exchange(0, std::memory_order_relaxed);
+    const uint32_t waits = g_parked_waits.exchange(0, std::memory_order_relaxed);
+    const int64_t longest = g_parked_longest_ns.exchange(0, std::memory_order_relaxed);
+    if (!from || left < frames * 4) return;
+    MLR_LOGI(kTag, "Context turns %.1fs: a thread left its context %u times in %u frames, %u of them with a flush; %u times it "
+             "stayed with the thread, %u times another one waited for it then (%.1f ms at most)",
+             static_cast<double>(now - from) * 1e-9, left, frames, flushed, parked, waits, static_cast<double>(longest) * 1e-6);
+}
+
 // Framebuffer 0 into the next swapchain image, then the present. On the thread that has `c` current.
 void present(Context* c) {
     const Egl* e = egl();
@@ -939,6 +1146,8 @@ void present(Context* c) {
     }
     if (c->bound_surface != pbuffer) make_current(c);
     frame_shot_boundary(width, height);
+    if (const std::string line = answers_of_frame(); !line.empty()) MLR_LOGI(kTag, "%s", line.c_str());
+    log_turns(c);
     Presenter& p = c->present;
     if (p.serial != serial) destroy_presenter(c);
     if (!make_presenter(c, view, width, height, serial)) {
@@ -1025,6 +1234,7 @@ void present(Context* c) {
 
 void flush(Context* c) {
     if (!c) return;
+    if (t_parked == c) leave_parked();
     darwin::WaitNote note(darwin::WaitFor::kPicture);
     const Egl* e = egl();
     if (t_current == c && !c->view && !c->shown.load(std::memory_order_relaxed)) {
@@ -1054,7 +1264,8 @@ void flush(Context* c) {
     // Not current here: current for the flush if no thread has it, as macOS allows.
     // The thread's reference to `old` is dropped while `c` is current: hold one so it can be made current again.
     {
-        std::lock_guard lock(c->mtx);
+        std::unique_lock lock(c->mtx);
+        if (c->parked) wait_for_parked(c, lock);
         if (c->bound) {  // its frame is that thread's to show
             static std::atomic<bool> s_told{false};
             if (!s_told.exchange(true)) {
@@ -1124,6 +1335,7 @@ CGLError cgl_create_context(PixelFormat* pf, Context* share, Context** out) {
     return err;
 }
 CGLError cgl_destroy_context(Context* c) {
+    if (c && t_parked == c) leave_parked();
     release_context(c);
     return kCGLNoError;
 }
@@ -1131,7 +1343,10 @@ Context* cgl_retain_context(Context* c) {
     if (c) c->refs.fetch_add(1, std::memory_order_relaxed);
     return c;
 }
-void cgl_release_context(Context* c) { release_context(c); }
+void cgl_release_context(Context* c) {
+    if (c && t_parked == c) leave_parked();
+    release_context(c);
+}
 uint32_t cgl_get_context_retain_count(Context* c) {
     return c ? static_cast<uint32_t>(c->refs.load(std::memory_order_relaxed)) : 0;
 }
@@ -1145,7 +1360,9 @@ CGLError cgl_flush_drawable(Context* c) {
 }
 CGLError cgl_lock_context(Context* c) {
     if (!c) return kCGLBadContext;
+    if (pthread_equal(c->lock_owner.load(std::memory_order_relaxed), pthread_self())) return ++c->lock_depth, kCGLNoError;
     if (!c->game_lock.try_lock()) {
+        leave_parked();  // the thread that has the lock may wait for it
         // With the context current here the thread that has the lock would wait for this one, and this one for it.
         const bool mine = t_current == c && !has_helper(c);
         if (mine) {
@@ -1159,7 +1376,8 @@ CGLError cgl_lock_context(Context* c) {
             c->holder_waits = false;
         }
     }
-    if (c->lock_depth++ == 0) c->lock_owner.store(pthread_self(), std::memory_order_relaxed);
+    c->lock_depth = 1;
+    c->lock_owner.store(pthread_self(), std::memory_order_relaxed);
     return kCGLNoError;
 }
 CGLError cgl_unlock_context(Context* c) {
@@ -1170,10 +1388,9 @@ CGLError cgl_unlock_context(Context* c) {
         work_off(egl());
     }
     if (!pthread_equal(c->lock_owner.load(std::memory_order_relaxed), pthread_self())) return kCGLNoError;  // not this thread's
-    if (--c->lock_depth == 0) {
-        c->lock_owner.store(pthread_t{}, std::memory_order_relaxed);
-        t_unlocked = c;
-    }
+    if (--c->lock_depth > 0) return kCGLNoError;
+    c->lock_owner.store(pthread_t{}, std::memory_order_relaxed);
+    t_unlocked = c;
     c->game_lock.unlock();
     return kCGLNoError;
 }
@@ -1241,7 +1458,7 @@ const char* cgl_error_string(CGLError err) {
     default: return "unknown error";
     }
 }
-void* cgl_get_share_group(Context* c) { return c ? c->egl_context : nullptr; }
+void* cgl_get_share_group(Context* c) { return c ? c->egl_context.load() : nullptr; }
 CGLError cgl_set_option(int32_t, int32_t) { return kCGLNoError; }
 CGLError cgl_get_option(int32_t, int32_t* v) {
     if (v) *v = 0;
@@ -1543,8 +1760,11 @@ void* current_context() noexcept { return t_current; }
 const void* current_share_group() noexcept { return t_current ? t_current->group.get() : nullptr; }
 uint32_t new_texture_name() { return t_current ? new_name(t_current, egl()->GenTextures) : 0; }
 bool make_context_current(void* context) { return make_current(static_cast<Context*>(context)) == kCGLNoError; }
+int lock_context(void* context) { return cgl_lock_context(static_cast<Context*>(context)); }
+int unlock_context(void* context) { return cgl_unlock_context(static_cast<Context*>(context)); }
 
 void before_sleep() noexcept {
+    leave_parked();
     const Context* const c = t_current;
     if (c && t_mine.context && (c->helpers.load(std::memory_order_relaxed) > 0 || !c->shown.load(std::memory_order_relaxed))) {
         work_off(egl());

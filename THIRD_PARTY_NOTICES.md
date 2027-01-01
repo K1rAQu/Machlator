@@ -16,6 +16,7 @@ The APK carries these texts under `assets/licenses/`:
 | `THIRD_PARTY_NOTICES.md` | this file |
 | `GPL-3.0.txt` | `runtime/third_party/lsfg/LICENSE` |
 | `GCC-RUNTIME-EXCEPTION-3.1.txt` | `runtime/x86/gnu_cxx/COPYING.RUNTIME` |
+| `LLVM-libcxx-5-MIT-UIUC.txt` | `runtime/x86/guest32_cxx/LIBCXX-LICENSE.txt` |
 | `AArchX-LGPL-2.1.txt` | `runtime/third_party/aarchx/LICENSE` |
 | `DXVK-zlib.txt` | `runtime/third_party/dxbc/LICENSE.md` |
 | `AMD-FidelityFX-MIT.txt` | `runtime/third_party/fsr3/LICENSE.txt` |
@@ -38,6 +39,8 @@ runtime and Darwin interfaces that the runtime provides are written from scratch
 | LSFG frame-generation engine | GPL-3.0 | `runtime/third_party/lsfg/` | yes, as the separate `libmlr_lsfg.so` |
 | AArchX (x86_64 → ARM64 translator, Android port) | **LGPL-2.1-or-later** | `runtime/third_party/aarchx/` | yes, as the separate `libocerz.so` |
 | GNU's C++ library, libstdc++ (GCC 15.2.0), as a Mac library for games built for Intel Macs | GPL-3.0 with the GCC Runtime Library Exception 3.1 | `android-app/src/main/assets/x86/libstdc++.6.dylib`, made by `tools/build_gnu_cxx.py` | yes, as `assets/x86/libstdc++.6.dylib` |
+| GNU's C++ library and libgcc (GCC 15.3.0) as i386 Mac libraries, for 32-bit games | GPL-3.0 with the GCC Runtime Library Exception 3.1 | out of MacPorts' package `libgcc15` by `tools/guest32_cxx.py`; not in the repository | yes, in `assets/x86_32/`, when the package was there at the build |
+| LLVM's libc++ and libc++abi 5.0.1 as i386 Mac libraries, for 32-bit games | MIT or University of Illinois/NCSA | out of MacPorts' package `libcxx` by `tools/guest32_cxx.py`; not in the repository | yes, in `assets/x86_32/`, when the package was there at the build |
 | DXVK DXBC → SPIR-V translator 2.6.2 | zlib | `runtime/third_party/dxbc/` | yes, inside `libmlr_lsfg.so` |
 | Khronos SPIR-V headers (`spirv.hpp`, `GLSL.std.450.h`) | Khronos (MIT-style) | `runtime/third_party/dxbc/include/spirv/thirdparty/` | compiled in |
 | AMD FidelityFX Super Resolution 1 (EASU, RCAS) | MIT | `runtime/graphics/metal/shaders/mtlfx_rcas.comp`, `fsr1_easu.frag`, `fsr1_rcas.frag` | yes, as SPIR-V inside `libmachlator.so` |
@@ -430,6 +433,11 @@ instructions in `jit.c` and `cpu.c`; calls between translated code and the proce
 `tools/macho2elf.py` (Mach-O assembler syntax to ELF, for `leaf.s` and `abicall.s`). The history of
 `runtime/third_party/aarchx/` in Machlator's repository shows every change.
 
+The part for 32-bit programs (`src/m32*.c`, `include/ocerz/m32_*.h`) is upstream's with changes marked "Machlator:"; it works with
+Machlator's own functions in place of macOS's libraries. Its bridge to Steam (`src/mlr_m32_steam.c`) is Machlator's own. The table it
+uses, `src/mlr_steam_table.inc`, holds the version names of Steam's interfaces and the kinds of their arguments, read out of Valve's
+Steamworks headers by `tools/steam_interfaces.py`; the headers themselves are neither in the repository nor in the APK.
+
 AArchX is licensed under the GNU Lesser General Public License, version 2.1 or (at your option) any later version; the
 text is shipped in the APK as `AArchX-LGPL-2.1.txt` (source: `runtime/third_party/aarchx/LICENSE`).
 
@@ -450,6 +458,29 @@ Apple's is in it.
   `assets/licenses/GCC-RUNTIME-EXCEPTION-3.1.txt` (source: `runtime/x86/gnu_cxx/COPYING.RUNTIME`).
 - Source: GCC 15.2.0, <https://ftp.gnu.org/gnu/gcc/gcc-15.2.0/>, directory `libstdc++-v3`; Ubuntu's package `gcc-15`,
   <https://launchpad.net/ubuntu/+source/gcc-15>; and the files named above in this repository.
+
+---
+
+## C++ libraries for 32-bit games: GPL-3.0 with the GCC Runtime Library Exception, MIT or University of Illinois/NCSA
+
+A 32-bit (i386) Mac game uses `/usr/lib/libstdc++.6.dylib` or `/usr/lib/libc++.1.dylib` of macOS, which has had no 32-bit
+libraries since 10.15. In their place the APK carries the same free libraries as MacPorts (<https://www.macports.org>) builds
+them. `tools/guest32_cxx.py` takes them out of two binary packages, checks the packages' SHA-256 and changes nothing in the
+files; of a file for several processors it keeps the i386 part. They are used only by such games, whose translated code calls
+them; nothing of them is linked into Machlator's own libraries. No file of Apple's is among them. A build made without the
+packages has none of this.
+
+- `libstdc++.6.dylib`, `libgcc_s.1.dylib`, `libgcc_s.1.1.dylib`, `libgcc_ehs.1.1.dylib`: GCC 15.3.0, from the package
+  `libgcc15-15.3.0_0+stdlib_flag.darwin_10.i386.tbz2`. Copyright (C) Free Software Foundation, Inc. GNU General Public License,
+  version 3 or (at your option) any later version, with the additional permissions of the GCC Runtime Library Exception, version
+  3.1; the texts are in the APK as `assets/licenses/GPL-3.0.txt` and `assets/licenses/GCC-RUNTIME-EXCEPTION-3.1.txt`.
+  Source: GCC 15.3.0, <https://ftp.gnu.org/gnu/gcc/gcc-15.3.0/>, and MacPorts' port `gcc15`,
+  <https://github.com/macports/macports-ports/tree/master/lang/gcc15>.
+- `libc++.1.dylib`, `libc++abi.dylib`: LLVM 5.0.1, from the package
+  `libcxx-5.0.1_5+emulated_tls+universal.darwin_10.i386-x86_64.tbz2`. Copyright (c) 2009-2017 by the contributors listed in
+  LLVM's CREDITS.TXT. Under the MIT licence or the University of Illinois/NCSA Open Source License; the text is in the APK as
+  `assets/licenses/LLVM-libcxx-5-MIT-UIUC.txt`. Source: <https://releases.llvm.org/5.0.1/>, and MacPorts' port `libcxx`,
+  <https://github.com/macports/macports-ports/tree/master/lang/libcxx>.
 
 ---
 

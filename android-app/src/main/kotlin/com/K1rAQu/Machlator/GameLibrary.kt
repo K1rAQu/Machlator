@@ -73,17 +73,22 @@ class GameEntry(
     /** The bundle's CFBundleIdentifier: what the game itself, its profile and its save archives go by. */
     val bundleId: String get() = LibraryIds.bundleIdOf(id)
 
-    /** Built for Intel Macs only: started where such games are switched on ([MachO.intelRuns]), its code translated. */
-    val intelOnly: Boolean get() = "x86_64" in arch && "arm64" !in arch
+    /** Built for Intel Macs only: started where such games are switched on ([switchedOn]), its code translated. */
+    val intelOnly: Boolean get() = "x86_64" in arch && "arm64" !in arch || intel32
+
+    /** Of those, one that has only 32-bit code. */
+    val intel32: Boolean get() = "i386" in arch && "x86_64" !in arch && "arm64" !in arch
+    private val switchedOn: Boolean get() = if (intel32) MachO.runs32 else MachO.intelRuns
 
     /** [problem] for the player, in the interface language. */
     fun shownProblem(): String = when {
         wrapper.isNotEmpty() -> str(R.string.a_windows_game_in_a_wrapper, wrapper)
-        else -> localizedProblem(problem, problemRu, problemUk) + if (intelOnly && !MachO.intelRuns) "\n" + str(R.string.intel_can_be_tried) else ""
+        else -> localizedProblem(problem, problemRu, problemUk) + if (!intelOnly || switchedOn) ""
+            else "\n" + str(if (intel32) R.string.intel32_can_be_tried else R.string.intel_can_be_tried)
     }
 
     /** What stands in the entry of a game for Intel Macs is not what the switch says now: it is read again. */
-    fun intelSwitched(): Boolean = intelOnly && problem.contains("(arm64) build is needed") == MachO.intelRuns
+    fun intelSwitched(): Boolean = intelOnly && problem.contains("(arm64) build is needed") == switchedOn
 
     enum class Verdict { SUPPORTED, TRY, BROKEN, MISSING }
 
@@ -193,8 +198,9 @@ object GameLibrary {
      * 7: icons of the old packed types, and an .icns Info.plist does not name.
      * 8: an eON port with its own translator for arm64 may be started ([WrapperCheck.translatesForArm]).
      * 9: a program whose window is made by SwiftUI is not a game (Jacob Mod Manager, issue 158).
+     * 10: a start script beside the .app: its variables and its working folder (Dota 2).
      */
-    const val CHECKS = 9
+    const val CHECKS = 10
 
     @Volatile
     var current: GameEntry? = null

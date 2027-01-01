@@ -3,6 +3,13 @@
 
 #include <gtest/gtest.h>
 
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan_core.h>
+
+#include "../../runtime/graphics/mvk/mvk_guest.hpp"
 #include "../../runtime/graphics/mvk/mvk_names.hpp"
 
 using namespace machlator::gfx::mvk;
@@ -90,6 +97,85 @@ TEST(Code, NamedStub) {
     ASSERT_TRUE(r.ok);
     EXPECT_EQ(r.x0, 0x1111222233334444ull);
     EXPECT_EQ(r.target, 0x00000079AABBCCDDull);
+}
+
+// The same written for an Intel program. This PC runs it as it is; the functions called take their arguments as such a
+// program passes them.
+#define SYSV __attribute__((sysv_abi))
+struct Code {
+    uint8_t* at = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    ~Code() { VirtualFree(at, 0, MEM_RELEASE); }
+};
+SYSV long told(const char* name, long second) { return std::strcmp(name, "vkNotThere") == 0 ? 100 + second : -1; }
+
+TEST(Code, X86Jump) {
+    Code c;
+    std::memset(c.at, 0xCC, 64);
+    encode_x86_jump(c.at, reinterpret_cast<uint64_t>(&told));
+    EXPECT_EQ(c.at[kX86JumpBytes], 0xCC) << "no more than its bytes";
+    EXPECT_EQ(reinterpret_cast<long(SYSV*)(const char*, long)>(c.at)("vkNotThere", 7), 107) << "arguments and result go through";
+}
+
+TEST(Code, X86NamedStub) {
+    Code c;
+    std::memset(c.at, 0xCC, 64);
+    encode_x86_named_stub(c.at, reinterpret_cast<uint64_t>("vkNotThere"), reinterpret_cast<uint64_t>(&told));
+    EXPECT_EQ(c.at[kX86NamedStubBytes], 0xCC);
+    EXPECT_EQ(reinterpret_cast<long(SYSV*)(const char*, long)>(c.at)("what the game passed", 5), 105);
+}
+
+// What an Intel program is given (mvk_guest.hpp).
+VkResult VKAPI_CALL a_buffer(VkDevice d, const VkBufferCreateInfo* ci, const VkAllocationCallbacks* a, VkBuffer* out) {
+    *out = reinterpret_cast<VkBuffer>(reinterpret_cast<uint64_t>(d) + ci->size);
+    return a ? VK_ERROR_UNKNOWN : VK_SUCCESS;
+}
+TEST(Guest, CallbacksDoNotReachTheDriver) {
+    const auto driver = reinterpret_cast<PFN_vkVoidFunction>(&a_buffer);
+    const auto fn = reinterpret_cast<PFN_vkCreateBuffer>(guest::given("vkCreateBuffer", driver, false));
+    ASSERT_NE(reinterpret_cast<PFN_vkVoidFunction>(fn), driver);
+    VkAllocationCallbacks games{};
+    VkBufferCreateInfo ci{};
+    ci.size = 5;
+    VkBuffer out{};
+    EXPECT_EQ(fn(reinterpret_cast<VkDevice>(uint64_t{0x1000}), &ci, &games, &out), VK_SUCCESS);
+    EXPECT_EQ(reinterpret_cast<uint64_t>(out), 0x1005u);
+    // One function per name.
+    EXPECT_NE(guest::given("vkCreateImage", driver, false), guest::given("vkCreateBuffer", driver, false));
+}
+TEST(Guest, TheRestIsTheDriversOwn) {
+    const auto driver = reinterpret_cast<PFN_vkVoidFunction>(&a_buffer);
+    for (const char* n : {"vkCmdDraw", "vkQueueSubmit", "vkMapMemory", "vkCmdNewThingXYZ"}) EXPECT_EQ(guest::given(n, driver, false), driver) << n;
+    EXPECT_EQ(guest::given("vkCmdDraw", nullptr, false), nullptr);
+    // Not in the list, and it may take callbacks.
+    for (const char* n : {"vkCreateNewThingXYZ", "vkDestroyNewThingXYZ"}) {
+        EXPECT_EQ(guest::given(n, driver, false), nullptr) << n;
+        EXPECT_EQ(guest::given(n, driver, true), driver) << n;
+    }
+}
+TEST(Guest, Signatures) {
+    auto how = [](const char* n) -> std::string {
+        const guest::Known* k = guest::known(n);
+        return k ? k->notation : "unknown";
+    };
+    EXPECT_EQ(how("vkCmdDraw"), "v(puuuu)");
+    EXPECT_EQ(how("vkCmdSetDepthBias"), "v(pfff)");
+    EXPECT_EQ(how("vkCmdPipelineBarrier"), "v(puuuupupup)");
+    EXPECT_EQ(how("vkCmdDrawIndexed"), "v(puuuiu)");
+    EXPECT_EQ(how("vkGetInstanceProcAddr"), "p(pp)");
+    EXPECT_EQ(how("vkGetPhysicalDeviceXYZ"), "unknown");
+    for (const char* n : {"vkCreateGraphicsPipelines", "vkAllocateMemory", "vkFreeMemory", "vkCreateSwapchainKHR", "vkDestroyInstance"}) {
+        ASSERT_NE(guest::known(n), nullptr) << n;
+        EXPECT_TRUE(guest::known(n)->takes_callbacks) << n;
+    }
+    EXPECT_FALSE(guest::known("vkAllocateDescriptorSets")->takes_callbacks);
+    int listed = 0;
+#define MLR_VK(fn)                                                                                              \
+    ++listed;                                                                                                   \
+    ASSERT_NE(guest::known(#fn), nullptr);                                                                      \
+    EXPECT_EQ(std::string(guest::known(#fn)->notation).find('?'), std::string::npos) << #fn;
+#include "../../runtime/graphics/mvk/mvk_functions.inc"
+#undef MLR_VK
+    EXPECT_GT(listed, 350);
 }
 
 TEST(Plan, OneEntryPerFunctionShortestNameFirst) {

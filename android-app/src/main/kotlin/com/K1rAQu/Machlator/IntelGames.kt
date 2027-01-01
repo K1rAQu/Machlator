@@ -24,9 +24,11 @@ import kotlin.math.roundToInt
  * Games built only for Intel Macs. The runtime translates their code (runtime/x86, libocerz.so); nothing of that is in a
  * process with a game for Apple silicon. One switch, on by default since 0.6.62: without it the launcher says of such a
  * game that it needs an arm64 build. What the switch changes is decided by [MachO.Info.runs] and [StoreListing.state].
+ * A second one, off by default, adds the games that have only 32-bit code (runtime/x86/guest32.cpp).
  */
 object IntelGames {
     private const val KEY = "intel_games"
+    private const val KEY_32 = "intel_games_32"
     private const val KEY_SPEED = "intel_speed"
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences(LogStorage.PREFS_NAME, Context.MODE_PRIVATE)
@@ -34,6 +36,7 @@ object IntelGames {
     /** Before anything of the process asks ([MachlatorApp]). */
     fun load(ctx: Context) {
         MachO.intelRuns = prefs(ctx).getBoolean(KEY, true)
+        MachO.intel32 = prefs(ctx).getBoolean(KEY_32, false)
     }
 
     fun set(ctx: Context, on: Boolean) {
@@ -41,24 +44,32 @@ object IntelGames {
         prefs(ctx).edit().putBoolean(KEY, on).apply()
     }
 
+    fun set32(ctx: Context, on: Boolean) {
+        MachO.intel32 = on
+        prefs(ctx).edit().putBoolean(KEY_32, on).apply()
+    }
+
     /**
      * The folder with the libraries that were a part of macOS for Intel programs (GNU's C++ library), out of the APK. The
-     * files of another build of the app are not reused.
+     * files of another build of the app are not reused. [part]: "x86", or "x86_32" for the C++ libraries of 32-bit programs
+     * (tools/guest32_cxx.py), which not every build of the app has: "" is answered then.
      */
-    fun libraries(ctx: Context): String {
-        val all = File(ctx.filesDir, "x86")
+    fun libraries(ctx: Context, part: String = "x86"): String {
+        val all = File(ctx.filesDir, part)
         val build = runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).lastUpdateTime }.getOrDefault(0L)
         val dir = File(all, build.toString())
-        for (name in ctx.assets.list("x86").orEmpty()) {
+        val names = ctx.assets.list(part).orEmpty()
+        if (names.isEmpty() && part != "x86") return ""
+        for (name in names) {
             val file = File(dir, name)
             if (file.exists()) continue
             all.listFiles()?.filter { it != dir }?.forEach { it.deleteRecursively() }
             dir.mkdirs()
-            val part = File(dir, "$name.part")
-            ctx.assets.open("x86/$name").use { from -> part.outputStream().use { from.copyTo(it) } }
-            if (!part.renameTo(file)) {
-                part.delete()
-                throw IOException("cannot rename ${part.name}")
+            val begun = File(dir, "$name.part")
+            ctx.assets.open("$part/$name").use { from -> begun.outputStream().use { from.copyTo(it) } }
+            if (!begun.renameTo(file)) {
+                begun.delete()
+                throw IOException("cannot rename ${begun.name}")
             }
         }
         return dir.path
@@ -171,10 +182,18 @@ class IntelPage(private val activity: Activity, private val ui: UiKit, /** The s
     fun summary(): String = str(if (MachO.intelRuns) R.string.on else R.string.off_2)
 
     fun fill(col: LinearLayout) {
+        val old = ui.rows(ui.toggle(str(R.string.intel32_switch), str(R.string.intel32_switch_note), MachO.intel32) {
+            IntelGames.set32(activity, it)
+            onSwitch()
+        }.first)
+        fun showOld() { old.visibility = if (MachO.intelRuns) View.VISIBLE else View.GONE }
+        showOld()
         col.addView(ui.rows(ui.toggle(str(R.string.intel_switch), str(R.string.intel_switch_note), MachO.intelRuns) {
             IntelGames.set(activity, it)
+            showOld()
             onSwitch()
         }.first), ui.panelLp())
+        col.addView(old, ui.panelLp())
         col.addView(ui.section(str(R.string.intel_speed)))
         val box = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         col.addView(box, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))

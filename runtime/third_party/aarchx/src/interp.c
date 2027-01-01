@@ -1686,10 +1686,12 @@ int ocerz_interp_step(struct OcerzVM *vm, OcerzCPU *cpu)
     }
 
     ocerz_flags_materialize(cpu);
-    if (!ocerz_guest_code(cpu->rip))
+    if (!cpu->mode32 && !ocerz_guest_code(cpu->rip))
         return ocerz_host_step(vm, cpu);   /* Machlator: a host function, or no code at all */
     if (cpu->rip - OCERZ_DYLDAPI_LO < (OCERZ_DYLDAPI_HI - OCERZ_DYLDAPI_LO))
         return ocerz_dyldapi_dispatch(vm, cpu);
+    if (cpu->mode32 && !ocerz_guest_code(cpu->rip))   /* Machlator: an i386 program jumped to where nothing is */
+        return ocerz_signal_deliver(cpu, 11, cpu->rip, 1, 0x14) ? OCERZ_STEP_OK : OCERZ_STEP_FATAL;
 
     X86Insn insn;
     const uint8_t *code = (const uint8_t *)ocerz_g2h(cpu->rip);

@@ -46,6 +46,7 @@ struct BgJob {
     UseHeat heat{};
     std::shared_ptr<const GfxBuild> build = nullptr;  // kReplace with `uses`: what it compiles (bg_remember_hot)
     int64_t made_ns = 0;                              // when it was queued: a kernel, when the game made it (AheadRule)
+    uint64_t need_kib = 0;                            // kReplace: memory the driver needs for it (DriverCrowd::room_kib)
 };
 constexpr size_t kBgRanks = static_cast<size_t>(BgRank::kCount);
 
@@ -61,6 +62,7 @@ bool g_bg_started MLR_GUARDED_BY(g_bg_mtx) = false;
 bool g_bg_more MLR_GUARDED_BY(g_bg_mtx) = false;  // the threads beyond kBgThreads run
 bool g_bg_stopped MLR_GUARDED_BY(g_bg_mtx) = false;
 int64_t g_bg_heat_ns MLR_GUARDED_BY(g_bg_mtx) = 0;  // the last look at `uses`
+int64_t g_bg_left_kib MLR_GUARDED_BY(g_bg_mtx) = -1;  // memory left in the system at that look, -1 = not known
 bool g_bg_hot_ahead MLR_GUARDED_BY(g_bg_mtx) = false;    // one of kAhead is being built on a hot phone,
 int64_t g_bg_ahead_rest_ns MLR_GUARDED_BY(g_bg_mtx) = 0;  // and the next one not before that time
 uint32_t g_bg_shaders MLR_GUARDED_BY(g_bg_mtx) = 0;       // of kShader, those being built (AheadCrowd)
@@ -93,18 +95,26 @@ void bg_publish_sizes_locked() MLR_REQUIRES(g_bg_mtx) {
 // Is the pipeline of this full compile drawn with now? With MACHLATOR_ONLY_DRAWN: in every frame.
 bool bg_drawn_now(const BgJob& j) { return only_drawn() ? j.heat.every_frame() : j.heat.heat != 0; }
 
-// The full compile wanted most: its place in the queue, which is not empty. The oldest of those wanted alike.
+// What a full compile replaces works already: a very large one waits until the phone has memory for it.
+bool bg_has_memory_locked(const BgJob& j) MLR_REQUIRES(g_bg_mtx) { return DriverCrowd::may_begin(j.need_kib, g_bg_left_kib); }
+
+// The full compile wanted most: its place in the queue, which is not empty. The oldest of those wanted alike. kBgNone: there is
+// no memory for any of them.
+constexpr size_t kBgNone = SIZE_MAX;
 size_t bg_hottest_locked() MLR_REQUIRES(g_bg_mtx) {
     auto& q = g_bg_queues[static_cast<size_t>(BgRank::kReplace)];
     if (const int64_t now = steady_now_ns(); now - g_bg_heat_ns >= kBgHeatLookNs) {
         g_bg_heat_ns = now;
+        bool large = false;
         for (BgJob& j : q) {
             if (j.uses) j.heat.look(j.uses());
+            large = large || j.need_kib >= DriverCrowd::kBigKib;
         }
+        if (large) g_bg_left_kib = system_memory_left();
     }
-    size_t best = 0;
-    for (size_t i = 1; i < q.size(); ++i) {
-        if (q[i].heat.heat > q[best].heat.heat) best = i;
+    size_t best = kBgNone;
+    for (size_t i = 0; i < q.size(); ++i) {
+        if (bg_has_memory_locked(q[i]) && (best == kBgNone || q[i].heat.heat > q[best].heat.heat)) best = i;
     }
     return best;
 }
@@ -148,10 +158,10 @@ BgNext bg_next_locked(bool quick_only) MLR_REQUIRES(g_bg_mtx) {
     if (quick_only) return {nullptr, 0, held};
     if (g_bg_slow_job) return {nullptr, 0, held};
     std::deque<BgJob>* const replace = of(BgRank::kReplace);
-    const size_t hottest = replace->empty() ? 0 : bg_hottest_locked();
-    if (!replace->empty() && bg_drawn_now((*replace)[hottest])) return {replace, hottest};
+    const size_t hottest = replace->empty() ? kBgNone : bg_hottest_locked();
+    if (hottest != kBgNone && bg_drawn_now((*replace)[hottest])) return {replace, hottest};
     if (!of(BgRank::kRest)->empty()) return {of(BgRank::kRest)};
-    if (replace->empty()) return {nullptr, 0, held};
+    if (hottest == kBgNone) return {nullptr, 0, held || !replace->empty()};
     if (only_drawn() || compile_gov::look() >= kBgHotLevel) return {nullptr, 0, true};
     return {replace, hottest};
 }
@@ -204,6 +214,7 @@ void bg_worker(uint32_t index) {
     std::snprintf(name, sizeof(name), "mlr-bgpso-%u", index);
     pthread_setname_np(pthread_self(), name);
     t_bg_worker = true;
+    t_own_compile_thread = true;
     const auto set_policy = [&name](BgRank rank) {  // all below the game's threads
         // A phone with two classes of cores has no middle one, and kMiddle is then every core, the fastest with them: right
         // for a kernel a frame may wait for, not for shaders nobody waits for.
@@ -295,8 +306,9 @@ void bg_worker(uint32_t index) {
 }  // namespace
 
 // Queues `run`; false = the queue is stopped (the caller does without). `uses`: BgJob::uses, called under g_bg_mtx.
+// `need_kib`: BgJob::need_kib.
 bool bg_submit(const void* owner, BgRank rank, std::function<void()> run, std::function<uint64_t()> uses = nullptr,
-               std::shared_ptr<const GfxBuild> build = nullptr) {
+               std::shared_ptr<const GfxBuild> build = nullptr, uint64_t need_kib = 0) {
     const auto r = static_cast<size_t>(rank);
     size_t depth = 0;
     bool more = false;
@@ -310,7 +322,7 @@ bool bg_submit(const void* owner, BgRank rank, std::function<void()> run, std::f
                      "dispatch; on the slowest cores, one at a time: full compiles that replace pipelines linked from "
                      "libraries, then what the start has left)");
         }
-        g_bg_queues[r].push_back(BgJob{owner, rank, std::move(run), std::move(uses), UseHeat{}, std::move(build), steady_now_ns()});
+        g_bg_queues[r].push_back(BgJob{owner, rank, std::move(run), std::move(uses), UseHeat{}, std::move(build), steady_now_ns(), need_kib});
         // Drawn with a moment ago: until 0.5.88 it counted as not drawn with, behind what the start has left, up to the next look.
         if (BgJob& job = g_bg_queues[r].back(); rank == BgRank::kReplace && job.uses) job.heat.look(job.uses());
         if (!g_bg_more && bg_quick(rank) && rank != BgRank::kRecord && (rank != BgRank::kShader || !shaders_steady()) &&
@@ -363,7 +375,9 @@ void bg_cancel_owner(const void* owner, bool wait = true) {
 // Of the full compiles still to do, those whose linked pipeline nothing has drawn with lately.
 size_t bg_unwanted_locked() MLR_REQUIRES(g_bg_mtx) {
     const auto& q = g_bg_queues[static_cast<size_t>(BgRank::kReplace)];
-    return static_cast<size_t>(std::count_if(q.begin(), q.end(), [](const BgJob& j) { return !bg_drawn_now(j); }));
+    return static_cast<size_t>(std::count_if(q.begin(), q.end(), [](const BgJob& j) MLR_REQUIRES(g_bg_mtx) {
+        return !bg_drawn_now(j) || !bg_has_memory_locked(j);
+    }));
 }
 size_t bg_unwanted_now() {
     std::lock_guard lock(g_bg_mtx);
@@ -535,6 +549,7 @@ VkPipeline gpl_lib(const std::string& key, VkGraphicsPipelineLibraryFlagsEXT par
                 return it->second;
             }
             if (g_gpl_making.insert(key).second) break;  // not there, or the other thread failed: made here
+            const CompileWaiter waiter;
             g_gpl_made_cv.wait(lock.std_lock());
         }
     }
@@ -587,7 +602,7 @@ VkPipeline gpl_lib(const std::string& key, VkGraphicsPipelineLibraryFlagsEXT par
     }
     int64_t waited = 0;
     if (filled) {
-        const DriverTurn turn;
+        const DriverTurn turn(fn_words(fn));
         waited = turn.waited_ns;
         g_pipeline_compile_depth.fetch_add(1, std::memory_order_relaxed);
         g_hud_building_gfx.fetch_add(1, std::memory_order_relaxed);
@@ -874,7 +889,7 @@ void gpl_queue_full_compile(MlrMTLRenderPipelineState* pso, const GfxBuild& b) {
     }, [ticket]() -> uint64_t {
         std::lock_guard lock(ticket->mtx);
         return ticket->pso ? ticket->pso->linked_uses.load(std::memory_order_relaxed) : 0;
-    }, build);
+    }, build, b.need_kib());
 }
 
 // Linked pipelines whose full compile waits for their first draw ("Pipeline libraries" line).
@@ -949,7 +964,7 @@ void gpl_queue_cache_fill(const GfxBuild& b) {
             vkDestroyPipeline(g_vk->device(), p, nullptr);  // never bound: only the cache entry is wanted
             g_gpl_variant_fills.fetch_add(1, std::memory_order_relaxed);
         }
-    });
+    }, nullptr, nullptr, b.need_kib());
 }
 
 // "Pipeline libraries" line of the perf log (10 s windows); nothing when the window had no new pipeline.

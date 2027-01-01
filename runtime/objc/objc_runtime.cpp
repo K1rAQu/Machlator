@@ -99,6 +99,18 @@ struct Association {
     bool owned = false;  // retained or copied: released when replaced or when the object goes
 };
 std::unordered_map<void*, std::unordered_map<const void*, Association>> g_assoc_objects;
+// set_pool_rules: the classes whose objects a program handles by value.
+constexpr std::string_view kPooledByRules[] = {
+    "NSString", "NSMutableString", "NSData", "NSMutableData", "NSArray", "NSMutableArray", "NSDictionary",
+    "NSMutableDictionary", "NSNumber", "NSValue", "NSDate", "NSSet", "NSMutableSet", "NSCountedSet", "NSOrderedSet",
+    "NSMutableOrderedSet", "NSEnumerator", "MLROwningEnumerator", "NSDirectoryEnumerator", "NSIndexSet", "NSMutableIndexSet",
+    "NSError", "NSURL", "NSUUID", "NSCharacterSet", "NSMutableCharacterSet", "NSAttributedString",
+    "NSMutableAttributedString", "NSPredicate", "NSNotification", "NSURLRequest", "NSMutableURLRequest", "NSURLResponse",
+    "NSHTTPURLResponse", "NSScanner", "NSHashTable", "NSMapTable"};
+std::atomic<bool> g_pool_rules{false};
+bool is_pooled_by_rules(std::string_view name) {
+    return std::find(std::begin(kPooledByRules), std::end(kPooledByRules), name) != std::end(kPooledByRules);
+}
 // Raw guest class / metaclass pointer -> host class. Written only while an image's ObjC metadata is registered.
 std::shared_mutex g_raw_mtx;
 std::unordered_map<const void*, ObjcClass*> g_raw_class_map;
@@ -755,6 +767,10 @@ ObjcClass* register_class(const char* name, ObjcClass* superclass, size_t instan
         return it->second;
     }
     ObjcClass* cls = create_class_pair_locked(name, superclass, instance_size);
+    if (g_pool_rules.load(std::memory_order_relaxed) && is_pooled_by_rules(name)) {
+        cls->pool_managed.store(true, std::memory_order_relaxed);
+        cls->pool_by_rules = true;
+    }
     g_classes.emplace(cls->name, cls);
     return cls;
 }
@@ -1078,6 +1094,7 @@ namespace {
 // allocator memory this runtime had allocated: "FMallocBinned2 Attempt to realloc an unrecognized block"). Launcher Debug
 // "Object life cycle (test)" turns it on.
 std::atomic<bool> g_lifecycle{false};
+std::atomic<bool> g_made_dealloc{false};  // set_made_dealloc
 std::atomic<uint64_t> g_lc_constructed{0}, g_lc_deallocs{0}, g_lc_destructed{0};
 // The count an object carries while its -dealloc runs: a retain / release pair inside it (objc4 allows them) must
 // not reach zero again. The memory is freed after -dealloc and the destructors, whatever the count is then.
@@ -1154,6 +1171,7 @@ void ns_dealloc(ObjcObject* self, SEL) {
 }  // namespace
 
 void set_object_lifecycle(bool on) { g_lifecycle.store(on, std::memory_order_relaxed); }
+void set_made_dealloc(bool on) { g_made_dealloc.store(on, std::memory_order_relaxed); }
 bool object_lifecycle() { return g_lifecycle.load(std::memory_order_relaxed); }
 
 namespace {
@@ -1165,7 +1183,25 @@ void set_arc_program(bool on) {
 }
 bool arc_program() { return g_arc_program.load(std::memory_order_relaxed); }
 void set_fresh_objects_freed(bool on) { g_free_fresh.store(on, std::memory_order_relaxed); }
-bool fresh_objects_freed() { return arc_program() && g_free_fresh.load(std::memory_order_relaxed); }
+bool fresh_objects_freed() { return (arc_program() || pool_rules()) && g_free_fresh.load(std::memory_order_relaxed); }
+void set_pool_rules(bool on) {
+    std::lock_guard lock(g_objc_mtx);
+    g_pool_rules.store(on, std::memory_order_relaxed);
+    for (const std::string_view name : kPooledByRules) {
+        const auto it = g_classes.find(name);
+        // A class a module made pool-managed itself stays so; one of the program's own is not ours to judge.
+        if (it == g_classes.end() || it->second->from_game || it->second->made_by_program) continue;
+        ObjcClass* const cls = it->second;
+        if (on && !cls->pool_managed.load(std::memory_order_relaxed)) {
+            cls->pool_managed.store(true, std::memory_order_relaxed);
+            cls->pool_by_rules = true;
+        } else if (!on && cls->pool_by_rules) {
+            cls->pool_managed.store(false, std::memory_order_relaxed);
+            cls->pool_by_rules = false;
+        }
+    }
+}
+bool pool_rules() { return g_pool_rules.load(std::memory_order_relaxed); }
 
 ObjcObject* alloc_object(ObjcClass* cls, size_t size_bytes) {
     cls = normalize_class(cls);  // raw guest class -> host class (lock-free on the new paths)
@@ -1316,6 +1352,70 @@ std::atomic<int32_t>* count_of(ObjcObject* obj) {
 }
 }  // namespace
 
+// --- Objects used after their last release (set_watch_freed) ----------------------------------------------------------
+namespace {
+constexpr uint64_t kFreedObjMagic = 0x4D32444545524631ULL;  // in place of kHostObjMagic while such an object is kept aside
+std::atomic<bool> g_watch_freed{false};
+struct FreedObjects {
+    static constexpr size_t kMost = 1u << 16;
+    std::mutex mtx;
+    std::deque<HostObjHeader*> kept;                    // oldest first
+    std::unordered_map<ObjcClass*, ObjcClass*> stands;  // class -> "freed <class>"
+};
+FreedObjects& freed_objects() {
+    static auto* const s = new FreedObjects;  // never destroyed: objects go until the process ends
+    return *s;
+}
+ObjcClass* freed_class_of(ObjcClass* cls) {
+    FreedObjects& f = freed_objects();
+    {
+        std::lock_guard lock(f.mtx);
+        if (const auto it = f.stands.find(cls); it != f.stands.end()) return it->second;
+    }
+    // A root class: nothing is inherited, so every message is an unimplemented one.
+    ObjcClass* const stand = register_class(("freed " + std::string(cls->name ? cls->name : "?")).c_str(), nullptr, sizeof(ObjcObject));
+    std::lock_guard lock(f.mtx);
+    return f.stands.emplace(cls, stand).first->second;
+}
+// The object is over (its destructor has run): its memory is given back once kMost others have gone after it.
+void keep_aside(ObjcObject* obj, HostObjHeader* hdr) {
+    obj->isa = freed_class_of(hdr->cls);
+    hdr->magic = kFreedObjMagic;
+    HostObjHeader* oldest = nullptr;
+    FreedObjects& f = freed_objects();
+    {
+        std::lock_guard lock(f.mtx);
+        f.kept.push_back(hdr);
+        if (f.kept.size() > FreedObjects::kMost) {
+            oldest = f.kept.front();
+            f.kept.pop_front();
+        }
+    }
+    if (!oldest) return;
+    oldest->magic = 0;
+    std::free(oldest);
+}
+[[gnu::noinline]] void log_freed_use(const HostObjHeader* hdr, const void* obj, const char* what, const void* caller) {
+    static std::atomic<uint32_t> s_logs{0};
+    if (s_logs.fetch_add(1, std::memory_order_relaxed) >= 64) return;
+    const ThreadLabel thread;
+    const uint64_t vm = game_vm_of(caller);
+    MLR_LOGW(kTag, "Used after its last release: %s %p, %s from %s 0x%llx, thread %s (first 64 logged)",
+             hdr->cls && hdr->cls->name ? hdr->cls->name : "?", obj, what, vm ? "game vm" : "host",
+             static_cast<unsigned long long>(vm ? vm : reinterpret_cast<uintptr_t>(caller)), thread.text);
+}
+}  // namespace
+
+void set_watch_freed(bool on) { g_watch_freed.store(on, std::memory_order_relaxed); }
+bool watch_freed() { return g_watch_freed.load(std::memory_order_relaxed); }
+bool note_freed_use(const void* obj, const char* what) {
+    if (!watch_freed() || !is_valid_heap_objc_ptr(obj)) return false;
+    const HostObjHeader* const hdr = header_of(const_cast<ObjcObject*>(static_cast<const ObjcObject*>(obj)));
+    if (hdr->magic != kFreedObjMagic) return false;
+    log_freed_use(hdr, obj, what, __builtin_return_address(0));
+    return true;
+}
+
 void retain_object(ObjcObject* obj) {
     if (!is_valid_heap_objc_ptr(obj)) return;
     if (GameObjTrailer* const t = game_obj(obj)) {
@@ -1329,6 +1429,8 @@ void retain_object(ObjcObject* obj) {
     auto* hdr = reinterpret_cast<HostObjHeader*>(reinterpret_cast<uint8_t*>(obj) - sizeof(HostObjHeader));
     if (hdr->magic == kHostObjMagic) {
         hdr->refcount.fetch_add(1, std::memory_order_relaxed);
+    } else if (hdr->magic == kFreedObjMagic) [[unlikely]] {
+        log_freed_use(hdr, obj, "retained", __builtin_return_address(0));
     } else if (is_malloc_block(obj)) {
         darwin_Block_copy(obj);  // counts up, as on macOS: one count whichever API is used (objc_release, Block_release)
     }
@@ -1546,10 +1648,13 @@ void release_object(ObjcObject* obj) {
                     }
                 }
                 count_object_freed(hdr->cls);
+                if (hdr->cls->pool_by_rules && watch_freed()) [[unlikely]] return keep_aside(obj, hdr);
             }
             hdr->magic = 0;  // a stale extra release of freed memory must not run the dtor twice
             std::free(hdr);
         }
+    } else if (hdr->magic == kFreedObjMagic) [[unlikely]] {
+        log_freed_use(hdr, obj, "released", __builtin_return_address(0));
     } else if (is_malloc_block(obj)) {
         darwin_Block_release(obj);
     }
@@ -1930,7 +2035,8 @@ ObjcObject* autorelease_from(ObjcObject* obj, const void* ra) {
     }
     auto* hdr = reinterpret_cast<HostObjHeader*>(reinterpret_cast<uint8_t*>(obj) - sizeof(HostObjHeader));
     if (hdr->magic != kHostObjMagic) {
-        if (is_malloc_block(obj) && autorelease_enabled()) pool_tls().objs.push_back(obj);
+        if (hdr->magic == kFreedObjMagic) [[unlikely]] log_freed_use(hdr, obj, "autoreleased", ra);
+        else if (is_malloc_block(obj) && autorelease_enabled()) pool_tls().objs.push_back(obj);
         return obj;  // else a constant / static object: nothing to release
     }
     ObjcClass* cls = hdr->cls;
@@ -1985,7 +2091,8 @@ bool owe_to_pool(ObjcObject* obj, HostObjHeader* hdr) {
 
 ObjcObject* autorelease_made(ObjcObject* obj) {
     if (is_valid_heap_objc_ptr(obj) && counts_itself(obj)) return autorelease_own_count(obj);
-    if (!arc_program() || !autorelease_enabled() || !is_valid_heap_objc_ptr(obj) || header_of(obj)->magic != kHostObjMagic) {
+    if (!(arc_program() || pool_rules()) || !autorelease_enabled() || !is_valid_heap_objc_ptr(obj) ||
+        header_of(obj)->magic != kHostObjMagic) {
         return autorelease_object(obj);
     }
     PoolTls& t = pool_tls();
@@ -2021,6 +2128,7 @@ ObjcObject* retain_autorelease(ObjcObject* obj, const void* ra) {
 
 ObjcObject* autorelease_owed(ObjcObject* obj) {
     if (!is_valid_heap_objc_ptr(obj)) return obj;
+    if (pool_rules()) return autorelease_made(obj);
     HostObjHeader* hdr = header_of(obj);
     if (hdr->magic == kHostObjMagic) owe_to_pool(obj, hdr);
     return obj;
@@ -2137,20 +2245,14 @@ bool take_return_value(ObjcObject* obj) {
 }
 }  // namespace
 
-void log_object_stats(double secs, uint64_t frames) {
-    struct Row {
-        const char* name;
-        int64_t live;
-        uint64_t created, ignored;
-    };
-    static std::unordered_map<const ObjcClass*, std::pair<uint64_t, uint64_t>> s_prev;  // created, ignored
-    static uint64_t s_added = 0, s_released = 0, s_no_pool = 0, s_pushes = 0;
-    // Per-thread class counters (new paths) summed by stats_index; the shared atomics of the class (legacy paths, or
-    // a class without an index) are added below, so a switch of the paths at any time keeps the totals right.
-    struct ClassSum {
-        int64_t live = 0;
-        uint64_t created = 0, ignored = 0;
-    };
+namespace {
+struct ClassSum {
+    int64_t live = 0;
+    uint64_t created = 0, ignored = 0;
+};
+// Per-thread class counters (new paths) summed by stats_index; the shared atomics of the class (legacy paths, or a class
+// without an index) are added by the caller, so a switch of the paths at any time keeps the totals right.
+std::vector<ClassSum> class_sums() {
     const uint32_t n_indices = std::min(g_next_stats_index.load(std::memory_order_relaxed),
                                         kClassStatsChunk * kClassStatsChunks);
     std::vector<ClassSum> sums(n_indices);
@@ -2166,12 +2268,36 @@ void log_object_stats(double secs, uint64_t frames) {
             }
         }
     }
+    return sums;
+}
+}  // namespace
+
+std::vector<std::pair<std::string, int64_t>> live_by_class() {
+    const std::vector<ClassSum> sums = class_sums();
+    std::vector<std::pair<std::string, int64_t>> out;
+    std::lock_guard lock(g_objc_mtx);
+    for (const auto& [name, cls] : g_classes) {
+        const int64_t n = cls->live.load(std::memory_order_relaxed) + (cls->stats_index < sums.size() ? sums[cls->stats_index].live : 0);
+        if (n) out.emplace_back(name, n);
+    }
+    return out;
+}
+
+void log_object_stats(double secs, uint64_t frames) {
+    struct Row {
+        const char* name;
+        int64_t live;
+        uint64_t created, ignored;
+    };
+    static std::unordered_map<const ObjcClass*, std::pair<uint64_t, uint64_t>> s_prev;  // created, ignored
+    static uint64_t s_added = 0, s_released = 0, s_no_pool = 0, s_pushes = 0;
+    const std::vector<ClassSum> sums = class_sums();
     std::vector<Row> rows;
     int64_t total_live = 0;
     {
         std::lock_guard lock(g_objc_mtx);
         for (const auto& [name, cls] : g_classes) {
-            const ClassSum per_thread = cls->stats_index < n_indices ? sums[cls->stats_index] : ClassSum{};
+            const ClassSum per_thread = cls->stats_index < sums.size() ? sums[cls->stats_index] : ClassSum{};
             const int64_t live = cls->live.load(std::memory_order_relaxed) + per_thread.live;
             const uint64_t created = cls->created.load(std::memory_order_relaxed) + per_thread.created;
             const uint64_t ignored = cls->autorelease_ignored.load(std::memory_order_relaxed) + per_thread.ignored;
@@ -2287,11 +2413,11 @@ void log_object_stats(double secs, uint64_t frames) {
         s_st[i] = now;
     }
     auto pf = [&](StatId id) { return static_cast<double>(d[id]) / f; };
-    if (arc_program()) {
-        MLR_LOGI(kTag, "Objects made for an ARC program (data, texts and lists of files, JSON trees counted once each) %.1fs: "
-                 "%.1f/frame given to its pools, %llu in the whole run%s", secs, pf(kStFresh),
-                 static_cast<unsigned long long>(s_st[kStFresh]),
-                 fresh_objects_freed() ? "" : " (OFF: MACHLATOR_FACTORY_OBJECTS=0, they stay for good)");
+    if (arc_program() || pool_rules()) {
+        MLR_LOGI(kTag, "Texts, data and lists made for one call (trees counted once each) %.1fs: %.1f/frame given to the "
+                 "program's pools, %llu in the whole run%s%s", secs, pf(kStFresh), static_cast<unsigned long long>(s_st[kStFresh]),
+                 fresh_objects_freed() ? "" : " (OFF: MACHLATOR_FACTORY_OBJECTS=0, they stay for good)",
+                 pool_rules() ? "" : " | the pool's rules are OFF (MACHLATOR_POOL_OBJECTS=0): strings and lists may stay for good");
     }
     MLR_LOGI(kTag, "ObjC paths %.1fs: new | NSAutoreleasePool objects %.1f/frame reused from the thread's free list, "
              "%.1f/frame allocated | super sends %.1f/frame from the cache, %.1f/frame looked up under the mutex | "
@@ -3070,6 +3196,12 @@ IMP rt_class_getMethodImplementation(ObjcClass* cls, SEL sel) { return x86::prog
 // makes "MonoDeadLetter", a subclass of NSObject with its own -dealloc that calls [super dealloc] through
 // objc_msgSendSuper). The class is usable as soon as objc_allocateClassPair returns; objc_registerClassPair only
 // confirms it. extraBytes widen the instances as in objc4.
+// set_made_dealloc: the -dealloc such a class is given runs when its objects go, as that of a class of an image does.
+void note_made_dealloc(ObjcClass* c, SEL sel, IMP imp) {
+    if (!g_made_dealloc.load(std::memory_order_relaxed) || !c->made_by_program || std::strcmp(sel, "dealloc") != 0) return;
+    c->own_dealloc = imp;
+    c->lifecycle_in_chain = true;
+}
 ObjcClass* rt_objc_allocateClassPair(ObjcClass* superclass, const char* name, size_t extra_bytes) {
     if (!name) return nullptr;
     if (lookup_class(name)) {
@@ -3081,6 +3213,10 @@ ObjcClass* rt_objc_allocateClassPair(ObjcClass* superclass, const char* name, si
     ObjcClass* cls = register_class(name, super, size);
     if (cls) cls->dynamic_unregistered = cls->made_by_program = true;
     if (cls && super) cls->host_alloc = super->host_alloc;
+    if (cls && super && g_made_dealloc.load(std::memory_order_relaxed)) {
+        cls->lifecycle_in_chain = super->lifecycle_in_chain;
+        cls->pool_managed.store(true, std::memory_order_relaxed);  // what the program autoreleases of its own is the pool's
+    }
     if (cls && super && super->raw) {  // below a class of a Swift program: Swift reads the superclass link itself
         __atomic_store_n(&cls->superclass, guest_class(super), __ATOMIC_RELEASE);
         cls->own_count = super->own_count;
@@ -3112,6 +3248,7 @@ bool rt_class_addMethod(ObjcClass* cls, SEL sel, IMP imp, const char* types) {
         if (c->methods.find(std::string_view(sel)) != c->methods.end()) return false;
         c->methods.emplace(sel, imp);
     }
+    note_made_dealloc(c, sel, imp);
     imp_cache_invalidate();
     MLR_LOGI(kTag, "class_addMethod(%s%s, %s, %p, \"%s\")", c->is_metaclass ? "meta " : "", c->name ? c->name : "?", sel,
              imp, types ? types : "");
@@ -3988,6 +4125,7 @@ IMP refl_class_replaceMethod(ObjcClass* cls, SEL sel, IMP imp, const char* types
         if (auto it = c->methods.find(std::string_view(interned)); it != c->methods.end()) prev = it->second;
         c->methods[interned] = imp;
     }
+    note_made_dealloc(c, sel, imp);
     imp_cache_invalidate();
     return x86::program_fn(prev);
 }

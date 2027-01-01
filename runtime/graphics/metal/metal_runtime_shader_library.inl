@@ -70,6 +70,7 @@ void* dev_new_library_with_data(MlrMTLDevice*, objc::SEL, void* dispatch_data, v
             return nullptr;
         }
     }
+    lib->constants = fnconst::of_library(bytes, size);
     return library_or_stand_in(lib);
 }
 
@@ -101,6 +102,7 @@ void* dev_new_library_with_file(MlrMTLDevice*, objc::SEL, void* ns_path, void** 
                     MLR_LOGW(kTag, "newLibraryWithFile parse warning: %s", err.c_str());
                 }
                 if (!lib->parsed.functions.empty()) {
+                    lib->constants = fnconst::of_library(file->data, file->size);
                     lib->file = std::move(file);
                     static std::atomic<uint64_t> s_mapped_bytes{0};
                     static std::atomic<uint32_t> s_mapped_n{0};
@@ -130,6 +132,7 @@ void* dev_new_library_with_file(MlrMTLDevice*, objc::SEL, void* ns_path, void** 
                     if (!parse_metallib(bytes.data(), bytes.size(), lib->parsed, err)) {
                         MLR_LOGW(kTag, "newLibraryWithFile parse warning: %s", err.c_str());
                     }
+                    lib->constants = fnconst::of_library(bytes.data(), bytes.size());
                 }
             }
         }

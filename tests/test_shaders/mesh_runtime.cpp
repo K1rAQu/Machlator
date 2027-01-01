@@ -131,6 +131,7 @@ std::mutex g_cmd_book_mtx;
 int g_retired = 0;
 void retire_pipelines(std::vector<VkPipeline> pipes) { g_retired += static_cast<int>(pipes.size()); }
 struct MlrMTLFunction {};
+VkPipelineCreateFlags careful_flags(const MlrMTLFunction*) { return 0; }
 struct InflightPipeline {
     char desc[256];
 };
@@ -138,8 +139,9 @@ InflightPipeline* inflight_begin() { return nullptr; }
 void inflight_set_stage(InflightPipeline*, int, MlrMTLFunction*) {}
 void inflight_end(InflightPipeline*) {}
 struct DriverTurn {
-    DriverTurn() {}
+    explicit DriverTurn(size_t = 0) {}
 };
+size_t fn_words(const MlrMTLFunction*) { return 0; }
 int64_t steady_now_ns() { return std::chrono::steady_clock::now().time_since_epoch().count(); }
 VkResult make_translated_module(const std::vector<uint32_t>& words, VkShaderModule* out) {
     const VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, words.size() * 4, words.data()};

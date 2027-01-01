@@ -37,7 +37,7 @@ RUNTIME = ROOT / "runtime"
 # (objc_msgSend, setjmp, functions with a variable number of arguments: swift_bench.cpp and pc_parts.cpp have their
 # own) and the cache maintenance instructions.
 ARM_BLOCK = re.compile(r'(?ms)^__asm__\(.*?\);[ \t]*$')
-ARM_CACHE = re.compile(r'__asm__ volatile\("(?:dc cvac|dsb ish)[^;]*;')
+ARM_CACHE = re.compile(r'__asm__ volatile\("(?:dc ci?vac|dsb ish)[^;]*;')
 CASES = ["load", "core", "objects", "threads", "system"]  # system: nothing of Swift, what a .NET program asks the system for
 BARE = "-disable-objc-attr-requires-foundation-module"  # @objc without Foundation
 SDK = ["-Xcc", "-fmodule-map-file=@R/sdk/module.modulemap"]

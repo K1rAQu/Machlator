@@ -934,6 +934,12 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeMeasuredGpuClock(JNIEnv* /*env*/, j
     return static_cast<jint>(machlator::gfx::metal::measured_gpu_clock_mhz());
 }
 
+// What the threads that only hold the clock up have spent, in ms: the HUD leaves it out of the processor's load.
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeHeldCpuMs(JNIEnv* /*env*/, jclass /*clazz*/) {
+    return static_cast<jlong>(machlator::darwin::placement::held_cpu_ns() / 1'000'000);
+}
+
 // Full-HUD "Pipelines" row: numbers into out (layout in MachlatorJni.nativeGetPipelineStats), the name of the last
 // pipeline compiled from scratch as the result.
 extern "C" JNIEXPORT jstring JNICALL
@@ -1176,6 +1182,11 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetSwiftLibraries(JNIEnv* env, jcla
 extern "C" JNIEXPORT void JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetIntelLibraries(JNIEnv* env, jclass /*clazz*/, jstring dir) {
     machlator::x86::set_library_dir(jstring_to_std(env, dir));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetIntel32Libraries(JNIEnv* env, jclass /*clazz*/, jstring dir) {
+    machlator::x86::set_library_dir32(jstring_to_std(env, dir));
 }
 
 // FSR 4 Lite: out[0] = 0 not chosen, 1 runs on the GPU, 2 on the NPU, 3 being built (FSR 3.1 meanwhile), 4 cannot run

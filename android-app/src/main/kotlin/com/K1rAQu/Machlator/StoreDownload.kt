@@ -389,7 +389,8 @@ class StoreDownload(private val source: Source, private val log: (String) -> Uni
             exe.info.hasArm64 -> StoreListing.ARM64
             else -> StoreListing.INTEL_ONLY
         }
-        val why = if (result == StoreListing.INTEL_ONLY && exe?.info?.hasX86_64 == false) listOf(StoreListing.REASON_32_BIT)
+        val why = if (result == StoreListing.INTEL_ONLY && exe?.info?.hasX86_64 == false)
+            listOf(if (exe.info.hasI386) StoreListing.REASON_32_BIT else StoreListing.REASON_POWERPC)
         else if (result != StoreListing.NOTHING) emptyList() else listOf(when {
             exe != null -> "${exe.path} is not a program for the Mac"
             StoreListing.bundles(plan.files.map { it.path }, emptyList()).isEmpty() -> StoreListing.REASON_NO_APP

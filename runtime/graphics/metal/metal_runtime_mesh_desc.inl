@@ -208,6 +208,15 @@ struct Build {  // what a GfxBuild has more for a mesh pipeline
     Shape shape;
     std::shared_ptr<mesh_fallback::Made> made;  // null: the driver's mesh shaders
 };
+BuildWords words_of(const Build& m, MlrMTLFunction* fs) {
+    BuildWords w;
+    for (const MlrMTLFunction* f : {m.stage[0] ? m.stage[0]->fn.fn : nullptr, m.stage[1] ? m.stage[1]->fn.fn : nullptr, fs}) {
+        const uint64_t n = f ? f->spirv_words : 0;
+        w.all += n;
+        w.largest = std::max(w.largest, n);
+    }
+    return w;
+}
 struct Variant {
     RtSignature sig;
     bool clamp = false;
@@ -527,7 +536,7 @@ VkPipeline compile(const GfxBuild& b) {
             inflight_set_stage(inflight, 1, fs);
         }
         {
-            const DriverTurn turn;
+            const DriverTurn turn(std::max(fn_words(m.stage[kMesh]->fn.fn), fn_words(fs)));
             const int64_t t0 = steady_now_ns();
             res = vkCreateGraphicsPipelines(dev, g_vk->pipeline_cache(), 1, &gpci, nullptr, &out);
             ns = steady_now_ns() - t0;

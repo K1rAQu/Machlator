@@ -52,12 +52,12 @@ void* retain_any(void* obj) {
     if (obj) objc::retain_object(static_cast<objc::ObjcObject*>(obj));
     return obj;
 }
-void* new_text(const std::string& s) { return objc::autorelease_owed(make_nsstring(s)); }
+void* new_text(const std::string& s) { return owed_string(s); }
 void set_cocoa_error(void** error, int64_t code, const std::string& text) {
     if (!error) return;
     auto* info = new_dict();
     info->kv["NSLocalizedDescription"] = make_nsstring(text);
-    *error = make_error(&g_cocoa_err, code, info);
+    *error = plus_0(error_with(&g_cocoa_err, code, info));
 }
 
 // =====================================================================================================================

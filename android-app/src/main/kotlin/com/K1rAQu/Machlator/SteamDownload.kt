@@ -116,6 +116,26 @@ class SteamDownload(private val session: SteamSession, private val log: (String)
     /** What an add-on adds to the download, in bytes; 0 when it has no files of its own for macOS (it is part of the game). */
     fun addOnBytes(game: SteamSession.Game, addOn: SteamSession.Game): Long = addOnDepots(game, addOn).distinctBy { it.depot.id }.sumOf { it.depot.bytes }
 
+    /**
+     * The add-ons of a game that have macOS files of their own which are not on the phone, with the size of those files:
+     * every one the game names a depot for, whether the account owns it or not (that is for Steam to say), and the [owned]
+     * ones with depots under their own id. [here]: the add-ons the installation holds.
+     */
+    fun addOnsNotHere(described: SteamSession.Game, owned: List<SteamSession.Game>, choice: Choice, here: Set<Int>): Map<Int, Long> {
+        val game = described.on(choice.branch)
+        val out = LinkedHashMap<Int, Long>()
+        for (d in game.depots) {
+            if (d.dlcAppId == 0 || d.dlcAppId in here || d.manifestId == 0L || !forMac(d) || game.superseded(d)) continue
+            if (common(d) || d.language == choice.language) out[d.dlcAppId] = (out[d.dlcAppId] ?: 0L) + d.bytes
+        }
+        for (a in owned) {
+            if (a.appId in here) continue
+            val parts = addOnDepots(game, a.on(choice.branch), choice.language).distinctBy { it.depot.id }
+            if (parts.isNotEmpty()) out[a.appId] = parts.sumOf { it.depot.bytes }
+        }
+        return out
+    }
+
     /** The depots this download takes, and why each of the others is left out. [described]: the game as Steam describes it. */
     fun depotsOf(described: SteamSession.Game, choice: Choice = Choice()): Pair<List<Part>, List<String>> {
         val game = described.on(choice.branch)

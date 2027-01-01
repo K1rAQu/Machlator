@@ -24,6 +24,10 @@ enum class DrawVariant : uint8_t {
     kMerged,     // a run of draws as the instances of one
 };
 namespace draw_merge { struct Shader; }
+struct BuildWords {  // SPIR-V words of a build's shaders; 0 = not known
+    uint64_t all = 0, largest = 0;
+};
+namespace meshdesc { BuildWords words_of(const Build& m, MlrMTLFunction* fs); }  // metal_runtime_mesh_desc.inl
 
 struct GfxBuild {
     HeldFunction vs, fs;
@@ -44,12 +48,17 @@ struct GfxBuild {
     std::shared_ptr<draw_merge::Shader> merge;  // of kMerged
     std::shared_ptr<const meshdesc::Build> mesh;  // a mesh pipeline's object and mesh functions (metal_runtime_mesh_desc.inl)
 
-    // The words of its shaders, for CompilePool: the time a compile takes grows with them. 0 = not known.
-    uint64_t size() const {
-        if (mesh || !vs.fn) return 0;
+    // The words of its shaders. Up to 0.6.89 those of a mesh pipeline were not known, and the pool took no small one out of
+    // turn while its threads were inside such builds.
+    BuildWords words() const {
+        if (mesh) return meshdesc::words_of(*mesh, fs.fn);
         const uint64_t v = fn_words(vs.fn), f = fs.fn ? fn_words(fs.fn) : 0;
-        return v == 0 || (fs.fn && f == 0) ? 0 : v + f;
+        return {v == 0 || (fs.fn && f == 0) ? 0 : v + f, std::max(v, f)};
     }
+    uint64_t need_kib() const { return DriverCrowd::room_kib(words().largest); }
+    // For CompilePool: the time a compile takes grows with the words. 0 = not known.
+    uint64_t size() const { return words().all; }
+    void begun(BuildRank) { g_driver_crowd.begun(need_kib()); }
 };
 
 // The pipeline state's build for a pass with the formats `sig`: its own, or those of the pass it is used in.

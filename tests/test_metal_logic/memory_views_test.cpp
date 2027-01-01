@@ -63,6 +63,25 @@ void larger_and_cut() {
     CHECK(t.fit(0x7000, 0x8800, found) == Fit::kPieces);
 }
 
+// A region something still uses keeps its place: a larger range over it is made of pieces.
+void in_use() {
+    Three three;
+    auto& [t, found] = three;
+    int used = 3;
+    const auto stays = [&](const R& r) { return r.id == used; };
+    CHECK(t.fit(0x1000, 0x4000, found, stays) == Fit::kCovers);  // 1 and 2 are free to go
+    CHECK(t.fit(0x7000, 0x9000, found, stays) == Fit::kPieces);
+    CHECK(found.size() == 1u && found[0].region->id == 3);
+    CHECK(t.fit(0x0, 0xA000, found, stays) == Fit::kPieces);
+    CHECK(t.fit(0x0, 0xA000, found) == Fit::kCovers);
+    CHECK(t.fit(0x8000, 0x9000, found, stays) == Fit::kInside);  // the same range once more: in the region itself
+    CHECK(t.fit(0x4000, 0x8000, found, stays) == Fit::kFree);
+    used = 2;
+    CHECK(t.fit(0x1000, 0x4000, found, stays) == Fit::kPieces);
+    const auto p = t.pieces(0x1000, 0x5000);  // what such a buffer is bound to
+    CHECK(p.size() == 3u && p[0].region->id == 1 && p[1].region->id == 2 && !p[2].region);
+}
+
 void second_places() {
     Three three;
     auto& [t, found] = three;
@@ -121,6 +140,7 @@ void touching() {
 int main() {
     fits();
     larger_and_cut();
+    in_use();
     second_places();
     touching();
     std::printf("%d checks, %d failed\n", g_checks, g_failed);

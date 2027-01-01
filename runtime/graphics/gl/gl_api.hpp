@@ -29,6 +29,9 @@ void* current_context() noexcept;
 const void* current_share_group() noexcept;
 uint32_t new_texture_name();
 bool make_context_current(void* context);
+// CGLLockContext and CGLUnlockContext, for an engine whose turns with a context are made in one call each.
+int lock_context(void* context);
+int unlock_context(void* context);
 
 // For darwin::set_before_sleep: a thread about to sleep hands over what it asked of an OpenGL context that other threads
 // use or may be about to use.

@@ -163,7 +163,7 @@ public:
             format = b.set.format;
             b.set.proc = s.proc;
             b.set.refcon = s.refcon;
-            b.set.source = nullptr;
+            b.set.source = {};
             ++b.set.serial;
             changed = &b;
         });
@@ -179,12 +179,25 @@ public:
         }
         return 0;
     }
+    // Another unit a bus plays: two channels, at its own rate.
+    struct Source {
+        void (*play)(void* self, float* left, float* right, uint32_t frames, uint64_t host_time, int depth) = nullptr;
+        double (*rate)(void* self) = nullptr;
+        void* self = nullptr;
+    };
     int32_t set_source(uint32_t bus, MixerUnit* source) {
+        if (!source || source == this) return set_source(bus, Source{});
+        return set_source(bus, Source{[](void* self, float* l, float* r, uint32_t n, uint64_t host_time, int depth) {
+                                          static_cast<MixerUnit*>(self)->render(l, r, n, host_time, depth);
+                                      },
+                                      [](void* self) { return static_cast<MixerUnit*>(self)->out_rate(); }, source});
+    }
+    int32_t set_source(uint32_t bus, const Source& source) {
         Bus* changed = nullptr;
         const int32_t e = with_bus(bus, [&](Bus& b) {
             b.set.proc = nullptr;
             b.set.refcon = nullptr;
-            b.set.source = source == this ? nullptr : source;
+            b.set.source = source;
             ++b.set.serial;
             changed = &b;
         });
@@ -192,7 +205,7 @@ public:
         wait_unused(*changed);
         return 0;
     }
-    void forget_source(const MixerUnit* source) {
+    void forget_source(const void* source) {
         uint32_t n;
         {
             std::lock_guard lock(mtx_);
@@ -202,8 +215,8 @@ public:
             Bus* changed = nullptr;
             {
                 std::lock_guard lock(mtx_);
-                if (buses_[i]->set.source != source) continue;
-                buses_[i]->set.source = nullptr;
+                if (!source || buses_[i]->set.source.self != source) continue;
+                buses_[i]->set.source = {};
                 ++buses_[i]->set.serial;
                 changed = buses_[i].get();
             }
@@ -245,6 +258,18 @@ public:
     // --- The audio thread ---
     // Writes `frames` frames of the mix, left and right.
     void render(float* left, float* right, uint32_t frames, uint64_t host_time) { render(left, right, frames, host_time, 0); }
+    void render(float* left, float* right, uint32_t frames, uint64_t host_time, int depth) {
+        std::memset(left, 0, frames * sizeof(float));
+        std::memset(right, 0, frames * sizeof(float));
+        if (depth > 8) return;  // mixers feeding each other in a circle
+        render_thread_.store(std::this_thread::get_id());
+        for (uint32_t done = 0; done < frames;) {
+            const uint32_t n = std::min(frames - done, kSlice);
+            slice(left + done, right + done, n, host_time, depth);
+            done += n;
+        }
+        render_thread_.store(std::thread::id{});
+    }
 
     struct Stats {
         uint32_t playing = 0;  // buses with a sound in the last slice
@@ -271,7 +296,7 @@ private:
     struct Settings {
         AURenderCallback proc = nullptr;
         void* refcon = nullptr;
-        MixerUnit* source = nullptr;
+        Source source;
         uint64_t serial = 0;  // another one: a new sound on the bus
         StreamDesc format = default_stream_desc();
         // The 3D mixer's
@@ -375,18 +400,6 @@ private:
         r = gain * std::min(1.0f, std::sqrt(1.0f + side));
     }
 
-    void render(float* left, float* right, uint32_t frames, uint64_t host_time, int depth) {
-        std::memset(left, 0, frames * sizeof(float));
-        std::memset(right, 0, frames * sizeof(float));
-        if (depth > 8) return;  // mixers feeding each other in a circle
-        render_thread_.store(std::this_thread::get_id());
-        for (uint32_t done = 0; done < frames;) {
-            const uint32_t n = std::min(frames - done, kSlice);
-            slice(left + done, right + done, n, host_time, depth);
-            done += n;
-        }
-        render_thread_.store(std::thread::id{});
-    }
     void slice(float* left, float* right, uint32_t n, uint64_t host_time, int depth) {
         AudioTimeStamp ts{};
         ts.mSampleTime = sample_time_;
@@ -402,7 +415,7 @@ private:
                 std::lock_guard lock(mtx_);
                 if (i >= count_) break;
                 b = buses_[i].get();
-                if (!b->set.proc && !b->set.source) continue;
+                if (!b->set.proc && !b->set.source.play) continue;
                 s = b->set;
                 b->rendering.store(true);
             }
@@ -440,7 +453,7 @@ private:
     }
     void mix_bus(Bus& b, const Settings& s, uint32_t index, float* left, float* right, uint32_t n, const AudioTimeStamp& ts,
                  int depth) {
-        const uint32_t ch = s.source ? 2U : std::clamp<uint32_t>(s.format.mChannelsPerFrame, 1, kMaxRenderChannels);
+        const uint32_t ch = s.source.play ? 2U : std::clamp<uint32_t>(s.format.mChannelsPerFrame, 1, kMaxRenderChannels);
         float gl, gr;
         gains(s, gl, gr);
         if (b.seen != s.serial) {
@@ -451,7 +464,8 @@ private:
             b.sample_time = 0.0;
         }
         const double rate = kind_ == Kind::Spatial ? std::clamp<double>(s.rate, 0.01, 8.0) : 1.0;
-        const double in_rate = s.source ? s.source->out_rate() : s.format.mSampleRate;
+        const double source_rate = s.source.play && s.source.rate ? s.source.rate(s.source.self) : 0.0;
+        const double in_rate = !s.source.play ? s.format.mSampleRate : source_rate > 0.0 ? source_rate : out_rate();
         const double step = std::clamp(in_rate / out_rate() * rate, 1.0 / 256.0, 64.0);
         for (uint32_t need; (need = b.rs.frames_needed(n, step)) > 0;) pull(b, s, index, ch, std::min(need, kMaxFramesPerSlice), ts, depth);
 
@@ -472,8 +486,8 @@ private:
     void pull(Bus& b, const Settings& s, uint32_t index, uint32_t ch, uint32_t frames, const AudioTimeStamp& ts, int depth) {
         float* l = b.rs.space(0, frames);
         float* r = b.rs.channels() > 1 ? b.rs.space(1, frames) : nullptr;
-        if (s.source) {
-            s.source->render(l, r, frames, ts.mHostTime, depth + 1);
+        if (s.source.play) {
+            s.source.play(s.source.self, l, r, frames, ts.mHostTime, depth + 1);
             b.rs.commit(frames);
             return;
         }

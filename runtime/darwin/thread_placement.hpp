@@ -10,7 +10,8 @@
 //     their work has to spread;
 //   * while the game misses its frames and neither the GPU nor the heat is the reason, the frame threads ask the
 //     kernel for a higher clock (uclamp) and ADPF is told that the frames are late (perf_hint.cpp). It is a trial: kept
-//     only when the frames got shorter.
+//     only when the frames got shorter. Where an app may not ask for a clock, the idle time of the frame's cores is
+//     filled instead, by threads that give way to every other one (mlr-hold-clock, MACHLATOR_HOLD_CLOCK);
 //   * threads of the game that do nothing but compile pipelines (a game that calls Vulkan itself) keep off the frame
 //     threads' cores, and go to the ones that need the least energy while a frame limit holds.
 // The decisions are in thread_placement_logic.hpp. A thread of its own (mlr-place) looks once a second; the frame path
@@ -24,11 +25,14 @@ namespace machlator::darwin::placement {
 
 // Before start(). Off: no thread is bound, no clock is asked for, every call below does nothing.
 void set_enabled(bool on);
+// The program's code is translated from x86-64: its busiest thread gets the fastest core for itself while the frames are late.
+void set_translated();
 // On the thread that becomes the game's main thread, before the game's code runs and the GPU driver is loaded:
 // remembers the process's threads so far (Android's and the launcher's) and this one, and starts mlr-place.
 void start();
-// The thread that called start(); 0 before that or with the placement switched off.
+// The program's main thread, 0 before start() (also known with the placement switched off).
 int main_tid() noexcept;
+void note_main_thread();  // the caller is it; start() does this too
 
 // The phone's 10 s thermal forecast, 1.0 = throttling starts (perf_hint::thermal_headroom); NaN when unknown.
 void set_thermal_source(float (*headroom)());
@@ -62,9 +66,13 @@ int64_t target_ns() noexcept;
 
 // The app's own threads (they existed before the game started).
 bool is_app_thread(int tid) noexcept;
+// What the threads that only hold the clock up (mlr-hold-clock) have spent so far: no work of the game's. Any thread.
+int64_t held_cpu_ns() noexcept;
 // A thread bound to the frame cores: what it creates inherits its cores and clock, which reset_new_thread() undoes
 // (called first thing on the new thread; does nothing on a thread that carries no binding of ours).
 bool is_frame_thread(int tid) noexcept;
 void reset_new_thread() noexcept;
+// A thread that goes before the others in the queue for a core (first_in_queue): its place is not handed down, either.
+bool goes_first(int tid) noexcept;
 
 }  // namespace machlator::darwin::placement

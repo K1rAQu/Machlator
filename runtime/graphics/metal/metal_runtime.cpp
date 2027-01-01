@@ -27,7 +27,9 @@
 #include "metal_runtime_gpu_pauses.hpp"
 #include "metal_runtime_event_order.hpp"
 #include "metal_runtime_queue_ahead.hpp"
+#include "metal_runtime_fair_groups.hpp"
 #include "metal_runtime_flash_rule.hpp"
+#include "metal_runtime_function_constants.hpp"
 #include "metal_runtime_white_patch_rule.hpp"
 #include "metal_runtime_group_join.hpp"
 #include "metal_runtime_group_loops.hpp"
@@ -134,6 +136,7 @@
 #include "../../core/memory_fault_hook.hpp"
 #include "../../core/thread_annotations.hpp"
 #include "../../core/uncached_memory.hpp"
+#include "../../core/own_memory.hpp"
 #include "../../game/memory_holders.hpp"
 #include "../../darwin/cold_memory.hpp"
 #include "../../darwin/darwin_abi.hpp"
@@ -264,6 +267,9 @@ vk::VkContext* g_vk = nullptr;
 
 // MTLLibrary and MTLFunction, shader diagnostics: metal_runtime_shader_library.inl
 #include "metal_runtime_shader_library.inl"
+
+// What a hanging dispatch was given: metal_runtime_diag_arguments.inl
+#include "metal_runtime_diag_arguments.inl"
 
 // Vertex input and render pipeline descriptors: metal_runtime_shader_pipeline_desc.inl
 #include "metal_runtime_shader_pipeline_desc.inl"

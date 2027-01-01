@@ -41,6 +41,7 @@ constexpr uint32_t kRing = 1u << 13;      // samples; emptied every kDrainMs
 constexpr int kDrainMs = 200;
 constexpr int kThreadsShown = 6;
 constexpr int kFunctionsShown = 14;
+constexpr int kMostFunctionsShown = 45;  // of the busiest thread
 constexpr size_t kLineChars = 1600;       // the logger cuts a line at 2047
 
 struct Sample {
@@ -275,6 +276,15 @@ std::string name_of(uintptr_t start) {
     return m.name + off;
 }
 
+// The library or program a function belongs to, for the sums.
+std::string module_of(uintptr_t start) {
+    if (start == 0) return "code made at run time";
+    if (is_translated(start)) return "calls and jumps of the translator";
+    const Place p = place_of(start);
+    if (p.image) return p.image->name;
+    return p.module < 0 ? "code made at run time" : g_modules[static_cast<size_t>(p.module)].name;
+}
+
 // --- Accounts ----------------------------------------------------------------------------------------------------------
 
 struct Account {
@@ -410,7 +420,8 @@ void watch_threads() {
         }
         ThreadTimer t;
         t.name = name;
-        if (tid != self && !name.empty() && !is_art_thread(name)) {
+        // mlr-hold-clock only fills idle time (thread_placement.cpp).
+        if (tid != self && !name.empty() && !is_art_thread(name) && name.rfind("mlr-hold", 0) != 0) {
             sigevent ev{};
             ev.sigev_notify = SIGEV_THREAD_ID;
             ev.sigev_signo = g_signal;
@@ -510,7 +521,8 @@ std::vector<std::string> report(double seconds) {
         std::sort(inclusive.rbegin(), inclusive.rend());
         auto list = [&](const std::vector<Entry>& v, bool with_caller) {
             std::string s;
-            for (size_t i = 0; i < v.size() && i < kFunctionsShown; ++i) {
+            const size_t shown = k == 0 ? kMostFunctionsShown : kFunctionsShown;
+            for (size_t i = 0; i < v.size() && i < shown; ++i) {
                 const double pct = 100.0 * static_cast<double>(v[i].first) / static_cast<double>(total);
                 if (pct < 0.5 || s.size() > kLineChars) break;
                 std::snprintf(b, sizeof(b), "%s%.1f%% ", i ? "; " : "", pct);
@@ -530,6 +542,24 @@ std::vector<std::string> report(double seconds) {
             }
             return s;
         };
+        // A flat profile's list shows a third of the time; the sums are of all of it.
+        std::map<std::string, std::pair<uint64_t, int>> sums;
+        for (const auto& [n, start] : own) {
+            auto& s = sums[module_of(start)];
+            s.first += n;
+            ++s.second;
+        }
+        std::vector<std::pair<uint64_t, std::string>> modules;
+        for (const auto& [module, s] : sums) modules.emplace_back(s.first, module + " in " + std::to_string(s.second) + " functions");
+        std::sort(modules.rbegin(), modules.rend());
+        std::string by_module;
+        for (const auto& [n, text] : modules) {
+            const double pct = 100.0 * static_cast<double>(n) / static_cast<double>(total);
+            if (pct < 0.3 || by_module.size() > kLineChars) break;
+            std::snprintf(b, sizeof(b), "%s%.1f%% ", by_module.empty() ? "" : "; ", pct);
+            by_module += b + text;
+        }
+        out.push_back(head + " | whose code it is: " + by_module);
         out.push_back(head + " | time of its own: " + list(own, true));
         out.push_back(head + " | with what it calls: " + list(inclusive, false));
     }

@@ -108,6 +108,12 @@ public:
         const double limit = static_cast<double>(end_) - (copy || finished_ ? 0 : SincTables::kAfter);
         uint32_t n = 0;
         if (pos_ < limit) n = static_cast<uint32_t>(std::min<double>(frames, std::ceil((limit - pos_) / step - 1e-9)));
+        // Counted as frames_needed counts: a last frame a rounding below the limit is one its input was asked for. Without it
+        // one frame in some ten thousand was missing, a click (2026-12-31).
+        if (!finished_) {
+            while (n < frames && pos_ + step * n < limit) ++n;
+            while (n > 0 && pos_ + step * (n - 1) >= limit) --n;
+        }
         if (copy) {
             const size_t at = static_cast<size_t>(pos_);
             for (size_t c = 0; c < ch_.size(); ++c) std::memcpy(out[c], ch_[c].data() + at, n * sizeof(float));

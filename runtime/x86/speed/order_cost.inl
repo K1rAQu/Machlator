@@ -37,6 +37,10 @@ constexpr OrderCost kOrderCosts[] = {
     // what was written 32 bytes ago read again
     MLR_COST("reread plain", MLR_NEXT("8") "add x12, x10, #0x20\nldr x11, [x10]\nstr x11, [x12]\n"),
     MLR_COST("reread acquire+release", MLR_NEXT("8") "add x12, x10, #0x20\nldapr x11, [x10]\nstlr x11, [x12]\n"),
+    // the same with ldapur, which some cores hold back until the stores before it are done (slow_ldapur)
+    MLR_COST("read ldapur", MLR_NEXT("4") ".inst 0x9940014b\n"),
+    MLR_COST("copy ldapur+release", MLR_NEXT("8") "add x12, x10, #0x4000\n.inst 0xd940014b\nstlr x11, [x12]\n"),
+    MLR_COST("reread ldapur+release", MLR_NEXT("8") "add x12, x10, #0x20\n.inst 0xd940014b\nstlr x11, [x12]\n"),
     // the barriers themselves
     MLR_COST("barriers of a loop", "dmb ishld\ndmb ishst\n"),
     MLR_COST("full barrier", "dmb ish\n"),
@@ -81,6 +85,7 @@ std::string order_costs(const std::vector<std::pair<long, int>>& cores) {
                       static_cast<double>(own::side_nanoseconds() - from) / 400000, sum ? "" : ".");
         out += line;
         for (const OrderCost& c : kOrderCosts) {
+            if (std::strstr(c.name, "ldapur") && !(getauxval(AT_HWCAP) & HWCAP_ILRCPC)) continue;
             std::snprintf(line, sizeof(line), " %s %.2f;", c.name, order_cost_of(c, memory));
             out += line;
         }

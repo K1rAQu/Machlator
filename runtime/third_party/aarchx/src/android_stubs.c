@@ -76,15 +76,7 @@ WEAK void ocerz_cache_arm_exec(uint64_t lo, uint64_t hi) { (void)lo; (void)hi; }
 /* ---- misc ---------------------------------------------------------------- */
 WEAK void ocerz_bigring_dump(void) {}
 
-/* ---- 32-bit (i386) support: not built for Android ------------------------ */
-int m32_active = 0;
-int m32_fastcall(struct OcerzVM *vm, OcerzCPU *cpu, uint32_t trap) { (void)vm; (void)cpu; (void)trap; return 0; }
-const void *m32_leaf_for(uint32_t trap) { (void)trap; return 0; }
-uint64_t m32_leaf_tramp(const void *leaf, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
-                        uint64_t a5, uint64_t a6)
-{ (void)leaf; (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; return 0; }
-int m32_raw_syscall(struct OcerzVM *vm, OcerzCPU *cpu, int sysenter) { (void)vm; (void)cpu; (void)sysenter; return 0; }
-uint32_t m32_trap_slot(uint64_t trap) { (void)trap; return 0; }
+/* 32-bit (i386) support is in m32.c and its neighbours; src/mlr_m32.c has Machlator's side of it */
 
 /* ---- Objective-C blocks (blocks.c needs Block.h; not on Android) -------- */
 WEAK int ocerz_block_to_native(uint64_t gblock, const char *declared, uint64_t *out, uint64_t *owned)

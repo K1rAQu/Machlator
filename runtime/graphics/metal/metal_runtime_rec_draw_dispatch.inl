@@ -1952,11 +1952,13 @@ std::vector<BcRes> cenc_bc_resources(const MlrMTLComputeCommandEncoder* enc) {
     std::vector<BcRes> out;
     if (!g_bc_forensic) return out;
     for (uint32_t i = 0; i < 32; ++i) {
-        if (!enc->cs_buf_base[i]) continue;
+        // An argument table (Metal 4) holds addresses only.
+        const uint64_t base = enc->cs_buf_base[i] ? enc->cs_buf_base[i] : enc->m4_table ? enc->cs_args.buffers[i] : 0;
+        if (!base) continue;
         BcRes r;
         r.kind = 'b';
         r.idx = static_cast<uint8_t>(i);
-        r.base = enc->cs_buf_base[i];
+        r.base = base;
         r.addr = enc->cs_args.buffers[i] ? enc->cs_args.buffers[i] : r.base;
         out.push_back(r);
     }

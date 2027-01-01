@@ -29,6 +29,7 @@
 
 #include "../vulkan/vk_context.hpp"
 #endif
+#include "gl_answers.hpp"
 #include "gl_api.hpp"
 #include "gl_frame_shot.hpp"
 #include "gl_surface_texture.hpp"
@@ -230,6 +231,7 @@ void init_egl() {
     const char* exts = e.QueryString(e.dpy, EGL_EXTENSIONS);
     e.surfaceless = has_ext(exts, "EGL_KHR_surfaceless_context");
     e.colorspace = has_ext(exts, "EGL_KHR_gl_colorspace");
+    e.flush_control = has_ext(exts, "EGL_KHR_context_flush_control");
     e.dma_buf = has_ext(exts, "EGL_EXT_image_dma_buf_import") && has_ext(exts, "EGL_EXT_image_dma_buf_import_modifiers");
     if (!has_ext(exts, "EGL_KHR_fence_sync") || !has_ext(exts, "EGL_ANDROID_native_fence_sync") || !load_gl(e.CreateSync, "eglCreateSyncKHR") ||
         !load_gl(e.DestroySync, "eglDestroySyncKHR") || !load_gl(e.DupNativeFenceFD, "eglDupNativeFenceFDANDROID")) {
@@ -629,15 +631,25 @@ void* apple_function(std::string_view name) {
                                      {"glGenVertexArraysAPPLE", "glGenVertexArrays"},
                                      {"glIsVertexArrayAPPLE", "glIsVertexArray"},
                                      {"glFlushRenderAPPLE", "glFlush"},
-                                     {"glFinishRenderAPPLE", "glFinish"}};
+                                     {"glFinishRenderAPPLE", "glFinish"},
+                                     {"glStencilOpSeparateATI", "glStencilOpSeparate"},
+                                     {"glBlendEquationSeparateATI", "glBlendEquationSeparate"}};
     for (const Same& s : kSame) {
         if (name != s.apple) continue;
         const GlEntry* e = find_entry(s.host);
         void* fn = gl_proc(s.host);
         if (!e || !fn) return nullptr;
-        return x86::active() ? x86::host_fn_noted(fn, kGlSignatures[e - kGlEntries].notation) : fn;
+        return x86::intel() ? x86::host_fn_noted(fn, kGlSignatures[e - kGlEntries].notation) : fn;
     }
     const auto as = [](auto* fn) { return reinterpret_cast<void*>(x86::host_fn(fn)); };
+    if (name == "glStencilFuncSeparateATI") {  // both sides in one call
+        return as(+[](GLenum front, GLenum back, GLint ref, GLuint mask) {
+            static const auto s_set = reinterpret_cast<void (*)(GLenum, GLenum, GLint, GLuint)>(gl_proc("glStencilFuncSeparate"));
+            if (!s_set) return;
+            s_set(0x0404 /* GL_FRONT */, front, ref, mask);
+            s_set(0x0405 /* GL_BACK */, back, ref, mask);
+        });
+    }
     if (name == "glGenFencesAPPLE") return as(&apple_gen_fences);
     if (name == "glDeleteFencesAPPLE") return as(&apple_delete_fences);
     if (name == "glSetFenceAPPLE") return as(&apple_set_fence);
@@ -680,6 +692,7 @@ void* resolve_for_arm64(const GlEntry* entry, const std::string& lib_base) {
     if (name == "glGetObjectParameterivARB") return reinterpret_cast<void*>(&mac_glGetStatus<Asked::kEither>);
     if (name == "glDeleteTextures") return surface_texture_delete_entry(host);
     host = frame_shot_entry(name, host);  // draws, clears and copies: one function more on their way
+    host = answer_entry(name, host);      // and those a program waits at
     if (entry->bind == GlBind::kDirect) return host;
     std::lock_guard lock(g_resolve_mtx);
     if (!g_gl_thunk_targets[entry->index]) MLR_LOGI(kTag, "%s: bound through a calling-convention thunk", entry->name);
@@ -698,7 +711,7 @@ void* resolve_gl_import(const std::string& lib_base, const std::string& sym) {
         if (void* own = apple_function(entry->name)) return own;
     }
     void* fn = resolve_for_arm64(entry, lib_base);
-    if (!fn || !x86::active()) return fn;
+    if (!fn || !x86::intel()) return fn;
     const GlSignature& how = kGlSignatures[entry - kGlEntries];
     return x86::host_fn_noted(how.host ? frame_shot_entry(entry->name, gl_proc(entry->name)) : fn, how.notation);
 }

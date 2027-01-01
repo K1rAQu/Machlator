@@ -162,7 +162,19 @@ private fun testMachO() {
     MachO.intelRuns = true
     eq("what runs with Intel games on", listOf(thinArm, thinX86, thin386, fat, fatX86).map { probe(it).runs },
         listOf(MachO.CPU_ARM64, MachO.CPU_X86_64, null, MachO.CPU_ARM64, MachO.CPU_X86_64))
+    // Old games with 32-bit code: a second switch, and only a program that has nothing newer.
+    val fat386 = be32(0xCAFEBABE.toInt()) + be32(2) + be32(18) + be32(0) + be32(0x1000) + be32(100) + be32(12) +
+        be32(MachO.CPU_I386) + be32(3) + be32(0x4000) + be32(100) + be32(12)
+    val both = be32(0xCAFEBABE.toInt()) + be32(2) + be32(MachO.CPU_I386) + be32(3) + be32(0x1000) + be32(100) + be32(12) +
+        be32(MachO.CPU_X86_64) + be32(3) + be32(0x4000) + be32(100) + be32(12)
+    val old = listOf(thin386, fat386, both, thinX86, thinArm, fat)
+    eq("32-bit games off", old.map { probe(it).runs }, listOf(null, null, MachO.CPU_X86_64, MachO.CPU_X86_64, MachO.CPU_ARM64, MachO.CPU_ARM64))
+    MachO.intel32 = true
+    eq("32-bit games on", old.map { probe(it).runs },
+        listOf(MachO.CPU_I386, MachO.CPU_I386, MachO.CPU_X86_64, MachO.CPU_X86_64, MachO.CPU_ARM64, MachO.CPU_ARM64))
     MachO.intelRuns = false
+    eq("the second switch without the first", old.map { probe(it).runs }, listOf(null, null, null, null, MachO.CPU_ARM64, MachO.CPU_ARM64))
+    MachO.intel32 = false
     // A Java class file starts with the same magic; its "count" is the class file version.
     val javaClass = be32(0xCAFEBABE.toInt()) + be32(52) + ByteArray(64)
     check("a Java class file is not Mach-O", !probe(javaClass).isMachO)
@@ -264,7 +276,46 @@ private fun testStubLauncher(tmp: File) {
     check("x86_64 only: the problem says so", MacBundles.inspect(app)?.problem?.contains("x86_64 only") == true)
     MachO.intelRuns = true
     eq("x86_64 only, Intel games on: no problem", MacBundles.inspect(app)?.problem, null)
+    game.writeBytes(byteArrayOf(0xCE.toByte(), 0xFA.toByte(), 0xED.toByte(), 0xFE.toByte(), 0x07, 0, 0, 0) + ByteArray(64))
+    check("i386 only: the problem says so", MacBundles.inspect(app)?.problem?.contains("i386 only") == true)
+    MachO.intel32 = true
+    eq("i386 only, 32-bit games on: no problem", MacBundles.inspect(app)?.problem, null)
+    MachO.intel32 = false
     MachO.intelRuns = false
+    tmp.deleteRecursively()
+}
+
+// The store starts the .app with a script beside it (Dota 2): its variables and its folder belong to the start.
+private fun testScriptBeside(tmp: File) {
+    println("-- a start script beside the .app (synthetic folder)")
+    tmp.deleteRecursively()
+    val app = File(tmp, "Demo/game/bin/mac/demo.app")
+    val exe = File(app, "Contents/MacOS/demo").apply { parentFile.mkdirs() }
+    exe.writeBytes(thinArm64(MachO.MH_EXECUTE))
+    File(app, "Contents/Info.plist").writeText("""<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
+        <key>CFBundleExecutable</key><string>demo</string><key>CFBundleIdentifier</key><string>com.test.demo</string></dict></plist>""")
+    val d = "${'$'}"
+    fun script(at: String, line: String, more: String = "export DYLD_LIBRARY_PATH=\"${d}HERE\"/bin/mac") = File(tmp, at).apply { parentFile.mkdirs() }
+        .writeText("#!/bin/sh\nHERE=\"$d(dirname \"${d}0\")\"\n$more\ncd \"${d}HERE\"\n$line\n")
+    fun launch() = MacBundles.inspect(app)?.launch
+    val run = "./bin/mac/demo.app/Contents/MacOS/demo"
+    eq("no script", launch(), null)
+    script("Demo/game/a_server.sh", "$run -server")
+    eq("a script with arguments starts something else", launch(), null)
+    script("Demo/game/b_other.sh", "./bin/mac/demo.app/Contents/MacOS/demo_tool")
+    eq("a script for another program", launch(), null)
+    script("Demo/game/c_mods.sh", run, "export DYLD_LIBRARY_PATH=x\nexport DYLD_INSERT_LIBRARIES=mods.dylib")
+    eq("a mod loader's script is not taken", launch(), null)
+    script("Demo/game/d_plain.sh", run, "")
+    eq("a script that says nothing about libraries", launch(), null)
+    script("Demo/game/demo.sh", "$run \"$d@\"")
+    val game = LaunchScript.plainPath(File(tmp, "Demo/game"))
+    eq("its folder", launch()?.workDir, game)
+    eq("its variables", launch()?.env?.toMap(), mapOf("DYLD_LIBRARY_PATH" to "$game/bin/mac"))
+    eq("no arguments", launch()?.args, emptyList<String>())
+    val b = MacBundles.inspect(app)
+    eq("the program stays the bundle's", b?.executable?.absoluteFile, exe.absoluteFile)
+    eq("no problem", b?.problem, null)
     tmp.deleteRecursively()
 }
 
@@ -323,6 +374,20 @@ private fun programOf(f: java.io.File, size: Int, fill: (Int) -> Byte) {
     f.writeBytes(b.array())
 }
 
+/** The same with 32-bit code; it begins where an LC_MAIN or, [thread], the registers of an LC_UNIXTHREAD say. */
+private fun program32Of(f: java.io.File, size: Int, thread: Boolean, fill: (Int) -> Byte) {
+    val b = java.nio.ByteBuffer.allocate(4096 + size).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+    b.putInt(0xFEEDFACE.toInt()).putInt(MachO.CPU_I386).putInt(3).putInt(2).putInt(2).putInt(124 + if (thread) 80 else 24).putInt(0)
+    b.putInt(1).putInt(124).put("__TEXT".toByteArray().copyOf(16)).putInt(0x1000).putInt(4096 + size).putInt(0).putInt(4096 + size)
+    b.putInt(5).putInt(5).putInt(1).putInt(0)
+    b.put("__text".toByteArray().copyOf(16)).put("__TEXT".toByteArray().copyOf(16)).putInt(0x2000).putInt(size).putInt(4096)
+    b.position(28 + 124)
+    if (thread) b.putInt(5).putInt(80).putInt(1).putInt(16).position(28 + 124 + 56).putInt(0x2000)
+    else b.putInt(0x80000028.toInt()).putInt(24).putLong(4096).putLong(0)
+    for (i in 0 until size) b.put(4096 + i, fill(i))
+    f.writeBytes(b.array())
+}
+
 private fun testEncryptedProgram(tmp: java.io.File) {
     println("-- a program whose code is encrypted")
     tmp.mkdirs()
@@ -334,6 +399,19 @@ private fun testEncryptedProgram(tmp: java.io.File) {
     check("ordinary code is not", !MachO.isEncrypted(f))
     programOf(f, 3 shl 20) { if (it < 70000) (it % 97).toByte() else random.nextInt(256).toByte() }
     check("a program that begins with plain code opens the rest itself", !MachO.isEncrypted(f))
+    MachO.intelRuns = true
+    MachO.intel32 = true
+    for (thread in listOf(false, true)) {
+        val by = if (thread) "LC_UNIXTHREAD" else "LC_MAIN"
+        program32Of(f, 3 shl 20, thread) { random.nextInt(256).toByte() }
+        check("32 bits, $by: noise is encrypted", MachO.isEncrypted(f))
+        program32Of(f, 3 shl 20, thread) { (it % 97 + if (it % 5 == 0) random.nextInt(60) else 0).toByte() }
+        check("32 bits, $by: ordinary code is not", !MachO.isEncrypted(f))
+        program32Of(f, 3 shl 20, thread) { if (it < 70000) (it % 97).toByte() else random.nextInt(256).toByte() }
+        check("32 bits, $by: one that opens itself is not", !MachO.isEncrypted(f))
+    }
+    MachO.intel32 = false
+    MachO.intelRuns = false
 }
 
 // A game that comes as a folder without an .app (tModLoader): .NET is put beside it and an .app that starts it.
@@ -436,6 +514,7 @@ fun main(args: Array<String>) {
     testGeneratedPlists(generated)
     testGameGuide(File(generated, "gameguide"))
     testStubLauncher(File(generated, "stub"))
+    testScriptBeside(File(generated, "script_beside"))
     testSwiftUiProgram(File(generated, "swiftui"))
     testFolderGame(File(generated, "folder_game"))
     testEncryptedProgram(File(generated, "encrypted"))

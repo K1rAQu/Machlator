@@ -66,7 +66,29 @@ fun main(args: Array<String>) {
     // A newer build of a branch is news too.
     val later = SteamSession.game(1, KeyValue.loadFromString(APP.replace("\"200\"", "\"201\""))!!)!!
     check("a new build of a branch shows", later.state != g.state && SteamSession.game(1, KeyValue.loadFromString(APP)!!)!!.state == g.state)
+    // Add-ons whose files are not here: the game's depots for them, whoever owns them, and an owned one's own depot.
+    val withAddOns = SteamSession.game(1, KeyValue.loadFromString(APP.replace("""        "branches"
+""", """        "21" { "dlcappid" "501" "config" { "oslist" "macos" } "manifests" { "public" { "gid" "301" "size" "70" } "pre-release" { "gid" "303" "size" "71" } } }
+        "22" { "dlcappid" "501" "manifests" { "public" { "gid" "302" "size" "5" } } }
+        "23" { "dlcappid" "502" "config" { "oslist" "windows" } "manifests" { "public" { "gid" "304" "size" "9" } } }
+        "24" { "dlcappid" "503" "config" { "oslist" "macos" "language" "japanese" } "manifests" { "public" { "gid" "305" "size" "8" } } }
+        "25" { "dlcappid" "504" "config" { "oslist" "macos" } }
+        "26" { "dlcappid" "505" "config" { "oslist" "macos" } "manifests" { "public" { "gid" "306" "size" "3" } } }
+        "branches"
+"""))!!)!!
+    val own = SteamSession.game(506, KeyValue.loadFromString(""""appinfo" { "common" { "name" "Own" "type" "DLC" "parent" "1" } "depots" { "31" { "config" { "oslist" "macos" } "manifests" { "public" { "gid" "401" "size" "40" } } } } }""")!!)!!
+    val inGame = SteamSession.game(507, KeyValue.loadFromString(""""appinfo" { "common" { "name" "Part of the game" "type" "DLC" "parent" "1" } }""")!!)!!
+    val none = SteamDownload.addOnsNotHere(withAddOns, listOf(own, inGame), SteamDownload.Choice(), setOf(505))
+    check("the add-ons that are not here: $none", none == mapOf(501 to 75L, 506 to 40L))
+    val other = SteamDownload.addOnsNotHere(withAddOns, emptyList(), SteamDownload.Choice(language = "japanese", branch = "pre-release"), setOf(505, 507))
+    check("with a language and a branch: $other", other == mapOf(501 to 76L, 503 to 8L))
+    check("a game without any", SteamDownload.addOnsNotHere(g, listOf(inGame), SteamDownload.Choice(), emptySet()).isEmpty())
     check("the plain choice", SteamDownload.Choice().plain && !SteamDownload.Choice(branch = "pre-release").plain)
+    // Depots for 32-bit and 64-bit Macs: the old one is left out only where there is a newer one.
+    fun arches(vararg a: String) = SteamSession.game(2, KeyValue.loadFromString(""""appinfo" { "common" { "name" "Old" "type" "Game" "oslist" "macos" } "depots" { """ +
+        a.withIndex().joinToString(" ") { (i, x) -> """"${41 + i}" { "config" { "oslist" "macos" "osarch" "$x" } "manifests" { "public" { "gid" "${500 + i}" "size" "10" } } }""" } + " } }")!!)!!
+    check("a 32-bit depot beside a 64-bit one is left out", depots(arches("32", "64"), "public") == listOf("42:501@public"))
+    check("a game with a 32-bit one only has it", arches("32").hasMac && depots(arches("32"), "public") == listOf("41:500@public"))
     println("branches: $checks checks, $failed failed")
     if (failed > 0) exitProcess(1)
     if (args.isEmpty()) exitProcess(0)

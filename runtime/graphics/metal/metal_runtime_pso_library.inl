@@ -29,6 +29,7 @@ bool g_psolib_loaded = false;                       // guarded by g_psolib_mtx
 std::unordered_set<std::string> g_psolib_states;    // lines of states.txt; none is ever taken out
 std::vector<const std::string*> g_psolib_order;     // the same lines as the file has them (guarded by g_psolib_mtx)
 std::unordered_set<uint64_t> g_psolib_fns;          // fn_<key>.bin files present
+std::unordered_set<std::string> g_psolib_large;     // lines of large.txt (psolib_record_large; guarded by g_psolib_mtx)
 size_t g_psolib_drawn_before = 0;                   // graphics states of earlier runs (guarded by g_psolib_mtx)
 // Threadgroup sizes recorded for each compute function ("C" lines), for the background compiles that build them ahead
 // of the first dispatch (dev_new_compute_pso, 0.1.270). Guarded by g_psolib_mtx.
@@ -93,6 +94,14 @@ bool psolib_load_locked() {
                 psolib_index_compute_line(s);
                 if (const auto [it, added] = g_psolib_states.insert(std::move(s)); added) g_psolib_order.push_back(&*it);
             }
+        }
+        std::fclose(f);
+    }
+    if (FILE* f = std::fopen((dir + "/large.txt").c_str(), "r")) {
+        char line[2048];
+        while (std::fgets(line, sizeof(line), f)) {
+            std::string s(line, std::strcspn(line, "\r\n"));
+            if (s.size() > 2 && s[0] == 'R') g_psolib_large.insert(std::move(s));
         }
         std::fclose(f);
     }
@@ -350,6 +359,7 @@ bool fn_words_for_compile(const MlrMTLFunction* fn, std::vector<uint32_t>& words
              info.fallback == fn->is_fallback;
         if (ok) g_stat_fn_module_retranslated.fetch_add(1, std::memory_order_relaxed);
     }
+    if (ok) t_words_read_back = std::max(t_words_read_back, words.size());
     return ok;
 }
 
@@ -624,6 +634,27 @@ std::string psolib_line_of_locked(MlrMTLFunction* vs, MlrMTLFunction* fs, bool r
     return psolib_graphics_line(k[0], k[1], raster, sig, blend, vin, depth_clamp);
 }
 
+// large.txt: the recorded states whose shaders need much memory to be compiled (DriverCrowd::kBigKib). They are written down
+// as soon as the driver turns out not to have them, built or not, and the next start builds them before the game, while the
+// memory is free. In the game they come when it is loading and has the phone's memory itself: Resident Evil Requiem was
+// closed by the phone with a compile of up to 1 GB inside, and twelve more waited for memory that never came (2027-01-01,
+// log 011616). What a run was ended in was not recorded, so each run met the same ones again.
+void psolib_record_large(MlrMTLFunction* vs, MlrMTLFunction* fs, bool raster, const RtSignature& sig, const BlendStates& blend,
+                         const VertexInputState* vin, bool depth_clamp) {
+    if (t_psolib_warmup || g_debug_opts.pso_library_dir.empty()) return;
+    std::lock_guard lock(g_psolib_mtx);
+    if (!psolib_load_locked()) return;
+    const uint64_t kv = psolib_store_fn_locked(vs), kf = psolib_store_fn_locked(fs);
+    if ((vs && !kv) || (fs && !kf)) return;
+    const std::string line = psolib_graphics_line(kv, kf, raster, sig, blend, vin, depth_clamp);
+    psolib_add_state_locked(line, /*in_cache=*/false);
+    if (!g_psolib_large.insert(line).second) return;
+    if (FILE* f = std::fopen((g_debug_opts.pso_library_dir + "/large.txt").c_str(), "a")) {
+        std::fprintf(f, "%s\n", line.c_str());
+        std::fclose(f);
+    }
+}
+
 // Is the fragment stage left out of such a pipeline (compile_graphics_pipeline_for_rp says why)?
 bool leaves_out_fragment_stage(const MlrMTLFunction* fs, bool raster, const RtSignature& sig, const BlendStates& blend) {
     return g_debug_opts.depth_only_no_fs && raster && sig.color_count() == 0 && !blend.alpha_to_coverage && fs && fs->frag_no_effects;
@@ -895,7 +926,7 @@ VkPipeline compile_tess_pipeline(MlrMTLFunction* tes_fn, MlrMTLFunction* fs_fn, 
         gpci.pTessellationState = &ts;
         gpci.layout = layout;
         gpci.renderPass = rp;
-        const DriverTurn turn;
+        const DriverTurn turn(std::max(fn_words(tes_fn), fn_words(fs_fn)));
         const int64_t t0 = steady_now_ns();
         const VkResult res = vkCreateGraphicsPipelines(dev, g_vk->pipeline_cache(), 1, &gpci, nullptr, &out);
         g_pipeline_compile_ns.fetch_add(static_cast<uint64_t>(steady_now_ns() - t0), std::memory_order_relaxed);
@@ -1186,7 +1217,9 @@ VkPipeline compile_graphics_pipeline_for_rp(
             inflight_set_stage(inflight, 1, (force_stub || null_fs || stub_vs_alone) ? nullptr : fs_fn);
         }
         std::optional<DriverTurn> turn;
-        if (!(gpci.flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)) turn.emplace();
+        if (!(gpci.flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)) {
+            turn.emplace(std::max(fn_words(vs_fn), fn_words(fs_fn)));
+        }
         const int64_t t0 = steady_now_ns();
         g_pipeline_compile_depth.fetch_add(1, std::memory_order_relaxed);
         g_hud_building_gfx.fetch_add(1, std::memory_order_relaxed);
@@ -1692,7 +1725,7 @@ VkPipeline create_compute_pipeline(MlrMTLFunction* fn, uint32_t x, uint32_t y, u
     } temp_modules;
     // First by module identifier (a pipeline-cache hit reads no SPIR-V), then from the module.
     VkPipelineShaderStageModuleIdentifierCreateInfoEXT idci{};
-    const VkShaderModule changed = group_parts::changed_module(fn, temp_modules.v);
+    const VkShaderModule changed = group_parts::changed_module(fn, x * y * z, temp_modules.v);
     const bool by_id = changed == VK_NULL_HANDLE && fn_has_identifier(fn);
     cpci.stage.module = by_id ? VK_NULL_HANDLE : changed != VK_NULL_HANDLE ? changed : fn_module_for_compile(fn, temp_modules.v);
     if (!by_id && cpci.stage.module == VK_NULL_HANDLE) return VK_NULL_HANDLE;  // logged by fn_module_for_compile
@@ -1762,7 +1795,7 @@ VkPipeline create_compute_pipeline(MlrMTLFunction* fn, uint32_t x, uint32_t y, u
     }
     int64_t waited = 0;
     if (r == VK_PIPELINE_COMPILE_REQUIRED) {
-        const DriverTurn turn;
+        const DriverTurn turn(fn_words(fn));
         waited = turn.waited_ns;
         const particles::Watch watch(fn->pack_key, fn, "the driver's compiler", ahead ? &fn->meta : nullptr);
         r = vkCreateComputePipelines(g_vk->device(), ahead ? into : g_vk->pipeline_cache(), 1, &cpci, nullptr, &pipe);
@@ -1772,7 +1805,7 @@ VkPipeline create_compute_pipeline(MlrMTLFunction* fn, uint32_t x, uint32_t y, u
             VkPipeline p = VK_NULL_HANDLE;
             cpci.stage.module = fn_module_for_compile(fn, temp_modules.v);
             if (cpci.stage.module == VK_NULL_HANDLE) return p;
-            const DriverTurn turn;
+            const DriverTurn turn(fn_words(fn));
             const VkResult again = vkCreateComputePipelines(g_vk->device(), g_vk->pipeline_cache(), 1, &cpci, nullptr, &p);
             return again == VK_SUCCESS ? p : VkPipeline(VK_NULL_HANDLE);
         });
@@ -2028,6 +2061,7 @@ VkPipeline compute_variant(MlrMTLComputePipelineState* pso, MTLSize tg, bool* le
             if (t_bg_worker) return VK_NULL_HANDLE;  // the game got to it first: on to the next one
             if (!may_wait) {
                 game_wait.begins(pso);  // those made with it are most likely next
+                const CompileWaiter waiter;
                 g_cs_compiled_cv.wait(lock.std_lock(), built);
             } else if (g_cs_left_out.count(key) || !g_cs_compiled_cv.wait_for(lock.std_lock(), kCsCachedWait, built)) {
                 leave_out_cs_locked(key, steady_now_ns());
@@ -2699,12 +2733,13 @@ PipelineWarmupResult warm_up_pipelines_impl(const std::vector<std::string>& shad
     // variant (until 0.1.59) made an rbuf_views run skip the warm-up of its own modules and compile them in game all
     // session (log 165212). Lists of 0.1.60 and earlier (.warmed.txt) drop their cache file at start.
     std::vector<std::string> lines;
-    std::unordered_set<std::string> warmed;
+    std::unordered_set<std::string> warmed, large;
     {
         std::lock_guard lock(g_psolib_mtx);
         if (!psolib_load_locked()) return res;
         lines.assign(g_psolib_states.begin(), g_psolib_states.end());
         warmed = g_psolib_listed;
+        large = g_psolib_large;
     }
     res.recorded = static_cast<uint32_t>(lines.size());
     std::vector<WarmState> todo;
@@ -2759,11 +2794,13 @@ PipelineWarmupResult warm_up_pipelines_impl(const std::vector<std::string>& shad
     const std::unordered_set<std::string> hot = psolib_read_hot();
     const auto hot_end = std::stable_partition(todo.begin(), todo.end(), [&hot](const WarmState& s) { return hot.count(*s.line) != 0; });
     const auto n_hot = static_cast<size_t>(hot_end - todo.begin());
-    const auto first_end = std::stable_partition(hot_end, todo.end(), &holds_the_game);
+    const auto large_end = std::stable_partition(hot_end, todo.end(), [&large](const WarmState& s) { return large.count(*s.line) != 0; });
+    const auto n_large = static_cast<size_t>(large_end - hot_end);
+    const auto first_end = std::stable_partition(large_end, todo.end(), &holds_the_game);
     const auto n_first = static_cast<size_t>(first_end - todo.begin());
     MLR_LOGI(kTag, "PSO warm-up: %zu of %u recorded pipelines to build (%zu shaders), first %zu: %zu the last run drew with most "
-             "and never got to compile in full, %zu the game would stand still for...", todo.size(), res.recorded, fn_keys.size(),
-             n_first, n_hot, n_first - n_hot);
+             "and never got to compile in full, %zu too large to be compiled beside the game, %zu the game would stand still for...",
+             todo.size(), res.recorded, fn_keys.size(), n_first, n_hot, n_large, n_first - n_hot - n_large);
     const std::vector<WarmState> rest(first_end, todo.end());
     todo.erase(first_end, todo.end());
 

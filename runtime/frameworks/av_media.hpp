@@ -18,6 +18,8 @@
 #include <utility>
 #include <vector>
 
+#include "../audio/coded_sound.hpp"
+
 namespace machlator::frameworks::av {
 
 // The bytes of a movie that is not a file of its own: the game hands them out (AVAssetResourceLoader, av_objects.cpp).
@@ -53,6 +55,7 @@ struct MediaInfo {
     int audio_channels = 0;
     uint32_t audio_fourcc = 0;     // CoreAudio format id: 'aac ', '.mp3', ...
     std::string audio_language;    // as the file names it ("und" if it does not)
+    std::vector<uint8_t> audio_setup;  // what the decoder is told about the sound (AAC: AudioSpecificConfig)
     float video_bit_rate = 0.0f;   // bits per second (0: the file does not say)
     float audio_bit_rate = 0.0f;
 };
@@ -108,6 +111,7 @@ struct VideoFrame {
     int matrix = 709;           // YCbCr matrix: 601, 709 or 2020
     PictureBytes bgra;          // the same picture as 8-bit BGRA, tightly packed rows; empty until make_bgra
     PictureBytes i420;          // three planes (Y, Cb, Cr), tightly packed; empty until make_i420
+    PictureBytes uyvy;          // Cb Y Cr Y for two pixels, tightly packed rows; empty until make_uyvy
     int width = 0;
     int height = 0;
     int64_t pts_us = 0;
@@ -119,6 +123,7 @@ struct VideoFrame {
 std::shared_ptr<VideoFrame> make_frame(int w, int h, int64_t pts_us);  // its bytes are not set: the caller writes them all
 void make_bgra(VideoFrame& f);  // fills f.bgra (once)
 void make_i420(VideoFrame& f);  // fills f.i420 (once)
+void make_uyvy(VideoFrame& f);  // fills f.uyvy (once)
 
 // AVAssetReaderTrackOutput: one track of a movie decoded in order, as fast as it is read (no clock, no sound output).
 // Times are media times. Sound comes out as interleaved float at the rate and channel count asked for.
@@ -131,6 +136,10 @@ public:
     TrackDecoder(const TrackDecoder&) = delete;
     TrackDecoder& operator=(const TrackDecoder&) = delete;
     bool open(std::string* err);
+    // A sound track whose packets are wanted as they lie in the file (an output without settings): no decoder.
+    // next_packets: about a quarter of a second of them, one after the other in `bytes`; PCM has no `packets`.
+    bool open_packets(std::string* err);
+    int next_packets(std::vector<uint8_t>* bytes, std::vector<audio::CodedPacket>* packets, int64_t* pts_us);
     // 1: a picture / a block of sound; 0: the end of the range; -1: the decoder failed (error() says why).
     // A block of sound is 8192 frames (the last one of the range: what is left), whatever the decoder's buffers are.
     int next_video(std::shared_ptr<VideoFrame>* out);
@@ -257,6 +266,7 @@ void register_pixel_buffer_class(void* nsobject_class);
 constexpr uint32_t kPixelFormatNv12 = 0x34323076;  // '420v'
 constexpr uint32_t kPixelFormatNv12Full = 0x34323066;  // '420f' (pictures of either range are handed out as they are)
 constexpr uint32_t kPixelFormatBgra = 0x42475241;  // 'BGRA'
+constexpr uint32_t kPixelFormatUyvy = 0x32767579;  // '2vuy' (kCVPixelFormatType_422YpCbCr8: Cb Y Cr Y)
 constexpr uint32_t kPixelFormatI420 = 0x79343230;  // 'y420' (kCVPixelFormatType_420YpCbCr8Planar: Y, Cb, Cr planes)
 void* make_pixel_buffer(std::shared_ptr<VideoFrame> frame, uint32_t pixel_format);  // +1
 // What the CVPixelBuffer functions answer for a buffer (planes = 0: not planar, everything in entry 0).
@@ -287,6 +297,10 @@ std::shared_ptr<VideoFrame> picture_from_bytes(const uint8_t* src, size_t size, 
 constexpr uint64_t kTypeIdPixelBuffer = 0x120, kTypeIdSampleBuffer = 0x121, kTypeIdBlockBuffer = 0x122;
 void* make_video_sample(void* pixel_buffer, int64_t pts_us, int64_t duration_us);  // +1; takes the buffer's reference
 void* make_audio_sample(std::vector<float> samples, int channels, int rate, int64_t pts_us);  // +1
+// Packets of a sound track as they lie in the file. PCM (16 bits) comes without places.
+void* make_packet_sample(const std::vector<uint8_t>& bytes, std::vector<audio::CodedPacket> packets, const MediaInfo& info,
+                         int64_t pts_us);  // +1
+bool sample_packets(const void* sb, const audio::CodedPacket** at, size_t* count);  // false: not one of ours; count 0: PCM
 struct SampleView {
     bool video = false;
     int64_t pts_us = 0, duration_us = 0;
@@ -340,6 +354,7 @@ struct FormatDescription {
     int length_bytes = 4;  // of the length in front of each NAL unit
     int matrix = 0;        // the YCbCr matrix the stream names (0: none)
     bool full_range = false;
+    std::vector<uint8_t> cookie;  // sound: the magic cookie (AAC: the ES descriptor)
 };
 void* make_format_description(const MediaInfo& info, bool video);  // +1
 void* make_format_description(FormatDescription d);                // +1

@@ -62,7 +62,7 @@ def build_bench(out: pathlib.Path) -> pathlib.Path:
     jobs = []
     for d in folders:
         jobs += [(p, out / "bench" / f"{d.name}_{p.stem}.o", [cxx, *FLAGS], heads) for p in sorted(d.glob("*.cpp"))]
-    for p in (HERE / "runtime_bench.cpp", HERE / "bench_gl.cpp", RUNTIME / "graphics" / "vulkan" / "vk_dispatch.cpp", SWIFT / "pc_parts.cpp",
+    for p in (HERE / "runtime_bench.cpp", HERE / "bench_gl.cpp", HERE / "bench_media.cpp", HERE / "bench_steam.cpp", RUNTIME / "graphics" / "vulkan" / "vk_dispatch.cpp", SWIFT / "pc_parts.cpp",
               RUNTIME / "engines" / "java" / "java_native_foundation.cpp", RUNTIME / "engines" / "feral" / "feral_port.cpp",
               RUNTIME / "game" / "game_profile.cpp"):
         jobs.append((p, out / "bench" / f"test_{p.stem}.o", [cxx, *FLAGS, "-I", str(out / "bench")], heads))
@@ -177,6 +177,8 @@ def main() -> int:
             ROOT / "android-app" / "src" / "main" / "assets" / "x86")), programs))
     for (name, _), r in zip(programs, results):
         lines = r.stdout.splitlines()
+        freed = [x for x in r.stderr.splitlines() if "Used after its last release" in x or "[freed " in x]
+        lines += [f"FAIL a freed object was used: {x[:300]}" for x in freed[:12]]
         ok = r.returncode == 0 and "all passed" in lines and not any(x.startswith("FAIL") for x in lines)
         print(f"{'passed' if ok else 'FAILED'}  {name}: {sum(x.startswith('ok') for x in lines)} checks, exit {r.returncode}")
         if not ok:

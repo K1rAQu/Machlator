@@ -78,6 +78,12 @@ int main() {
     CHECK(!readable(a, 1280, 720));
     CHECK(!readable(a, 0, 720));
 
+    // Cb Y Cr Y.
+    const uint8_t luma[] = {1, 2, 3, 4}, colours[] = {101, 102, 103, 104}, want[] = {101, 1, 102, 2, 103, 3, 104, 4, 77};
+    uint8_t row[9] = {0, 0, 0, 0, 0, 0, 0, 0, 77};
+    machlator::frameworks::uyvy_row(luma, colours, 4, row);
+    CHECK(std::equal(row, row + 9, want));
+
     std::printf("Movie planes: %s\n", g_failed ? "FAILED" : "ok");
     return g_failed ? 1 : 0;
 }

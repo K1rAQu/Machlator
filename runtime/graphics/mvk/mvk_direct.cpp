@@ -30,7 +30,9 @@
 #include "../metal/metal_api.hpp"
 #include "../metal/metal_runtime_only_drawn.hpp"
 #include "../vulkan/vk_context.hpp"
+#include "../../x86/guest.hpp"
 #include "late_pipelines.hpp"
+#include "mvk_guest.hpp"
 #include "mvk_names.hpp"
 #include "pipeline_book.hpp"
 #include "set_fold.hpp"
@@ -720,10 +722,11 @@ extern "C" VkResult mlr_mvk_missing(const char* name) {
 }
 
 PFN_vkVoidFunction lookup(const std::string& name);
+PFN_vkVoidFunction for_program(const std::string& name, PFN_vkVoidFunction f);
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL asked_by_name(const char* name) {
     if (!name) return nullptr;
-    PFN_vkVoidFunction f = lookup(name);
+    PFN_vkVoidFunction f = for_program(name, lookup(name));
     if (!f) {
         static std::mutex mtx;
         static std::unordered_set<std::string> said;
@@ -809,6 +812,14 @@ PFN_vkVoidFunction lookup(const std::string& name) {
     }
     if (PFN_vkVoidFunction f = from_driver(name)) return f;
     return core != name ? from_driver(core) : nullptr;
+}
+
+// The function as the program can call it: for an arm64 one that is the function itself.
+PFN_vkVoidFunction for_program(const std::string& name, PFN_vkVoidFunction f) {
+    if (!f || !x86::active()) return f;
+    if (f == reinterpret_cast<PFN_vkVoidFunction>(&debug_create)) return x86::host_fn(&debug_create), f;
+    if (f == reinterpret_cast<PFN_vkVoidFunction>(&debug_nothing)) return x86::host_fn(&debug_nothing), f;
+    return guest::given(name, f, f == ours(name) || f == ours(core_name(name)));
 }
 
 bool exports_vulkan(const loader::ParsedImage& p) {
@@ -962,11 +973,30 @@ size_t patch_image(loader::LoadedImage& img) {
     }
 
     const std::vector<Entry> plan = plan_entries(exports, loader::function_starts(img));
+    const bool intel = x86::active();
+    const size_t jump_bytes = intel ? kX86JumpBytes : kJumpBytes;
+    const size_t named_bytes = intel ? kX86NamedStubBytes : kNamedStubBytes;
     struct Write {
         uint64_t off;
-        size_t words;
-        uint32_t code[8];
+        size_t bytes;
+        alignas(8) uint8_t code[kNamedStubBytes];
     };
+    auto jump = [intel](uint8_t* out, uint64_t target) {
+        if (intel) return encode_x86_jump(out, target);
+        uint32_t code[kJumpBytes / 4];
+        encode_jump(code, target);
+        std::memcpy(out, code, sizeof(code));
+    };
+    auto named_stub = [intel](uint8_t* out, uint64_t name, uint64_t fn) {
+        if (intel) return encode_x86_named_stub(out, name, fn);
+        uint32_t code[kNamedStubBytes / 4];
+        encode_named_stub(code, name, fn);
+        std::memcpy(out, code, sizeof(code));
+    };
+    if (intel) {
+        x86::host_fn(&mlr_mvk_missing);
+        x86::host_fn(&debug_nothing);
+    }
     std::vector<Write> writes;
     size_t to_us = 0, to_driver = 0, left = 0, absent = 0, small = 0;
     std::string absent_names;
@@ -976,30 +1006,30 @@ size_t patch_image(loader::LoadedImage& img) {
             ++left;
             continue;
         }
-        if (e.room < kJumpBytes) {
+        if (e.room < jump_bytes) {
             ++small;
             continue;
         }
         PFN_vkVoidFunction target = nullptr;
         for (const std::string& n : e.names) {
-            if ((target = lookup(n))) {
-                ++(target == ours(n) || target == ours(core_name(n)) ? to_us : to_driver);
+            const PFN_vkVoidFunction f = lookup(n);
+            if ((target = for_program(n, f))) {
+                ++(f == ours(n) || f == ours(core_name(n)) ? to_us : to_driver);
                 break;
             }
         }
-        Write w{e.off, kJumpBytes / 4, {}};
+        Write w{e.off, jump_bytes, {}};
         if (target) {
-            encode_jump(w.code, reinterpret_cast<uint64_t>(target));
+            jump(w.code, reinterpret_cast<uint64_t>(target));
         } else {
             ++absent;
             if (absent_names.size() < 1500) (absent_names += ' ') += e.names.front();
-            if (e.room >= kNamedStubBytes) {
+            if (e.room >= named_bytes) {
                 s_names.push_back(std::make_unique<std::string>(e.names.front()));
-                w.words = kNamedStubBytes / 4;
-                encode_named_stub(w.code, reinterpret_cast<uint64_t>(s_names.back()->c_str()),
-                                  reinterpret_cast<uint64_t>(&mlr_mvk_missing));
+                w.bytes = named_bytes;
+                named_stub(w.code, reinterpret_cast<uint64_t>(s_names.back()->c_str()), reinterpret_cast<uint64_t>(&mlr_mvk_missing));
             } else {
-                encode_jump(w.code, reinterpret_cast<uint64_t>(&debug_nothing));
+                jump(w.code, reinterpret_cast<uint64_t>(&debug_nothing));
             }
         }
         writes.push_back(w);
@@ -1010,11 +1040,12 @@ size_t patch_image(loader::LoadedImage& img) {
         return 0;
     }
 
-    // Writable, changed, executable again: never both at once, and nothing is written unless every page opened.
+    // Writable, changed, executable again: never both at once, and nothing is written unless every page opened. An Intel
+    // program's code is only read, by the translator, which has seen nothing of this image yet.
     const uintptr_t page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
     std::vector<uintptr_t> pages;
     for (const Write& w : writes) {
-        for (uintptr_t p = (img.base + w.off) & ~(page - 1); p < img.base + w.off + w.words * 4; p += page) pages.push_back(p);
+        for (uintptr_t p = (img.base + w.off) & ~(page - 1); p < img.base + w.off + w.bytes; p += page) pages.push_back(p);
     }
     std::sort(pages.begin(), pages.end());
     pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
@@ -1030,12 +1061,12 @@ size_t patch_image(loader::LoadedImage& img) {
     if (writable) {
         for (const Write& w : writes) {
             auto* at = reinterpret_cast<char*>(img.base + w.off);
-            std::memcpy(at, w.code, w.words * 4);
-            __builtin___clear_cache(at, at + w.words * 4);
+            std::memcpy(at, w.code, w.bytes);
+            if (!intel) __builtin___clear_cache(at, at + w.bytes);
         }
     }
     for (size_t i = 0; i < opened; ++i) {
-        if (mprotect(reinterpret_cast<void*>(pages[i]), page, PROT_READ | PROT_EXEC) != 0) {
+        if (mprotect(reinterpret_cast<void*>(pages[i]), page, intel ? PROT_READ : PROT_READ | PROT_EXEC) != 0) {
             MLR_LOGE(kTag, "mprotect(0x%llx, RX) failed (errno %d): the game will crash in its Vulkan code",
                      static_cast<unsigned long long>(pages[i]), errno);
         }

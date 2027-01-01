@@ -181,6 +181,8 @@ def main() -> int:
     script = (f"d=$(mktemp -d) && cp '{wsl_path(exe)}' $d/ && cp -r '{wsl_path(app)}' $d/Game.app && cp -r '{wsl_path(lists)}'/* $d/ && "
               f"chmod +x $d/app_extras_test && {'APP_EXTRAS_LOG=1 ' if '--log' in sys.argv else ''}"
               f"$d/app_extras_test $d/Game.app; r=$?; "
+              # Again with the pools having what they are given, as games run since 0.6.75.
+              f"POOL_RULES=1 $d/app_extras_test $d/Game.app || r=1; "
               # The same start-up (application class, storyboard) named by a binary Info.plist.
               f"cp $d/Game.plist.bin $d/Game.app/Contents/Info.plist && $d/app_extras_test $d/Game.app || r=1; cp $d/out.* '{wsl_path(lists)}'/; rm -rf $d; exit $r")
     rc = subprocess.run(["wsl", "-e", "bash", "-c", script]).returncode

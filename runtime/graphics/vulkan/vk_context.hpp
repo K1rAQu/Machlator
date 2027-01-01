@@ -283,7 +283,10 @@ public:
 
     // Device memory blocks a MemoryPlacer sub-allocates from (counted as memory_stats().heaps). With buffer device
     // addresses on, blocks carry the device-address flag (buffers placed in them need it).
-    bool allocate_block(VkDeviceSize size, uint32_t mem_type, VkDeviceMemory& out);
+    bool allocate_block(VkDeviceSize size, uint32_t mem_type, VkDeviceMemory& out, const void* more = nullptr);
+    // ... that is a dma-buf, whose pages mmap of `fd` (the caller's) puts at any address as often as asked. Turnip on KGSL only,
+    // and only where the kernel keeps the caches of the GPU and the CPU the same for it. free_block as the others.
+    bool allocate_exported(VkDeviceSize size, uint32_t mem_type, VkDeviceMemory& out, int& fd, const char*& why);
     void* map_block(VkDeviceMemory mem, VkDeviceSize size);  // the whole block; nullptr on failure
     void free_block(VkDeviceMemory mem, VkDeviceSize size, bool mapped);
     // Memory for one buffer or a few that share it (a placement heap's piece): from the pools of small buffers, or an
@@ -316,8 +319,9 @@ public:
     };
     bool allocate_range(VkDeviceSize size, uint32_t mem_type, HeapRange& out);
     void free_range(HeapRange& r);  // what is still bound there is let go
-    // A piece of memory (allocate_block) with the kernel's number of it, for bind_piece.
-    bool allocate_piece(VkDeviceSize size, uint32_t mem_type, VkDeviceMemory& out, uint32_t& id);
+    // A piece of memory (allocate_block) with the kernel's number of it, for bind_piece. `object_size`: how large it is to the
+    // kernel, which a mapping of it has to be too (metal_runtime_second_view.hpp).
+    bool allocate_piece(VkDeviceSize size, uint32_t mem_type, VkDeviceMemory& out, uint32_t& id, uint64_t* object_size = nullptr);
     bool bind_piece(const HeapRange& r, VkDeviceSize at, uint32_t id, VkDeviceSize size);
     // A piece of a heap to be freed once the GPU is past what used it; `range`: taken out of it first (0: not in one).
     struct HeapPiece {

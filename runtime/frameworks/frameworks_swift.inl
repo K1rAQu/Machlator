@@ -72,6 +72,40 @@ std::string describe_dictionary(const CFDictObj* d) {
 }
 }  // namespace
 
+// Copies, in every program: an object that never changes is its own, one that does is copied. Up to 0.6.79 only a Swift program
+// had these: a `copy` property was given the caller's own mutable string and changed with it, and -copy and -mutableCopy of
+// data gave the same object (-mutableCopy one that cannot be written to).
+void register_copies() {
+    using objc::SEL;
+#define M(cls, sel, ...) MLR_CONTAINER_METHOD(cls, sel, __VA_ARGS__)
+    static auto data_of_class = +[](objc::ObjcClass* cls, const std::vector<uint8_t>& bytes) -> void* {
+        auto* d = static_cast<CFDataObj*>(objc::alloc_object(cls, sizeof(CFDataObj)));
+        d->bytes = bytes;
+        return d;
+    };
+    M(g_cls_nsstring, "copyWithZone:", +[](void* self, SEL, void*) -> void* {
+        return instance_of(self, g_cls_nsmutablestring) ? make_nsstring(cf_string_utf8(self)) : retain_any(self);
+    });
+    M(g_cls_nsstring, "mutableCopyWithZone:", +[](void* self, SEL, void*) -> void* { return fw_msg(self, "mutableCopy"); });
+    // One that does not hold its items (made by the runtime) is copied: the copy does.
+    M(g_cls_nsarray, "copyWithZone:", +[](CFArrayObj* self, SEL, void*) -> void* {
+        return self->owns_values && !instance_of(self, g_cls_nsmutable_array) ? retain_any(self) : fw_msg(self, "copy");
+    });
+    M(g_cls_nsarray, "mutableCopyWithZone:", +[](CFArrayObj* self, SEL, void*) -> void* { return fw_msg(self, "mutableCopy"); });
+    M(g_cls_nsdict, "copyWithZone:", +[](CFDictObj* self, SEL, void*) -> void* {
+        return self->owns_values && !instance_of(self, g_cls_nsmutable_dict) ? retain_any(self) : fw_msg(self, "copy");
+    });
+    M(g_cls_nsdict, "mutableCopyWithZone:", +[](CFDictObj* self, SEL, void*) -> void* { return fw_msg(self, "mutableCopy"); });
+    M(g_cls_nsnumber, "copyWithZone:", +[](void* self, SEL, void*) -> void* { return retain_any(self); });
+    M(g_cls_nsdata, "copyWithZone:", +[](CFDataObj* self, SEL, void*) -> void* {
+        return instance_of(self, g_cls_nsmutable_data) ? data_of_class(g_cls_nsdata, self->bytes) : retain_any(self);
+    });
+    M(g_cls_nsdata, "mutableCopyWithZone:", +[](CFDataObj* self, SEL, void*) -> void* {
+        return data_of_class(g_cls_nsmutable_data, self->bytes);
+    });
+#undef M
+}
+
 void register_swift_containers(loader::SymbolResolver& resolver) {
     using objc::ObjcClass;
     using objc::ObjcObject;
@@ -82,26 +116,6 @@ void register_swift_containers(loader::SymbolResolver& resolver) {
     ObjcClass* const a = g_cls_nsarray;
     ObjcClass* const d = g_cls_nsdict;
     ObjcClass* const set = set_class(false);
-
-    // --- Copies: an object that never changes is its own ---------------------------------------------------------------
-    M(s, "copyWithZone:", +[](void* self, SEL, void*) -> void* {
-        return instance_of(self, g_cls_nsmutablestring) ? make_nsstring(cf_string_utf8(self)) : retain_any(self);
-    });
-    M(s, "mutableCopyWithZone:", +[](void* self, SEL, void*) -> void* { return fw_msg(self, "mutableCopy"); });
-    // One that does not hold its items (made by the runtime) is copied: the copy does.
-    M(a, "copyWithZone:", +[](CFArrayObj* self, SEL, void*) -> void* {
-        return self->owns_values && !instance_of(self, g_cls_nsmutable_array) ? retain_any(self) : fw_msg(self, "copy");
-    });
-    M(a, "mutableCopyWithZone:", +[](CFArrayObj* self, SEL, void*) -> void* { return fw_msg(self, "mutableCopy"); });
-    M(d, "copyWithZone:", +[](CFDictObj* self, SEL, void*) -> void* {
-        return self->owns_values && !instance_of(self, g_cls_nsmutable_dict) ? retain_any(self) : fw_msg(self, "copy");
-    });
-    M(d, "mutableCopyWithZone:", +[](CFDictObj* self, SEL, void*) -> void* { return fw_msg(self, "mutableCopy"); });
-    M(g_cls_nsnumber, "copyWithZone:", +[](void* self, SEL, void*) -> void* { return retain_any(self); });
-    M(g_cls_nsdata, "copyWithZone:", +[](CFDataObj* self, SEL, void*) -> void* {
-        return instance_of(self, g_cls_nsmutable_data) ? fw_msg(self, "copy") : retain_any(self);
-    });
-    M(g_cls_nsdata, "mutableCopyWithZone:", +[](CFDataObj* self, SEL, void*) -> void* { return fw_msg(self, "mutableCopy"); });
 
     // --- NSString ------------------------------------------------------------------------------------------------------
     objc::register_method(nsobj, "isNSString__", ::machlator::x86::host_fn(+[](void*, SEL) -> int8_t { return 0; }));

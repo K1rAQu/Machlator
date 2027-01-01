@@ -116,8 +116,13 @@ static void kinds(void)
     check(CFGetTypeID(str("s")) == CFStringGetTypeID() && CFStringGetTypeID() != CFURLGetTypeID(), "the type of a string");
 }
 
+// Code that runs before main().
+static volatile int g_started;
+__attribute__((constructor)) static void started(void) { g_started++; }
+
 int main(void)
 {
+    check(g_started == 1, "code that runs before main()");
     strings();
     calendar();
     locales();

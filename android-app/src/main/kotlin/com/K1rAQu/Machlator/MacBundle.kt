@@ -288,19 +288,36 @@ object Icns {
 object MachO {
     const val CPU_ARM64 = 0x0100000C
     const val CPU_X86_64 = 0x01000007
+    const val CPU_I386 = 7
 
     /** Programs built only for Intel Macs may run too, their code translated (IntelGames.kt sets it from the player's switch). */
     @Volatile
     var intelRuns = false
+
+    /** The player's second switch: those that have only 32-bit code as well. See [runs32]. */
+    @Volatile
+    var intel32 = false
+
+    /** Whether a program with nothing but 32-bit Intel code is started here. */
+    val runs32: Boolean get() = intelRuns && intel32
 
     /** [cpuTypes] is empty when the file is not a Mach-O executable or a universal binary. */
     class Info(val cpuTypes: List<Int>, val universal: Boolean) {
         val isMachO: Boolean get() = cpuTypes.isNotEmpty()
         val hasArm64: Boolean get() = CPU_ARM64 in cpuTypes
         val hasX86_64: Boolean get() = CPU_X86_64 in cpuTypes
+        val hasI386: Boolean get() = CPU_I386 in cpuTypes
 
-        /** Which of its code runs here: arm64 before all; x86_64 only where that is switched on; null for none. */
-        val runs: Int? get() = if (hasArm64) CPU_ARM64 else if (hasX86_64 && intelRuns) CPU_X86_64 else null
+        /**
+         * Which of its code runs here: arm64 before all; x86_64 only where that is switched on, and 32-bit code only of a
+         * program that has nothing newer; null for none.
+         */
+        val runs: Int? get() = when {
+            hasArm64 -> CPU_ARM64
+            hasX86_64 -> if (intelRuns) CPU_X86_64 else null
+            hasI386 && runs32 -> CPU_I386
+            else -> null
+        }
 
         fun describe(): String = when {
             !isMachO -> "not a Mach-O executable"
@@ -311,7 +328,7 @@ object MachO {
     fun cpuName(cpu: Int): String = when (cpu) {
         CPU_ARM64 -> "arm64"
         CPU_X86_64 -> "x86_64"
-        7 -> "i386"
+        CPU_I386 -> "i386"
         12 -> "arm"
         18 -> "ppc"
         0x0200000C -> "arm64_32"
@@ -368,7 +385,7 @@ object MachO {
             val sliceAt = sliceThatRuns(f) ?: return null
             val h = ByteArray(16)
             f.seek(sliceAt)
-            if (f.read(h) < 16 || Integer.reverseBytes(be32(h, 0)) != 0xFEEDFACF.toInt()) return null
+            if (f.read(h) < 16 || Integer.reverseBytes(be32(h, 0)) !in MAGIC) return null
             Integer.reverseBytes(be32(h, 12))
         }
     } catch (_: Exception) {
@@ -389,6 +406,9 @@ object MachO {
         return if (wide) (be32(head, o).toLong() shl 32) or (be32(head, o + 4).toLong() and 0xFFFFFFFFL)
         else be32(head, o).toLong() and 0xFFFFFFFFL
     }
+
+    /** The first number of a program's header, of 64 and of 32 bits. */
+    private val MAGIC = intArrayOf(0xFEEDFACF.toInt(), 0xFEEDFACE.toInt())
 
     private const val LC_SYMTAB = 2
     private const val LC_CHAINED_FIXUPS = 0x80000034.toInt()
@@ -449,17 +469,28 @@ object MachO {
             val h = ByteArray(32).also { f.readFully(it) }
             fun le(b: ByteArray, o: Int) = Integer.reverseBytes(be32(b, o))
             val size = le(h, 20)
-            if (le(h, 0) != 0xFEEDFACF.toInt() || size !in 8..MAX_COMMANDS) return false
+            if (le(h, 0) !in MAGIC || size !in 8..MAX_COMMANDS) return false
+            if (le(h, 0) == MAGIC[1]) f.seek(at + 28)  // the header of a 32-bit program is shorter
             val c = ByteArray(size).also { f.readFully(it) }
             var entry = -1L
             var text = -1L
             var textSize = 0L
+            var toFile = 0L  // from the address of 32-bit code to its place in the file
             var o = 0
             while (o + 8 <= size) {
                 val len = le(c, o + 4)
                 if (len < 8 || len > size - o) return false
                 when (le(c, o)) {
                     LC_MAIN -> if (len >= 24) entry = le(c, o + 8).toLong() and 0xFFFFFFFFL
+                    LC_UNIXTHREAD -> if (len >= 60 && le(c, o + 8) == 1) entry = (le(c, o + 56).toLong() and 0xFFFFFFFFL) + toFile
+                    LC_SEGMENT -> if (len >= 56) for (i in 0 until le(c, o + 48)) {
+                        val s = o + 56 + i * 68
+                        if (s + 68 > o + len) break
+                        if (String(c, s, 16, Charsets.ISO_8859_1).trimEnd('\u0000') != "__text") continue
+                        textSize = le(c, s + 36).toLong() and 0xFFFFFFFFL
+                        text = le(c, s + 40).toLong() and 0xFFFFFFFFL
+                        toFile = text - (le(c, s + 32).toLong() and 0xFFFFFFFFL)
+                    }
                     LC_SEGMENT_64 -> if (len >= 72) for (i in 0 until le(c, o + 64)) {
                         val s = o + 72 + i * 80
                         if (s + 80 > o + len) break
@@ -477,6 +508,8 @@ object MachO {
         false
     }
 
+    private const val LC_SEGMENT = 1
+    private const val LC_UNIXTHREAD = 5
     private const val LC_SEGMENT_64 = 0x19
     private const val LC_MAIN = 0x80000028.toInt()
     private const val NOISE_SAMPLE = 1 shl 16
@@ -729,6 +762,34 @@ object MacBundles {
         return launcher.takeIf { startedProgram(app, it) != null }
     }
 
+    /** How far above the .app its start script may lie: Dota 2's is game/dota.sh, the .app is in game/bin/osx64. */
+    private const val SCRIPT_FOLDERS = 4
+
+    /**
+     * A script beside [app] (or in a folder above it) that starts just its program [exe], and tells it where its libraries
+     * are. A store starts the game with it on a Mac: Dota 2's (Steam, log 20261231_093609) names game/bin/osx64 in
+     * DYLD_LIBRARY_PATH and starts dota2.app from "game"; started without it, the game did not find its SDL and left.
+     * Taken only when nothing has to be guessed: the program is this one, it gets no arguments (Unturned's scripts for a
+     * server have some), DYLD_LIBRARY_PATH is set, and no library is put into the program (the scripts of mod loaders).
+     */
+    private fun startScriptBeside(app: File, exe: File): LaunchScript.Parsed? {
+        val program = LaunchScript.plainPath(exe)
+        var dir = app.absoluteFile.parentFile
+        for (i in 0 until SCRIPT_FOLDERS) {
+            val scripts = dir?.listFiles { f -> f.name.endsWith(".sh", ignoreCase = true) && f.isFile && f.length() in 3..65536 }
+            for (f in scripts?.sortedBy { it.name.lowercase() }.orEmpty()) {
+                if (!LaunchScript.isScript(f)) continue
+                val text = runCatching { f.readText() }.getOrNull() ?: continue
+                if (!text.contains("DYLD_LIBRARY_PATH") || !text.contains(exe.name, ignoreCase = true)) continue
+                val p = runCatching { LaunchScript.parse(text, LaunchScript.plainPath(f)) }.getOrNull() ?: continue
+                if (p.executable.equals(program, ignoreCase = true) && p.args.isEmpty() &&
+                    !p.env["DYLD_LIBRARY_PATH"].isNullOrBlank() && !p.env.containsKey("DYLD_INSERT_LIBRARIES")) return p
+            }
+            dir = dir?.parentFile ?: return null
+        }
+        return null
+    }
+
     /** Reads one bundle. Null only when [app] has no readable Info.plist dictionary at all. */
     fun inspect(app: File): MacBundle? {
         val plistFile = infoPlist(app) ?: return null
@@ -756,6 +817,7 @@ object MacBundles {
         val guidePlay = if (script == null) gameGuidePlayExecutable(app, plist) else null
         val started = if (script == null && guidePlay == null && named != null) startedProgram(app, named) else null
         val exe = if (script != null) scriptExe else guidePlay ?: started ?: named
+        val beside = if (script == null && guidePlay == null && started == null && named != null) startScriptBeside(app, named) else null
         // The bundle that holds the game: the engine and the store show in its files, not in the launcher's around it.
         val gameApp = started?.parentFile?.parentFile?.parentFile
         val gameContents = if (gameApp != null) child(gameApp, "Contents") else contents
@@ -823,7 +885,7 @@ object MacBundles {
             dataRoot = dataRoot,
             problem = problem,
             wrapper = wrapper,
-            launch = launch?.takeIf { exe != null },
+            launch = (launch ?: beside)?.takeIf { exe != null },
             problemRu = problemRu,
             problemUk = problemUk,
         )

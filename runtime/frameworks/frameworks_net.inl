@@ -154,12 +154,7 @@ void* make_http_response(const HostHttpResponse& resp, const std::string& reques
     return r;
 }
 
-void* make_url(const std::string& text) {
-    void* s = make_nsstring(text);
-    void* u = fw_msg(g_cls_nsurl, "URLWithString:", s);  // copies the text
-    objc::release_object(static_cast<objc::ObjcObject*>(s));
-    return u;
-}
+void* make_url(const std::string& text) { return new_url(nullptr, text); }
 
 void* make_url_error(int code, const std::string& message, const std::string& url) {
     static void* const s_domain = make_nsstring("NSURLErrorDomain");
@@ -167,7 +162,7 @@ void* make_url_error(int code, const std::string& message, const std::string& ur
     info->kv["NSLocalizedDescription"] = make_nsstring(message.empty() ? url_error_text(code) : message);
     info->kv["NSErrorFailingURLStringKey"] = make_nsstring(url);
     info->kv["NSErrorFailingURLKey"] = make_url(url);
-    return make_error(s_domain, code, info);
+    return error_with(s_domain, code, info);
 }
 
 void perform_host_request(const HostHttpRequest& req, HostHttpResponse& resp) {
@@ -528,7 +523,7 @@ uint8_t sec_trust_evaluate_with_error(void* trust, void** error) {
         static void* const s_domain = make_nsstring("NSOSStatusErrorDomain");
         auto* info = new_dict();
         info->kv["NSLocalizedDescription"] = make_nsstring(why);
-        *error = make_error(s_domain, -67843 /* errSecNotTrusted */, info);
+        *error = error_with(s_domain, -67843 /* errSecNotTrusted */, info);  // the caller's
     }
     return 0;
 }
@@ -1185,7 +1180,7 @@ void register_host_net_shims(loader::SymbolResolver& resolver) {
     cls_or_new("NSURLResponse", nsobj);
     M(g_cls_http_response, "statusCode", +[](HttpResponseObj* self, SEL) -> int64_t { return self ? self->status : 0; });
     M(g_cls_http_response, "URL", +[](HttpResponseObj* self, SEL) -> void* {
-        return self ? make_url(self->url) : nullptr;
+        return self ? plus_0(make_url(self->url)) : nullptr;
     });
     M(g_cls_http_response, "allHeaderFields", +[](HttpResponseObj* self, SEL) -> void* {
         if (!self) return objc::autorelease_object(new_dict());

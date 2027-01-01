@@ -13,7 +13,8 @@ class GameDetails(private val activity: Activity) {
     private fun verdictLong(e: GameEntry): String = when (e.verdict()) {
         GameEntry.Verdict.SUPPORTED -> str(R.string.supported_the_game_was_checked_and) +
             (if (GameLibrary.isNativeGpu(e)) str(R.string.cpu_gpu_native_its_vulkan_goes) else "")
-        GameEntry.Verdict.TRY -> str(R.string.experimental_the_game_is_not_checked) + if (e.intelOnly) ". " + str(R.string.intel_note) else ""
+        GameEntry.Verdict.TRY -> str(R.string.experimental_the_game_is_not_checked) +
+            if (e.intelOnly) ". " + str(if (e.intel32) R.string.intel32_note else R.string.intel_note) else ""
         GameEntry.Verdict.BROKEN -> str(R.string.will_not_run)
         GameEntry.Verdict.MISSING -> if (e.driveAway()) str(R.string.the_drive_with_this_game_is)
             else str(R.string.the_game_s_folder_is_not)

@@ -250,7 +250,7 @@ object GogStore {
         val c = verified[g.id]
         if (!g.mac && (c == null || c.key == "none")) return null
         if (c?.key == "none") return StoreListing.State.NO_FILES
-        return StoreListing.state(c?.result, c?.wrapper.orEmpty(), c?.evidence.orEmpty(), false, failures.containsKey(g.id), MachO.intelRuns)
+        return StoreListing.state(c?.result, c?.wrapper.orEmpty(), c?.evidence.orEmpty(), false, failures.containsKey(g.id), MachO.intelRuns, MachO.runs32)
     }
 
     private fun installable(g: GogSession.Game): GogSession.Installable = session.installable(g, games.mapTo(HashSet()) { it.id })

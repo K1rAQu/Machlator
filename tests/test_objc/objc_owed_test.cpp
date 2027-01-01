@@ -252,6 +252,53 @@ int main() {
     }
     objc::set_owed_on_autorelease(text, false);
 
+    // 14. The pool's rules for strings, data and containers (0.6.75, MACHLATOR_POOL_OBJECTS): what a method hands out at +0
+    // goes with its pool unless somebody retained it, vouched for or not; the runtime names the classes, and only classes
+    // registered after the rules were set follow them.
+    objc::set_pool_rules(true);
+    objc::ObjcClass* array = objc::register_class("NSArray", nullptr, sizeof(objc::ObjcObject) + 24);
+    objc::ObjcClass* child = objc::register_class("NSMutableArray", array, sizeof(objc::ObjcObject) + 24);
+    objc::ObjcClass* other = objc::register_class("OwedTestOther", nullptr, sizeof(objc::ObjcObject) + 24);
+    for (objc::ObjcClass* cls : {array, child}) {
+        g_dtors = 0;
+        pool = objc::autorelease_pool_push();
+        make(cls);                                               // handed out, used by nobody
+        objc::autorelease_object(make(cls, false));              // the program's own autorelease
+        objc::ObjcObject* mine = make(cls);                      // the program keeps this one
+        objc::retain_object(mine);
+        objc::ObjcObject* owned = make(cls, false);              // alloc + init: the program's
+        objc::vouch_unkept(owned);
+        check(g_dtors == 0, "rules: nothing goes before the pool closes");
+        objc::autorelease_pool_pop(pool);
+        check(g_dtors == 2, "rules: both go with the pool");
+        check(objc::retain_count(mine) == 1 && objc::retain_count(owned) == 1, "rules: what the program keeps stays");
+        objc::release_object(mine);
+        objc::release_object(owned);
+        check(g_dtors == 4, "rules: and goes with its last release");
+    }
+    g_dtors = 0;
+    pool = objc::autorelease_pool_push();
+    objc::ObjcObject* immortal = make(array, false);
+    objc::make_immortal(immortal);
+    for (int i = 0; i < 5; ++i) objc::autorelease_object(immortal), objc::release_object(immortal);
+    objc::ObjcObject* unruled = make(other, false);
+    objc::autorelease_object(unruled);
+    objc::autorelease_pool_pop(pool);
+    check(g_dtors == 0, "rules: constants stay whatever they are sent, and so do objects of other classes");
+
+    // 15. The diagnosis (MACHLATOR_FREED_OBJECTS): a freed object is kept aside and a later use is told, not carried out.
+    objc::set_watch_freed(true);
+    g_dtors = 0;
+    objc::ObjcObject* gone = make(array, false);
+    objc::release_object(gone);
+    check(g_dtors == 1, "watch: the destructor ran");
+    objc::retain_object(gone);
+    objc::release_object(gone);
+    objc::release_object(gone);
+    check(g_dtors == 1, "watch: a use after the last release does not free it again");
+    objc::set_watch_freed(false);
+    objc::set_pool_rules(false);
+
     std::printf("owed objects: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

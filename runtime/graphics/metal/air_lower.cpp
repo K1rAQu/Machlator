@@ -7,6 +7,7 @@
 
 #include "air_lower.hpp"
 #include "air_loop_exits.hpp"
+#include "air_waiting_loops.hpp"
 
 #include <exception>
 #include <algorithm>
@@ -407,6 +408,10 @@ bool AirLowering::begin() {
     spv.add_extension("SPV_KHR_physical_storage_buffer");
     spv.add_extension("SPV_EXT_descriptor_indexing");
     glsl_ext = spv.import_ext_inst("GLSL.std.450");
+    // Turnip only: the drivers for which this other setting is off. No other one is known to look at the mark.
+    if (fn.stage == ShaderStage::Compute && mesh_kind == MeshKind::None && !subgroup_inactive_source_unsafe() && WaitingLoops::in(mod)) {
+        spv.add_remark(kFairGroupsSet, kFairGroupsMark);
+    }
     spv.set_memory_model(kSpvAddrPhysicalStorageBuffer64, kSpvMemGLSL450);
     return true;
 }
@@ -1007,6 +1012,14 @@ void AirLowering::emit_instructions() {
             }
             if (!fail_reason.empty()) break;
         }
+        if (!narrow_ptrs.empty() && rc != 43 /* GEP */ && rc != 20 /* LOAD */ && !(rc == 3 /* CAST */ && inst.op_kind == 11)) {
+            for (size_t ai = (rc == 24 || rc == 44) ? 1 : 0; ai < inst.args.size(); ++ai) {  // a store's first is the address
+                if (narrow_ptrs.count(inst.args[ai]) == 0 || inst.names_block(ai)) continue;
+                fail_reason = "Unsupported use of a pointer into packed words (rc=" + std::to_string(rc) + ")";
+                break;
+            }
+            if (!fail_reason.empty()) break;
+        }
         // MLR_MESH_BEGIN
         if (mesh_kind != MeshKind::None && mesh_lower_inst(inst)) rc = 1000;  // done: no case below has this number
         // MLR_MESH_END
@@ -1124,6 +1137,7 @@ void AirLowering::emit_instructions() {
                     uint32_t var = new_entry_var(ty);
                     spill_var[inst.val_idx] = var;
                     spill_var_type[inst.val_idx] = ty;
+                    spill_made.emplace_back(var, ty);
                     spv.emit_op(62 /* OpStore */, {var, id});
                 }
                 // ty == 0: the value is a module-level id (constant / global / entry-block variable)

@@ -19,6 +19,7 @@
 // came as far as the game's first call of the graphics and stopped itself for want of Metal 4.
 
 #include <sys/stat.h>
+#include <sys/sysinfo.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -74,7 +75,9 @@ bool start_program(const std::string& exe_path, game::StartProgram& out) {
     if (!is_shell(exe_path)) return false;
     const std::string contents = exe_path.substr(0, exe_path.rfind("/MacOS/"));
     const char* home = std::getenv("HOME");
-    const LaunchPlan plan = plan_launch(contents, home ? home : "", [](const char* k) { return std::getenv(k); });
+    struct sysinfo si {};
+    const uint64_t ram = ::sysinfo(&si) == 0 ? static_cast<uint64_t>(si.totalram) * si.mem_unit : 0;
+    const LaunchPlan plan = plan_launch(contents, home ? home : "", [](const char* k) { return std::getenv(k); }, ram);
     if (!plan.ok) {
         MLR_LOGE(kTag, "An app packed by nxnative, but dmhost cannot be started directly: %s. Its shell runs instead "
                  "(it needs SwiftUI, which this runtime does not have)", plan.why.c_str());

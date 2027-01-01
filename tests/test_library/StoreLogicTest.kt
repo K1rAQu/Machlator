@@ -248,18 +248,27 @@ fun tlsNameTests() {
 }
 
 fun storeListingTests() {
-    fun state(result: Int?, wrapper: String = "", reason: String = "", declared: Boolean = false, failed: Boolean = false, intel: Boolean = false) =
-        StoreListing.state(result, wrapper, reason, declared, failed, intel)
+    fun state(result: Int?, wrapper: String = "", reason: String = "", declared: Boolean = false, failed: Boolean = false, intel: Boolean = false,
+              old: Boolean = false) =
+        StoreListing.state(result, wrapper, reason, declared, failed, intel, old)
     // What the files said.
     eq("arm64", state(StoreListing.ARM64), State.ARM)
     eq("Intel only", state(StoreListing.INTEL_ONLY), State.INTEL)
     eq("Intel only though sold as Apple silicon", state(StoreListing.INTEL_ONLY, declared = true), State.CONFLICT)
     eq("Intel games on", state(StoreListing.INTEL_ONLY, intel = true), State.TRANSLATED)
     eq("Intel games on, a 32-bit one", state(StoreListing.INTEL_ONLY, reason = StoreListing.REASON_32_BIT, intel = true), State.INTEL)
+    eq("32-bit games on", state(StoreListing.INTEL_ONLY, reason = StoreListing.REASON_32_BIT, intel = true, old = true), State.TRANSLATED_32)
+    eq("32-bit games on, a 64-bit one", state(StoreListing.INTEL_ONLY, intel = true, old = true), State.TRANSLATED)
+    eq("32-bit games on, an arm64 one", state(StoreListing.ARM64, intel = true, old = true), State.ARM)
+    eq("32-bit games on, a wrapper", state(StoreListing.INTEL_ONLY, wrapper = "Wine", reason = StoreListing.REASON_32_BIT, intel = true, old = true), State.WRAPPER)
+    eq("32-bit games on, one for a PowerPC", state(StoreListing.INTEL_ONLY, reason = StoreListing.REASON_POWERPC, intel = true, old = true), State.INTEL)
     eq("Intel games on, an arm64 one", state(StoreListing.ARM64, intel = true), State.ARM)
     eq("Intel games on, a wrapper", state(StoreListing.INTEL_ONLY, wrapper = "Wine", intel = true), State.WRAPPER)
     check("a translated one is listed after those that run", StoreListing.shown(State.TRANSLATED, false, false) && !StoreListing.runs(State.TRANSLATED) &&
-        !StoreListing.hopeless(State.TRANSLATED) && StoreListing.rank(State.TRANSLATED) == 1)
+        !StoreListing.hopeless(State.TRANSLATED) && State.entries.filter { StoreListing.runs(it) || it == State.EON }.all { StoreListing.rank(it) < StoreListing.rank(State.TRANSLATED) })
+    check("a 32-bit one after the 64-bit ones", StoreListing.shown(State.TRANSLATED_32, false, false) && !StoreListing.runs(State.TRANSLATED_32) &&
+        !StoreListing.hopeless(State.TRANSLATED_32) && StoreListing.rank(State.TRANSLATED) < StoreListing.rank(State.TRANSLATED_32) &&
+        listOf(State.UNREAD, State.UNCLEAR, State.INTEL).all { StoreListing.rank(State.TRANSLATED_32) < StoreListing.rank(it) })
     eq("a wrapper with an arm64 program", state(StoreListing.ARM64, wrapper = "eON"), State.WRAPPER)
     val eonFiles = listOf("Game.app/Contents/Resources/eonJitIntel64.cache", "Game.app/Contents/Resources/eonJitArm64.cache", "game.vpfs",
         "Game.app/Contents/Frameworks/libxed.dylib")
@@ -287,8 +296,14 @@ fun storeListingTests() {
 
     // The short list: everything but what is known not to run. The long one: everything.
     val short = State.entries.filter { StoreListing.shown(it, all = false, declaredArm = false) }
-    eq("the short list", short.toSet(), setOf(State.ARM, State.EON, State.TRANSLATED, State.DECLARED, State.CONFLICT, State.UNREAD, State.UNCLEAR))
+    eq("the short list", short.toSet(), setOf(State.ARM, State.EON, State.TRANSLATED, State.TRANSLATED_32, State.DECLARED, State.CONFLICT, State.UNREAD, State.UNCLEAR))
     eq("the order of the long list", State.entries.sortedBy { StoreListing.rank(it) }.take(3), listOf(State.ARM, State.DECLARED, State.EON))
+    eq("the parts of the long list, in order", State.entries.sortedBy { StoreListing.rank(it) }.map { StoreListing.part(it) }.distinct(),
+        listOf(StoreListing.Part.NATIVE, StoreListing.Part.INTEL, StoreListing.Part.INTEL_32, StoreListing.Part.NOT_KNOWN, StoreListing.Part.NOT_HERE))
+    check("no part comes twice", State.entries.sortedBy { StoreListing.rank(it) }.zipWithNext().count { (a, b) -> StoreListing.part(a) != StoreListing.part(b) } == 4)
+    check("the last part is what is greyed, and what the short list leaves out but for games still to be looked at",
+        State.entries.all { (StoreListing.part(it) == StoreListing.Part.NOT_HERE) == StoreListing.hopeless(it) } &&
+            State.entries.filter { !StoreListing.shown(it, all = false, declaredArm = false) && it != State.CHECKING }.all { StoreListing.part(it) == StoreListing.Part.NOT_HERE })
     check("the long list holds every game", State.entries.all { StoreListing.shown(it, all = true, declaredArm = false) })
     check("a game sold as Apple silicon is never left out without a word",
         listOf(State.NOT_OWNED, State.NO_FILES, State.NO_APP).all { StoreListing.shown(it, all = false, declaredArm = true) })

@@ -35,6 +35,12 @@ void* NSLookupAndBindSymbol(const char*);
 void* NSAddressOfSymbol(void*);
 int pthread_create(void**, const void*, void* (*)(void*), void*);
 int pthread_join(void*, void**);
+int usleep(uint32_t);
+int sched_yield(void);
+typedef struct { long sig; char rest[56]; } Mutex;
+int pthread_mutex_lock(Mutex*);
+int pthread_mutex_unlock(Mutex*);
+unsigned long long clock_gettime_nsec_np(int);
 
 enum { kArray = 0x8892, kArrayBinding = 0x8894, kWriteOnly = 0x88B9 };
 static CGLContextObj g_context, g_other;
@@ -161,6 +167,143 @@ static void* take_turns(void* p)
     }
     return NULL;
 }
+// How often the context's commands were sent off so far; -1: this OpenGL does not say (the bench's own question).
+static int flushes(void)
+{
+    int n = -1;
+    CGLSetCurrentContext(g_context);
+    glGetIntegerv(0xBE70, &n);
+    CGLSetCurrentContext(NULL);
+    return n;
+}
+// A turn does not send them: that is done now and then only, and each time while another context of the group is in use.
+static void turns_without_a_flush(void)
+{
+    char what[128];
+    usleep(1200000);  // no other context for a while
+    int from = flushes();
+    if (from < 0) return;
+    const unsigned long long began = clock_gettime_nsec_np(4);
+    take_turns(NULL);
+    const int most = (int)((clock_gettime_nsec_np(4) - began) / 5000000) + 3;
+    int n = flushes() - from;
+    snprintf(what, sizeof what, "%d turns send the commands off now and then (%d times, %d at most)", kTurns, n, most);
+    check(n > 0 && n <= most && most < kTurns, what);
+    check(g_lost == 0, "and nothing is lost");
+    CGLSetCurrentContext(g_other);
+    CGLSetCurrentContext(NULL);
+    from = flushes();
+    take_turns(NULL);
+    n = flushes() - from;
+    snprintf(what, sizeof what, "each time after another context was in use (%d of %d)", n, kTurns);
+    check(n >= kTurns, what);
+}
+// A thread that has had many turns in a row stays with the context (EGL is not asked each time), and whoever wants it gets it
+// as soon as that thread does anything that may take long.
+enum { kSleeps, kWaits, kMutex, kYields, kLock, kTurnsOn, kOther, kShows, kEnds, kBusy, kWays };
+static const char* const kWayNames[kWays] = {"sleeps", "waits for a semaphore", "waits for a mutex", "yields", "wants the lock",
+    "goes on with its turns", "takes another context", "shows a frame", "ends", "works for long"};
+static Mutex g_mutex = {0x32AAABA7, {0}};
+static volatile int g_ready_to_ask, g_go, g_has_lock, g_done, g_found;
+static volatile unsigned long long g_took;
+static void* g_over;
+static unsigned long long now(void) { return clock_gettime_nsec_np(4); }
+static void* asker(void* p)
+{
+    const int way = (int)(long)p;
+    if (way == kMutex) pthread_mutex_lock(&g_mutex);
+    g_ready_to_ask = 1;
+    while (!g_go) sched_yield();
+    CGLLockContext(g_context);
+    g_has_lock = 1;
+    const unsigned long long from = now();
+    CGLSetCurrentContext(g_context);
+    g_took = now() - from;
+    g_found = bound();
+    CGLUnlockContext(g_context);
+    CGLSetCurrentContext(NULL);
+    if (way == kMutex) pthread_mutex_unlock(&g_mutex);
+    g_done = 1;
+    dispatch_semaphore_signal(g_over);
+    return NULL;
+}
+static int changes(void)
+{
+    int n = -1;
+    CGLSetCurrentContext(g_context);
+    glGetIntegerv(0xBE71, &n);
+    CGLSetCurrentContext(NULL);
+    return n;
+}
+static void* leaves_it_and(void* p)
+{
+    const int way = (int)(long)p;
+    take_turns(NULL);
+    check(CGLGetCurrentContext() == NULL, "after its turn a thread has no context");
+    g_go = 1;
+    if (way == kSleeps) usleep(300000);
+    if (way == kWaits) dispatch_semaphore_wait(g_over, ~0ull);
+    if (way == kMutex) pthread_mutex_lock(&g_mutex), pthread_mutex_unlock(&g_mutex);
+    if (way == kYields) while (!g_done) sched_yield();
+    if (way == kLock) {
+        while (!g_has_lock) {}
+        CGLLockContext(g_context);
+        CGLUnlockContext(g_context);
+    }
+    if (way == kTurnsOn) {
+        while (!g_has_lock) {}
+        CGLLockContext(g_context);
+        CGLSetCurrentContext(g_context);
+        check(bound() == g_expected, "its next turn finds the state too");
+        CGLUnlockContext(g_context);
+        CGLSetCurrentContext(NULL);
+    }
+    if (way == kOther) {
+        CGLSetCurrentContext(g_other);
+        check(CGLGetCurrentContext() == g_other && bound() == 0, "another context after it is the other one");
+        CGLSetCurrentContext(NULL);
+        while (!g_done) {}
+    }
+    if (way == kShows) {
+        CGLFlushDrawable(g_context);
+        while (!g_done) {}
+    }
+    if (way == kBusy) {
+        const unsigned long long from = now();
+        while (now() - from < 100000000) {}
+        usleep(1);
+        while (!g_done) {}
+    }
+    return NULL;
+}
+static void turns_alone(void)
+{
+    char what[128];
+    usleep(1200000);
+    take_turns(NULL);
+    int from = changes();
+    take_turns(NULL);
+    int n = changes() - from;
+    snprintf(what, sizeof what, "%d turns of one thread alone ask EGL %d times", kTurns, n);
+    check(from < 0 || n < 5, what);
+    for (long way = 0; way < kWays; way++) {
+        void* thread[2];
+        g_ready_to_ask = g_go = g_has_lock = g_done = 0;
+        g_over = dispatch_semaphore_create(0);
+        pthread_create(&thread[0], NULL, asker, (void*)way);
+        while (!g_ready_to_ask) usleep(1000);
+        pthread_create(&thread[1], NULL, leaves_it_and, (void*)way);
+        for (int i = 0; i < 2; i++) pthread_join(thread[i], NULL);
+        snprintf(what, sizeof what, "a context is had from a thread that %s (after %.1f ms)", kWayNames[way], g_took / 1e6);
+        check(g_found == g_expected && g_took < 1000000000, what);
+    }
+    from = changes();
+    take_turns(NULL);
+    n = changes() - from;
+    snprintf(what, sizeof what, "after a long wait it is given back each time for a while (%d for %d turns)", n, kTurns);
+    check(from < 0 || n >= kTurns, what);
+    check(g_lost == 0, "no turn has lost anything");
+}
 static void* g_asks;
 static void* wants_it(void* p)
 {
@@ -183,6 +326,8 @@ static void turns(void)
     char what[96];
     snprintf(what, sizeof what, "threads that take turns with a context find its state (%d of %d lost)", g_lost, g_turns);
     check(g_turns == 2 * kTurns && g_lost == 0, what);
+    turns_without_a_flush();
+    turns_alone();
     // One that keeps it, and wants the lock itself while the other waits for the context.
     g_asks = dispatch_semaphore_create(0);
     CGLSetCurrentContext(g_context);
@@ -192,6 +337,37 @@ static void turns(void)
     CGLUnlockContext(g_context);
     pthread_join(thread[0], NULL);
     glBindBuffer(kArray, g_buffer);
+}
+
+// What one thread draws in its turn the other finds in the next one, although nobody sent it off.
+static int g_shade = -1, g_wrong, g_seen;
+static void* paint_in_turns(void* p)
+{
+    for (int i = 0; i < 60; i++) {
+        CGLLockContext(g_context);
+        CGLSetCurrentContext(g_context);
+        unsigned char at[4] = {9, 9, 9, 9};
+        glReadPixels(3, 3, 1, 1, 0x1908, 0x1401, at);
+        const int drawn = !(at[0] == 9 && at[2] == 9);  // else an OpenGL that draws nothing
+        if (g_shade >= 0 && drawn) g_seen++, g_wrong += at[0] != g_shade;
+        g_shade = g_shade == 255 ? 0 : 255;
+        glClearColor(g_shade / 255.0f, 0, 0, 1);
+        glClear(0x4000);
+        CGLUnlockContext(g_context);
+        CGLSetCurrentContext(NULL);
+    }
+    return NULL;
+}
+static void pictures_in_turns(void)
+{
+    CGLSetCurrentContext(NULL);
+    usleep(1100000);
+    void* thread[2];
+    for (int i = 0; i < 2; i++) pthread_create(&thread[i], NULL, paint_in_turns, NULL);
+    for (int i = 0; i < 2; i++) pthread_join(thread[i], NULL);
+    char what[96];
+    snprintf(what, sizeof what, "a picture drawn in one turn is there in the next (%d of %d wrong)", g_wrong, g_seen);
+    check(g_wrong == 0, what);
 }
 
 int main(void)
@@ -229,6 +405,7 @@ int main(void)
     check(id == (int)g_buffer, "one found by name works");
     turns();
     frames_of_another_thread();
+    pictures_in_turns();
 
     CGLSetCurrentContext(NULL);
     CGLDestroyContext(g_context);

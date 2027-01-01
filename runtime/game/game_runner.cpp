@@ -94,6 +94,7 @@
 #include "../loader/lazy_code.hpp"
 #include "../loader/macho_functions.hpp"
 #include "../loader/macho_unwind.hpp"
+#include "../loader/name_constants.hpp"
 #include "../loader/symbol_resolver.hpp"
 #include "../x86/guest.hpp"
 #include "../objc/objc_runtime.hpp"
@@ -664,6 +665,22 @@ void write_fault_report(int sig, void* info_raw, void* uctx_raw, const char* fol
 #endif
     describe_addr(pc & g_va_mask, "PC: ");
     describe_addr(lr & g_va_mask, "LR: ");
+    if (uint32_t gpr[8], eip[24]; uc && sig != SIGALRM) {
+        // The same of a 32-bit one, whose addresses are its own: the image and the offset, or a function of the runtime.
+        const int calls = x86::program_calls32(uc, gpr, eip, 24);
+        if (calls > 0) {
+            char line[320];
+            std::snprintf(line, sizeof(line), "  32-bit program: eax=0x%x ecx=0x%x edx=0x%x ebx=0x%x esp=0x%x ebp=0x%x esi=0x%x edi=0x%x\n",
+                          gpr[0], gpr[1], gpr[2], gpr[3], gpr[4], gpr[5], gpr[6], gpr[7]);
+            emit_crash_line(line);
+        }
+        for (int i = 0; i < calls; ++i) {
+            char where[256], line[320];
+            x86::program_name32(eip[i], where, sizeof(where));
+            std::snprintf(line, sizeof(line), "  %s0x%x (%s)\n", i ? "program " : "EIP: ", eip[i], where);
+            emit_crash_line(line);
+        }
+    }
     if (uint64_t rip = 0, gpr[16]; uc && sig != SIGALRM && x86::program_state(uc, &rip, gpr)) {
         // The Intel program's own registers and the functions it is in (rbp's chain).
         static const char* const kNames[16] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
@@ -894,6 +911,8 @@ struct ThreadSample {
     std::atomic<pid_t> state{0};
     int count = 0;
     uintptr_t frames[kMaxSampleFrames]{};
+    int count32 = 0;  // of a 32-bit program's own functions (x86::program_calls32)
+    uint32_t frames32[kMaxSampleFrames]{};
 };
 ThreadSample g_sample;
 int g_probe_pipe[2] = {-1, -1};
@@ -929,13 +948,26 @@ void sample_handler(int, siginfo_t*, void* uctx_raw) {
             fp = rec[0];
         }
         g_sample.count = n;
+        uint32_t gpr[8];
+        g_sample.count32 = x86::program_calls32(uctx_raw, gpr, g_sample.frames32, kMaxSampleFrames);
 #else
         (void)uctx_raw;
-        g_sample.count = 0;
+        g_sample.count = g_sample.count32 = 0;
 #endif
         g_sample.state.store(kSampleDone, std::memory_order_release);
     }
     errno = saved_errno;
+}
+
+// Where the sampled thread is in a 32-bit program, " | program: game+0x1234 < ..."; "" for any other program.
+std::string sample_text32(int most) {
+    std::string out;
+    for (int i = 0; i < std::min(g_sample.count32, most); ++i) {
+        char where[256];
+        x86::program_name32(g_sample.frames32[i], where, sizeof(where));
+        out += (i ? " < " : " | program: ") + std::string(where);
+    }
+    return out;
 }
 
 // "<game image>+0x3a89f8c" / "libmachlator.so+0x1234" / "0x...". Sampler thread only (not signal safe).
@@ -1060,6 +1092,7 @@ public:
             if (i) line += i == 1 ? " | " : " < ";
             line += short_addr(g_sample.frames[i], nullptr, nullptr);
         }
+        if (captured) line += sample_text32(12);
         char times[200] = "";
         if (t.ok && before_.ok) {
             std::snprintf(times, sizeof(times), " of %lld ms: %lld its code, %lld the kernel, %lld no core free, %llu page faults (%llu from storage)",
@@ -1106,7 +1139,8 @@ void dump_all_thread_stacks(double stall_s, uint64_t frame, bool compiling) {
             if (n.rfind("HeapTaskDaemon", 0) == 0 || n.rfind("Finalizer", 0) == 0 ||
                 n.rfind("ReferenceQueueD", 0) == 0 || n.rfind("Jit thread pool", 0) == 0 ||
                 n.rfind("Signal Catcher", 0) == 0 || n.rfind("Profile Saver", 0) == 0 ||
-                n.rfind("Runtime worker", 0) == 0 || n.rfind("ADB-JDWP", 0) == 0 || n.rfind("perfetto", 0) == 0) {
+                n.rfind("Runtime worker", 0) == 0 || n.rfind("ADB-JDWP", 0) == 0 || n.rfind("perfetto", 0) == 0 ||
+                n.rfind("mlr-hold", 0) == 0) {  // it blocks signals (thread_placement.cpp)
                 continue;
             }
         }
@@ -1123,6 +1157,8 @@ void dump_all_thread_stacks(double stall_s, uint64_t frame, bool compiling) {
             if (i) line += i == 1 ? " | " : " < ";
             line += short_addr(g_sample.frames[i], &guest, &runtime);
         }
+        guest |= g_sample.count32 > 0;
+        line += sample_text32(kMaxSampleFrames);
         if (guest || runtime) {
             ++shown;
             MLR_LOGW(kTag, "  [tid %d '%s'] %s", static_cast<int>(tid), name.c_str(), line.c_str());
@@ -1677,11 +1713,13 @@ constexpr int kMaxExecs = 8;  // a program that starts itself again and again en
 
 // What a process can start: arm64 programs, and Intel ones (runtime/x86).
 bool startable_program(ProgramKind kind) {
-    return kind == ProgramKind::kArm64 || kind == ProgramKind::kX86_64;
+    return kind == ProgramKind::kArm64 || kind == ProgramKind::kX86_64 || kind == ProgramKind::kI386;
 }
-// What this one can still take in: a process is for programs of one kind.
+// Whether this process runs a 32-bit Intel program.
+bool program_is_32bit() { return x86::intel() && !x86::active(); }
+// What this one can still take in: a process is for programs of one kind, and a 32-bit one is alone in it.
 bool runs_here(ProgramKind kind) {
-    return kind == (x86::active() ? ProgramKind::kX86_64 : ProgramKind::kArm64);
+    return !program_is_32bit() && kind == (x86::active() ? ProgramKind::kX86_64 : ProgramKind::kArm64);
 }
 
 int exec_prepare(const std::string& asked, std::vector<std::string> argv, std::vector<std::string> envp, bool has_env) {
@@ -1701,6 +1739,7 @@ int exec_prepare(const std::string& asked, std::vector<std::string> argv, std::v
             case ProgramKind::kNotAFile: return darwin::kDarwinEACCES;
             case ProgramKind::kOtherCpu:
             case ProgramKind::kArm64:
+            case ProgramKind::kI386:
             case ProgramKind::kX86_64: return darwin::kDarwinEBADARCH;
             default: return darwin::kDarwinENOEXEC;
         }
@@ -1849,6 +1888,22 @@ void note_swiftui_program(const loader::SymbolResolver& resolver, const std::str
                  "end at once. If it installs or starts a game, add that game's own .app instead", path.c_str());
         return;
     }
+}
+
+// A 32-bit Intel program (x86/guest32.cpp): its images, their initializers and its classes are its own loader's matter.
+struct GameStart32 {
+    loader::SymbolResolver* resolver;
+    const std::string* program;
+    int argc;
+    char** argv;
+    char** envp;
+    int ret;
+};
+void run_game32_on_stack(void* p) {
+    auto* g = static_cast<GameStart32*>(p);
+    gfx::metal::set_startup_stage(gfx::metal::StartupStage::GameStarting);
+    boot::phase(boot::Phase::kGameEntered);
+    g->ret = x86::run_program32(*g->resolver, *g->program, g->argc, g->argv, g->envp);
 }
 
 void run_game_on_stack(void* p) {
@@ -2584,6 +2639,16 @@ void register_host_symbols(loader::SymbolResolver& resolver, loader::DyldRuntime
                            gfx::vk::VkContext& vk_ctx, bool discord_stub) {
     darwin::register_darwin_symbols(resolver, &dyld, exe_path.c_str());
     darwin::register_libcxx_symbols(resolver);
+    // Strings, data, numbers and containers go with the program's pools (objc::set_pool_rules); MACHLATOR_POOL_OBJECTS=0:
+    // they stay, as up to 0.6.74.
+    const char* const pooled = std::getenv("MACHLATOR_POOL_OBJECTS");
+    const bool rules = !(pooled && *pooled == '0');
+    objc::set_pool_rules(rules);
+    if (!rules) MLR_LOGW(kTag, "ObjC: strings, data and containers stay after their pool (MACHLATOR_POOL_OBJECTS=0): memory grows");
+    if (const char* const watch = std::getenv("MACHLATOR_FREED_OBJECTS"); watch && *watch == '1') {
+        objc::set_watch_freed(true);
+        MLR_LOGI(kTag, "ObjC: uses of freed strings, data and containers are logged (MACHLATOR_FREED_OBJECTS=1)");
+    }
     objc::register_objc_runtime(resolver);
     frameworks::register_framework_shims(resolver);
     frameworks::register_extended_framework_shims(resolver);
@@ -2681,18 +2746,25 @@ void log_unresolved_summary() {
     MLR_LOGI(kTag, "Unresolved imports so far: %u | %s", g_unres_total, s.c_str());
 }
 
-// Apple's name constants of notifications (NSString* / CFStringRef variables): the text is the symbol's own name. As nil it
-// asks the notification centre for EVERY notification, and the observer runs for things it was never meant for.
-bool is_notification_name(const std::string& sym) {
-    if (sym.size() < 16 || sym.compare(sym.size() - 12, 12, "Notification") != 0) return false;
-    for (const char* prefix : {"_NS", "_GC", "_AV", "_UI", "_MT", "_CA", "_CN", "_EK", "_MP", "_WK", "_k"}) {
-        const size_t n = std::strlen(prefix);
-        if (sym.compare(0, n, prefix) == 0 && std::isupper(static_cast<unsigned char>(sym[n]))) return true;
+// The variable of a constant nobody provides: it reads as its own name (loader/name_constants.hpp).
+void* name_constant_slot(const std::string& sym) {
+    const std::string text = loader::name_constant_text(sym);
+    if (text.empty()) return nullptr;
+    static std::mutex s_names_mtx;
+    static std::unordered_map<std::string, void**> s_names;
+    std::lock_guard lock(s_names_mtx);
+    void**& slot = s_names[sym];
+    if (!slot) {
+        slot = static_cast<void**>(std::calloc(1, 64));
+        *slot = frameworks::framework_string_constant(text.c_str());
+        MLR_LOGW(kTag, "UNRESOLVED import (data) %s: reads as \"%s\"", sym.c_str(), text.c_str());
+        count_unresolved("constants", true);
     }
-    return false;
+    return slot;
 }
 
 void log_unresolved_imports(loader::SymbolResolver& resolver, TrampolinePool& trampolines, bool placeholder_classes) {
+    if (placeholder_classes) resolver.set_constant_finder(&name_constant_slot);
     resolver.set_unresolved_handler([&trampolines, placeholder_classes](const std::string& lib, const std::string& sym,
                                                                         loader::ImportUse use) -> void* {
         static std::mutex s_mtx;
@@ -2721,18 +2793,8 @@ void log_unresolved_imports(loader::SymbolResolver& resolver, TrampolinePool& tr
             // UnityPlayer.dylib (0.1.80 log 224030) had AVCaptureSessionPreset*, AVAudioTimePitchAlgorithm*,
             // CGSizeZero, __dispatch_source_type_timer ... bound to stub addresses, and objc_retain of the first one
             // in a static initializer faulted.
-            if (use != loader::ImportUse::kCall && is_notification_name(sym)) {
-                static std::mutex s_names_mtx;
-                static std::unordered_map<std::string, void**> s_names;
-                std::lock_guard lock(s_names_mtx);
-                void**& slot = s_names[sym];
-                if (!slot) {
-                    slot = static_cast<void**>(std::calloc(1, 64));
-                    *slot = frameworks::framework_string_constant(strdup(sym.c_str() + 1));
-                    MLR_LOGW(kTag, "UNRESOLVED import (data) [%s] %s: reads as its own name", lib.c_str(), sym.c_str());
-                    count_unresolved(lib, true);
-                }
-                return slot;
+            if (use != loader::ImportUse::kCall) {
+                if (void* const slot = name_constant_slot(sym)) return slot;
             }
             if (use == loader::ImportUse::kAddress) {
                 if (void* slot = trampolines.allocate_data_slot(lib, sym)) {
@@ -2883,10 +2945,8 @@ loader::LoadedImage* load_game_image(const std::string& exe_path, loader::DyldRu
     // pages the right to run: a function of the program called straight from a library of ours then ran as arm64 code instead
     // of faulting into the translator (Torchlight II, SIGILL in its std::streambuf, log of 2026-12-29).
     const bool arm64 = !x86::active();
-    if (arm64) {
-        apply_cpu_compat_patches(main_img);
-        gfx::mvk::patch_image(*main_img);
-    }
+    if (arm64) apply_cpu_compat_patches(main_img);
+    gfx::mvk::patch_image(*main_img);
     run_image_hooks(*main_img, cfg);  // for an Intel program only the hooks that leave code alone
     profile_image(cfg, *main_img);
     if (!arm64) allow_low_memory_of(*main_img);
@@ -2970,13 +3030,8 @@ std::vector<std::string> collect_game_argv(const std::string& exe_path, const Ma
     return out;
 }
 
-bool run_game_main(loader::LoadedImage* main_img, const std::string& exe_path, const MarkerSettings& m,
-                   const ExecRequest* exec, loader::DyldRuntime& dyld, TrampolinePool& trampolines, int& ret) {
-    auto* entry = reinterpret_cast<int (*)(int, char**, char**, char**)>(main_img->entry_point());
-    if (!entry) {
-        MLR_LOGE(kTag, "%s has no start address (LC_MAIN)", exe_path.c_str());
-        return false;
-    }
+// fn(arg) on the 64 MiB stack; false when that cannot be mapped.
+bool call_on_game_stack(void* arg, void (*fn)(void*)) {
     const size_t stack_sz = 64ULL * 1024 * 1024;
     void* stack_mem = mmap(nullptr, stack_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (stack_mem == MAP_FAILED) {
@@ -2986,30 +3041,57 @@ bool run_game_main(loader::LoadedImage* main_img, const std::string& exe_path, c
     const size_t stack_pg = static_cast<size_t>(getpagesize());
     mprotect(stack_mem, stack_pg, PROT_NONE);
     const uintptr_t stack_top = (reinterpret_cast<uintptr_t>(stack_mem) + stack_sz) & ~0xFULL;
-
-    std::string exe_copy = exe_path;
-    const std::vector<std::string> game_args = collect_game_argv(exe_path, m, exec);
-    std::vector<char*> game_argv;
-    game_argv.reserve(game_args.size() + 1);
-    for (const std::string& a : game_args) game_argv.push_back(const_cast<char*>(a.c_str()));
-    game_argv.push_back(nullptr);
-    const int game_argc = static_cast<int>(game_argv.size()) - 1;
-    // main()'s own list of the variables, as the kernel hands it over: a later setenv may move `environ`.
-    std::vector<char*> envp;
-    for (char** e = environ; e && *e; ++e) envp.push_back(*e);
-    envp.push_back(nullptr);
-    char* apple[] = {exe_copy.data(), nullptr};
-
-    darwin_set_program_args(game_argc, game_argv.data());  // for _NSGetArgc / _NSGetArgv, read before main()
-    GameStart start{&dyld, &trampolines, entry, !main_img->parsed.has_main, game_argc, game_argv.data(), envp.data(), apple, -1};
     // The game asks for its stack's bounds (IL2CPP's Boehm GC scans the main thread from sp up to
     // pthread_get_stackaddr_np): they are this mapping's, not the thread's original stack.
     uint8_t* const stack_lo = static_cast<uint8_t*>(stack_mem) + stack_pg;
     darwin::set_thread_stack_override(stack_lo, static_cast<size_t>(stack_top - reinterpret_cast<uintptr_t>(stack_lo)));
-    mlr_call_on_stack(&start, &run_game_on_stack, reinterpret_cast<void*>(stack_top));
+    mlr_call_on_stack(arg, fn, reinterpret_cast<void*>(stack_top));
     darwin::set_thread_stack_override(nullptr, 0);
+    return true;
+}
+
+// The game's arguments and variables as main() takes them.
+struct MainArguments {
+    explicit MainArguments(std::vector<std::string> list) : args(std::move(list)) {
+        argv.reserve(args.size() + 1);
+        for (std::string& a : args) argv.push_back(a.data());
+        argv.push_back(nullptr);
+        // main()'s own list of the variables, as the kernel hands it over: a later setenv may move `environ`.
+        for (char** e = environ; e && *e; ++e) envp.push_back(*e);
+        envp.push_back(nullptr);
+        darwin_set_program_args(argc(), argv.data());  // for _NSGetArgc / _NSGetArgv, read before main()
+    }
+    MainArguments(const MainArguments&) = delete;
+    int argc() const { return static_cast<int>(argv.size()) - 1; }
+    std::vector<std::string> args;
+    std::vector<char*> argv, envp;
+};
+
+bool run_game_main(loader::LoadedImage* main_img, const std::string& exe_path, const MarkerSettings& m,
+                   const ExecRequest* exec, loader::DyldRuntime& dyld, TrampolinePool& trampolines, int& ret) {
+    auto* entry = reinterpret_cast<int (*)(int, char**, char**, char**)>(main_img->entry_point());
+    if (!entry) {
+        MLR_LOGE(kTag, "%s has no start address (LC_MAIN)", exe_path.c_str());
+        return false;
+    }
+    std::string exe_copy = exe_path;
+    MainArguments main_args(collect_game_argv(exe_path, m, exec));
+    char* apple[] = {exe_copy.data(), nullptr};
+    GameStart start{&dyld, &trampolines, entry, !main_img->parsed.has_main, main_args.argc(), main_args.argv.data(), main_args.envp.data(),
+                    apple, -1};
+    if (!call_on_game_stack(&start, &run_game_on_stack)) return false;
     ret = start.ret;
     return true;
+}
+
+// A 32-bit Intel program, from its file. Most end the process themselves; false when this one did not come to its start.
+bool run_game_main32(const std::string& exe_path, const MarkerSettings& m, const ExecRequest* exec, loader::SymbolResolver& resolver,
+                     int& ret) {
+    MainArguments main_args(collect_game_argv(exe_path, m, exec));
+    GameStart32 start{&resolver, &exe_path, main_args.argc(), main_args.argv.data(), main_args.envp.data(), -1};
+    if (!call_on_game_stack(&start, &run_game32_on_stack)) return false;
+    ret = start.ret;
+    return ret != x86::kNotStarted32;
 }
 
 // The program exec asked for takes the place of the one that ran: its variables, its bundle and executable for
@@ -3152,9 +3234,11 @@ int run_game(const RunnerConfig& cfg) {
     }
 
     // Known before the first symbol is registered and the first image is loaded: all of that is made for one kind.
-    const bool intel = probe_program(other_first ? first.path : paths.exe_path) == ProgramKind::kX86_64;
+    const ProgramKind program_kind = probe_program(other_first ? first.path : paths.exe_path);
+    const bool intel = program_kind == ProgramKind::kX86_64, intel32 = program_kind == ProgramKind::kI386;
+    if (intel || intel32) darwin::placement::set_translated();
     x86::set_store_dir(cfg.data_dir + "/translated_code");  // GameSetup.translatedCodeDir: the launcher deletes it
-    if (!x86::begin(intel ? x86::Guest::kIntel : x86::Guest::kArm64)) {
+    if (!x86::begin(intel ? x86::Guest::kIntel : intel32 ? x86::Guest::kIntel32 : x86::Guest::kArm64)) {
         MLR_LOGE(kTag, "'%s' is an Intel program, and what translates those does not start here", paths.exe_path.c_str());
         return 1;
     }
@@ -3213,10 +3297,8 @@ int run_game(const RunnerConfig& cfg) {
     // right after LC_MAIN, 0.1.87 log). Before the image's initializers, as for the executable.
     dyld.set_image_mapped_hook([cfg](loader::LoadedImage& img) {  // a copy: a library may load after run_game returned
         const bool arm64 = !x86::active();
-        if (arm64) {  // these read and change arm64 code
-            apply_cpu_compat_patches(&img);
-            gfx::mvk::patch_image(img);
-        }
+        if (arm64) apply_cpu_compat_patches(&img);  // reads and changes arm64 code
+        gfx::mvk::patch_image(img);
         run_image_hooks(img, cfg);
         profile_image(cfg, img);
         if (arm64) {
@@ -3234,8 +3316,8 @@ int run_game(const RunnerConfig& cfg) {
     register_host_symbols(resolver, dyld, paths.exe_path, vk_ctx, cfg.discord_stub);
     set_host_symbols(&resolver);
     // The engine module of this game, if its bundle is recognised: after the core's shims, it fills only the names
-    // nobody else provides.
-    EngineModule* engine = find_engine_for(paths.bundle_dir);
+    // nobody else provides. They are written for 64-bit programs, whose structures they read.
+    EngineModule* engine = intel32 ? nullptr : find_engine_for(paths.bundle_dir);
     if (engine) {
         MLR_LOGI(kTag, "Engine module: %s (%s)", engine->id(), engine->display_name());
         engine->register_host_symbols(resolver, dyld);
@@ -3322,7 +3404,8 @@ int run_game(const RunnerConfig& cfg) {
         if (first.gpu_in_game_memory) MLR_LOGI(kTag, "MACHLATOR_COLD_MEMORY=1 is not for this program: its memory is the GPU's too");
         else darwin::start_cold_memory(cfg.data_dir);
     }
-    for (bool by_exec = other_first;; by_exec = true) {
+    if (intel32 && !run_game_main32(paths.exe_path, markers, other_first ? &exec : nullptr, resolver, ret)) return 1;
+    for (bool by_exec = other_first; !intel32; by_exec = true) {
         loader::LoadedImage* main_img = load_game_image(paths.exe_path, dyld, vk_ctx, cfg, markers, profile);
         if (main_img) note_swiftui_program(resolver, paths.exe_path);
         if (!main_img || !run_game_main(main_img, paths.exe_path, markers, by_exec ? &exec : nullptr, dyld, trampolines, ret)) {

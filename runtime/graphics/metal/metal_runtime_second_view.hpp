@@ -8,6 +8,10 @@
 // before. So: the whole object at some free place, every wanted page touched there, and the wanted piece moved from there to
 // its address (mremap with an unchanged length takes the pages along). Only POSIX calls here, tested on the PC with an
 // ordinary shared file (tests/test_metal_logic/second_view_test.cpp).
+//
+// The KGSL of kernel 6.6 refuses that move (EINVAL, measured on a Snapdragon 8s Gen 4, 2026-12-31): Linux asks the device for
+// a place for the moved piece, and the driver looks up an object by a number the mapping no longer has. There the memory is a
+// dma-buf (`direct`), a file as any other: mmap puts every piece of it at any address, with all its pages.
 
 #include <sys/mman.h>
 
@@ -21,15 +25,19 @@ namespace machlator::gfx::metal {
 struct MemoryObject {
     int fd = -1;
     off_t at = 0;     // the object's place in the descriptor
-    size_t size = 0;  // of the whole object
+    size_t size = 0;  // of the whole object, to the kernel
+    bool direct = false;  // a file whose pieces mmap takes as they are
 };
 
 // [from, from + len) of the object at `to`, in place of what is mapped there, or anywhere (`to` null). MAP_FAILED: errno
-// says why, and nothing at `to` has changed. `page`: the size of a page; from and len are multiples of it.
+// says why. `page`: the size of a page; from and len are multiples of it.
 inline void* map_piece(const MemoryObject& o, size_t from, size_t len, void* to, size_t page) {
     if (o.fd < 0 || len == 0 || from + len > o.size || from % page != 0 || len % page != 0) {
         errno = EINVAL;
         return MAP_FAILED;
+    }
+    if (o.direct) {
+        return ::mmap(to, len, PROT_READ | PROT_WRITE, MAP_SHARED | (to ? MAP_FIXED : 0), o.fd, o.at + static_cast<off_t>(from));
     }
     void* const whole = ::mmap(nullptr, o.size, PROT_READ | PROT_WRITE, MAP_SHARED, o.fd, o.at);
     if (whole == MAP_FAILED) return MAP_FAILED;
@@ -56,7 +64,8 @@ inline void* map_piece(const MemoryObject& o, size_t from, size_t len, void* to,
 }
 
 // The place of the object mapped at `addr` in its descriptor, from a line of /proc/self/maps; false when the line is
-// another one or the memory is no object of `device`.
+// another one or the memory is no object of `device`. Newer kernels show offset 0 for every object, of the device or of a file
+// of their own ("/kgsl-3d0 (deleted)"): that says nothing, and false it is.
 inline bool object_of_line(const char* line, uintptr_t addr, const char* device, off_t& at) {
     unsigned long long lo = 0, hi = 0, off = 0, inode = 0;
     unsigned int major = 0, minor = 0;
@@ -64,7 +73,7 @@ inline bool object_of_line(const char* line, uintptr_t addr, const char* device,
     if (std::sscanf(line, "%llx-%llx %4s %llx %x:%x %llu %127s", &lo, &hi, prot, &off, &major, &minor, &inode, path) < 8) {
         return false;
     }
-    if (lo != addr || prot[3] != 's' || std::strcmp(path, device) != 0) return false;
+    if (lo != addr || prot[3] != 's' || off == 0 || std::strcmp(path, device) != 0) return false;
     at = static_cast<off_t>(off);
     return true;
 }

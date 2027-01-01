@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <map>
 #include <string>
 #include <string_view>
@@ -22,6 +23,7 @@ struct CoreClass {
     uint64_t speed = 0;
     CoreMask cores = 0;
     uint64_t capacity = 0;  // what one of them gets done (cpu_capacity, 1024 = the fastest), 0 = not known
+    bool big = false;       // Cortex-X (is_big_core)
 };
 
 // ---- Priorities a game sets ----------------------------------------------------------------------------------------
@@ -132,6 +134,216 @@ inline CoreMask free_cores(CoreMask allowed, CoreMask lead) {
     const CoreMask rest = allowed & ~lead;
     return lead && core_count(rest) >= 4 ? rest : allowed;
 }
+
+// ---- A core of its own for the thread a translated game waits for ----------------------------------------------------
+// Code translated from x86-64 is long and jumps about: it needs the wide front end and the caches of a Cortex-X. On the 8s
+// Gen 4 the render thread of Deus Ex: Mankind Divided took 25 us of CPU for a draw on the Cortex-A720 at 2.67 GHz and 10 - 12
+// on the Cortex-X4 at 2.87 (logs of 2026-12-31; over 50 windows of 10 s an A720 did 0.41 - 0.48 of the X4's work per cycle).
+// The kernel's cpu_capacity says 0.89, so its scheduler sees no loss in leaving such a thread on the middle cores, and it
+// spent 30 - 80 % of its time there; worse on a warm phone, which holds those cores down to 1.6 GHz and lets the fastest one
+// run on (Sleeping Dogs, the same day). So the busiest thread of a translated game gets the fastest core for itself, when
+// there is one such core and the frames are late. A trial: given back when the frames got longer.
+constexpr double kBigWorth = 1.8;                         // a Cortex-X against another core, beyond what cpu_capacity says
+constexpr double kOwnWorth = 1.15, kOwnStayWorth = 1.0;   // of what a core of any other class gets done now
+constexpr double kOwnShare = 0.55, kOwnStayShare = 0.25;  // of a core, for the thread; on the faster core it needs less
+constexpr double kOwnChange = 2.0;                        // another thread is that much busier: it is the one now
+
+// MIDR's implementer << 16 | part number of every core, by core number, from /proc/cpuinfo. 0 = not said.
+inline std::vector<uint32_t> core_parts(std::string_view cpuinfo) {
+    std::vector<uint32_t> out;
+    size_t core = 64;
+    for (size_t at = 0; at < cpuinfo.size();) {
+        const size_t end = std::min(cpuinfo.find('\n', at), cpuinfo.size());
+        const std::string_view line = cpuinfo.substr(at, end - at);
+        at = end + 1;
+        const size_t colon = line.find(':');
+        if (colon == std::string_view::npos) continue;
+        uint32_t v = 0;
+        size_t i = line.find_first_not_of(" \t", colon + 1);
+        const bool hex = i != std::string_view::npos && line.substr(i, 2) == "0x";
+        for (i = hex ? i + 2 : i; i < line.size(); ++i) {
+            const char c = line[i];
+            const int d = c >= '0' && c <= '9' ? c - '0' : hex && c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+            if (d < 0) break;
+            v = v * (hex ? 16u : 10u) + static_cast<uint32_t>(d);
+        }
+        if (line.rfind("processor", 0) == 0) {
+            core = v;
+            if (core < 64 && out.size() <= core) out.resize(core + 1, 0);
+        } else if (core < out.size() && line.rfind("CPU implementer", 0) == 0) {
+            out[core] = (out[core] & 0xFFFFu) | v << 16;
+        } else if (core < out.size() && line.rfind("CPU part", 0) == 0) {
+            out[core] = (out[core] & 0xFFFF0000u) | (v & 0xFFFFu);
+        }
+    }
+    return out;
+}
+
+// The same, of this phone.
+inline std::vector<uint32_t> core_parts() {
+    std::string text;
+    if (std::FILE* f = std::fopen("/proc/cpuinfo", "re")) {
+        char b[1024];
+        while (const size_t n = std::fread(b, 1, sizeof(b), f)) text.append(b, n);
+        std::fclose(f);
+    }
+    return core_parts(text);
+}
+
+// Arm's erratum 3877900: LDAPUR waits like LDAR on these cores, for every release store before it to reach the cache; LDAPR
+// does not. LLVM and FEX keep off LDAPUR there too. Threads change cores, so one such core decides for all. Where the
+// kernel names no core: yes, for an addition too many costs far less than that wait.
+inline bool slow_ldapur(const std::vector<uint32_t>& parts) {
+    bool named = false;
+    for (const uint32_t part : parts) {
+        named = named || part != 0;
+        switch (part) {
+            case 0x41'0d4e:  // Cortex-X3
+            case 0x41'0d4f:  // Neoverse V2
+            case 0x41'0d82:  // X4
+            case 0x41'0d83:  // V3AE
+            case 0x41'0d84:  // V3
+            case 0x41'0d85:  // X925
+            case 0x41'0d8c:  // C1-Ultra
+            case 0x41'0d90:  // C1-Premium
+                return true;
+            default: break;
+        }
+    }
+    return !named;
+}
+
+inline bool is_big_core(uint32_t part) {
+    switch (part) {
+        case 0x41'0d44:  // Cortex-X1
+        case 0x41'0d4c:  // X1C
+        case 0x41'0d48:  // X2
+        case 0x41'0d4e:  // X3
+        case 0x41'0d82:  // X4
+        case 0x41'0d85:  // X925
+        case 0x41'0d8c:  // C1-Ultra
+            return true;
+        default: return false;
+    }
+}
+
+// The fastest core, when there is one alone and it gets more done now than any other. `now` as in lead_cores. `before`: it is
+// in use.
+inline CoreMask own_core(const std::vector<CoreClass>& classes, const std::vector<uint64_t>& now, CoreMask allowed, bool before) {
+    if (now.size() != classes.size()) return 0;
+    size_t top = classes.size();
+    while (top > 0 && !(classes[top - 1].cores & allowed)) --top;
+    if (top == 0) return 0;
+    const CoreClass& a = classes[top - 1];
+    const CoreMask core = a.cores & allowed;
+    if (core_count(core) != 1 || core_count(allowed & ~core) < 4) return 0;
+    auto power = [&](size_t i) {
+        const CoreClass& c = classes[i];
+        return c.speed ? (c.capacity ? static_cast<double>(c.capacity) : static_cast<double>(c.speed)) *
+                             static_cast<double>(now[i]) / static_cast<double>(c.speed)
+                       : 0.0;
+    };
+    const double mine = power(top - 1);
+    if (mine <= 0.0) return 0;
+    for (size_t i = 0; i + 1 < top; ++i) {
+        if (!(classes[i].cores & allowed)) continue;
+        const double other = power(i);
+        const double worth = a.big && !classes[i].big ? kBigWorth : 1.0;
+        if (other <= 0.0 || mine * worth < other * (before ? kOwnStayWorth : kOwnWorth)) return 0;
+    }
+    return core;
+}
+
+struct BusyThread {
+    int tid = 0;
+    double share = 0.0;  // of a core
+};
+
+// Which of them it is; `holder`: the one that has the core, 0 = none. 0 = none is busy enough.
+inline int own_core_thread(const std::vector<BusyThread>& threads, int holder) {
+    BusyThread best, held;
+    for (const BusyThread& t : threads) {
+        if (t.share > best.share) best = t;
+        if (holder && t.tid == holder) held = t;
+    }
+    if (held.tid && held.share >= kOwnStayShare && best.share < held.share * kOwnChange) return held.tid;
+    return best.share >= kOwnShare ? best.tid : 0;
+}
+
+// Once a second: do the frames get shorter with it?
+class OwnCoreTrial {
+public:
+    enum class Event : uint8_t { kNone, kTrial, kKept, kWorse, kOff };
+    static constexpr int kLook = 6, kTry = 8;  // seconds that are compared
+    static constexpr double kLonger = 1.08;    // views differ: only a clear loss counts
+    static constexpr int kFirstWait = 60, kMaxWait = 480;
+
+    bool on() const { return state_ == State::kTry || state_ == State::kOn; }
+    double before_ms() const { return before_; }
+    double after_ms() const { return after_; }
+
+    void pause() {
+        if (state_ != State::kWait) look();
+    }
+
+    // `wanted`: there is such a thread and such a core, the frames are late, and the GPU is not the reason.
+    Event tick(bool wanted, double period_ms, double target_ms) {
+        if (state_ == State::kWait) {
+            if (--wait_ <= 0) look();
+            return Event::kNone;
+        }
+        if (!wanted || period_ms <= 0.0) {
+            if (!on()) {
+                look();
+                return Event::kNone;
+            }
+            if (++odd_ < 4) return Event::kNone;  // a second or two without it say nothing
+            look();
+            return Event::kOff;
+        }
+        odd_ = 0;
+        if (state_ == State::kOn) return Event::kNone;
+        // Another frame limit: what was measured under the old one is no measure any more. (The screen's own tick varies.)
+        if (target_ms > target_ * 1.1 || target_ms < target_ * 0.9) {
+            target_ = target_ms;
+            sum_ = 0.0;
+            ticks_ = 0;
+        }
+        if (state_ == State::kLook) {
+            sum_ += period_ms;
+            if (++ticks_ < kLook) return Event::kNone;
+            before_ = sum_ / ticks_;
+            state_ = State::kTry;
+            ticks_ = 0;
+            sum_ = 0.0;
+            return Event::kTrial;
+        }
+        if (++ticks_ == 1) return Event::kNone;  // the change itself
+        sum_ += period_ms;
+        if (ticks_ <= kTry) return Event::kNone;
+        after_ = sum_ / (ticks_ - 1);
+        if (after_ <= before_ * kLonger) {
+            state_ = State::kOn;
+            next_wait_ = kFirstWait;
+            return Event::kKept;
+        }
+        state_ = State::kWait;
+        wait_ = next_wait_;
+        next_wait_ = std::min(next_wait_ * 2, kMaxWait);
+        return Event::kWorse;
+    }
+
+private:
+    enum class State : uint8_t { kLook, kTry, kOn, kWait };
+    void look() {
+        state_ = State::kLook;
+        ticks_ = odd_ = 0;
+        sum_ = 0.0;
+    }
+    State state_ = State::kLook;
+    int ticks_ = 0, odd_ = 0, wait_ = 0, next_wait_ = kFirstWait;
+    double sum_ = 0.0, before_ = 0.0, after_ = 0.0, target_ = 0.0;
+};
 
 // ---- Where shaders and pipelines are compiled ------------------------------------------------------------------------
 enum class CompileCores : uint8_t {
@@ -302,6 +514,38 @@ inline std::vector<Role> assign_roles(const std::vector<ThreadInfo>& threads) {
     return out;
 }
 
+// ---- First in the queue ----------------------------------------------------------------------------------------------
+// A game with more busy threads than there are good cores makes them all wait for one, and the system lets them wait alike.
+// Deus Ex: Mankind Divided (log of 2026-12-31): 17 job threads, and the threads that write the frame's command buffers stood
+// 4 - 17 % of the time without a core while the GPU had nothing to do for a quarter of the frame. The threads the GPU waits
+// for go before the others there: those that commit Metal work, the one that shows the picture and the main thread. Only
+// where they do wait, and never one the game gave a class or a priority of its own.
+constexpr int kFirstNice = -3;  // nothing else sets this one: a new thread that has it inherited it (reset_new_thread)
+constexpr double kFirstWait = 0.03;                           // of the time, ready to run and without a core
+constexpr double kFirstShare = 0.10, kFirstStayShare = 0.04;  // of a core, for the thread
+constexpr size_t kMaxFirst = 4;
+
+struct QueueInfo {
+    bool feeds = false;     // commits, presents or is the main thread; the program's, with no priority of its own
+    double share = 0.0;     // of one core
+    double waited = 0.0;    // share of the time it was ready and had no core
+    bool before = false;    // it goes first already
+};
+
+inline std::vector<bool> first_in_queue(const std::vector<QueueInfo>& threads) {
+    std::vector<size_t> pick;
+    for (size_t i = 0; i < threads.size(); ++i) {
+        const QueueInfo& t = threads[i];
+        // One that goes first waits less: that is no reason to take it back.
+        if (t.feeds && (t.before ? t.share >= kFirstStayShare : t.share >= kFirstShare && t.waited >= kFirstWait)) pick.push_back(i);
+    }
+    std::stable_sort(pick.begin(), pick.end(), [&](size_t a, size_t b) { return threads[a].share > threads[b].share; });
+    if (pick.size() > kMaxFirst) pick.resize(kMaxFirst);
+    std::vector<bool> out(threads.size(), false);
+    for (size_t i : pick) out[i] = true;
+    return out;
+}
+
 // ---- When the clock is raised ----------------------------------------------------------------------------------------
 // The governor sets a core's clock by how busy it is. A game whose main thread waits for its workers, the render
 // thread and the GPU in turn is never busy for long, so its core stays at half its clock while the frame misses the
@@ -352,6 +596,7 @@ public:
 
     int level() const { return kLevels[step_]; }  // 0 .. kFull
     bool active() const { return step_ != 0; }
+    bool trying() const { return state_ == State::kTrial; }
     bool starving() const { return starving_; }  // raised because the GPU waited for the CPU
     double before_ms() const { return before_; }  // frame period before the trial / the last change
     double after_ms() const { return after_; }
@@ -495,5 +740,129 @@ private:
     double target_ = 0.0;            // of the tick before
     double sum_ = 0.0, before_ = 0.0, after_ = 0.0;
 };
+
+// ---- A clock held up from outside ------------------------------------------------------------------------------------
+// Where an app may not ask for a minimum clock (utilisation clamping), a raised level went through ADPF alone, and on an
+// Oppo K13 Turbo Pro that changed nothing: Sleeping Dogs' main thread, Mesa's two and the driver work one after the other,
+// none of them is busy for long, and minute by minute the cores went down, 2.2 GHz of 3.21 on the main thread's own core at
+// the start of a level and 1.25 at its end, 2-4 at 0.9 - 1.4 of 3.01, while the frames went from 48 to 65 ms (logs of
+// 2026-12-31, 0.6.78, level 1024 all the time). So the time those cores stand idle is filled by a thread that gives way to
+// every other one at once (SCHED_IDLE): the governor sees a busy core and leaves its clock up. It costs power, so it follows
+// the controller above (off when that gives up or the phone is hot) and only helps a game the CPU holds back.
+//
+// And it has to prove itself. One trial, the seconds before against the seconds after, is not enough for that: the same game
+// with 0.6.79 went from 37 to 26 ms in the seconds of the trial because the view changed, and in the half minute after it the
+// frames were as long as in the ten seconds before (31.8 fps without it, 31.1 and 31.4 with it, 9.9 W against 11.4 - 12.2).
+// So it is off and on in turn, kTurns times each, and stays only if the frames with it were shorter over all of them.
+struct ClockHold {
+    static constexpr double kGpuStay = 0.65;    // of the frame period; it begins below BoostController::kChainGpu
+    static constexpr double kOthersStay = 0.8;  // of the target; it begins above BoostController::kChainCpu
+    static constexpr int kTurn = 4;             // seconds; the first one of a turn is the change itself and is not counted
+    static constexpr int kTurns = 3;            // of each kind
+    static constexpr double kGain = 0.96;       // the frames must get at least 4 % shorter
+    static constexpr int kProven = 300;         // seconds until it is looked at again
+    static constexpr int kFirstRest = 120, kMaxRest = 960;
+    enum class Event : uint8_t { kNone, kKept, kNoGain };
+
+    bool lead = false;    // the core of the thread the frame waits for
+    bool others = false;  // and the cores of those it hands its work to
+
+    double with_ms() const { return with_; }  // of the last proof: a frame's time
+    double without_ms() const { return without_; }
+
+    // Once a second. `level`: BoostController::level(); `trying`: its trial runs, which judges both together. A GPU with a good
+    // part of the frame to do needs the power itself.
+    Event tick(int level, bool trying, const BoostInput& in) {
+        wanted_ = level > 0 && in.period_ms > 0.0 && in.gpu_ms < in.period_ms * (wanted_ ? kGpuStay : BoostController::kChainGpu);
+        if (!wanted_) {
+            stop();
+            if (rest_ > 0) --rest_;
+            return Event::kNone;
+        }
+        Event e = Event::kNone;
+        if (rest_ > 0) {
+            --rest_;
+            lead = false;
+        } else if (trying) {
+            lead = true;
+            begin();
+        } else if (proven_ > 0) {
+            if (--proven_ == 0) begin();
+            lead = true;
+        } else {
+            // The second that just ended belongs to the turn that was on during it.
+            if (second_ >= 0 && second_ % kTurn != 0) sum_[lead] += in.period_ms;
+            if (++second_ >= 2 * kTurns * kTurn) {
+                constexpr double kCounted = kTurns * (kTurn - 1);
+                with_ = sum_[1] / kCounted;
+                without_ = sum_[0] / kCounted;
+                begin();
+                if (with_ <= without_ * kGain) {
+                    lead = true;
+                    proven_ = kProven;
+                    next_rest_ = kFirstRest;
+                    e = Event::kKept;
+                } else {
+                    lead = false;
+                    rest_ = next_rest_;
+                    next_rest_ = next_rest_ * 2 < kMaxRest ? next_rest_ * 2 : kMaxRest;
+                    e = Event::kNoGain;
+                }
+            } else {
+                lead = second_ / kTurn % 2 != 0;
+            }
+        }
+        others = lead && in.all_cpu_ms > in.target_ms * (others ? kOthersStay : BoostController::kChainCpu);
+        return e;
+    }
+
+    // No frames, or nothing to hold up. What a proof said stays known.
+    void stop() {
+        wanted_ = lead = others = false;
+        begin();
+    }
+
+private:
+    void begin() {
+        second_ = -1;
+        sum_[0] = sum_[1] = 0.0;
+    }
+
+    bool wanted_ = false;
+    int second_ = -1;  // of the proof that runs
+    int proven_ = 0, rest_ = 0, next_rest_ = kFirstRest;
+    double sum_[2] = {0.0, 0.0};
+    double with_ = 0.0, without_ = 0.0;
+};
+
+struct HoldCores {
+    int lead = -1, others = -1;  // one core each, its class has one clock for all of its cores; -1 = none
+    bool operator==(const HoldCores&) const = default;
+};
+
+// `classes`: slowest first. `frame`: the frame threads' cores, 0 = any. `lead`: the core of the busiest of them, 0 = it has none.
+// 8s Gen 4: 7 and 4 (for 2-4).
+inline HoldCores hold_cores(const std::vector<CoreClass>& classes, CoreMask allowed, CoreMask frame, CoreMask lead) {
+    HoldCores out;
+    auto highest = [](CoreMask m) { return m ? 63 - __builtin_clzll(m) : -1; };
+    CoreMask of_lead = 0;
+    const CoreMask among = lead & allowed ? lead & allowed : frame & allowed ? frame & allowed : allowed;
+    for (size_t i = classes.size(); i > 0; --i) {
+        const CoreMask here = classes[i - 1].cores;
+        if (out.lead < 0) {
+            if (!(here & among)) continue;
+            out.lead = highest(here & among);
+            of_lead = here;
+        }
+    }
+    if (out.lead < 0) return out;
+    for (size_t i = classes.size(); i > 0; --i) {
+        const CoreMask here = classes[i - 1].cores & allowed;
+        if (!here || classes[i - 1].cores == of_lead) continue;
+        out.others = highest(here);
+        break;
+    }
+    return out;
+}
 
 }  // namespace machlator::darwin::placement

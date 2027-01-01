@@ -3962,32 +3962,78 @@ void register_controls(loader::SymbolResolver& resolver) {
         return -6660;  // kCVReturnError
     }));
     {
+        // Uniform types: the class of macOS 11 and the names of CoreServices, both from one table (uniform_types.hpp)
         ObjcClass* ut = cls_or_new("UTType", nsobj);
-        struct TypeObj : ObjcObject {
-            std::string id, ext;
-        };
-        for (const auto& [sym, id, ext] : std::initializer_list<std::tuple<const char*, const char*, const char*>>{
-                 {"_UTTypePNG", "public.png", "png"}, {"_UTTypeJPEG", "public.jpeg", "jpeg"}, {"_UTTypeTIFF", "public.tiff", "tiff"},
-                 {"_UTTypeData", "public.data", ""}, {"_UTTypeText", "public.text", "txt"}, {"_UTTypePlainText", "public.plain-text", "txt"},
-                 {"_UTTypeJSON", "public.json", "json"}, {"_UTTypeFolder", "public.folder", ""}, {"_UTTypeImage", "public.image", ""}}) {
-            auto* t = objc::make_object<TypeObj>(ut);
-            t->id = id;
-            t->ext = ext;
-            resolver.register_host_library_symbol("UniformTypeIdentifiers", sym, new void*(t));
+        for (const types::Type& t : types::kTypes) {
+            if (t.symbol) {
+                resolver.register_host_library_symbol("UniformTypeIdentifiers", std::string("_UTType") + t.symbol, new void*(uniform_type(t.id)));
+            }
+            if (t.old_symbol) {
+                resolver.register_host_library_symbol("CoreServices", std::string("_kUTType") + t.old_symbol,
+                                                      new void*(framework_string_constant(t.id)));
+            }
         }
         M(ut, "identifier", +[](TypeObj* t, SEL) -> void* { return new_text(t ? t->id : ""); });
-        M(ut, "preferredFilenameExtension", +[](TypeObj* t, SEL) -> void* { return t && !t->ext.empty() ? new_text(t->ext) : nullptr; });
-        CM(ut, "typeWithIdentifier:", +[](ObjcClass* c, SEL, void* id) -> void* {
-            auto* t = objc::make_object<TypeObj>(c);
-            t->id = cf_string_utf8(id);
-            return objc::autorelease_object(t);
+        M(ut, "preferredFilenameExtension", +[](TypeObj* t, SEL) -> void* {
+            const types::Type* const known = t ? types::by_id(t->id) : nullptr;
+            if (known) return *known->extension ? new_text(known->extension) : nullptr;
+            return t && t->id.rfind("dyn.", 0) == 0 ? new_text(t->id.substr(4)) : nullptr;
         });
-        CM(ut, "typeWithFilenameExtension:", +[](ObjcClass* c, SEL, void* ext) -> void* {
-            auto* t = objc::make_object<TypeObj>(c);
-            t->ext = cf_string_utf8(ext);
-            t->id = "public." + t->ext;
-            return objc::autorelease_object(t);
+        M(ut, "preferredMIMEType", +[](TypeObj* t, SEL) -> void* {
+            const types::Type* const known = t ? types::by_id(t->id) : nullptr;
+            return known && *known->mime ? new_text(known->mime) : nullptr;
         });
+        M(ut, "conformsToType:", +[](TypeObj* t, SEL, TypeObj* to) -> bool { return t && to && types::conforms(t->id, to->id); });
+        M(ut, "isSubtypeOfType:", +[](TypeObj* t, SEL, TypeObj* to) -> bool { return t && to && t != to && types::conforms(t->id, to->id); });
+        M(ut, "isSupertypeOfType:", +[](TypeObj* t, SEL, TypeObj* of) -> bool { return t && of && t != of && types::conforms(of->id, t->id); });
+        M(ut, "isDynamic", +[](TypeObj* t, SEL) -> bool { return t && t->id.rfind("dyn.", 0) == 0; });
+        M(ut, "isDeclared", +[](TypeObj* t, SEL) -> bool { return t && t->id.rfind("dyn.", 0) != 0; });
+        CM(ut, "typeWithIdentifier:", +[](ObjcClass*, SEL, void* id) -> void* { return id ? uniform_type(cf_string_utf8(id)) : nullptr; });
+        CM(ut, "typeWithFilenameExtension:", +[](ObjcClass*, SEL, void* ext) -> void* {
+            if (!ext) return nullptr;
+            const std::string e = cf_string_utf8(ext);
+            const types::Type* const known = types::by_extension(e);
+            return uniform_type(known ? known->id : "dyn." + e);
+        });
+        CM(ut, "typeWithMIMEType:", +[](ObjcClass*, SEL, void* mime) -> void* {
+            const types::Type* const known = mime ? types::by_mime(cf_string_utf8(mime)) : nullptr;
+            return known ? uniform_type(known->id) : nullptr;
+        });
+    }
+    {
+        // Notifications on the Mac's screen: nobody shows them here, as for a user who has not allowed them. The program
+        // is told so and does not wait for an answer.
+        ObjcClass* const un = cls_or_new("UNUserNotificationCenter", nsobj);
+        CM(un, "currentNotificationCenter", +[](ObjcClass* c, SEL) -> void* {
+            static ObjcObject* const s_center = [c] {
+                ObjcObject* const o = objc::alloc_object(c, sizeof(ObjcObject));
+                objc::make_immortal(o);
+                return o;
+            }();
+            return s_center;
+        });
+        M(un, "delegate", +[](ObjcObject*, SEL) -> void* { return nullptr; });
+        M(un, "setDelegate:", +[](ObjcObject*, SEL, void*) {});
+        M(un, "setNotificationCategories:", +[](ObjcObject*, SEL, void*) {});
+        M(un, "removeAllPendingNotificationRequests", +[](ObjcObject*, SEL) {});
+        M(un, "removeAllDeliveredNotifications", +[](ObjcObject*, SEL) {});
+        M(un, "removePendingNotificationRequestsWithIdentifiers:", +[](ObjcObject*, SEL, void*) {});
+        M(un, "removeDeliveredNotificationsWithIdentifiers:", +[](ObjcObject*, SEL, void*) {});
+        M(un, "requestAuthorizationWithOptions:completionHandler:", +[](ObjcObject*, SEL, uint64_t, void* done) {
+            if (done) call_block<void>(done, false, static_cast<void*>(nullptr));
+        });
+        M(un, "addNotificationRequest:withCompletionHandler:", +[](ObjcObject*, SEL, void*, void* done) {
+            if (done) call_block<void>(done, static_cast<void*>(nullptr));
+        });
+        for (const auto& [sym, text] : std::initializer_list<std::pair<const char*, const char*>>{
+                 {"_UNNotificationDefaultActionIdentifier", "com.apple.UNNotificationDefaultActionIdentifier"},
+                 {"_UNNotificationDismissActionIdentifier", "com.apple.UNNotificationDismissActionIdentifier"}}) {
+            resolver.register_host_library_symbol("UserNotifications", sym, new void*(framework_string_constant(text)));
+        }
+        resolver.register_host_library_symbol("Foundation", "_NSUserNotificationDefaultSoundName",
+                                              new void*(framework_string_constant("DefaultSoundName")));
+        static void* s_default_random = nullptr;  // SecRandomRef: NULL is the system's own generator
+        resolver.register_host_library_symbol("Security", "_kSecRandomDefault", &s_default_random);
     }
     resolver.register_host_library_symbol("libSystem.B.dylib", "_strcasestr", ::machlator::x86::host_fn(+[](const char* hay, const char* needle) -> char* {
         return const_cast<char*>(::strcasestr(hay, needle));

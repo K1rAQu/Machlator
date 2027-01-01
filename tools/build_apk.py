@@ -21,6 +21,7 @@ import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import guest32_cxx  # noqa: E402
 import host_load  # noqa: E402
 import launcher_strings  # noqa: E402
 import steam_libs  # noqa: E402
@@ -65,6 +66,7 @@ LICENSE_FILES = [
     (ROOT / "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md"),
     (ROOT / "runtime" / "third_party" / "aarchx" / "LICENSE", "AArchX-LGPL-2.1.txt"),
     (ROOT / "runtime" / "x86" / "gnu_cxx" / "COPYING.RUNTIME", "GCC-RUNTIME-EXCEPTION-3.1.txt"),
+    (ROOT / "runtime" / "x86" / "guest32_cxx" / "LIBCXX-LICENSE.txt", "LLVM-libcxx-5-MIT-UIUC.txt"),
     (ROOT / "runtime" / "third_party" / "lsfg" / "LICENSE", "GPL-3.0.txt"),
     (ROOT / "runtime" / "third_party" / "dxbc" / "LICENSE.md", "DXVK-zlib.txt"),
     (ROOT / "runtime" / "third_party" / "fsr3" / "LICENSE.txt", "AMD-FidelityFX-MIT.txt"),
@@ -743,6 +745,7 @@ def main() -> int:
     app_assets = APP_DIR / "src" / "main" / "assets"
     (WORK / "assets" / "game_files.tsv").unlink(missing_ok=True)
     shutil.copytree(app_assets, WORK / "assets", dirs_exist_ok=True)
+    guest32_cxx.for_apk(WORK / "assets")  # the C++ libraries of 32-bit Mac games, from local packages; never downloaded
     launcher_strings.write_tables(WORK / "assets" / "l10n")  # L10n.kt: where the system gives another language than asked for
 
     # 5. Link APK resources/manifest via aapt2, bundle dex & .so, zipalign & sign. One compiled set of classes and

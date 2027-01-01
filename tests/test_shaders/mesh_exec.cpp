@@ -75,6 +75,22 @@ static const uint32_t kSteps[] = {
 #include "graphics/metal/shaders/mesh_steps.spv.inc"
 };
 
+// Mesa reads a variable's decorations from the last to the first, and refuses PerPrimitiveEXT for one it has met "BuiltIn
+// PrimitiveId" of before (lavapipe of Mesa 26.0 does not say so, Turnip of 26.3 does). The input it would refuse, or 0.
+uint32_t marked_too_early(const std::vector<uint32_t>& spv) {
+    std::unordered_set<uint32_t> marked;
+    uint32_t found = 0;
+    mesh_stages_detail::each_global(spv, [&](size_t, uint32_t op, uint32_t wc, const uint32_t* a) {
+        if (op != 71 /* OpDecorate */ || wc < 3) return;
+        if (a[1] == mesh_stages_detail::kPerPrimitive) {
+            marked.insert(a[0]);
+        } else if (marked.count(a[0])) {
+            found = a[0];
+        }
+    });
+    return found;
+}
+
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -102,6 +118,10 @@ int main(int argc, char** argv) {
     }
     const uint32_t marked = compute ? flatten_primitive_inputs(fragment, keep)
                                     : mark_per_primitive_inputs(fragment, moved_mask(out.per_primitive, link), out);
+    if (const uint32_t v = compute ? 0u : marked_too_early(fragment)) {
+        std::printf("input %%%u is marked as one per primitive in front of its other decorations\n", v);
+        return 7;
+    }
     std::printf("%u vertices, %u primitives, Locations 0x%x (moved %d, per primitive 0x%x), %u inputs marked, threadgroup parameters 0x%x\n",
                 out.max_vertices, out.max_primitives, out.mask, link.moved, out.per_primitive, marked,
                 object.empty() ? 0u : read_mesh_outputs(object).threadgroup_params);

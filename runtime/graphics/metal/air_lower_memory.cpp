@@ -1542,8 +1542,178 @@ uint32_t AirLowering::scaled_wg_u32_fold(uint32_t arg_vi) {
     return word;
 }
 
+// The words behind a local pointer and the byte it points at. False when they are not an array of 32-bit scalars, or when
+// the pointer is to something with more in it than that array (a step past its end would be a place we do not know).
+bool AirLowering::narrow_view(uint32_t pvi, NarrowLocal& n) {
+    if (const auto it = narrow_ptrs.find(pvi); it != narrow_ptrs.end()) {
+        n = it->second;
+        return true;
+    }
+    const auto lp = local_ptrs.find(pvi);
+    const auto pp = local_paths.find(pvi);
+    if (lp == local_ptrs.end() || pp == local_paths.end()) return false;
+    uint32_t at = lp->second.elem_air_type;
+    if (at >= mod.types.size() || lp->second.elem_spv_type != map_type(at) ||
+        wg_u32_spv_arr_types.count(lp->second.elem_spv_type) != 0) {
+        return false;
+    }
+    const auto holds = [&](uint32_t t) {
+        const AirType::Kind k = mod.types[t].kind;
+        return k == AirType::Struct || k == AirType::Array || k == AirType::Vector;
+    };
+    n.path = pp->second;
+    bool first = false;  // the pointer is to the array itself: its first element
+    while (holds(at)) {
+        const AirType& t = mod.types[at];
+        if (t.elems.empty() || t.elems[0] >= mod.types.size()) return false;
+        if (t.kind == AirType::Struct ? t.elems.size() != 1 : t.count > 1 && holds(t.elems[0])) return false;
+        n.path.idxs.push_back(spv.const_u32(0));
+        n.path.idx_types.push_back(t_u32);
+        n.path.last_count = t.kind == AirType::Struct ? 0 : t.count;
+        first = true;
+        at = t.elems[0];
+    }
+    const AirType& e = mod.types[at];
+    if (n.path.last_count == 0 || n.path.last_count > (1u << 28) || n.path.idxs.empty() ||
+        !(e.kind == AirType::Float || (e.kind == AirType::Int && e.bits == 32))) {
+        return false;
+    }
+    n.word_t = map_type(at);
+    n.storage = lp->second.storage;
+    if (first) {
+        n.byte = spv.const_u32(0);
+    } else {
+        n.byte = spv.alloc_id();
+        spv.emit_op(196 /* OpShiftLeftLogical */,
+                    {t_u32, n.byte, index_u32(n.path.idxs.back(), n.path.idx_types.back()), spv.const_u32(2)});
+    }
+    return true;
+}
+
+// Pointer arithmetic by one index in steps of the GEP's own type.
+bool AirLowering::narrow_gep(const AirInst& gi) {
+    NarrowLocal n;
+    if (gi.args.size() != 2 || gi.explicit_type >= mod.types.size()) return false;
+    const AirType::Kind k = mod.types[gi.explicit_type].kind;
+    if (k != AirType::Int && k != AirType::Half && k != AirType::Float && k != AirType::Vector) return false;
+    const uint32_t step = static_cast<uint32_t>(air_type_byte_size(mod, gi.explicit_type));
+    if (step == 0 || !narrow_view(gi.args[0], n)) return false;
+    const AirValue& by = mod.values[gi.args[1]];
+    uint32_t add = 0;
+    if (by.kind == AirValue::Const && by.ce_rec_code == 0) {
+        add = spv.const_u32(static_cast<uint32_t>(by.i_val) * step);
+    } else {
+        const uint32_t i = index_u32(get_val(gi.args[1]), by.spv_type ? by.spv_type : map_type(by.type_id));
+        add = spv.alloc_id();
+        spv.emit_op(132 /* OpIMul */, {t_u32, add, i, spv.const_u32(step)});
+    }
+    const uint32_t sum = spv.alloc_id(), in = spv.alloc_id();
+    spv.emit_op(128 /* OpIAdd */, {t_u32, sum, n.byte, add});
+    spv.emit_op(12 /* OpExtInst */, {t_u32, in, glsl_ext, 38 /* UMin */, sum, spv.const_u32(n.path.last_count * 4 - 1)});
+    n.byte = in;
+    const uint32_t v = gi.val_idx;
+    local_ptrs[v] = {n.path.root, n.word_t, n.storage, UINT32_MAX};
+    local_paths.erase(v);  // nothing else may take it for a pointer to an element
+    mod.values[v].spv_id = n.path.root;
+    mod.values[v].spv_type = spv.type_pointer(n.storage, n.word_t);
+    local_ptr_bb[v] = spill_cur_bb;
+    narrow_ptrs[v] = std::move(n);
+    return true;
+}
+
+// Pointer to the word an access of `bits` bits (8, 16, 32) lies in, its indices, and where in the word it begins. An access
+// lies at a multiple of its size, as AIR has it.
+uint32_t AirLowering::narrow_chain(const NarrowLocal& n, uint32_t bits, uint32_t& bit, std::vector<uint32_t>& idxs,
+                                   std::vector<uint32_t>& types) {
+    idxs = n.path.idxs;
+    types = n.path.idx_types;
+    idxs.back() = spv.alloc_id();
+    types.back() = t_u32;
+    spv.emit_op(194 /* OpShiftRightLogical */, {t_u32, idxs.back(), n.byte, spv.const_u32(2)});
+    if (bits == 32) {
+        bit = spv.const_u32(0);
+    } else {
+        const uint32_t in = spv.alloc_id();
+        bit = spv.alloc_id();
+        spv.emit_op(199 /* OpBitwiseAnd */, {t_u32, in, n.byte, spv.const_u32(4 - bits / 8)});
+        spv.emit_op(196 /* OpShiftLeftLogical */, {t_u32, bit, in, spv.const_u32(3)});
+    }
+    const uint32_t p = spv.alloc_id();
+    Words w{spv.type_pointer(n.storage, n.word_t), p, n.path.root};
+    w.insert(w.end(), idxs.begin(), idxs.end());
+    spv.emit_op(65 /* OpAccessChain */, w);
+    return p;
+}
+
+bool AirLowering::narrow_load(const AirInst& inst, const NarrowLocal& n) {
+    const uint32_t res_t = map_type(inst.explicit_type), bits = spv.numeric_type_bits(res_t);
+    if (bits != 8 && bits != 16 && bits != 32) return false;
+    const auto op = [&](uint16_t code, uint32_t t, std::initializer_list<uint32_t> as) {
+        Words w{t, spv.alloc_id()};
+        w.insert(w.end(), as.begin(), as.end());
+        spv.emit_op(code, w);
+        return w[1];
+    };
+    uint32_t bit = 0;
+    std::vector<uint32_t> idxs, types;
+    const uint32_t p = narrow_chain(n, bits, bit, idxs, types);
+    uint32_t v = op(61 /* OpLoad */, n.word_t, {p});
+    uint32_t t = n.word_t;
+    if (bits != 32) {
+        if (t != t_u32) v = op(124 /* OpBitcast */, t_u32, {v});
+        t = spv.type_int(bits, 0);
+        v = op(113 /* OpUConvert */, t, {op(194 /* OpShiftRightLogical */, t_u32, {v, bit})});
+    }
+    if (t != res_t) v = op(124 /* OpBitcast */, res_t, {v});
+    mod.values[inst.val_idx].spv_id = v;
+    mod.values[inst.val_idx].spv_type = res_t;
+    return true;
+}
+
+bool AirLowering::narrow_store(uint32_t pvi, uint32_t val, uint32_t val_t, const NarrowLocal& n) {
+    const uint32_t bits = spv.numeric_type_bits(val_t);
+    const bool shared = n.storage == kSpvStorageWorkgroup;
+    if ((bits != 8 && bits != 16 && bits != 32) || (shared && bits != 32 && n.word_t != t_u32)) return false;
+    const auto op = [&](uint16_t code, uint32_t t, std::initializer_list<uint32_t> as) {
+        Words w{t, spv.alloc_id()};
+        w.insert(w.end(), as.begin(), as.end());
+        spv.emit_op(code, w);
+        return w[1];
+    };
+    uint32_t bit = 0;
+    std::vector<uint32_t> idxs, types;
+    const uint32_t p = narrow_chain(n, bits, bit, idxs, types);
+    if (bits == 32) {
+        const uint32_t v = val_t == n.word_t ? val : op(124 /* OpBitcast */, n.word_t, {val});
+        if (!guarded_wg_store_path(pvi, n.path.root, idxs, types, {}, n.word_t, v)) spv.emit_op(62 /* OpStore */, {p, v});
+        return true;
+    }
+    const uint32_t small = spv.type_int(bits, 0);
+    const uint32_t v = val_t == small ? val : op(124 /* OpBitcast */, small, {val});
+    const uint32_t set = op(196 /* OpShiftLeftLogical */, t_u32, {op(113 /* OpUConvert */, t_u32, {v}), bit});
+    const uint32_t keep = op(200 /* OpNot */, t_u32, {op(196, t_u32, {spv.const_u32((1u << bits) - 1), bit})});
+    if (shared) {
+        // Another thread may write the rest of the word at the same time: clear these bits, then set them.
+        const uint32_t scope = spv.const_u32(2 /* Workgroup */), relaxed = spv.const_u32(0);
+        op(240 /* OpAtomicAnd */, t_u32, {p, scope, relaxed, wg_atomic_operand(240, t_u32, keep)});
+        op(241 /* OpAtomicOr */, t_u32, {p, scope, relaxed, wg_atomic_operand(241, t_u32, set)});
+        return true;
+    }
+    uint32_t w = op(61 /* OpLoad */, n.word_t, {p});
+    if (n.word_t != t_u32) w = op(124, t_u32, {w});
+    w = op(197 /* OpBitwiseOr */, t_u32, {op(199 /* OpBitwiseAnd */, t_u32, {w, keep}), set});
+    if (n.word_t != t_u32) w = op(124, n.word_t, {w});
+    spv.emit_op(62 /* OpStore */, {p, w});
+    return true;
+}
+
 void AirLowering::emit_local_gep(const AirInst& gi) {
     uint32_t base_vi = gi.args[0];
+    if (narrow_ptrs.count(base_vi) != 0) {
+        if (!narrow_gep(gi)) fail_reason = "Pointer arithmetic on a pointer into packed words";
+        return;
+    }
+    narrow_ptrs.erase(gi.val_idx);
     std::vector<uint32_t> idxs;
     std::vector<uint32_t> idx_types;
     uint32_t cur_air_t = gi.explicit_type;
@@ -1644,6 +1814,7 @@ void AirLowering::emit_local_gep(const AirInst& gi) {
             }
             if (zero) continue;  // same object (or a view the access chain already points at)
             if (!same_type) {
+                if (mit == multi_ptrs.end() && narrow_gep(gi)) return;
                 fail_reason = "Pointer arithmetic on a local pointer whose pointee type differs from the GEP's";
                 return;
             }
@@ -2002,6 +2173,7 @@ void AirLowering::resolve_ce(uint32_t vid) {
             if (op == 11 /* BITCAST */ && local_ptrs.count(src_vi)) {
                 local_ptrs[vid] = local_ptrs[src_vi];
                 if (local_paths.count(src_vi)) local_paths[vid] = local_paths[src_vi];
+                if (const auto n = narrow_ptrs.find(src_vi); n != narrow_ptrs.end()) narrow_ptrs[vid] = NarrowLocal(n->second);
                 v.spv_id = local_ptrs[src_vi].spv_ptr;
                 v.spv_type = spv.type_pointer(local_ptrs[src_vi].storage, local_ptrs[src_vi].elem_spv_type);
             } else {
@@ -2546,6 +2718,10 @@ void AirLowering::lower_load(const AirInst& inst) {
     if (inst.args.empty()) return;
     uint32_t pvi = inst.args[0];
     uint32_t res_t = map_type(inst.explicit_type);
+    if (const auto n = narrow_ptrs.find(pvi); n != narrow_ptrs.end()) {
+        if (!narrow_load(inst, n->second)) fail_reason = "Load of an unsupported type from packed words";
+        return;
+    }
     uint32_t out_id = spv.alloc_id();
     if (auto mit = multi_ptrs.find(pvi); mit != multi_ptrs.end()) {
         // Load every candidate and keep the selected one.
@@ -2853,6 +3029,7 @@ void AirLowering::lower_load(const AirInst& inst) {
                 return;
             }
             if (!same_width(et, res_t)) {
+                if (NarrowLocal n; spv.numeric_type_bits(res_t) < 32 && narrow_view(pvi, n) && narrow_load(inst, n)) return;
                 fail_reason = "Mismatched local load type (local " + std::to_string(spv.numeric_type_bits(et)) +
                               " bits, load " + std::to_string(spv.numeric_type_bits(res_t)) + " bits, local AIR kind " +
                               std::to_string(local_ptrs[pvi].elem_air_type < mod.types.size()
@@ -2934,6 +3111,11 @@ void AirLowering::lower_store(const AirInst& inst) {
         return;
     }
     uint32_t val_id = get_val(vvi);
+    if (const auto n = narrow_ptrs.find(pvi); n != narrow_ptrs.end()) {
+        const uint32_t t = mod.values[vvi].spv_type ? mod.values[vvi].spv_type : map_type(mod.values[vvi].type_id);
+        if (!narrow_store(pvi, val_id, t, n->second)) fail_reason = "Store of an unsupported type into packed words";
+        return;
+    }
     if (auto mit = multi_ptrs.find(pvi); mit != multi_ptrs.end()) {
         // Store to the selected candidate; the others get their own value back (Function/Private
         // memory is per invocation, so the rewrite is invisible).
@@ -3298,7 +3480,7 @@ void AirLowering::lower_store(const AirInst& inst) {
                     !guarded_wg_store(pvi, std::vector<uint32_t>(leaf_depth, 0u), dst_et, lanes[0])) {
                     spv.emit_op(62 /* OpStore */, {dst_ptr, lanes[0]});
                 }
-            } else {
+            } else if (NarrowLocal n; !(vb < 32 && narrow_view(pvi, n) && narrow_store(pvi, val_id, val_spv_t, n))) {
                 fail_reason = "Mismatched local alloca OpStore type (dst " + std::to_string(db) + " bits, value " +
                               std::to_string(vb) + " bits)";
             }

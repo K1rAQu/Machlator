@@ -1,16 +1,13 @@
 #include "darwin_libsystem_ext.hpp"
 
 #include <fcntl.h>
-#include <ifaddrs.h>
 #include <linux/fs.h>
 #include <linux/futex.h>
-#include <linux/if_link.h>
 #include <malloc.h>
 #include <net/if.h>
 #include <netdb.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
-#include <netpacket/packet.h>
 #include <pthread.h>
 #include <regex.h>
 #include <signal.h>
@@ -56,13 +53,16 @@
 #include "../core/logger.hpp"
 #include "../x86/guest.hpp"
 #include "../core/memory_fault_hook.hpp"
+#include "../core/own_memory.hpp"
 #include "cold_memory.hpp"
 #include "clone_tree.hpp"
 #include "darwin_abi.hpp"
 #include "darwin_fts.hpp"
+#include "darwin_sync.hpp"
 #include "fork_in_place.hpp"
 #include "guest_pthread.hpp"
 #include "icmp_dgram.hpp"
+#include "net_interfaces.hpp"
 #include "darwin_libarchive.hpp"
 #include "expat_api.hpp"
 #include "thread_policy.hpp"
@@ -87,6 +87,7 @@ extern "C" int darwin_pthread_attr_set_qos_class_np(DarwinPthreadAttr* attr, int
 extern "C" int darwin_pthread_create(pthread_t* thread, const DarwinPthreadAttr* attr, void* (*start)(void*), void* arg);
 extern "C" int darwin_pthread_get_qos_class_np(pthread_t thr, int* qos, int* rel);
 extern "C" unsigned darwin_if_nametoindex(const char* name);  // darwin_sysctl_env.cpp
+extern "C" const uint8_t* darwin_en0_address();               // darwin_sysctl_env.cpp
 extern "C" int darwin_sysctlnametomib(const char* name, int* mibp, size_t* sizep);  // darwin_sysctl_env.cpp
 extern "C" void darwin_qos_note_main_thread();
 }  // namespace machlator::darwin
@@ -632,6 +633,7 @@ int sem_wait_impl(void* s) {
         return -1;
     }
     while (!sem_try_take(n)) {
+        let_go();
         n->waiters.fetch_add(1, std::memory_order_seq_cst);
         if (n->value.load(std::memory_order_seq_cst) == 0) futex_wait(&n->value, 0);
         n->waiters.fetch_sub(1, std::memory_order_acq_rel);
@@ -790,6 +792,13 @@ ThreadSlot* slot_get(int32_t tid) {
     return nullptr;
 }
 
+// a 32-bit Intel program's registers; uc: the signal's, or null for the calling thread
+void intel32_registers(void* uc, ThreadSlot& s) {
+    uint32_t gpr[8] = {}, eip = 0;
+    x86::program_calls32(uc, gpr, &eip, 1);
+    std::copy(gpr, gpr + 8, s.intel);
+    s.rip = eip;
+}
 #if !defined(__aarch64__)
 // The PC bench (tests/test_swift): a thread parks, its registers are not read.
 void suspend_handler(int sig, siginfo_t* info, void*) {
@@ -829,6 +838,8 @@ void suspend_handler(int sig, siginfo_t* info, void* uc_raw) {
             std::memset(s->intel, 0, sizeof s->intel);
             s->rip = 0;
         }
+    } else if (x86::intel()) {
+        intel32_registers(uc, *s);
     }
     s->have_fp = false;
     // The FP/SIMD record in the signal frame (struct fpsimd_context, magic 0x46508001).
@@ -1126,8 +1137,32 @@ int fill_intel_state(const ThreadSlot& s, int flavor, uint32_t* state, uint32_t*
     std::memcpy(state, out, sizeof out);
     return kKernSuccess;
 }
+// The same of a 32-bit program: x86_THREAD_STATE32 (1), alone or behind the header of x86_THREAD_STATE. Mono's collector
+// stops the program's threads and looks for objects from esp up.
+constexpr int kX86ThreadState32 = 1;
+constexpr uint32_t kX86State32Count = 16;
+int fill_intel32_state(const ThreadSlot& s, int flavor, uint32_t* state, uint32_t* count) {
+    const bool headed = flavor == kX86ThreadState;
+    const uint32_t need = headed ? kX86State64Count + 2 : kX86State32Count;
+    if (*count < need) return kKernInvalidArgument;
+    std::memset(state, 0, need * 4);
+    *count = need;
+    if (headed) {
+        state[0] = kX86ThreadState32;
+        state[1] = kX86State32Count;
+        state += 2;
+    }
+    static constexpr int kOrder[8] = {0, 3, 1, 2, 7, 6, 5, 4};  // eax, ebx, ecx, edx, edi, esi, ebp, esp, ss, eflags, eip, cs
+    for (int i = 0; i < 8; ++i) state[i] = static_cast<uint32_t>(s.intel[kOrder[i]]);
+    state[8] = 0x23;
+    state[9] = 0x202;
+    state[10] = static_cast<uint32_t>(s.rip);
+    state[11] = 0x1b;
+    return kKernSuccess;
+}
 int fill_state(const ThreadSlot& s, int flavor, uint32_t* state, uint32_t* count) {
     if (x86::active()) return fill_intel_state(s, flavor, state, count);
+    if (x86::intel()) return fill_intel32_state(s, flavor, state, count);
     if (flavor == kArmThreadState64 || flavor == kArmThreadState) {
         uint32_t* out = state;
         if (flavor == kArmThreadState) {  // arm_unified_thread_state: {flavor, count} then the 64-bit state
@@ -1165,7 +1200,8 @@ int fill_state(const ThreadSlot& s, int flavor, uint32_t* state, uint32_t* count
 int mach_thread_get_state(uint32_t port, int flavor, uint32_t* state, uint32_t* count) {
     if (!state || !count) return kKernInvalidArgument;
     const auto tid = static_cast<int32_t>(port);
-    if (x86::active() ? !intel_flavor(flavor)
+    if (x86::active()  ? !intel_flavor(flavor)
+        : x86::intel() ? flavor != kX86ThreadState32 && flavor != kX86ThreadState
                       : flavor != kArmThreadState64 && flavor != kArmThreadState && flavor != kArmNeonState64 &&
                             flavor != kArmExceptionState64) {
         MLR_LOGW(kTag, "thread_get_state(flavor %d) from %s: not a flavor of this processor (KERN_INVALID_ARGUMENT)", flavor,
@@ -1177,6 +1213,10 @@ int mach_thread_get_state(uint32_t port, int flavor, uint32_t* state, uint32_t* 
         ThreadSlot me;
         if (x86::active()) {
             x86::program_state(nullptr, &me.rip, me.intel);
+            return fill_state(me, flavor, state, count);
+        }
+        if (x86::intel()) {
+            intel32_registers(nullptr, me);
             return fill_state(me, flavor, state, count);
         }
 #if defined(__aarch64__)
@@ -1222,7 +1262,7 @@ int mach_thread_get_state(uint32_t port, int flavor, uint32_t* state, uint32_t* 
 int mach_thread_set_state(uint32_t port, int flavor, const uint32_t* state, uint32_t count) {
     if (!state) return kKernInvalidArgument;
     const auto tid = static_cast<int32_t>(port);
-    if (x86::active() || (flavor != kArmThreadState64 && flavor != kArmThreadState && flavor != kArmNeonState64)) {
+    if (x86::intel() || (flavor != kArmThreadState64 && flavor != kArmThreadState && flavor != kArmNeonState64)) {
         MLR_LOGW(kTag, "thread_set_state(flavor %d, count %u) from %s: not supported (KERN_INVALID_ARGUMENT)", flavor,
                  count, caller_text(__builtin_return_address(0)).c_str());
         return kKernInvalidArgument;
@@ -1923,6 +1963,13 @@ int no_xattr(const char* path) {
     return -1;
 }
 
+int no_xattr_fd(int fd) {
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) return fail_host();
+    set_err(kDarwinENOATTR);
+    return -1;
+}
+
 // Through darwin_read for every part, so that a network game's file reads through its cache; ends at a short read.
 ssize_t readv_impl(int fd, const iovec* iov, int count) {
     if (count < 0 || count > 1024 || (count > 0 && !iov)) {
@@ -2087,8 +2134,8 @@ int uname_impl(char* out) {
     std::snprintf(out + 512, 256, "24.5.0");
     std::snprintf(out + 768, 256,
                   "Darwin Kernel Version 24.5.0: Thu Apr 17 11:00:00 PDT 2025; root:xnu-11417.121.6~2/%s",
-                  x86::active() ? "RELEASE_X86_64" : "RELEASE_ARM64_T8132");
-    std::snprintf(out + 1024, 256, "%s", x86::active() ? "x86_64" : "arm64");
+                  x86::intel() ? "RELEASE_X86_64" : "RELEASE_ARM64_T8132");
+    std::snprintf(out + 1024, 256, "%s", x86::intel() ? "x86_64" : "arm64");
     return 0;
 }
 
@@ -2784,117 +2831,24 @@ void freeaddrinfo_impl(DarwinAddrinfo* p) {
     }
 }
 
-// --- getifaddrs: Darwin struct ifaddrs (same field order), sockaddrs with sa_len, AF_INET6 30, link-layer entries as
-// AF_LINK (18) sockaddr_dl with an if_data record, IFF_MULTICAST 0x8000 (Linux 0x1000).
-struct DarwinIfaddrs {
-    DarwinIfaddrs* ifa_next;
-    char* ifa_name;
-    uint32_t ifa_flags;
-    void* ifa_addr;
-    void* ifa_netmask;
-    void* ifa_dst;  // ifa_dstaddr / ifa_broadaddr (a macro name in Bionic's ifaddrs.h)
-    void* ifa_data_;
-};
-
-size_t darwin_sockaddr_size(const sockaddr* sa) {
-    if (!sa) return 0;
-    switch (sa->sa_family) {
-        case AF_INET: return sizeof(sockaddr_in);
-        case AF_INET6: return sizeof(sockaddr_in6);
-        case AF_PACKET: {
-            const auto* ll = reinterpret_cast<const sockaddr_ll*>(sa);
-            return 8 + std::max<size_t>(12, IFNAMSIZ + ll->sll_halen);
-        }
-        default: return 0;
-    }
-}
-// Writes the Darwin form of `sa` at `out` (darwin_sockaddr_size bytes).
-void put_darwin_sockaddr(const sockaddr* sa, const char* ifname, uint8_t* out) {
-    const size_t n = darwin_sockaddr_size(sa);
-    if (sa->sa_family == AF_PACKET) {
-        const auto* ll = reinterpret_cast<const sockaddr_ll*>(sa);
-        const size_t nlen = std::min<size_t>(std::strlen(ifname), IFNAMSIZ);
-        out[0] = static_cast<uint8_t>(n);
-        out[1] = 18;  // AF_LINK
-        const uint16_t index = static_cast<uint16_t>(ll->sll_ifindex);
-        std::memcpy(out + 2, &index, 2);
-        out[4] = ll->sll_hatype == 1 ? 6 /* IFT_ETHER */ : ll->sll_hatype == 772 ? 0x18 /* IFT_LOOP */ : 1;
-        out[5] = static_cast<uint8_t>(nlen);
-        out[6] = ll->sll_halen;
-        out[7] = 0;
-        std::memcpy(out + 8, ifname, nlen);
-        std::memcpy(out + 8 + nlen, ll->sll_addr, ll->sll_halen);
-        return;
-    }
-    std::memcpy(out, sa, n);
-    out[0] = static_cast<uint8_t>(n);
-    out[1] = static_cast<uint8_t>(af_to_darwin(sa->sa_family));
-}
-int getifaddrs_impl(DarwinIfaddrs** list) {
+// --- getifaddrs and its relatives: the interfaces as a Mac lists them (net_interfaces.hpp).
+int getifaddrs_impl(netif::Ifaddrs** list) {
     if (!list) {
         set_err(kDarwinEFAULT);
         return -1;
     }
-    *list = nullptr;
-    ifaddrs* host = nullptr;
-    if (::getifaddrs(&host) != 0) return fail_host();
-    DarwinIfaddrs** tail = list;
-    for (ifaddrs* h = host; h; h = h->ifa_next) {
-        const sockaddr* addrs[3] = {h->ifa_addr, h->ifa_netmask, h->ifa_dstaddr};
-        if (h->ifa_addr && !darwin_sockaddr_size(h->ifa_addr)) continue;  // a family macOS does not list
-        const bool link = h->ifa_addr && h->ifa_addr->sa_family == AF_PACKET;
-        size_t total = sizeof(DarwinIfaddrs) + std::strlen(h->ifa_name) + 1 + (link ? sizeof(DarwinIfData) : 0) + 8;
-        for (const sockaddr* sa : addrs) total += (darwin_sockaddr_size(sa) + 7) & ~size_t{7};
-        auto* block = static_cast<uint8_t*>(std::calloc(1, total));
-        if (!block) break;
-        auto* d = reinterpret_cast<DarwinIfaddrs*>(block);
-        size_t off = sizeof(DarwinIfaddrs);
-        void** slots[3] = {&d->ifa_addr, &d->ifa_netmask, &d->ifa_dst};
-        for (int i = 0; i < 3; ++i) {
-            if (!addrs[i] || !darwin_sockaddr_size(addrs[i])) continue;
-            // A link entry's netmask has no meaning on macOS; Linux gives none either.
-            put_darwin_sockaddr(addrs[i], h->ifa_name, block + off);
-            *slots[i] = block + off;
-            off += (darwin_sockaddr_size(addrs[i]) + 7) & ~size_t{7};
-        }
-        if (link) {
-            auto* id = reinterpret_cast<DarwinIfData*>(block + off);
-            const auto* ll = reinterpret_cast<const sockaddr_ll*>(h->ifa_addr);
-            id->ifi_type = ll->sll_hatype == 1 ? 6 : ll->sll_hatype == 772 ? 0x18 : 1;
-            id->ifi_addrlen = ll->sll_halen;
-            id->ifi_hdrlen = 14;
-            if (const auto* st = static_cast<const rtnl_link_stats*>(h->ifa_data)) {
-                id->ifi_ipackets = st->rx_packets;
-                id->ifi_opackets = st->tx_packets;
-                id->ifi_ibytes = st->rx_bytes;
-                id->ifi_obytes = st->tx_bytes;
-                id->ifi_ierrors = st->rx_errors;
-                id->ifi_oerrors = st->tx_errors;
-                id->ifi_iqdrops = st->rx_dropped;
-                id->ifi_imcasts = st->multicast;
-                id->ifi_collisions = st->collisions;
-            }
-            d->ifa_data_ = id;
-            off += sizeof(DarwinIfData);
-        }
-        d->ifa_name = reinterpret_cast<char*>(block + off);
-        std::strcpy(d->ifa_name, h->ifa_name);
-        uint32_t f = h->ifa_flags & 0x3ff;
-        if (h->ifa_flags & IFF_MULTICAST) f |= 0x8000;
-        d->ifa_flags = f;
-        *tail = d;
-        tail = &d->ifa_next;
-    }
-    ::freeifaddrs(host);
-    return 0;
+    *list = netif::current_list(darwin_en0_address());
+    return *list ? 0 : fail_host();
 }
-void freeifaddrs_impl(DarwinIfaddrs* list) {
-    while (list) {
-        DarwinIfaddrs* next = list->ifa_next;
-        std::free(list);
-        list = next;
-    }
+void freeifaddrs_impl(netif::Ifaddrs* list) { netif::free_list(list); }
+netif::NameIndex* if_nameindex_impl() {
+    netif::Ifaddrs* list = netif::current_list(darwin_en0_address());
+    netif::NameIndex* names = list ? netif::name_index(list) : nullptr;
+    if (!names) fail_host();
+    netif::free_list(list);
+    return names;
 }
+void if_freenameindex_impl(netif::NameIndex* names) { std::free(names); }
 
 // --- termios: Darwin struct termios is 72 bytes (64-bit flag words, 20 control characters, speeds as numbers). A game
 // on a phone has no terminal: isatty is false for every descriptor, so the common answer is ENOTTY, as macOS gives for
@@ -4109,9 +4063,7 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
             std::memcpy(reinterpret_cast<void*>(addr), reinterpret_cast<const void*>(data), count);
             return kKernSuccess;
         }
-        iovec local{reinterpret_cast<void*>(data), count};
-        iovec remote{reinterpret_cast<void*>(addr), count};
-        return ::process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(count)
+        return core::write_own_memory(reinterpret_cast<void*>(addr), reinterpret_cast<const void*>(data), count) == count
                    ? kKernSuccess
                    : 1 /* KERN_INVALID_ADDRESS */;
     };
@@ -4240,6 +4192,11 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     });
     reg(sys, "_sys_icache_invalidate", +[](void* start, size_t len) {
         __builtin___clear_cache(static_cast<char*>(start), static_cast<char*>(start) + len);
+    });
+    reg(sys, "_sys_dcache_flush", +[](void* start, size_t len) {
+        const auto lo = reinterpret_cast<uintptr_t>(start) & ~uintptr_t{63}, hi = reinterpret_cast<uintptr_t>(start) + len;
+        for (uintptr_t p = lo; p < hi; p += 64) __asm__ volatile("dc civac, %0" : : "r"(p) : "memory");
+        __asm__ volatile("dsb ish" : : : "memory");
     });
     // ___clear_cache(begin, end): compiler-rt/libSystem builtin that clang lowers __builtin___clear_cache to.
     // Takes (begin, end) rather than (start, len); without it any guest JIT using the clang builtin runs stale icache.
@@ -4380,6 +4337,66 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
         if (*darwin_errno_ptr() == kDarwinENOATTR) set_err(kDarwinENOTSUP);  // as a disk without them answers
         return -1;
     });
+    reg(sys, "_fgetxattr", +[](int fd, const char*, void*, size_t, uint32_t, int) -> ssize_t { return no_xattr_fd(fd); });
+    reg(sys, "_fremovexattr", +[](int fd, const char*, int) -> int { return no_xattr_fd(fd); });
+    reg(sys, "_fsetxattr", +[](int fd, const char*, const void*, size_t, uint32_t, int) -> int {
+        no_xattr_fd(fd);
+        if (*darwin_errno_ptr() == kDarwinENOATTR) set_err(kDarwinENOTSUP);
+        return -1;
+    });
+    // The list of their names: an empty one for a file that exists.
+    reg(sys, "_listxattr", +[](const char* path, char*, size_t, int) -> ssize_t {
+        return no_xattr(path), *darwin_errno_ptr() == kDarwinENOATTR ? 0 : -1;
+    });
+    reg(sys, "_flistxattr", +[](int fd, char*, size_t, int) -> ssize_t {
+        return no_xattr_fd(fd), *darwin_errno_ptr() == kDarwinENOATTR ? 0 : -1;
+    });
+    reg(sys, "_lchown", +[](const char* path, uid_t u, gid_t g) -> int {
+        return path && ::lchown(remap_darwin_path(path).c_str(), u, g) == 0 ? 0 : fail_host();
+    });
+    // The rights of a link itself, which only a Mac has: a link stays as it is.
+    reg(sys, "_lchmod", +[](const char* path, uint16_t mode) -> int {
+        struct stat st{};
+        if (!path || ::lstat(remap_darwin_path(path).c_str(), &st) != 0) return fail_host();
+        return S_ISLNK(st.st_mode) || ::chmod(remap_darwin_path(path).c_str(), mode & 07777) == 0 ? 0 : fail_host();
+    });
+    // What copyfile did, for who asks: made and freed, and not looked at (copyfile_impl).
+    reg(sys, "_copyfile_state_alloc", +[]() -> void* { return std::calloc(1, 64); });
+    reg(sys, "_copyfile_state_free", +[](void* state) -> int {
+        std::free(state);
+        return 0;
+    });
+    // /etc/fstab, which a Mac does not have either.
+    reg(sys, "_setfsent", +[]() -> int { return 0; });
+    reg(sys, "_getfsent", +[]() -> void* { return nullptr; });
+    reg(sys, "_endfsent", +[]() -> int { return 0; });
+    reg(sys, "_setservent", +[](int) -> int { return 0; });
+    reg(sys, "_endservent", +[]() -> int { return 0; });
+    reg(sys, "_ctermid", +[](char* to) -> char* {
+        static char s_name[1024];
+        return std::strcpy(to ? to : s_name, "/dev/tty");
+    });
+    // Catalogues of messages: none is installed, so every message is the program's own text.
+    reg(sys, "_catopen", +[](const char*, int) -> void* {
+        set_err(kDarwinENOENT);
+        return reinterpret_cast<void*>(-1);
+    });
+    reg(sys, "_catgets", +[](void*, int, int, const char* own) -> const char* { return own; });
+    reg(sys, "_catclose", +[](void*) -> int {
+        set_err(9);  // EBADF
+        return -1;
+    });
+    // libresolv's own questions to a name server (records other than addresses): no answer.
+    {
+        const char* const resolv = "/usr/lib/libresolv.9.dylib";
+        reg(resolv, "_res_9_init", +[]() -> int { return 0; });
+        reg(resolv, "_res_9_query", +[](const char* name, int, int, uint8_t*, int) -> int {
+            SYS_ONCE("res_query", "questions to a name server are not carried out: no answer");
+            (void)name;
+            return -1;
+        });
+        reg(resolv, "_res_9_dn_expand", +[](const uint8_t*, const uint8_t*, const uint8_t*, char*, int) -> int { return -1; });
+    }
     // getattrlistbulk(dirfd, attributes, buffer, size, options): a folder's names and attributes in one call. Not here, and
     // said so (ENOTSUP, a volume that does not have the call): unresolved, its 0 meant "no more entries", so any folder
     // looked empty. readdir is what a program has left. Unity's player links to it.
@@ -4418,8 +4435,18 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
         if (r == -1 && errno) return fail_host();
         return r;
     });
+    // nice: the new value, or -1 with errno; an app may only go down.
+    reg(sys, "_nice", +[](int by) -> int {
+        errno = 0;
+        const int r = ::nice(by);
+        if (r == -1 && errno) return fail_host();
+        return r;
+    });
     reg(sys, "_asctime", static_cast<char* (*)(const tm*)>(&::asctime));
     reg(sys, "_ctime", static_cast<char* (*)(const time_t*)>(&::ctime));
+    reg(sys, "_asctime_r", static_cast<char* (*)(const tm*, char*)>(&::asctime_r));
+    reg(sys, "_ctime_r", static_cast<char* (*)(const time_t*, char*)>(&::ctime_r));
+    reg(sys, "_strptime", static_cast<char* (*)(const char*, const char*, tm*)>(&::strptime));
     reg(sys, "_alarm", &::alarm);  // SIGALRM is 14 on both
     reg(sys, "_setitimer", &setitimer_impl);
     reg(sys, "_getitimer", &getitimer_impl);
@@ -4439,6 +4466,8 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     reg(sys, "_getifaddrs", &getifaddrs_impl);
     reg(sys, "_freeifaddrs", &freeifaddrs_impl);
     reg(sys, "_if_nametoindex", &darwin_if_nametoindex);
+    reg(sys, "_if_nameindex", &if_nameindex_impl);
+    reg(sys, "_if_freenameindex", &if_freenameindex_impl);
     reg(sys, "_sendmsg", &sendmsg_impl);
     reg(sys, "_recvmsg", &recvmsg_impl);
     reg(sys, "_socket", &socket_impl);

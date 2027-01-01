@@ -2,11 +2,13 @@
 """Every instruction an Intel Mac program may use (whole numbers, x87, MMX, SSE to SSE4.2), run by the translator under qemu
 and by the processor of this PC (WSL on x86-64), on the same data; the registers, flags and memory after it are compared.
 
-    python tests/test_x86/run_instructions_test.py [regular expression on the instruction] [--interp]
+    python tests/test_x86/run_instructions_test.py [regular expression on the instruction] [--interp] [--guards]
 
---interp: by the translator's interpreter instead of its translations. NaNs count as equal whatever their sign and payload
-(arm64's rules, a known difference), the approximations (rcpps, rsqrtps) when they are within their documented error (and of
-a denormal number whatever they are: x86 takes it for nought there, arm64 does not), and flags an instruction leaves undefined are not looked at."""
+--interp: by the translator's interpreter instead of its translations. --guards: every access ordered and looked at for its
+alignment, as after one has faulted, and every block translated a second time (the second tier). NaNs count as equal whatever
+their sign and payload (arm64's rules, a known difference), the approximations (rcpps, rsqrtps) when they are within their
+documented error (and of a denormal number whatever they are: x86 takes it for nought there, arm64 does not), and flags an
+instruction leaves undefined are not looked at."""
 import argparse
 import math
 import os
@@ -344,6 +346,39 @@ def pairs():
                     add(start + form.format(c=c) + "; xorl %r9d, %r9d; movq %r8, 40(%rsi)", "i", logic)
 
 
+def windows():
+    """What stands between a compare and its reader: the translator hands the arm64 flags over it instead of writing them to memory,
+    also when it writes one of the compare's registers, stores, or has to go a slow way (an access that is not aligned)."""
+    logic = ALL & ~AF
+    first = [(x, ALL) for x in ("cmpq %rcx, %rdx", "cmpl $2, %edx", "cmpl $-3, %edx", "cmpb %cl, %dl", "cmpw $1, %dx", "cmpl %ecx, (%rsi)", "cmpq $1, (%rsi)",
+                                "cmpb $2, (%rsi)", "cmpw %cx, (%rsi)", "cmpq (%rsi), %rcx", "cmpb (%rsi), %cl", "subq %rcx, %rdx", "addl %ecx, %edx")]
+    first += [(x, logic) for x in ("testq %rdx, %rdx", "testl %ecx, %edx", "testb %dl, %dl", "testw %cx, %dx", "testb $1, %dl", "testl $2, (%rsi)",
+                                   "testq %rcx, (%rsi)", "testb $1, (%rsi)", "andl %ecx, %edx")]
+    between = ("leaq 1(%rdx), %rdx", "movb $1, %dl", "movb %dl, %cl", "movw $9, %cx", "movl $0, %edx", "movzbl %cl, %edx", "movslq %ecx, %rdx", "nop",
+               "leaq 1f(%rip), %r11", "movq 8(%rsi), %rdx", "movq 8(%rsi), %rcx; movl $5, %edx", "movb 9(%rsi), %cl", "movzwl 6(%rsi), %ecx",
+               "movsbq 6(%rsi), %rdx", "movq %rdx, 16(%rsi)", "movl $7, (%rsi)", "movl $0, 24(%rsi); movb $1, 28(%rsi); leaq 32(%rsi), %r10",
+               "movl %ecx, 61(%rsi)", "movq 59(%rsi), %rcx", "movl $-1, %edx; movw %dx, 63(%rsi); movl 3(%rsi), %ecx", "movb %ch, 5(%rsi); movb $4, %ch",
+               "je 1f; movl $3, %edx", "jb 1f; movq %rcx, 16(%rsi); movl $3, %ecx", "pushq %rcx; popq %rdx")
+    conditions = "o no b ae e ne be a s ns p np l ge le g".split()
+    forms = ("movl $1, %r8d; {p}; {w}; j{c} 1f; movl $2, %r8d; 1: nop", "xorl %r8d, %r8d; {p}; {w}; set{c} %r8b; 1: nop",
+             "movl $1, %r8d; movl $7, %r9d; {p}; {w}; cmov{c}l %r9d, %r8d; 1: nop", "movl $1, %r8d; {p}; {w}; j{c} 1f; movl $2, %r8d; j{d} 1f; movl $4, %r8d; 1: nop")
+    turn = 0
+    for p, sets in first:
+        for w in between:
+            for form in forms:
+                for k in range(3 if form is forms[0] else 1):
+                    turn += 1
+                    c, d = conditions[turn * 7 % 16], conditions[(turn * 3 + turn // 16) % 16]
+                    if turn % 2:  # the conditions most code asks
+                        c = ("e", "ne", "b", "ae", "a", "be", "l", "g")[turn // 2 % 8]
+                    text = "andl $3, %ecx; andl $3, %edx; movq %rdx, (%rsi); " + form.format(p=p, w=w, c=c, d=d) + "; "
+                    add(text + ("movq %r8, 40(%rsi)" if turn // 2 % 2 else "testl %r8d, %r8d; movq %r8, 40(%rsi)"), "i", sets if turn // 2 % 2 else logic)
+    # a search through a table, as compilers write it
+    for n in (0, 3, 40):
+        add(f"movq $-1, %rax; leaq (%rsi), %rdx; movb %cl, 17(%rsi); 2: cmpq ${n}, %rax; leaq 1(%rax), %rax; je 1f; cmpb %cl, (%rdx); leaq 1(%rdx), %rdx; "
+            "jne 2b; 1: xorl %edx, %edx", "i", logic)
+
+
 def states():
     rnd = random.Random(20261229)
     out = []
@@ -473,9 +508,11 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("only", nargs="?", default="")
     ap.add_argument("--interp", action="store_true")
+    ap.add_argument("--guards", action="store_true")
     args = ap.parse_args()
     instructions()
     pairs()
+    windows()
     if args.only:
         TESTS[:] = [t for t in TESTS if re.search(args.only, t[0])]
     out = pathlib.Path(os.environ.get("X86_TEST_OUT", str(HERE.parents[1] / "work" / "test_x86")))
@@ -503,7 +540,8 @@ def main() -> int:
     want = records((folder / "pc.out").read_bytes())
 
     got, missing, start = {}, [], 0
-    env = "OCERZ_JIT_CODE_MB=64" + (" OCERZ_INTERP_LO=1 OCERZ_INTERP_HI=0xffffffffffff" if args.interp else "")
+    env = "OCERZ_JIT_CODE_MB=64" + (" OCERZ_INTERP_LO=1 OCERZ_INTERP_HI=0xffffffffffff" if args.interp else "") + (
+        " MACHLATOR_X86_ORDER=2 OCERZ_AL_GUARD_ALL=1 OCERZ_TIER=2 OCERZ_NZCV_PROD_CHECK=1" if args.guards else "") + " " + os.environ.get("X86_TEST_ENV", "")
     while start < len(TESTS):
         r = subprocess.run(["wsl", "-e", "bash", "-c", f"cd {wsl(folder)} && {env} timeout 200 {QEMU} {wsl(bench)} {wsl(folder / 'mac')} {start} > got.out 2> got.err"])
         new = records((folder / "got.out").read_bytes())

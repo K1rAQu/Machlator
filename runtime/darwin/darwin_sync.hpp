@@ -39,12 +39,23 @@ void set_wake_chain(bool on);
 namespace detail {
 extern std::atomic<bool> g_legacy_sync;
 extern std::atomic<void (*)() noexcept> g_before_sleep;
+extern std::atomic<bool> g_keeps;
 }  // namespace detail
 
 // Called by a thread before it sleeps in one of the waits here (the runner sets OpenGL's, gfx::gl::before_sleep).
 inline void set_before_sleep(void (*fn)() noexcept) { detail::g_before_sleep.store(fn, std::memory_order_release); }
 inline void before_sleep() noexcept {
     if (auto* const fn = detail::g_before_sleep.load(std::memory_order_acquire)) fn();
+}
+
+// A thread that keeps something other threads may wait for (an OpenGL context the program has left, gl_context.cpp) says so with
+// set_keeps(); before_sleep() gives it up. The waits that do not come through here ask let_go() first: locks somebody else
+// has, sleeps, sched_yield. In a game without such threads that is one load.
+void set_keeps(bool on) noexcept;
+bool keeps_here() noexcept;
+inline bool keeps_something() noexcept { return detail::g_keeps.load(std::memory_order_relaxed) && keeps_here(); }
+inline void let_go() noexcept {
+    if (keeps_something()) before_sleep();
 }
 
 // --- What each thread waits for, for the log ("Thread waits"; performance diagnostics alone) ---------------------------

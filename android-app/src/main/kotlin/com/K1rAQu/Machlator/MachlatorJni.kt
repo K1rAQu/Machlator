@@ -341,6 +341,10 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeMeasuredGpuClock(): Int
 
+    /** CPU time in ms of the runtime's threads that only fill idle time to hold the clock up: no load of the game's. */
+    @JvmStatic
+    external fun nativeHeldCpuMs(): Long
+
     /**
      * Full-HUD "Pipelines" row. out (13): [0] graphics compiles running, [1] compute compiles running, [2] urgent queue,
      * [3] background queue, [4] done from the driver's cache, [5] compiled from scratch, [6] AIR->SPIR-V translations,
@@ -503,6 +507,10 @@ object MachlatorJni {
     /** The folder with the system's libraries that only games for Intel Macs use ([IntelGames.libraries]). Before the game starts. */
     @JvmStatic
     external fun nativeSetIntelLibraries(dir: String)
+
+    /** The same for 32-bit programs: the C++ libraries of the APK's assets/x86_32. Before the game starts. */
+    @JvmStatic
+    external fun nativeSetIntel32Libraries(dir: String)
 
     // FSR 4 Lite: out (3): [0] MtlfxUpscaler.LITE_*, [1] / [2] its GPU / NPU time in µs (0 = not measured yet). Returns why it
     // cannot run, or what the NPU does.

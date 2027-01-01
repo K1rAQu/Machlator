@@ -640,6 +640,7 @@ void log_sched(double secs) {
     for (const auto& [tid, c] : cur) {
         auto p = s_prev.find(tid);
         if (p == s_prev.end()) continue;  // new this window
+        if (c.name.rfind("mlr-hold", 0) == 0) continue;  // it fills idle time, no thread of the game waits for it
         auto d = [](uint64_t a, uint64_t b) { return a > b ? a - b : 0; };
         ds.push_back({tid, c.name, d(c.ut, p->second.ut), d(c.st, p->second.st), d(c.run, p->second.run),
                       d(c.wait, p->second.wait), d(c.vol, p->second.vol), d(c.invol, p->second.invol)});

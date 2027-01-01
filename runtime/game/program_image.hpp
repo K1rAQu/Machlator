@@ -23,8 +23,9 @@ enum class ProgramKind {
     kMissing,      // no such file
     kNotAFile,     // a folder, a device
     kArm64,        // a Mach-O executable with arm64 code: can be started
-    kX86_64,       // a Mach-O executable whose only code is x86_64: runs through libocerz.so
-    kOtherCpu,     // a Mach-O executable without arm64 or x86_64 code
+    kX86_64,       // a Mach-O executable whose only 64-bit code is x86_64: runs through libocerz.so
+    kI386,         // one whose only Intel code is 32-bit, of the time before macOS 10.15: the same way, experimental
+    kOtherCpu,     // a Mach-O executable without code for any of these
     kScript,       // "#!..."
     kUnknown,      // anything else, a Mach-O library included
 };

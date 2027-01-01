@@ -51,11 +51,11 @@ struct App {
         put(contents + "/Resources/dm/launcher.json", kSettings);
         put(contents + "/PlugIns/GameData.bundle/Contents/Resources/romfs.img");
     }
-    LaunchPlan plan() {
+    LaunchPlan plan(uint64_t ram_bytes = 0) {
         return plan_launch(contents, home, [this](const char* k) -> const char* {
             auto it = env.find(k);
             return it == env.end() ? nullptr : it->second.c_str();
-        });
+        }, ram_bytes);
     }
 };
 
@@ -115,6 +115,32 @@ TEST(NxLaunch, OrderOfTheSources) {
     EXPECT_EQ(m.count("DM_NO_DEFAULT"), 0u);
     EXPECT_EQ(p.from_files, 2u);
     EXPECT_EQ(p.from_defaults, 3u);  // DM_RES, DM_VSYNC, DM_EMPTY
+}
+
+TEST(NxLaunch, LessRoomForTheReEngineOnASmallPhone) {
+    constexpr uint64_t kGiB = 1ULL << 30;
+    App a("re_engine");
+    const auto room = [&a](uint64_t ram) {
+        auto m = as_map(a, a.plan(ram));
+        const auto it = m.find("DM_ALIAS_SIZE");
+        return it == m.end() ? std::string("-") : it->second;
+    };
+    const auto plist = [&a](const char* title, const char* marker) {
+        put(a.contents + "/Info.plist", std::string("<plist><dict><key>DMTitleID</key><string>") + title +
+            "</string><key>DMRomfsMarker</key><string>" + marker + "</string></dict></plist>");
+    };
+    EXPECT_EQ(room(11 * kGiB), "-");  // no such game
+    plist("0400000000001000", "re_chunk_000.pak");
+    EXPECT_EQ(room(11 * kGiB), "0x200000000");
+    EXPECT_EQ(room(15 * kGiB), "-");
+    EXPECT_EQ(room(0), "-");
+    a.env = {{"DM_ALIAS_SIZE", "0x180000000"}};  // the player's own
+    EXPECT_EQ(room(11 * kGiB), "0x180000000");
+    a.env.clear();
+    plist("0100000000001000", "re_chunk_000.pak");  // the first Switch
+    EXPECT_EQ(room(11 * kGiB), "-");
+    plist("0400000000001000", "data.pak");
+    EXPECT_EQ(room(11 * kGiB), "-");
 }
 
 TEST(NxLaunch, MetalFxOnlyWhenChosen) {

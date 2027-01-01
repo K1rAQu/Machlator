@@ -248,6 +248,16 @@ void* SymbolResolver::find(const std::string& lib_name, const std::string& sym_n
     return !plain.empty() && lookup_tables(base, plain, found) ? found : nullptr;
 }
 
+void* SymbolResolver::find_any(const std::string& sym_name) const {
+    if (void* const found = find("", sym_name)) return found;
+    if (const LazyProvider lazy = lazy_provider_.load(std::memory_order_acquire)) {
+        if (void* const found = lazy("", sym_name)) return found;
+    }
+    const bool constant = sym_name.size() > 2 && sym_name[0] == '_' && sym_name[1] == 'k' && sym_name[2] >= 'A' && sym_name[2] <= 'Z';
+    const ConstantFinder finder = constant ? constant_finder_.load(std::memory_order_acquire) : nullptr;
+    return finder ? finder(sym_name) : nullptr;
+}
+
 void* SymbolResolver::resolve(const std::string& lib_name, const std::string& sym_name, bool weak_import,
                               ImportUse use) {
     std::string base = dylib_basename(lib_name);
@@ -257,6 +267,19 @@ void* SymbolResolver::resolve(const std::string& lib_name, const std::string& sy
     }
     if (const std::string plain = cancellable_name(sym_name); !plain.empty()) {
         if (void* found = nullptr; lookup_tables(base, plain, found)) return found;
+    }
+
+    // A constant of the system's own libraries reads as its name, also a weakly imported one: every version of macOS is
+    // reported as there, so nobody looks whether its address is null.
+    if (use != ImportUse::kCall &&
+        (lib_name.rfind("/System/", 0) == 0 || lib_name.rfind("/usr/lib/", 0) == 0 || lib_name == "<FLAT_LOOKUP>")) {
+        const ConstantFinder finder = constant_finder_.load(std::memory_order_acquire);
+        if (void* const slot = finder ? finder(sym_name) : nullptr) return slot;
+        // "_kSomething" is always data: a zeroed variable, as for a strong import
+        if (finder && weak_import && use == ImportUse::kAddress && unresolved_handler_ && sym_name.size() > 2 && sym_name[1] == 'k' &&
+            sym_name[2] >= 'A' && sym_name[2] <= 'Z') {
+            return unresolved_handler_(lib_name, sym_name, use);
+        }
     }
 
     if (weak_import) {

@@ -20,6 +20,7 @@ import kotlin.system.exitProcess
 /** The launcher pieces outside IntelGames.libraries: not reached in this test, present so the real IntelGames.kt compiles. */
 object MachO {
     var intelRuns = false
+    var intel32 = false
 }
 
 object LogStorage {
@@ -106,6 +107,9 @@ fun main(args: Array<String>) {
     check("the failed rename is an IOException", failed is IOException, "got ${failed?.javaClass?.name}, result=$result")
     check("the unfinished .part is removed", !part.exists(), "exists=${part.exists()}")
     check("no library path is handed out", result.getOrNull() == null, "got ${result.getOrNull()}, target exists=${file.exists()}")
+
+    // The C++ libraries of 32-bit programs: not every build of the app has them.
+    check("a build without the 32-bit libraries", runCatching { IntelGames.libraries(ctx, "x86_32") }.getOrNull() == "" && !File(files, "x86_32").exists())
 
     val caller = File(args[1]).readText().replace(Regex("\\s+"), " ")
     val call = "nativeSetIntelLibraries(runCatching { IntelGames.libraries(this) }"

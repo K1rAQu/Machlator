@@ -1786,7 +1786,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         if (void* kept = f->stage_input_attributes.load(std::memory_order_acquire)) return kept;
         auto* arr_cls = objc::lookup_class("NSMutableArray");
         if (!arr_cls) return nullptr;
-        void* arr = objc::mlr_objc_msgSend(arr_cls, objc::register_selector("array"));
+        void* arr = objc::mlr_objc_msgSend(arr_cls, objc::register_selector("new"));
         if (!arr) return nullptr;
         auto add = [&](uint32_t loc, uint32_t type, bool cp) {
             auto* a = static_cast<VertexAttribute*>(objc::alloc_object(cls_vattr, sizeof(VertexAttribute)));
@@ -1825,7 +1825,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         if (void* kept = f->vertex_attributes.load(std::memory_order_acquire)) return kept;
         auto* arr_cls = objc::lookup_class("NSMutableArray");
         if (!arr_cls) return nullptr;
-        void* arr = objc::mlr_objc_msgSend(arr_cls, objc::register_selector("array"));
+        void* arr = objc::mlr_objc_msgSend(arr_cls, objc::register_selector("new"));
         if (!arr) return nullptr;
         // Decode real attribute names & types from the vertex function's AIR (or PSO library if bitcode was dropped).
         std::array<air::AirVertexAttrInfo, 32> air_attrs{};
@@ -1912,9 +1912,61 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         }
         return MlrMTLFunction::keep_list(f->vertex_attributes, arr);
     }));
-    objc::register_method(g_cls_function, "functionConstantsDictionary", ::machlator::x86::host_fn(+[](MlrMTLFunction*, objc::SEL) -> void* {
+    // -functionConstantsDictionary: an MTLFunctionConstant for each constant the function declares, by its name. Up to 0.6.85
+    // it was empty for every function (metal_runtime_function_constants.hpp says what that did).
+    struct FunctionConstant : objc::ObjcObject {
+        fnconst::Constant c;
+        std::atomic<void*> name{nullptr};
+        ~FunctionConstant() {
+            if (void* s = name.load(std::memory_order_acquire)) objc::release_object(static_cast<objc::ObjcObject*>(s));
+        }
+    };
+    static objc::ObjcClass* cls_fn_constant = objc::register_class("MTLFunctionConstant", nsobj, sizeof(FunctionConstant));
+    objc::register_method(cls_fn_constant, "name", ::machlator::x86::host_fn(+[](FunctionConstant* k, objc::SEL) -> void* {
+        return k ? k->name.load(std::memory_order_acquire) : nullptr;
+    }));
+    objc::register_method(cls_fn_constant, "type", ::machlator::x86::host_fn(+[](FunctionConstant* k, objc::SEL) -> uint64_t { return k ? k->c.type : 0; }));
+    objc::register_method(cls_fn_constant, "index", ::machlator::x86::host_fn(+[](FunctionConstant* k, objc::SEL) -> uint64_t { return k ? k->c.index : 0; }));
+    objc::register_method(cls_fn_constant, "required", ::machlator::x86::host_fn(+[](FunctionConstant* k, objc::SEL) -> bool { return k && k->c.required; }));
+    objc::register_method(g_cls_function, "functionConstantsDictionary", ::machlator::x86::host_fn(+[](MlrMTLFunction* f, objc::SEL) -> void* {
+        if (f) {
+            if (void* kept = f->constants_dictionary.load(std::memory_order_acquire)) return kept;
+        }
+        fnconst::List list;
+        if (f && !f->specialised && g_debug_opts.function_constants) {
+            list = f->constants;
+            MetallibFunction tmp;
+            const MetallibFunction* src = list.empty() ? reflect::air_of(f, tmp) : nullptr;
+            if (src && msl::is_msl_function(*src)) {
+                std::string text, entry;
+                msl::MslOptions opts;
+                if (msl::unpack_msl_function(*src, text, entry, opts)) list = fnconst::of_source(text);
+            }
+        }
+        std::vector<void*> names, items;
+        std::string said;
+        for (const fnconst::Constant& c : list) {
+            auto* k = objc::make_object<FunctionConstant>(cls_fn_constant);
+            k->c = c;
+            void* const name = owned_string(c.name.c_str());
+            k->name.store(name, std::memory_order_release);
+            names.push_back(name);
+            items.push_back(k);
+            said += (said.empty() ? "" : ", ") + c.name + " #" + std::to_string(c.index) + " type " + std::to_string(c.type);
+        }
+        static std::atomic<uint32_t> s_logged{0};
+        if (!list.empty() && s_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+            MLR_LOGI(kTag, "Function '%s' (%s:%s) has the constants %s", f->meta.name.c_str(), shader_stage_tag(f->meta.stage),
+                     shader_hash_hex(f->meta, 6).c_str(), said.c_str());
+        }
         auto* dict_cls = objc::lookup_class("NSDictionary");
-        return dict_cls ? objc::mlr_objc_msgSend(dict_cls, objc::register_selector("dictionary")) : nullptr;
+        void* dict = dict_cls ? reinterpret_cast<void* (*)(void*, objc::SEL, void**, void**, uint64_t)>(objc::mlr_objc_msgSend)(
+                                    dict_cls, objc::register_selector("dictionaryWithObjects:forKeys:count:"), items.data(), names.data(), items.size())
+                              : nullptr;
+        for (void* k : items) objc::release_object(static_cast<objc::ObjcObject*>(k));
+        if (!dict || !f) return dict;
+        objc::retain_object(static_cast<objc::ObjcObject*>(dict));
+        return MlrMTLFunction::keep_list(f->constants_dictionary, dict);
     }));
 
     g_cls_rp_color = objc::register_class("MTLRenderPassColorAttachmentDescriptor", nsobj, sizeof(MlrMTLRenderPassColorAttachment));
@@ -2191,7 +2243,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     }));
     objc::register_method(g_cls_pso_desc, "isAlphaToOneEnabled", ::machlator::x86::host_fn(+[](MlrMTLRenderPipelineDescriptor* d, objc::SEL) -> bool { return d && d->alpha_to_one; }));
     objc::register_method(g_cls_pso_desc, "isAlphaToCoverageEnabled", ::machlator::x86::host_fn(+[](MlrMTLRenderPipelineDescriptor* d, objc::SEL) -> bool { return d ? d->alpha_to_coverage : false; }));
-    objc::register_method(g_cls_pso_desc, "setInputPrimitiveTopology:", ::machlator::x86::host_fn(+[](MlrMTLRenderPipelineDescriptor*, objc::SEL, uint64_t) {}));
+    objc::register_method(g_cls_pso_desc, "setInputPrimitiveTopology:", ::machlator::x86::host_fn(+[](MlrMTLRenderPipelineDescriptor* d, objc::SEL, uint64_t t) { if (d) d->topology_class = t; }));
+    objc::register_method(g_cls_pso_desc, "inputPrimitiveTopology", ::machlator::x86::host_fn(+[](MlrMTLRenderPipelineDescriptor* d, objc::SEL) -> uint64_t { return d ? d->topology_class : 0; }));
     objc::register_method(g_cls_pso_desc, "setSupportIndirectCommandBuffers:", ::machlator::x86::host_fn(+[](MlrMTLRenderPipelineDescriptor*, objc::SEL, bool) {}));
     objc::register_method(g_cls_pso_desc, "setBinaryArchives:", ::machlator::x86::host_fn(+[](MlrMTLRenderPipelineDescriptor*, objc::SEL, void*) {}));
     objc::register_method(g_cls_pso_desc, "setSupportAddingVertexBinaryFunctions:", ::machlator::x86::host_fn(+[](MlrMTLRenderPipelineDescriptor*, objc::SEL, bool) {}));
@@ -2522,7 +2575,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_cmd_buf, "commit", ::machlator::x86::host_fn(&cb_commit));
     // -commit submits before it returns, so a committed buffer is scheduled already.
     objc::register_method(g_cls_cmd_buf, "waitUntilScheduled", ::machlator::x86::host_fn(+[](MlrMTLCommandBuffer* cb, objc::SEL) {
-        enqueue_order::release_for(cb);
+        enqueue_order::release_for(cb, t_completion_thread || scheduled_dispatch::t_handler_thread);
         queue_ahead::wait_for(cb);  // the game may show the drawable itself after this
     }));
     objc::register_method(g_cls_cmd_buf, "waitUntilCompleted", ::machlator::x86::host_fn(&cb_wait_completed));
@@ -4473,6 +4526,9 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_layer, "allowsNextDrawableTimeout", ::machlator::x86::host_fn(+[](MlrCAMetalLayer*, objc::SEL) -> bool { return true; }));
     objc::register_method(g_cls_layer, "setDisplaySyncEnabled:", ::machlator::x86::host_fn(+[](MlrCAMetalLayer*, objc::SEL, bool) {}));
     objc::register_method(g_cls_layer, "displaySyncEnabled", ::machlator::x86::host_fn(+[](MlrCAMetalLayer*, objc::SEL) -> bool { return true; }));
+    // Metal's own performance overlay: there is none.
+    objc::register_method(g_cls_layer, "setDeveloperHUDProperties:", ::machlator::x86::host_fn(+[](MlrCAMetalLayer*, objc::SEL, void*) {}));
+    objc::register_method(g_cls_layer, "developerHUDProperties", ::machlator::x86::host_fn(+[](MlrCAMetalLayer*, objc::SEL) -> void* { return nullptr; }));
     // The colour space says how the frame is encoded (update_layer_hdr): a PQ one (Cyberpunk 2077's HDR10) is copied
     // as it is or tone-mapped to SDR; an EDR RGBA16Float layer of any other is taken as extended linear sRGB (scRGB),
     // which is what Control asks for (d3d.dylib configureLayerForHDR); everything else is presented as SDR.
@@ -4644,7 +4700,15 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         objc::register_method(s_cbd, "errorOptions", ::machlator::x86::host_fn(+[](CmdBufDesc* d, objc::SEL) -> uint64_t { return d ? d->error_options : 0; }));
         objc::register_method(s_cbd, "setErrorOptions:", ::machlator::x86::host_fn(+[](CmdBufDesc* d, objc::SEL, uint64_t v) { if (d) d->error_options = v; }));
         objc::register_method(s_cbd, "logState", ::machlator::x86::host_fn(+[](CmdBufDesc* d, objc::SEL) -> void* { return d ? d->log_state : nullptr; }));
-        objc::register_method(s_cbd, "setLogState:", ::machlator::x86::host_fn(+[](CmdBufDesc* d, objc::SEL, void* v) { if (d) d->log_state = v; }));
+        objc::register_method(s_cbd, "setLogState:", ::machlator::x86::host_fn(+[](CmdBufDesc* d, objc::SEL, void* v) {
+            if (!d || d->log_state == v) return;
+            if (v) objc::retain_object(static_cast<objc::ObjcObject*>(v));
+            if (d->log_state) objc::release_object(static_cast<objc::ObjcObject*>(d->log_state));
+            d->log_state = v;
+            objc::set_object_dtor(d, +[](objc::ObjcObject* o) {
+                if (void* const held = static_cast<CmdBufDesc*>(o)->log_state) objc::release_object(static_cast<objc::ObjcObject*>(held));
+            });
+        }));
         objc::register_class_method(s_cpd, "computePassDescriptor", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, objc::SEL) -> void* {
             return objc::autorelease_object(objc::alloc_object(c, sizeof(ComputePassDesc)));
         }));
@@ -5019,6 +5083,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     reg_mtl("_OBJC_CLASS_$_MTLRenderPassStencilAttachmentDescriptor", rp_stencil);
     reg_mtl("_OBJC_CLASS_$_MTLCompileOptions", compile_opts);
     reg_mtl("_OBJC_CLASS_$_MTLFunctionConstantValues", g_cls_fn_consts);
+    reg_mtl("_OBJC_CLASS_$_MTLFunctionConstant", objc::lookup_class("MTLFunctionConstant"));
     reg_mtl("_OBJC_CLASS_$_MTLRenderPipelineReflection", rp_refl);
     reg_mtl("_OBJC_CLASS_$_MTLComputePipelineReflection", cp_refl);
     reg_mtl("_OBJC_CLASS_$_MTLStageInputOutputDescriptor", stage_io);

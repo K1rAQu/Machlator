@@ -38,14 +38,20 @@ public:
         kCovers,    // the regions in `found` lie wholly inside the range and nowhere else: a new, larger one takes their place
         kPieces,    // anything else: several regions, or a view, or one cut by the range's edge
     };
-    Fit fit(uintptr_t lo, uintptr_t hi, std::vector<Entry>& found) const {
+    // `stays`: whether a region must keep its place, because something still uses it through an address of its own; a range
+    // over such a one is pieces.
+    template <class Stays>
+    Fit fit(uintptr_t lo, uintptr_t hi, std::vector<Entry>& found, Stays&& stays) const {
         found = touching(lo, hi);
         if (found.empty()) return Fit::kFree;
         if (found.size() == 1 && found[0].start <= lo && hi <= found[0].end) return Fit::kInside;
         for (const Entry& e : found) {
-            if (e.start < lo || e.end > hi || e.region->views != 1) return Fit::kPieces;
+            if (e.start < lo || e.end > hi || e.region->views != 1 || stays(*e.region)) return Fit::kPieces;
         }
         return Fit::kCovers;
+    }
+    Fit fit(uintptr_t lo, uintptr_t hi, std::vector<Entry>& found) const {
+        return fit(lo, hi, found, [](const Region&) { return false; });
     }
 
     // Every range that shares a byte with [lo, hi), in order.

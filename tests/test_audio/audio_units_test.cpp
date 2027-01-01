@@ -9,6 +9,7 @@
 
 #include "../../runtime/audio/audio_converter.hpp"
 #include "../../runtime/audio/audio_mixer.hpp"
+#include "../../runtime/audio/format_unit.hpp"
 
 using namespace machlator::audio;
 
@@ -460,6 +461,224 @@ void test_sample_runs() {
         }
     }
 }
+
+// The input frames_needed asks for is enough for every frame wanted, at any step and place.
+void test_every_frame() {
+    for (const double step : {0.91875, 0.95, 0.459375, 1.0884354, 0.1, 3.7}) {
+        for (const uint32_t per : {1u, 441u, 1024u}) {
+            Resampler r;
+            r.init(1);
+            std::vector<float> out(per);
+            float* const at = out.data();
+            bool whole = true;
+            for (int i = 0; i < 2000; ++i) {
+                if (const uint32_t need = r.frames_needed(per, step)) {
+                    std::fill_n(r.space(0, need), need, 1.0f);
+                    r.commit(need);
+                }
+                whole = whole && r.pull(&at, per, step) == per;
+            }
+            check(whole, "sample rate: no frame is missing");
+        }
+    }
+}
+
+// What a chain of units is fed with: a sine of so many Hz at so many frames a second, in the format it is asked in.
+struct Feed {
+    StreamDesc format;
+    double hz = 1000.0;
+    uint64_t at = 0, end = ~0ULL;
+    uint32_t calls = 0, largest = 0;
+    int32_t error = 0;
+};
+int32_t feed(void* ref, uint32_t* flags, const AudioTimeStamp*, uint32_t, uint32_t frames, AudioBufferList* abl) {
+    auto* f = static_cast<Feed*>(ref);
+    ++f->calls;
+    f->largest = std::max(f->largest, frames);
+    if (f->error) return f->error;
+    if (f->at >= f->end) {
+        *flags |= kRenderFlagOutputIsSilence;
+        return 0;
+    }
+    const bool planar = (f->format.mFormatFlags & kFmtFlagNonInterleaved) != 0;
+    const uint32_t ch = f->format.mChannelsPerFrame, sample = pcm_sample_bytes(f->format);
+    for (uint32_t i = 0; i < frames; ++i, ++f->at) {
+        const auto v = static_cast<float>(f->at < f->end ? 0.5 * std::sin(2 * kPi * f->hz * static_cast<double>(f->at) / f->format.mSampleRate) : 0.0);
+        for (uint32_t c = 0; c < ch; ++c) {
+            auto* p = static_cast<uint8_t*>(abl->mBuffers[planar ? c : 0].mData);
+            put_pcm_sample(f->format, p + (planar ? i * sample : (i * ch + c) * sample), c == 1 ? -v : v);
+        }
+    }
+    return 0;
+}
+StreamDesc floats(double rate, uint32_t ch, bool planar) {
+    const uint32_t frame = planar ? 4 : 4 * ch;
+    return {rate, kFormatLpcm, kFmtFlagFloat | kFmtFlagPacked | (planar ? kFmtFlagNonInterleaved : 0u), frame, 1, frame, ch, 32, 0};
+}
+// `frames` interleaved stereo frames of a unit, `at_once` at a time.
+std::vector<float> pulled(FormatUnit& u, uint32_t frames, uint32_t at_once, uint32_t* flags = nullptr, int32_t* error = nullptr) {
+    std::vector<float> all(static_cast<size_t>(frames) * 2);
+    const StreamDesc want = floats(48000, 2, false);
+    AudioTimeStamp ts{};
+    for (uint32_t done = 0; done < frames;) {
+        const uint32_t n = std::min(frames - done, at_once);
+        AudioBufferList abl{1, {{2, n * 8, all.data() + static_cast<size_t>(done) * 2}}};
+        uint32_t f = 0;
+        const int32_t e = u.render(want, &f, &ts, n, &abl);
+        if (flags) *flags = f;
+        if (error) *error = e;
+        if (e) break;
+        done += n;
+    }
+    return all;
+}
+std::vector<float> one_side(const std::vector<float>& v, size_t c) {
+    std::vector<float> o(v.size() / 2);
+    for (size_t i = 0; i < o.size(); ++i) o[i] = v[i * 2 + c];
+    return o;
+}
+
+// The chain Feral's XAudio2 makes for every sound: a callback -> varispeed (planar) -> converter -> AudioUnitRender (interleaved).
+void test_voice_chain() {
+    for (const double rate : {1.0, 2.0, 0.5}) {
+        for (const double in_rate : {48000.0, 44100.0, 22050.0}) {
+            FormatUnit vari(FormatUnit::Kind::Varispeed), conv(FormatUnit::Kind::Converter);
+            const StreamDesc planar = floats(48000, 2, true), interleaved = floats(48000, 2, false), given = floats(in_rate, 2, true);
+            check(vari.set_property(kAUPropStreamFormat, kAUScopeInput, &given, sizeof(given)) == 0 &&
+                      vari.set_property(kAUPropStreamFormat, kAUScopeOutput, &planar, sizeof(planar)) == 0 &&
+                      conv.set_property(kAUPropStreamFormat, kAUScopeInput, &planar, sizeof(planar)) == 0 &&
+                      conv.set_property(kAUPropStreamFormat, kAUScopeOutput, &interleaved, sizeof(interleaved)) == 0, "voice: formats");
+            Feed source{given, 1000.0};
+            vari.set_callback({&feed, &source});
+            conv.set_source(vari.as_source());
+            check(vari.set_parameter(0, kAUScopeGlobal, static_cast<float>(rate)) == 0, "voice: playback rate");
+            const auto out = pulled(conv, 24000, 441);
+            const auto left = one_side(out, 0), right = one_side(out, 1);
+            double rest = 0;
+            const double level = tone(left, 4800, 24000, 1000.0 * rate, &rest);
+            check(near(level, 0.5, 0.01) && rest < 0.01, "voice: the tone comes at the playback rate, at its level");
+            bool other = true;
+            for (size_t i = 0; i < left.size(); ++i) other = other && near(left[i], -right[i], 1e-6);
+            check(other, "voice: each channel stays on its side");
+            const double used = 24000 * rate * in_rate / 48000;
+            check(static_cast<double>(source.at) >= used && static_cast<double>(source.at) < used + 64, "voice: as much of the input is used as was played");
+        }
+    }
+    // At its own rate a sound passes unchanged, and from its first frame.
+    FormatUnit vari(FormatUnit::Kind::Varispeed), conv(FormatUnit::Kind::Converter);
+    const StreamDesc planar = floats(48000, 2, true);
+    vari.set_property(kAUPropStreamFormat, kAUScopeInput, &planar, sizeof(planar));
+    vari.set_property(kAUPropStreamFormat, kAUScopeOutput, &planar, sizeof(planar));
+    conv.set_property(kAUPropStreamFormat, kAUScopeInput, &planar, sizeof(planar));
+    Feed source{planar, 440.0, 0, 1000};
+    vari.set_callback({&feed, &source});
+    conv.set_source(vari.as_source());
+    uint32_t flags = 0;
+    const auto left = one_side(pulled(conv, 1024, 256, &flags), 0);
+    bool same = true;
+    for (int i = 0; i < 1024; ++i) same = same && near(left[i], i < 1000 ? 0.5 * std::sin(2 * kPi * 440 * i / 48000) : 0.0, 1e-6);
+    check(same && flags == 0, "voice: unchanged at its own rate, silence after its end");
+    for (int i = 0; i < 8; ++i) pulled(conv, 256, 256, &flags);
+    check((flags & kRenderFlagOutputIsSilence) != 0, "voice: silence is told once the sound is over");
+    uint32_t size = 0;
+    double tail = 0;
+    check(vari.get_property(kAUPropTailTime, kAUScopeGlobal, &tail, size) == 0 && size == 8 && near(tail, 8.0 / 48000, 1e-9), "voice: the tail's length");
+    // A reset drops what the unit still holds: the next sound begins clean.
+    vari.set_parameter(0, kAUScopeGlobal, 1.5f);
+    source = {planar, 1000.0};
+    pulled(conv, 512, 512);
+    source.end = 0;
+    vari.reset();
+    const auto quiet = pulled(conv, 512, 512);
+    check(rms(quiet, 0, quiet.size()) == 0.0, "voice: nothing of the old sound after a reset");
+    float back = 0;
+    check(vari.get_parameter(0, kAUScopeGlobal, back) == 0 && near(back, 1.5, 1e-6), "voice: the rate reads back");
+    check(vari.set_parameter(1, kAUScopeGlobal, 1200.0f) == 0 && vari.get_parameter(0, kAUScopeGlobal, back) == 0 && near(back, 2.0, 1e-5), "voice: the rate in cents");
+}
+
+void test_format_unit() {
+    // 16 bits, one channel, 44100 Hz -> both channels of float.
+    FormatUnit conv(FormatUnit::Kind::Converter);
+    int32_t error = 0;
+    pulled(conv, 64, 64, nullptr, &error);
+    check(error == kAUNoConnectionError, "a unit without an input says so");
+    const StreamDesc in = pcm16(44100, 1), out = floats(48000, 2, false);
+    conv.set_property(kAUPropStreamFormat, kAUScopeInput, &in, sizeof(in));
+    conv.set_property(kAUPropStreamFormat, kAUScopeOutput, &out, sizeof(out));
+    const uint32_t slice = 100;
+    check(conv.set_property(kAUPropMaxFramesPerSlice, kAUScopeGlobal, &slice, 4) == 0, "the largest number of frames");
+    Feed source{in, 1000.0};
+    conv.set_callback({&feed, &source});
+    const auto v = pulled(conv, 24000, 1000);
+    double rest = 0;
+    check(near(tone(one_side(v, 0), 4800, 24000, 1000.0, &rest), 0.5, 0.01) && rest < 0.01 && one_side(v, 0) == one_side(v, 1), "one 16-bit channel at 44100 Hz fills both sides");
+    check(source.largest <= slice, "the callback is never asked for more than it said");
+    // The game's buffer list without memory: the unit's own.
+    AudioBufferList none{1, {{2, 0, nullptr}}};
+    AudioTimeStamp ts{};
+    uint32_t flags = 0;
+    check(conv.render(out, &flags, &ts, 256, &none) == 0 && none.mBuffers[0].mData && none.mBuffers[0].mDataByteSize == 256 * 8, "buffers of the unit's own");
+    float few[16];
+    AudioBufferList small{1, {{2, sizeof(few), few}}};
+    check(conv.render(out, &flags, &ts, 256, &small) == -50, "a buffer that is too small is refused");
+    source.error = -7;
+    pulled(conv, 1000, 1000, nullptr, &error);
+    check(error == -7, "the callback's error is the call's");
+    // An effect and the like: the sound as it is, in the format asked for.
+    FormatUnit plain(FormatUnit::Kind::Plain);
+    const StreamDesc planar = floats(48000, 2, true);
+    Feed other{out, 500.0};
+    plain.set_callback({&feed, &other});
+    check(rms(one_side(pulled(plain, 4800, 480), 0), 0, 4800) > 0.3 && other.largest == 480 && other.calls == 10, "a unit that changes nothing passes the calls on");
+    plain.set_property(kAUPropStreamFormat, kAUScopeInput, &planar, sizeof(planar));
+    other = {planar, 1000.0};
+    check(near(tone(one_side(pulled(plain, 24000, 512), 0), 4800, 24000, 1000.0, &rest), 0.5, 0.01) && rest < 0.01, "planar in, interleaved out");
+    // Units that feed each other never end; a connection that is taken away gives nothing.
+    FormatUnit a(FormatUnit::Kind::Plain), b(FormatUnit::Kind::Plain);
+    a.set_source(b.as_source());
+    b.set_source({});
+    pulled(a, 64, 64, nullptr, &error);
+    check(error == kAUNoConnectionError, "a chain with no beginning");
+    a.forget_source(&a);
+    a.forget_source(&b);
+    pulled(a, 64, 64, nullptr, &error);
+    check(error == kAUNoConnectionError, "a forgotten source");
+    // Through a mixer's bus and out of a mixer.
+    MixerUnit mixer(MixerUnit::Kind::Stereo);
+    FormatUnit vari(FormatUnit::Kind::Varispeed), last(FormatUnit::Kind::Converter);
+    vari.set_property(kAUPropStreamFormat, kAUScopeInput, &planar, sizeof(planar));
+    vari.set_property(kAUPropStreamFormat, kAUScopeOutput, &planar, sizeof(planar));
+    vari.set_parameter(0, kAUScopeGlobal, 2.0f);
+    other = {planar, 1000.0};
+    vari.set_callback({&feed, &other});
+    check(mixer.set_source(0, vari.as_bus_source()) == 0, "a mixer's bus takes a unit");
+    last.set_source(FormatUnit::mixer_source(&mixer));
+    const auto mixed = one_side(pulled(last, 24000, 480), 0);
+    check(tone(mixed, 4800, 24000, 2000.0, &rest) > 0.2 && rest < 0.01, "a unit through a mixer into a converter");
+    mixer.forget_source(&vari);
+    pulled(last, 4800, 480);
+    check(rms(one_side(pulled(last, 4800, 480), 0), 0, 4800) < 1e-4, "a bus whose unit is gone is silent");
+    // A callback is out of use once another is set.
+    std::atomic<bool> stop{false};
+    std::thread player([&] {
+        while (!stop) pulled(vari, 480, 480);
+    });
+    bool fine = true;
+    for (int i = 0; i < 200; ++i) {
+        auto* f = new Feed{planar, 300.0};
+        vari.set_callback({&feed, f});
+        vari.set_parameter(0, kAUScopeGlobal, 0.5f + static_cast<float>(i) / 100.0f);
+        std::this_thread::yield();
+        vari.set_source({});
+        std::memset(static_cast<void*>(f), 0, sizeof(*f));
+        delete f;
+        fine = fine && vari.out_rate() == 48000.0;
+    }
+    stop = true;
+    player.join();
+    vari.release();
+    check(fine, "callbacks change while the unit plays");
+}
 }  // namespace
 
 int main() {
@@ -476,6 +695,9 @@ int main() {
     test_adpcm(2);
     test_converter_calls();
     test_sample_runs();
+    test_every_frame();
+    test_voice_chain();
+    test_format_unit();
     std::printf("audio units: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

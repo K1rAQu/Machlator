@@ -519,6 +519,7 @@ void AirLowering::lower_cast(const AirInst& inst) {
             } else if (local_ptrs.count(src_vi)) {
                 local_ptrs[inst.val_idx] = local_ptrs[src_vi];
                 if (local_paths.count(src_vi)) local_paths[inst.val_idx] = local_paths[src_vi];
+                if (const auto n = narrow_ptrs.find(src_vi); n != narrow_ptrs.end()) narrow_ptrs[inst.val_idx] = NarrowLocal(n->second);
                 res = local_ptrs[src_vi].spv_ptr;
             } else if (mod.values[src_vi].is_physical_ptr ||
                        (inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Pointer)) {

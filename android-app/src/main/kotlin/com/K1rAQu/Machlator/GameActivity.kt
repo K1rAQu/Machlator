@@ -106,6 +106,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         const val EXTRA_STEAM_APP_ID = "steam_app_id"
         /** The launcher is reading the game's Steam Cloud rules: its saves are downloaded before the start. */
         const val EXTRA_STEAM_CLOUD_SAVES = "steam_cloud_saves"
+        /** Add-ons of the Steam game whose files are not on the phone ([SteamStore.absentAddOns]). */
+        const val EXTRA_STEAM_ABSENT_ADD_ONS = "steam_absent_add_ons"
         const val EXTRA_DISCORD_STUB = "discord_stub"         // a bundled Discord SDK replaced by the runtime's stub
         const val EXTRA_STEAM_DRM_FREE = "steam_drm_free"    // offline Steam API pretends init succeeded
         const val EXTRA_STEAM_OFFLINE_ID = "steam_offline_id"              // what it says then (SteamOffline): the player's Steam ID
@@ -661,6 +663,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         for (t in tasks) {
             val tid = t.name.toIntOrNull() ?: continue
             val s = runCatching { File(t, "stat").readText() }.getOrNull() ?: continue
+            if (s.contains("(mlr-hold-clock)")) continue // it only fills idle time (nativeHeldCpuMs)
             // Fields after the name in parentheses (the name may hold spaces): state is field 3, utime 14, stime 15.
             val f = s.substring(s.lastIndexOf(')') + 2).split(' ')
             val v = (f.getOrNull(11)?.toLongOrNull() ?: continue) + (f.getOrNull(12)?.toLongOrNull() ?: 0L)
@@ -679,7 +682,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     /** The loads and the memory, once a second (rates over that second). */
     private fun updateLoadLine(gpuBusyNs: Long, gpuQueueNs: Long) {
         val now = SystemClock.elapsedRealtime()
-        val cpuMs = Process.getElapsedCpuTime()
+        val cpuMs = Process.getElapsedCpuTime() - MachlatorJni.nativeHeldCpuMs()
         val dtMs = now - lastLoadWallMs
         // The busiest thread: read only while the HUD shows it (a hundred-odd small files a second).
         val topThreadPct = if (hud.shows(HudItem.THREAD)) busiestThreadPct(now) else { threadTicksMs = 0L; -1 }
@@ -1967,6 +1970,9 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         if (MachO.intelRuns) MachlatorJni.nativeSetIntelLibraries(runCatching { IntelGames.libraries(this) }
             .onFailure { android.util.Log.w("MLR_X86", "intel libraries: $it") }
             .getOrDefault(""))
+        if (MachO.runs32) MachlatorJni.nativeSetIntel32Libraries(runCatching { IntelGames.libraries(this, "x86_32") }
+            .onFailure { android.util.Log.w("MLR_X86", "32-bit libraries: $it") }
+            .getOrDefault(""))
         MachlatorJni.nativeSetAdpf(if (psoWarmupOnly) LiveSettings.ADPF_OFF else live.adpf)
         // Before the game reads hw.memsize: how much memory it is told the machine has (its pools scale with it).
         MachlatorJni.nativeSetReportedMemoryMb(intent.getIntExtra(EXTRA_GAME_RAM_MB, 0))
@@ -2575,6 +2581,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             // says "not installed" for each (steam_bridge.cpp; The Long Dark offered to download WINTERMUTE).
             val addOns = SteamStore.installedAddOnIds(this, appId)
             android.system.Os.setenv("MACHLATOR_STEAM_DLC", addOns.joinToString(","), true)
+            // And those whose files were left out: an owned one is "not downloaded yet" (Deus Ex: Mankind Divided took them for installed).
+            android.system.Os.setenv("MACHLATOR_STEAM_DLC_ABSENT", intent.getStringExtra(EXTRA_STEAM_ABSENT_ADD_ONS) ?: "", true)
             // Where this game is, and the one it belongs to (tModLoader asks Steam for Terraria's folder).
             val apps = listOfNotNull(appId, FolderGames.ofSteam(appId)?.baseSteamId)
                 .mapNotNull { id -> StoreJob.installedDir(this, "steam", id.toString())?.let { "$id=${it.path}" } }

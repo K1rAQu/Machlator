@@ -233,6 +233,52 @@ fun launchScriptTests() {
     val p6 = parse(unknown)
     eq("unknown condition: else branch", p6.executable, "$MACOS/B")
     check("unknown condition: noted", p6.notes.isNotEmpty())
+
+    // 7. A script beside the .app that starts it again and again, with unset variables in front of the program.
+    val beside = """
+        #!/bin/bash
+        TOP=${'$'}(cd "${'$'}{0%/*}" && echo ${'$'}PWD)
+        NAME=${'$'}(basename ${'$'}0)
+        SYSTEM=`command -v uname`
+        if [ -z ${'$'}SYSTEM ]; then
+          SYSTEM=/nowhere
+        fi
+        SYSTEM=`${'$'}{SYSTEM}`
+        if [ "${'$'}SYSTEM" == "Darwin" ]; then
+          export DYLD_LIBRARY_PATH="${'$'}{TOP}"/libs/mac:${'$'}DYLD_LIBRARY_PATH
+        fi
+        if [ -z ${'$'}PROGRAM ]; then
+          PROGRAM=libs/mac/demo.app/Contents/MacOS/demo
+        fi
+        ulimit -n 4096
+        cd "${'$'}TOP"
+        AGAIN=7
+        while [ ${'$'}AGAIN -eq 7 ]; do
+          if [ "${'$'}{TOOL}" == "gdb" ] || [ "${'$'}{TOOL}" == "other" ]; then
+            ${'$'}{TOOL} "${'$'}{TOP}"/${'$'}{PROGRAM} -x file
+          else
+            ${'$'}{PREFIX} ${'$'}{TOOL} "${'$'}{TOP}"/${'$'}{PROGRAM} "${'$'}@"
+          fi
+          AGAIN=${'$'}?
+        done
+        exit ${'$'}AGAIN
+    """.trimIndent()
+    val p7 = parse(beside, "/sdcard/Games/Demo 2/game/demo.sh")
+    eq("beside: executable", p7.executable, "/sdcard/Games/Demo 2/game/libs/mac/demo.app/Contents/MacOS/demo")
+    eq("beside: no arguments", p7.args, emptyList<String>())
+    eq("beside: working folder", p7.workDir, "/sdcard/Games/Demo 2/game")
+    eq("beside: variables", p7.env, linkedMapOf("DYLD_LIBRARY_PATH" to "/sdcard/Games/Demo 2/game/libs/mac:"))
+    eq("exec behind an unset variable", parse("#!/bin/sh\nexec ${'$'}WRAPPER ./A -b\n").let { it.executable to it.args }, "$MACOS/A" to listOf("-b"))
+    eq("a command that is not known is not found", parse("#!/bin/sh\nif [ -n \"`which zenity`\" ]; then ./A; else ./B; fi\n").executable, "$MACOS/B")
+
+    // 8. Parts taken off a value.
+    fun cut(expansion: String) = parse("#!/bin/sh\nF=/a/b.tar.gz\nexport R=\"${'$'}{F$expansion}\"\n./A\n").env["R"]
+    eq("shortest ending", cut("%.*"), "/a/b.tar")
+    eq("longest ending", cut("%%.*"), "/a/b")
+    eq("shortest beginning", cut("#*/"), "a/b.tar.gz")
+    eq("longest beginning", cut("##*/"), "b.tar.gz")
+    eq("one character", cut("%?"), "/a/b.tar.g")
+    eq("nothing that matches", cut("%.zip"), "/a/b.tar.gz")
 }
 
 fun storeInstallsTests() {

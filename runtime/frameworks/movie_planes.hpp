@@ -6,6 +6,17 @@
 
 namespace machlator::frameworks {
 
+// One row of a picture with its colours at half the width and half the height (`cbcr`: Cb Cr pairs, the same row for two
+// rows of the picture) as Cb Y Cr Y. `width` is even.
+inline void uyvy_row(const uint8_t* y, const uint8_t* cbcr, int width, uint8_t* out) {
+    for (int x = 0; x + 1 < width; x += 2) {
+        out[2 * x] = cbcr[x];
+        out[2 * x + 1] = y[x];
+        out[2 * x + 2] = cbcr[x + 1];
+        out[2 * x + 3] = y[x + 1];
+    }
+}
+
 // One plane of a decoder's image as the image reader hands it out.
 struct MoviePlane {
     const uint8_t* at = nullptr;

@@ -2,6 +2,7 @@
 
 #include <sched.h>
 #include <sys/auxv.h>
+#include <sys/statvfs.h>
 #include <sys/sysinfo.h>
 #include <unistd.h>
 #if defined(__aarch64__)
@@ -197,6 +198,27 @@ std::string gpu_label() {
     return g_gpu_label;
 }
 
+// What the phone has left when a game starts. A game that is closed for memory "for the first time" is often the same as
+// ever on a phone with less room: Saleblazers was at 10 GB in December and was closed at 8.5 (2026-12-31), when the storage
+// was nearly full and ColorOS had stopped using a part of it as memory.
+void log_memory_at_start() {
+    unsigned long long available = 0, swap = 0, swap_free = 0;
+    if (FILE* const f = std::fopen("/proc/meminfo", "re")) {
+        char line[128];
+        while (std::fgets(line, sizeof(line), f)) {
+            std::sscanf(line, "MemAvailable: %llu", &available);
+            std::sscanf(line, "SwapTotal: %llu", &swap);
+            std::sscanf(line, "SwapFree: %llu", &swap_free);
+        }
+        std::fclose(f);
+    }
+    struct statvfs v {};
+    const bool known = ::statvfs("/data", &v) == 0;
+    const auto gib = [&v](unsigned long long blocks) { return static_cast<double>(blocks) * static_cast<double>(v.f_frsize) / (1ull << 30); };
+    MLR_LOGI(kTag, "Memory at the start: %llu MiB available | swap %llu of %llu MiB used | storage: %.1f of %.1f GiB free", available >> 10,
+             (swap - swap_free) >> 10, swap >> 10, known ? gib(v.f_bavail) : 0.0, known ? gib(v.f_blocks) : 0.0);
+}
+
 void log_device_banner() {
     const DeviceInfo& d = info();
     const long online = sysconf(_SC_NPROCESSORS_ONLN);
@@ -209,6 +231,7 @@ void log_device_banner() {
              brand != d.soc_raw ? ")" : "", d.platform.empty() ? "" : " platform ", d.platform.c_str(),
              static_cast<unsigned long long>(d.ram_bytes >> 20),
              d.android_release.empty() ? "?" : d.android_release.c_str(), d.sdk, conf, online, usable_cpu_count());
+    log_memory_at_start();
     const std::string missing = missing_m1_features();
     if (missing.empty()) {
         MLR_LOGI(kTag, "CPU features: every one of the game's target (Apple M1) is present");

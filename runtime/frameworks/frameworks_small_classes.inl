@@ -87,7 +87,7 @@ void register_small_classes() {
         if (s) s->text = cf_string_utf8(str);
         return s;
     });
-    M(sc, "string", +[](ScannerObj* s, SEL) -> void* { return make_nsstring(s ? s->text : std::string()); });
+    M(sc, "string", +[](ScannerObj* s, SEL) -> void* { return made_string(s ? s->text : std::string()); });
     M(sc, "isAtEnd", +[](ScannerObj* s, SEL) -> bool { return !s || s->start() >= s->text.size(); });
     const auto whole = [](const char* from, char** end) { return static_cast<int64_t>(std::strtoll(from, end, 10)); };
     static const auto s_whole = whole;
@@ -114,8 +114,44 @@ void register_small_classes() {
         const size_t i = s->start();
         if (s->text.compare(i, w.size(), w) != 0) return false;
         s->at = i + w.size();
-        if (out) *out = make_nsstring(w);
+        if (out) *out = made_string(w);
         return true;
+    });
+    // Everything before the word, or the rest; NO when the word comes first or nothing is left.
+    M(sc, "scanUpToString:intoString:", +[](ScannerObj* s, SEL, void* word, void** out) -> bool {
+        const std::string w = cf_string_utf8(word);
+        if (!s) return false;
+        const size_t i = s->start(), at = w.empty() ? std::string::npos : s->text.find(w, i);
+        const size_t end = at == std::string::npos ? s->text.size() : at;
+        if (end <= i) return false;
+        s->at = end;
+        if (out) *out = made_string(s->text.substr(i, end - i));
+        return true;
+    });
+    // The run of characters of the set, or up to the first one of it.
+    static bool (*const scan_run)(ScannerObj*, void*, void**, bool) = +[](ScannerObj* s, void* set, void** out, bool inside) -> bool {
+        if (!s || !set) return false;
+        const size_t i = s->start();
+        const std::u16string units = utf8_to_utf16(s->text.substr(i));
+        const auto members = char_set_of(set);
+        size_t n = 0;
+        while (n < units.size() && in_set(members, units[n]) == inside) ++n;
+        if (!n) return false;
+        const std::string part = utf16_to_utf8(units.data(), n);
+        s->at = i + part.size();
+        if (out) *out = made_string(part);
+        return true;
+    };
+    M(sc, "scanCharactersFromSet:intoString:", +[](ScannerObj* s, SEL, void* set, void** out) -> bool { return scan_run(s, set, out, true); });
+    M(sc, "scanUpToCharactersFromSet:intoString:", +[](ScannerObj* s, SEL, void* set, void** out) -> bool { return scan_run(s, set, out, false); });
+    M(sc, "scanFloat:", +[](ScannerObj* s, SEL, float* out) -> bool {
+        return s && s->number(out, [](const char* from, char** end) { return std::strtof(from, end); });
+    });
+    M(sc, "scanLocation", +[](ScannerObj* s, SEL) -> uint64_t { return s ? utf8_to_utf16(s->text.substr(0, s->at)).size() : 0; });
+    M(sc, "setScanLocation:", +[](ScannerObj* s, SEL, uint64_t at) {
+        if (!s) return;
+        const std::u16string units = utf8_to_utf16(s->text);
+        s->at = utf16_to_utf8(units.data(), std::min<size_t>(at, units.size())).size();
     });
 
     // --- NSNumberFormatter ------------------------------------------------------------------------------------------
@@ -124,11 +160,11 @@ void register_small_classes() {
     CM(nf, "localizedStringFromNumber:numberStyle:", +[](ObjcClass*, SEL, void* number, int64_t style) -> void* {
         NumberFormatterObj f;
         f.style = style;
-        return number ? make_nsstring(format_number(f, number)) : nullptr;
+        return number ? made_string(format_number(f, number)) : nullptr;
     });
     M(nf, "init", +[](NumberFormatterObj* f, SEL) -> void* { return f; });
     M(nf, "stringFromNumber:", +[](NumberFormatterObj* f, SEL, void* number) -> void* {
-        return f && number ? make_nsstring(format_number(*f, number)) : nullptr;
+        return f && number ? made_string(format_number(*f, number)) : nullptr;
     });
     M(nf, "numberStyle", +[](NumberFormatterObj* f, SEL) -> int64_t { return f ? f->style : 0; });
     M(nf, "setNumberStyle:", +[](NumberFormatterObj* f, SEL, int64_t v) { if (f) f->style = v; });
@@ -190,13 +226,12 @@ void register_small_classes() {
         const char* home = std::getenv("HOME");
         const std::string h = home ? home : "";
         if (h.size() > 1 && t.compare(0, h.size(), h) == 0 && (t.size() == h.size() || t[h.size()] == '/')) t = "~" + t.substr(h.size());
-        return make_nsstring(t);
+        return made_string(t);
     });
     // The one volume a program sees here.
     AM(g_cls_nsfilemanager, "mountedVolumeURLsIncludingResourceValuesForKeys:options:", +[](void*, SEL, void*, uint64_t) -> void* {
         CFArrayObj* r = new_owning_array();
-        void* root = fw_msg(static_cast<void*>(g_cls_nsurl), "fileURLWithPath:", make_nsstring("/"));
-        if (root) arr_insert(r, 0, root);
+        r->items.push_back(file_url_of("/"));  // its reference is the array's
         return objc::autorelease_object(r);
     });
 #undef AM

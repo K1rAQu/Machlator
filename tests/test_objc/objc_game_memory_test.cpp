@@ -224,6 +224,17 @@ int main() {
     release(lib);
     check(s_dealloc == 1 && s_destructed == 1, "its last release sends -dealloc, and the destructor runs once");
     check(!objc::mark_dealloc_class(stats) && !stats->dealloc_always, "a class with an +allocWithZone: of its own is not");
+    // The same for one with a destructor and no -dealloc of its own (Unreal's CommandBufferFenceImpl).
+    objc::ObjcClass* fence = objc::register_class("TestFence", objc::lookup_class("NSObject"), 32);
+    fence->own_cxx_destruct = reinterpret_cast<objc::IMP>(+[](void*, objc::SEL) { ++s_destructed; });
+    fence->from_game = fence->lifecycle_in_chain = true;
+    check(objc::mark_dealloc_class(fence), "a class with nothing but a destructor is taken");
+    auto* fe = objc::alloc_object(fence, fence->instance_size);
+    retain(fe);
+    release(fe);
+    check(s_destructed == 1, "its object stays while it is held");
+    release(fe);
+    check(s_destructed == 2 && s_dealloc == 1, "and its destructor runs at the last release");
 
     // 7. Threads: every object made is freed once, the count ends at zero.
     g_dealloc = 0;

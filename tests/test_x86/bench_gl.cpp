@@ -35,6 +35,8 @@ struct HostContext {
     bool core = false;
     pthread_t owner{};
     bool current = false;
+    bool keeps = false;  // left without a flush (EGL_KHR_context_flush_control)
+    int flushes = 0;     // asked for or by leaving it: glGetIntegerv(0xBE70), the bench's own
     std::map<GLenum, GLuint> bound;  // buffers by target
     std::map<GLenum, GLint> state;
 };
@@ -70,7 +72,7 @@ EGLDisplay egl_display(EGLenum, void*, const intptr_t*) { return reinterpret_cas
 EGLBoolean egl_initialize(EGLDisplay, EGLint* a, EGLint* b) { return *a = 1, *b = 5, 1; }
 const char* egl_string(EGLDisplay, EGLint what)
 {
-    return what == EGL_EXTENSIONS ? "EGL_KHR_surfaceless_context EGL_KHR_gl_colorspace EGL_KHR_create_context" : what == EGL_VENDOR ? "Bench" : "1.5";
+    return what == EGL_EXTENSIONS ? "EGL_KHR_surfaceless_context EGL_KHR_gl_colorspace EGL_KHR_create_context EGL_KHR_context_flush_control" : what == EGL_VENDOR ? "Bench" : "1.5";
 }
 EGLBoolean egl_one(...) { return 1; }
 EGLBoolean egl_choose(EGLDisplay, const EGLint*, EGLConfig* list, EGLint most, EGLint* n)
@@ -85,7 +87,10 @@ EGLBoolean egl_config(EGLDisplay, EGLConfig, EGLint what, EGLint* v)
 EGLContext egl_create(EGLDisplay, EGLConfig, EGLContext, const EGLint* attrs)
 {
     auto* c = new HostContext;
-    for (; attrs && *attrs != EGL_NONE; attrs += 2) c->core |= attrs[0] == EGL_CONTEXT_OPENGL_PROFILE_MASK && attrs[1] == EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT;
+    for (; attrs && *attrs != EGL_NONE; attrs += 2) {
+        c->core |= attrs[0] == EGL_CONTEXT_OPENGL_PROFILE_MASK && attrs[1] == EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT;
+        c->keeps |= attrs[0] == EGL_CONTEXT_RELEASE_BEHAVIOR_KHR && attrs[1] == EGL_CONTEXT_RELEASE_BEHAVIOR_NONE_KHR;
+    }
     return c;
 }
 EGLBoolean egl_destroy(EGLDisplay, EGLContext c)
@@ -95,13 +100,16 @@ EGLBoolean egl_destroy(EGLDisplay, EGLContext c)
 }
 EGLSurface egl_pbuffer(EGLDisplay, EGLConfig, const EGLint*) { return new Surface; }
 // One thread for a context, one context for a surface, as Mesa has it (_eglCheckMakeCurrent).
+int g_made_current = 0;  // calls so far: glGetIntegerv(0xBE71), the bench's own
 EGLBoolean egl_make_current(EGLDisplay, EGLSurface s, EGLSurface, EGLContext want)
 {
     std::lock_guard lock(g_mtx);
+    ++g_made_current;
     auto* c = static_cast<HostContext*>(want);
     auto* surface = static_cast<Surface*>(s);
     if (c && c->current && !pthread_equal(c->owner, pthread_self())) return t_error = EGL_BAD_ACCESS, 0;
     if (surface && surface->in && surface->in != c && surface->in->current && !pthread_equal(surface->in->owner, pthread_self())) return t_error = EGL_BAD_ACCESS, 0;
+    if (t_context && !t_context->keeps) ++t_context->flushes;
     if (t_context) t_context->current = false;
     t_context = c;
     if (c) c->current = true, c->owner = pthread_self();
@@ -156,6 +164,8 @@ void gl_integer(GLenum what, GLint* v)
     if (what == 0x0D3A) v[1] = 16384;
     if (what == 0x0BA2 || what == 0x0C10) v[0] = v[1] = 0, v[2] = 1920, v[3] = 1080;  // viewport, scissor
     if (what == 0x8894) v[0] = static_cast<GLint>(t_context->bound[0x8892]);
+    if (what == 0xBE70) v[0] = t_context->flushes;
+    if (what == 0xBE71) v[0] = g_made_current;
     if (what == 0x8895) v[0] = static_cast<GLint>(t_context->bound[0x8893]);
 }
 void gl_integer_i(GLenum what, GLuint, GLint* v) { *v = number(what); }
@@ -300,10 +310,11 @@ void gl_buffer_parameter(GLenum target, GLenum what, GLint* v)
 }
 GLenum gl_complete(GLenum) { return GL_FRAMEBUFFER_COMPLETE; }
 void gl_draw(...) { inside("glDraw*"); ++g_draws; }
-// The runtime ends a frame it cannot show with glFlush, so each one counts as a frame here.
+// The runtime ends a frame it cannot show with glFlush, so each one counts as a frame here; so does a context left with a flush.
 void gl_flush()
 {
     if (!inside("glFlush")) return;
+    ++t_context->flushes;
     const uint64_t n = ++g_frames;
     if (n > 3 && n % 60) return;
     std::lock_guard lock(g_mtx);

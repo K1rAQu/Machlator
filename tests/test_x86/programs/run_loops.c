@@ -104,8 +104,39 @@ static void* queue(void* arg)
     return 0;
 }
 
+// The screen's timer (CoreVideo) lets go of the program when the program lets go of it, stopped or not, and a tick that is on its
+// way has ended by then: SDL 2 frees what the callback uses right after the release.
+int CVDisplayLinkCreateWithActiveCGDisplays(void**);
+int CVDisplayLinkSetOutputCallback(void*, int (*)(void*, const void*, const void*, unsigned long, unsigned long*, void*), void*);
+int CVDisplayLinkStart(void*);
+void CVDisplayLinkRelease(void*);
+static volatile int g_ticks, g_in_tick;
+static int tick(void* link, const void* now, const void* out, unsigned long flags, unsigned long* flags_out, void* ticks)
+{
+    g_in_tick = 1;
+    usleep(12000);
+    ++*(volatile int*)ticks;
+    g_in_tick = 0;
+    return 0;
+}
+static void display_link(void)
+{
+    void* link = 0;
+    CVDisplayLinkCreateWithActiveCGDisplays(&link);
+    CVDisplayLinkSetOutputCallback(link, tick, (void*)&g_ticks);
+    CVDisplayLinkStart(link);
+    for (int i = 0; i < 2000 && g_ticks < 3; i++) usleep(1000);
+    check(g_ticks >= 3, "the display link ticks");
+    CVDisplayLinkRelease(link);
+    check(!g_in_tick, "no tick is on its way after the release");
+    const int then = g_ticks;
+    usleep(80000);
+    check(g_ticks == then, "none comes later");
+}
+
 int main(void)
 {
+    display_link();
     pthread_t thread;
     pthread_create(&thread, 0, queue, 0);
     while (!g_ready) usleep(1000);

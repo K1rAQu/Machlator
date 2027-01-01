@@ -23,6 +23,7 @@ namespace machlator::darwin {
 namespace detail {
 std::atomic<bool> g_legacy_sync{false};
 std::atomic<void (*)() noexcept> g_before_sleep{nullptr};
+std::atomic<bool> g_keeps{false};  // some thread has kept something so far
 std::atomic<bool> g_wake_chain{true};
 }  // namespace detail
 
@@ -347,6 +348,15 @@ Ledger* my_ledger() noexcept {
     return nullptr;
 }
 }  // namespace
+
+namespace {
+thread_local bool t_keeps = false;
+}
+void set_keeps(bool on) noexcept {
+    if (on && !detail::g_keeps.load(std::memory_order_relaxed)) detail::g_keeps.store(true, std::memory_order_relaxed);
+    t_keeps = on;
+}
+bool keeps_here() noexcept { return t_keeps; }
 
 void set_count_waits(bool on) { detail::g_count_waits.store(on, std::memory_order_relaxed); }
 

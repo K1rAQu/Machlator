@@ -88,6 +88,7 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/audio/audio_shim.cpp"
     "${RUNTIME_DIR}/media/game_recorder.cpp"
     "${RUNTIME_DIR}/audio/audio_converter.cpp"
+    "${RUNTIME_DIR}/audio/coded_sound.cpp"
     "${RUNTIME_DIR}/audio/openal.cpp"
     "${RUNTIME_DIR}/graphics/vulkan/vk_context.cpp"
     "${RUNTIME_DIR}/graphics/vulkan/gpu_allocator.cpp"
@@ -138,6 +139,7 @@ add_library(machlator SHARED
     "${RUNTIME_DIR}/darwin/libcxx_wide_x86.cpp"
     "${RUNTIME_DIR}/x86/exceptions.cpp"
     "${RUNTIME_DIR}/x86/guest.cpp"
+    "${RUNTIME_DIR}/x86/guest32.cpp"
     "${RUNTIME_DIR}/x86/speed_test.cpp"
     "${RUNTIME_DIR}/game/cpu_profiler.cpp"
     "${RUNTIME_DIR}/game/game_runner.cpp"
@@ -195,6 +197,8 @@ target_sources(machlator PRIVATE
     "${RUNTIME_DIR}/profiles/bg3/bg3_profile.cpp"
     "${RUNTIME_DIR}/profiles/nba2k/nba2k_profile.cpp"
     "${RUNTIME_DIR}/profiles/sniperelite4/sniperelite4_profile.cpp"
+    "${RUNTIME_DIR}/profiles/re2recomp/re2_launch.cpp"
+    "${RUNTIME_DIR}/profiles/re2recomp/re2_profile.cpp"
 )
 
 target_include_directories(machlator PRIVATE "${RUNTIME_DIR}")

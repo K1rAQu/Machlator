@@ -4,7 +4,8 @@
 // also *means* the same thing: random reducible CFGs are planned, the plan is lowered exactly the way
 // air_lower_cfg.cpp lowers it (constructs -> loops, multi-level exits -> break-id variable + dispatch
 // after the merge), and the lowered graph is executed against a direct walk of the original CFG with the
-// same branch decisions. The block traces must match.
+// same branch decisions. The block traces must match. So must the values: a phi reads what its edge wrote, a value of an
+// earlier block is there where a later one reads it, although the translator ends both around a loop's turn (end_value).
 //
 // Build/run: python tests/test_shaders/run_cfg_struct_test.py
 
@@ -22,9 +23,9 @@ namespace {
 
 // ---- abstract "SPIR-V" ---------------------------------------------------------------------------
 struct Ins {
-    enum K { Exec, SetBrk, Br, AirCond, AirSwitch, BrkEq, Ret, Unreach } k;
+    enum K { Exec, SetBrk, Br, AirCond, AirSwitch, BrkEq, Ret, Unreach, StorePhis, EndPhis, EndValues } k;
     uint32_t a = 0;
-    std::vector<uint32_t> lbls;
+    std::vector<uint32_t> lbls;  // labels; StorePhis: {successor}; EndPhis, EndValues: blocks
 };
 struct Lowered {
     std::vector<std::vector<Ins>> blocks;
@@ -56,9 +57,12 @@ bool lower(const std::vector<BlockTerm>& terms, const std::vector<PlanItem>& pla
         Op kind;
         uint32_t node = 0, hdr = 0, merge = 0, cont = 0, fall = kNoBlock;
         bool sel = false;
+        size_t made = 0;
         std::vector<uint32_t> pending, lbls;
     };
     const uint32_t nb = static_cast<uint32_t>(terms.size());
+    const std::vector<std::vector<uint32_t>> in_loop = blocks_in_loops(plan, nb);
+    std::vector<uint32_t> made;  // blocks written so far
     std::vector<SCtx> sctx;
     auto br_to = [&](uint32_t target, bool to_loop, bool flag_set) {
         if (!to_loop && sctx.size() >= 2 && (sctx.back().kind == Op::IfBegin || sctx.back().kind == Op::SwitchBegin) &&
@@ -114,6 +118,7 @@ bool lower(const std::vector<BlockTerm>& terms, const std::vector<PlanItem>& pla
         switch (it.op) {
             case Op::Code:
                 L.emit({Ins::Exec, it.a});
+                made.push_back(it.a);
                 if (terms[it.a].kind == TermKind::Ret) L.emit({Ins::Ret});
                 break;
             case Op::BlockBegin:
@@ -141,7 +146,9 @@ bool lower(const std::vector<BlockTerm>& terms, const std::vector<PlanItem>& pla
                 L.label(c.hdr);
                 L.emit({Ins::Br, body});
                 L.label(body);
+                c.made = made.size();
                 sctx.push_back(std::move(c));
+                if (it.op == Op::LoopBegin) L.emit({Ins::EndPhis, 0, in_loop[it.a]});
                 break;
             }
             case Op::BlockEnd:
@@ -159,6 +166,7 @@ bool lower(const std::vector<BlockTerm>& terms, const std::vector<PlanItem>& pla
                 SCtx c = std::move(sctx.back());
                 if (!L.term) L.emit({Ins::Br, c.merge});
                 L.label(c.cont);
+                if (c.kind == Op::LoopBegin) L.emit({Ins::EndValues, 0, {made.begin() + c.made, made.end()}});
                 L.emit({Ins::Br, c.hdr});
                 sctx.pop_back();
                 L.label(c.merge);
@@ -173,6 +181,7 @@ bool lower(const std::vector<BlockTerm>& terms, const std::vector<PlanItem>& pla
                 break;
             }
             case Op::StorePhis:
+                L.emit({Ins::StorePhis, it.a, {it.b}});
                 break;
             case Op::Br:
                 br_to(it.a, it.to_loop, false);
@@ -405,8 +414,12 @@ bool air_walk(const std::vector<BlockTerm>& t, std::mt19937& rng, size_t max_len
     return false;
 }
 
+// doms[b]: the blocks every way to b passes; their values may be read in b.
 std::string run_lowered(const Lowered& L, const std::vector<uint32_t>& decisions, size_t want_len,
-                        std::vector<uint32_t>& trace) {
+                        std::vector<uint32_t>& trace, const std::vector<std::vector<uint32_t>>& doms) {
+    constexpr size_t kEnded = SIZE_MAX;
+    std::vector<size_t> phi(doms.size(), kEnded);                  // block whose edge wrote this block's phis last
+    std::vector<size_t> value(doms.size(), kEnded), last = value;  // when the block's value was made; what it must be
     uint32_t blk = 0, brk = 0;
     size_t pc = 0, di = 0, steps = 0;
     // The entry is the first label the lowering opened (block 0 of the abstract graph is never a label
@@ -418,7 +431,24 @@ std::string run_lowered(const Lowered& L, const std::vector<uint32_t>& decisions
         const Ins& i = L.blocks[blk][pc];
         switch (i.k) {
             case Ins::Exec:
+                if (!trace.empty() && phi[i.a] != trace.back()) return "a phi read something else than its edge wrote";
+                for (uint32_t d : doms[i.a]) {
+                    if (d != i.a && (value[d] == kEnded || value[d] != last[d])) return "a value was gone when it was read";
+                }
                 trace.push_back(i.a);
+                value[i.a] = last[i.a] = trace.size();
+                ++pc;
+                break;
+            case Ins::StorePhis:
+                phi[i.lbls[0]] = i.a;
+                ++pc;
+                break;
+            case Ins::EndPhis:
+                for (uint32_t b : i.lbls) phi[b] = kEnded;
+                ++pc;
+                break;
+            case Ins::EndValues:
+                for (uint32_t b : i.lbls) value[b] = kEnded;
                 ++pc;
                 break;
             case Ins::SetBrk:
@@ -496,6 +526,31 @@ std::vector<std::vector<uint8_t>> natural_loops(const std::vector<BlockTerm>& t)
         }
     }
     return body;
+}
+
+// Per block, the blocks that dominate it (by reachability, as above); none for a block that is never reached.
+std::vector<std::vector<uint32_t>> dominators(const std::vector<BlockTerm>& t) {
+    const uint32_t n = static_cast<uint32_t>(t.size());
+    std::vector<std::vector<uint32_t>> doms(n);
+    std::vector<uint8_t> reach;
+    for (uint32_t cut = n; cut != UINT32_MAX; --cut) {  // n first: nothing cut
+        std::vector<uint8_t> seen(n, 0);
+        std::vector<uint32_t> stk;
+        if (cut != 0) stk.push_back(0), seen[0] = 1;
+        while (!stk.empty()) {
+            const uint32_t x = stk.back();
+            stk.pop_back();
+            for (uint32_t s : t[x].succ) {
+                if (s != cut && !seen[s]) seen[s] = 1, stk.push_back(s);
+            }
+        }
+        if (cut == n) reach = seen;
+        else
+            for (uint32_t b = 0; b < n; ++b) {
+                if (reach[b] && !seen[b]) doms[b].push_back(cut);
+            }
+    }
+    return doms;
 }
 
 // Code after a loop must not be emitted inside it: every Code(x) must lie in the body of each open loop.
@@ -585,10 +640,11 @@ int main(int argc, char** argv) {
             ++failed;
             continue;
         }
+        const std::vector<std::vector<uint32_t>> doms = dominators(terms);
         for (uint32_t run = 0; run < 8; ++run) {
             std::vector<uint32_t> want, got, dec;
             air_walk(terms, rng, 400, want, dec);
-            const std::string e = run_lowered(L, dec, want.size(), got);
+            const std::string e = run_lowered(L, dec, want.size(), got, doms);
             if (!e.empty() || got != want) {
                 std::printf("iter %u run %u: MISMATCH (%s)\n  cfg:", iter, run, e.c_str());
                 for (uint32_t b = 0; b < n; ++b) {

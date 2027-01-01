@@ -19,6 +19,7 @@ extern "C" void* compat_fw_str_append_format(void*, const char*, void*, ...);
 extern "C" void* compat_fw_dict_with_objects_and_keys(void*, const char*, void*, ...);
 extern "C" void* compat_fw_dict_init_with_objects_and_keys(void*, const char*, void*, ...);
 extern "C" void* compat_fw_arr_with_objects(void*, const char*, void*, ...);
+extern "C" void* compat_fw_arr_init_with_objects(void*, const char*, void*, ...);
 extern "C" void* compat_fw_predicate_with_format(void*, const char*, void*, ...);
 extern "C" void compat_fw_exc_raise_format(void*, const char*, void*, void*, ...);
 extern "C" void compat_fw_nslog(void*, ...);
@@ -38,6 +39,7 @@ __asm__(".text\n"
         UE4_FW_VA_STUB(compat_fw_dict_with_objects_and_keys, x3)
         UE4_FW_VA_STUB(compat_fw_dict_init_with_objects_and_keys, x3)
         UE4_FW_VA_STUB(compat_fw_arr_with_objects, x3)
+        UE4_FW_VA_STUB(compat_fw_arr_init_with_objects, x3)
         UE4_FW_VA_STUB(compat_fw_predicate_with_format, x3)
         UE4_FW_VA_STUB(compat_fw_exc_raise_format, x4)
         UE4_FW_VA_STUB(compat_fw_nslog, x1)
@@ -525,18 +527,19 @@ CFDictObj* new_dict(objc::ObjcClass* cls = nullptr) {
 // A container a creator made for the game: an NSMutableArray / NSMutableDictionary itself retains its values (and
 // those added later, make_owning_*), and since 0.3.8 so does an NSArray / NSDictionary ([NSArray arrayWithObjects:],
 // @[...], @{...}: the game drops its own references after making one). Subclasses keep the old behaviour.
+// With the pool's rules on every such container owns: the values may be the pool's alone.
 // at_plus_0: a creator whose name promises no reference (+arrayWithArray:, -allValues). It has always handed one out, which
-// stays for good; in an ARC program the pool has it (objc::autorelease_made).
+// stays for good; in an ARC program and by the pool's rules the pool has it (objc::autorelease_made).
 template <typename T>
 T* own_if_mutable(T* r);
 template <typename T>
 T* at_plus_0(T* r) {
     own_if_mutable(r);
-    if (r && objc::arc_program()) objc::autorelease_made(r);
+    if (r && (objc::arc_program() || objc::pool_rules())) objc::autorelease_made(r);
     return r;
 }
-// An empty array for objects made on the spot, each put in with the +1 it has. In an ARC program that reference is the
-// array's and the array is the pool's; elsewhere both stay, as they always have.
+// An empty array for objects made on the spot, each put in with the +1 it has. In an ARC program and by the pool's rules
+// that reference is the array's and the array is the pool's; elsewhere both stay, as they always have.
 CFArrayObj* array_of_made() {
     auto* const a = new_array();
     if (!objc::fresh_objects_freed()) return a;
@@ -547,9 +550,9 @@ CFArrayObj* array_of_made() {
 template <typename T>
 T* own_if_mutable(T* r) {
     if constexpr (std::is_same_v<T, CFArrayObj>) {
-        if (r && (r->isa == g_cls_nsmutable_array || r->isa == g_cls_nsarray)) make_owning_array(r);
+        if (r && (r->isa == g_cls_nsmutable_array || r->isa == g_cls_nsarray || objc::pool_rules())) make_owning_array(r);
     } else {
-        if (r && (r->isa == g_cls_nsmutable_dict || r->isa == g_cls_nsdict)) make_owning_dict(r);
+        if (r && (r->isa == g_cls_nsmutable_dict || r->isa == g_cls_nsdict || objc::pool_rules())) make_owning_dict(r);
     }
     return r;
 }
@@ -559,6 +562,31 @@ CFNumberObj* new_number(int64_t i, double f, bool is_float) {
     n->f64 = f;
     n->is_float = is_float;
     return n;
+}
+// What +numberWith... hands out. A Mac keeps nearly every whole number in the pointer itself; the small ones, which a
+// program asks for all the time, are one object each here, for the whole run.
+void* made_number(objc::ObjcClass* cls, int64_t i, double f, bool is_float) {
+    const bool plain = !cls || cls == g_cls_nsnumber;
+    constexpr int64_t kFrom = -1, kTo = 1024;
+    if (plain && !is_float && i >= kFrom && i < kTo && objc::pool_rules()) {
+        static std::atomic<CFNumberObj*> s_small[kTo - kFrom];
+        std::atomic<CFNumberObj*>& slot = s_small[i - kFrom];
+        if (CFNumberObj* const n = slot.load(std::memory_order_acquire)) return n;
+        CFNumberObj* const n = new_number(i, f, false);
+        objc::make_immortal(n);
+        CFNumberObj* first = nullptr;
+        return slot.compare_exchange_strong(first, n, std::memory_order_acq_rel) ? n : first;
+    }
+    CFNumberObj* n = nullptr;
+    if (plain) {
+        n = new_number(i, f, is_float);
+    } else {
+        n = static_cast<CFNumberObj*>(objc::alloc_object(cls, sizeof(CFNumberObj)));
+        n->i64 = i;
+        n->f64 = f;
+        n->is_float = is_float;
+    }
+    return literal(n);
 }
 // The key object of a stored dictionary key: strings, numbers and data (kept as their contents, see cf_dictionary_key)
 // are made again, +1 (key_is_made); any other is the object the dictionary holds.
@@ -695,12 +723,18 @@ void* make_error(void* domain, int64_t code, void* user_info) {
     set_error_info(e, domain, code, user_info);
     return e;
 }
+// An error (+1) with a userInfo made for it (+1, its values too): both are the error's from here on.
+void* error_with(void* domain, int64_t code, CFDictObj* info) {
+    void* const e = make_error(domain, code, takes_over(info));
+    ns_value_release(info);
+    return e;
+}
 void set_error_out(void** error_out, int darwin_errno, const std::string& what) {
     if (!error_out) return;
     static void* s_posix = make_nsstring("NSPOSIXErrorDomain");
     auto* info = new_dict();
     info->kv["NSLocalizedDescription"] = make_nsstring(what);
-    *error_out = make_error(s_posix, darwin_errno, info);
+    *error_out = plus_0(error_with(s_posix, darwin_errno, info));
 }
 // A file operation's error as Foundation's NSFileManager / NSURL give it: NSCocoaErrorDomain with the file codes (4 / 260
 // no such file, 513 / 257 no permission, 516 exists, 640 disk full, 512 / 256 other; `writing`: the first of each
@@ -722,7 +756,7 @@ void set_file_error_out(void** error_out, int err, bool writing, const std::stri
     auto* info = new_dict();
     info->kv["NSLocalizedDescription"] = make_nsstring(what);
     info->kv["NSUnderlyingError"] = make_error(s_posix, err, nullptr);
-    *error_out = make_error(&g_cocoa_err, code, info);
+    *error_out = plus_0(error_with(&g_cocoa_err, code, info));
 }
 
 // The top-level string values of a binary property list (frameworks_app_extra.inl, next to BinaryPlist).
@@ -1196,8 +1230,23 @@ CFStringObj* make_string_of_class(const void* cls, const std::string& s) {
 bool is_mutable_string(void* self) { return self && static_cast<objc::ObjcObject*>(self)->isa == g_cls_nsmutablestring; }
 }  // namespace
 
+namespace {
+// The object of an address written out (+1): a file's is kept as the path it names.
+void* new_url(objc::ObjcClass* cls, std::string t) {
+    if (t.rfind("file://", 0) == 0) {
+        t = percent_decoded(t).substr(7);
+        if (t.rfind("localhost/", 0) == 0) t.erase(0, 9);  // the old way to write it: file://localhost/Users/...
+    }
+    auto* u = static_cast<CFStringObj*>(objc::alloc_object(cls ? cls : g_cls_nsurl, sizeof(CFStringObj)));
+    new (&u->utf8) std::string(std::move(t));
+    objc::set_object_dtor(u, &cf_string_obj_dtor);
+    return u;
+}
+}  // namespace
+
 extern "C" void* compat_fw_str_with_format_impl(void* cls, objc::SEL, void* fmt, const uint64_t* va) {
-    return objc::autorelease_owed(make_string_of_class(cls, ns_format(cf_string_utf8(fmt).c_str(), va)));
+    const std::string text = ns_format(cf_string_utf8(fmt).c_str(), va);
+    return cls == g_cls_nsstring ? owed_string(text) : objc::autorelease_owed(make_string_of_class(cls, text));
 }
 // CFStringCreateWithFormat(allocator, formatOptions, format, ...): the caller owns the string.
 extern "C" void* compat_fw_cf_str_with_format_impl(void*, void*, void* fmt, const uint64_t* va) {
@@ -1226,7 +1275,7 @@ extern "C" void* compat_fw_str_init_with_format_impl(void* self, objc::SEL, void
     return str_init(self, ns_format(cf_string_utf8(fmt).c_str(), va));
 }
 extern "C" void* compat_fw_str_append_format_impl(void* self, objc::SEL, void* fmt, const uint64_t* va) {
-    return make_nsstring(cf_string_utf8(self) + ns_format(cf_string_utf8(fmt).c_str(), va));
+    return made_string(cf_string_utf8(self) + ns_format(cf_string_utf8(fmt).c_str(), va));
 }
 namespace {
 // The pairs of ...WithObjectsAndKeys: (object, key, object, key, ..., nil): `first` is the first object, `va` the
@@ -1245,7 +1294,7 @@ void dict_fill_objects_and_keys(CFDictObj* d, void* first, const uint64_t* va) {
 extern "C" void* compat_fw_dict_with_objects_and_keys_impl(void* cls, objc::SEL, void* first, const uint64_t* va) {
     auto* d = new_dict(static_cast<objc::ObjcClass*>(cls));
     dict_fill_objects_and_keys(d, first, va);
-    return own_if_mutable(d);
+    return plus_0(own_if_mutable(d));
 }
 // -[NSDictionary / NSMutableDictionary initWithObjectsAndKeys:] on a fresh object from +alloc. Unity 6's movie reader
 // builds the output settings of a sound track with it: [[NSMutableDictionary alloc] initWithObjectsAndKeys:
@@ -1262,9 +1311,18 @@ extern "C" void* compat_fw_dict_init_with_objects_and_keys_impl(void* self, objc
 }
 extern "C" void* compat_fw_arr_with_objects_impl(void* cls, objc::SEL, void* first, const uint64_t* va) {
     auto* a = new_array(static_cast<objc::ObjcClass*>(cls));
-    if (!first) return own_if_mutable(a);
+    if (!first) return plus_0(own_if_mutable(a));
     a->items.push_back(first);
     for (size_t i = 0; i < 4096 && va[i]; ++i) a->items.push_back(reinterpret_cast<void*>(va[i]));
+    return plus_0(own_if_mutable(a));
+}
+// -[NSArray / NSMutableArray initWithObjects:] on a fresh object from +alloc.
+extern "C" void* compat_fw_arr_init_with_objects_impl(void* self, objc::SEL, void* first, const uint64_t* va) {
+    auto* a = static_cast<CFArrayObj*>(self);
+    if (!a) return nullptr;
+    nsarr_init(a, nullptr);
+    if (first) a->items.push_back(first);
+    for (size_t i = 0; first && i < 4096 && va[i]; ++i) a->items.push_back(reinterpret_cast<void*>(va[i]));
     return own_if_mutable(a);
 }
 struct PredicateObj : objc::ObjcObject {
@@ -1520,7 +1578,7 @@ void register_text_input(loader::SymbolResolver& resolver) {
         void* r = g_first_responder.load(std::memory_order_acquire);
         return text_context_for(r ? r : g_event_view.load(std::memory_order_acquire));
     });
-    CM(c, "localizedNameForInputSource:", +[](ObjcClass*, SEL, void*) -> void* { return make_nsstring("U.S."); });
+    CM(c, "localizedNameForInputSource:", +[](ObjcClass*, SEL, void*) -> void* { return stored_text("U.S."); });
 
     if (ObjcClass* view = objc::lookup_class("NSView")) {
         // A view that is a text input client has a context (AppKit: NSView's -inputContext is non-nil only for
@@ -1556,9 +1614,9 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     M(nsobj, "description", +[](ObjcObject* self, SEL) -> void* {
         char b[160];
         std::snprintf(b, sizeof(b), "<%s: %p>", objc_class_name(self), self);
-        return make_nsstring(b);
+        return made_string(b);
     });
-    M(nsobj, "debugDescription", +[](ObjcObject* self, SEL) -> void* { return make_nsstring(ns_describe(self)); });
+    M(nsobj, "debugDescription", +[](ObjcObject* self, SEL) -> void* { return made_string(ns_describe(self)); });
     // -copy is -copyWithZone:nil (NSObject). A class without it is immutable here: the same object, retained.
     M(nsobj, "copy", +[](ObjcObject* self, SEL) -> void* {
         if (fw_responds(self, "copyWithZone:")) return fw_msg(self, "copyWithZone:", static_cast<void*>(nullptr));
@@ -1621,10 +1679,8 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         return make_string_of_class(g_cls_nsmutablestring, cf_string_utf8(self));
     });
     M(s, "precomposedStringWithCanonicalMapping", +[](void* self, SEL) -> void* { return self; });
-    CM(s, "string", +[](ObjcClass*, SEL) -> void* { return objc::autorelease_owed(make_nsstring("")); });
-    CM(s, "stringWithString:", +[](ObjcClass*, SEL, void* o) -> void* {
-        return objc::autorelease_owed(make_nsstring(cf_string_utf8(o)));
-    });
+    CM(s, "string", +[](ObjcClass*, SEL) -> void* { return owed_string(""); });
+    CM(s, "stringWithString:", +[](ObjcClass*, SEL, void* o) -> void* { return owed_string(cf_string_utf8(o)); });
     CM(s, "stringWithFormat:", &compat_fw_str_with_format);
     // --- NSMutableString (Project Zomboid's JavaAppLauncher, 0.2.42: the class was unresolved and
     // +stringWithFormat: answered nil). Same storage as NSString (UTF-8 in CFStringObj); ranges and indexes are UTF-16
@@ -1881,7 +1937,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             const char* home = std::getenv("HOME");
             t = std::string(home ? home : "/Users/player") + t.substr(1);
         }
-        return make_nsstring(t);
+        return made_string(t);
     });
     M(s, "stringByStandardizingPath", +[](void* self, SEL) -> void* {
         // Collapses "//", "/./" and "x/.." the way -stringByStandardizingPath does for absolute paths.
@@ -1902,12 +1958,12 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         }
         std::string out = (!t.empty() && t[0] == '/') ? "/" : "";
         for (size_t i = 0; i < parts.size(); ++i) out += (i ? "/" : "") + parts[i];
-        return make_nsstring(out.empty() ? t : out);
+        return made_string(out.empty() ? t : out);
     });
-    M(s, "stringByResolvingSymlinksInPath", +[](void* self, SEL) -> void* { return make_nsstring(cf_string_utf8(self)); });
+    M(s, "stringByResolvingSymlinksInPath", +[](void* self, SEL) -> void* { return made_string(cf_string_utf8(self)); });
     M(s, "pathComponents", +[](void* self, SEL) -> void* {
         const std::string t = cf_string_utf8(self);
-        auto* a = new_array();
+        auto* a = array_of_made();
         if (!t.empty() && t[0] == '/') a->items.push_back(make_nsstring("/"));
         size_t pos = 0;
         while (pos < t.size()) {
@@ -1919,17 +1975,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         return a;
     });
     M(s, "stringByRemovingPercentEncoding", +[](void* self, SEL) -> void* {
-        const std::string t = cf_string_utf8(self);
-        std::string out;
-        for (size_t i = 0; i < t.size(); ++i) {
-            if (t[i] == '%' && i + 2 < t.size() && std::isxdigit(uint8_t(t[i + 1])) && std::isxdigit(uint8_t(t[i + 2]))) {
-                out += static_cast<char>(std::strtol(t.substr(i + 1, 2).c_str(), nullptr, 16));
-                i += 2;
-            } else {
-                out += t[i];
-            }
-        }
-        return make_nsstring(out);
+        return made_string(percent_decoded(cf_string_utf8(self)));
     });
     M(s, "stringByAddingPercentEncodingWithAllowedCharacters:", +[](void* self, SEL, void* allowed) -> void* {
         // The bytes of the UTF-8 form outside the set are escaped. A set of ours (NSCharacterSet +URL...AllowedCharacterSet)
@@ -1946,7 +1992,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
                 out += b;
             }
         }
-        return make_nsstring(out);
+        return made_string(out);
     });
     // The older form, with RFC 2396's set: everything a URL cannot hold is escaped, '%' and '#' too (Unity's movie player
     // makes the URL of a clip with it; unanswered, the URL was nil). The bytes are those of the encoding asked for.
@@ -1963,7 +2009,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
                 out += b;
             }
         }
-        return make_nsstring(out);
+        return made_string(out);
     });
     M(s, "dataUsingEncoding:", +[](void* self, SEL, uint64_t enc) -> void* {
         std::string out;
@@ -1986,15 +2032,15 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     // --- NSNumber ------------------------------------------------------------------------------------------------
     ObjcClass* n = g_cls_nsnumber;
     CM(n, "numberWithBool:", +[](ObjcClass*, SEL, bool v) -> void* { return v ? g_cf_boolean_true_ptr : g_cf_boolean_false_ptr; });
-    CM(n, "numberWithLong:", +[](ObjcClass*, SEL, int64_t v) -> void* { return literal(new_number(v, double(v), false)); });
-    CM(n, "numberWithLongLong:", +[](ObjcClass*, SEL, int64_t v) -> void* { return literal(new_number(v, double(v), false)); });
-    CM(n, "numberWithUnsignedLong:", +[](ObjcClass*, SEL, uint64_t v) -> void* { return literal(new_number(int64_t(v), double(v), false)); });
-    CM(n, "numberWithUnsignedLongLong:", +[](ObjcClass*, SEL, uint64_t v) -> void* { return literal(new_number(int64_t(v), double(v), false)); });
-    CM(n, "numberWithUnsignedInteger:", +[](ObjcClass*, SEL, uint64_t v) -> void* { return literal(new_number(int64_t(v), double(v), false)); });
-    CM(n, "numberWithShort:", +[](ObjcClass*, SEL, int16_t v) -> void* { return literal(new_number(v, double(v), false)); });
-    CM(n, "numberWithChar:", +[](ObjcClass*, SEL, int8_t v) -> void* { return literal(new_number(v, double(v), false)); });
-    CM(n, "numberWithFloat:", +[](ObjcClass*, SEL, float v) -> void* { return literal(new_number(int64_t(v), double(v), true)); });
-    CM(n, "numberWithDouble:", +[](ObjcClass*, SEL, double v) -> void* { return literal(new_number(int64_t(v), v, true)); });
+    CM(n, "numberWithLong:", +[](ObjcClass* c, SEL, int64_t v) -> void* { return made_number(c, v, double(v), false); });
+    CM(n, "numberWithLongLong:", +[](ObjcClass* c, SEL, int64_t v) -> void* { return made_number(c, v, double(v), false); });
+    CM(n, "numberWithUnsignedLong:", +[](ObjcClass* c, SEL, uint64_t v) -> void* { return made_number(c, int64_t(v), double(v), false); });
+    CM(n, "numberWithUnsignedLongLong:", +[](ObjcClass* c, SEL, uint64_t v) -> void* { return made_number(c, int64_t(v), double(v), false); });
+    CM(n, "numberWithUnsignedInteger:", +[](ObjcClass* c, SEL, uint64_t v) -> void* { return made_number(c, int64_t(v), double(v), false); });
+    CM(n, "numberWithShort:", +[](ObjcClass* c, SEL, int16_t v) -> void* { return made_number(c, v, double(v), false); });
+    CM(n, "numberWithChar:", +[](ObjcClass* c, SEL, int8_t v) -> void* { return made_number(c, v, double(v), false); });
+    CM(n, "numberWithFloat:", +[](ObjcClass* c, SEL, float v) -> void* { return made_number(c, int64_t(v), double(v), true); });
+    CM(n, "numberWithDouble:", +[](ObjcClass* c, SEL, double v) -> void* { return made_number(c, int64_t(v), v, true); });
     static void* (*const init_num)(CFNumberObj*, int64_t, double, bool) =
         +[](CFNumberObj* x, int64_t i, double f, bool is_float) -> void* {
             if (!x) return nullptr;
@@ -2042,8 +2088,8 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         return x.f < y.f ? -1 : (x.f > y.f ? 1 : 0);
     });
     M(n, "hash", +[](void* self, SEL) -> uint64_t { return std::hash<std::string>{}(cf_dictionary_key(self)); });
-    M(n, "stringValue", +[](void* self, SEL) -> void* { return make_nsstring(ns_describe(self)); });
-    M(n, "description", +[](void* self, SEL) -> void* { return make_nsstring(ns_describe(self)); });
+    M(n, "stringValue", +[](void* self, SEL) -> void* { return made_string(ns_describe(self)); });
+    M(n, "description", +[](void* self, SEL) -> void* { return made_string(ns_describe(self)); });
 
     // --- NSArray / NSMutableArray --------------------------------------------------------------------------------
     ObjcClass* a = g_cls_nsarray;
@@ -2054,6 +2100,8 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     });
     CM(a, "arrayWithObjects:", &compat_fw_arr_with_objects);
     nil_ended(&compat_fw_arr_with_objects);
+    M(a, "initWithObjects:", &compat_fw_arr_init_with_objects);
+    nil_ended(&compat_fw_arr_init_with_objects);
     CM(a, "arrayWithObjects:count:", +[](ObjcClass* c, SEL, void* const* objs, uint64_t cnt) -> void* {
         auto* r = new_array(c);
         for (uint64_t i = 0; objs && i < cnt; ++i) if (objs[i]) r->items.push_back(objs[i]);
@@ -2111,7 +2159,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         for (size_t i = 0; i < self->items.size(); ++i) if (!objects_equal(self->items[i], o->items[i])) return false;
         return true;
     });
-    M(a, "description", +[](void* self, SEL) -> void* { return make_nsstring(ns_describe(self)); });
+    M(a, "description", +[](void* self, SEL) -> void* { return made_string(ns_describe(self)); });
     // Membership by -isEqual: as in Foundation (strings by text). FCocoaRunLoopSource::Process keeps a task when its
     // run-mode array contains the current mode, a fresh string from CFRunLoopCopyCurrentMode: by address no
     // main-thread call ever ran and the game thread waited forever (run 0.1.6).
@@ -2164,13 +2212,13 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         auto* r = new_array();
         if (self) r->items = self->items;
         sort_items(r->items, cmp);
-        return own_if_mutable(r);
+        return plus_0(own_if_mutable(r));
     });
     M(a, "sortedArrayWithOptions:usingComparator:", +[](CFArrayObj* self, SEL, uint64_t, void* cmp) -> void* {
         auto* r = new_array();
         if (self) r->items = self->items;
         sort_items(r->items, cmp);
-        return own_if_mutable(r);
+        return plus_0(own_if_mutable(r));
     });
     ObjcClass* ma = g_cls_nsmutable_array;
     M(ma, "sortUsingComparator:", +[](CFArrayObj* self, SEL, void* cmp) {
@@ -2330,7 +2378,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     });
     M(fm, "currentDirectoryPath", +[](void*, SEL) -> void* {
         char b[4096];
-        return make_nsstring(::getcwd(b, sizeof(b)) ? b : "/");
+        return made_string(::getcwd(b, sizeof(b)) ? b : "/");
     });
     M(fm, "changeCurrentDirectoryPath:", +[](void*, SEL, void* p) -> bool {
         const std::string target = darwin::remap_darwin_path(host_path(p).c_str());
@@ -2364,9 +2412,9 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         }
     };
     M(fm, "URLsForDirectory:inDomains:", +[](void*, SEL, uint64_t dir, uint64_t domains) -> void* {
-        auto* r = new_array();
+        auto* r = array_of_made();
         const std::string path = user_dir(dir);
-        r->items.push_back(nsurl_fileURLWithPath(g_cls_nsurl, nullptr, make_nsstring(path)));
+        r->items.push_back(file_url_of(path));
         static std::atomic<int> logged{0};
         if (logged.fetch_add(1) < 16)
             MLR_LOGI(kTag, "-[NSFileManager URLsForDirectory:%llu inDomains:0x%llx] -> '%s'",
@@ -2382,7 +2430,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
               set_file_error_out(err, *darwin::darwin_errno_ptr(), true, "cannot create " + path);
               return nullptr;
           }
-          return nsurl_fileURLWithPath(g_cls_nsurl, nullptr, make_nsstring(path));
+          return plus_0(file_url_of(path));
       });
     M(fm, "fileSystemRepresentationWithPath:", +[](void*, SEL, void* p) -> const char* {
         // An autoreleased C string in Foundation; kept for the run here (few calls).
@@ -2407,13 +2455,13 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         auto* d = new_dict();
         d->kv["NSFileSystemSize"] = new_number(static_cast<int64_t>(total), static_cast<double>(total), false);
         d->kv["NSFileSystemFreeSize"] = new_number(static_cast<int64_t>(avail), static_cast<double>(avail), false);
-        return objc::autorelease_object(d);
+        return objc::autorelease_object(takes_over(d));
     });
 
     // --- NSProcessInfo ---------------------------------------------------------------------------------------------
     ObjcClass* pi = g_cls_nsprocessinfo;
     M(pi, "arguments", +[](void*, SEL) -> void* {
-        auto* r = new_array();
+        auto* r = array_of_made();
         r->items.push_back(make_nsstring(g_bundle_dir + "/Contents/MacOS/" + g_executable_name));
         return r;
     });
@@ -2424,24 +2472,26 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         return objc::alloc_object(objc::lookup_class("NSObject"), sizeof(ObjcObject));
     });
     M(pi, "endActivity:", +[](void*, SEL, void*) {});
-    M(pi, "processName", +[](void*, SEL) -> void* { return make_nsstring(g_executable_name); });
+    M(pi, "processName", +[](void*, SEL) -> void* { return stored_text(g_executable_name); });
     M(pi, "processIdentifier", +[](void*, SEL) -> int { return ::getpid(); });
-    M(pi, "hostName", +[](void*, SEL) -> void* { return make_nsstring("localhost"); });
+    M(pi, "hostName", +[](void*, SEL) -> void* { return stored_text("localhost"); });
     M(pi, "globallyUniqueString", +[](void*, SEL) -> void* {
         static std::atomic<uint64_t> s_n{0};
         char b[96];
         std::snprintf(b, sizeof(b), "LOPORT-%d-%llu-%llu", ::getpid(),
                       static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count()),
                       static_cast<unsigned long long>(s_n.fetch_add(1)));
-        return make_nsstring(b);
+        return made_string(b);
     });
     M(pi, "environment", +[](void*, SEL) -> void* {
         auto* r = new_dict();
         for (char** e = environ; e && *e; ++e) {
             const char* eq = std::strchr(*e, '=');
-            if (eq) r->kv[std::string(*e, static_cast<size_t>(eq - *e))] = make_nsstring(eq + 1);
+            if (!eq) continue;
+            void*& value = r->kv[std::string(*e, static_cast<size_t>(eq - *e))];
+            ns_value_release(std::exchange(value, make_nsstring(eq + 1)));  // a name that is there twice
         }
-        return r;
+        return plus_0(takes_over(r));
     });
     M(pi, "isLowPowerModeEnabled", +[](void*, SEL) -> bool { return false; });
     M(pi, "thermalState", +[](void*, SEL) -> int64_t { return 0; });
@@ -2459,7 +2509,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     ObjcClass* er = g_cls_nserror;
     objc::set_storage_class(er, {"domain", "code", "userInfo"});
     CM(er, "errorWithDomain:code:userInfo:", +[](ObjcClass*, SEL, void* dom, int64_t code, void* info) -> void* {
-        return make_error(dom, code, info);
+        return plus_0(make_error(dom, code, info));
     });
     M(er, "initWithDomain:code:userInfo:", +[](void* self, SEL, void* dom, int64_t code, void* info) -> void* {
         if (self) set_error_info(static_cast<ObjcObject*>(self), dom, code, info);
@@ -2496,7 +2546,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         char b[256];
         std::snprintf(b, sizeof(b), "The operation couldn't be completed. (%s error %lld.)",
                       cf_string_utf8(info.domain).c_str(), static_cast<long long>(info.code));
-        return make_nsstring(b);
+        return made_string(b);
     });
     for (const char* sel : {"localizedFailureReason", "localizedRecoverySuggestion", "localizedRecoveryOptions"}) {
         M(er, sel, +[](void*, SEL) -> void* { return nullptr; });
@@ -2505,34 +2555,23 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     // --- NSURL -----------------------------------------------------------------------------------------------------
     ObjcClass* url = g_cls_nsurl;
     CM(url, "fileURLWithPath:isDirectory:", +[](ObjcClass* c, SEL, void* p, bool) -> void* {
-        return nsurl_fileURLWithPath(c, nullptr, p);
+        return plus_0(nsurl_fileURLWithPath(c, nullptr, p));
     });
-    CM(url, "URLWithString:", +[](ObjcClass* c, SEL, void* str) -> void* {
-        std::string t = cf_string_utf8(str);
-        if (t.rfind("file://", 0) == 0) {  // kept as the path it names
-            if (void* plain = fw_msg(str, "stringByRemovingPercentEncoding")) t = cf_string_utf8(plain);
-            t = t.substr(7);
-            if (t.rfind("localhost/", 0) == 0) t.erase(0, 9);  // the old way to write it: file://localhost/Users/...
-        }
-        auto* u = static_cast<CFStringObj*>(objc::alloc_object(c ? c : g_cls_nsurl, sizeof(CFStringObj)));
-        new (&u->utf8) std::string(t);
-        objc::set_object_dtor(u, &cf_string_obj_dtor);
-        return u;
-    });
+    CM(url, "URLWithString:", +[](ObjcClass* c, SEL, void* str) -> void* { return plus_0(new_url(c, cf_string_utf8(str))); });
     M(url, "absoluteString", +[](CFStringObj* self, SEL) -> void* {
         if (!self) return nullptr;
         const std::string& t = self->utf8;
-        return make_nsstring(t.find("://") == std::string::npos ? "file://" + t : t);
+        return made_string(t.find("://") == std::string::npos ? "file://" + t : t);
     });
     M(url, "scheme", +[](CFStringObj* self, SEL) -> void* {
         if (!self) return nullptr;
         const auto at = self->utf8.find("://");
-        return make_nsstring(at == std::string::npos ? std::string("file") : self->utf8.substr(0, at));
+        return made_string(at == std::string::npos ? std::string("file") : self->utf8.substr(0, at));
     });
     M(url, "resourceSpecifier", +[](CFStringObj* self, SEL) -> void* {
         if (!self) return nullptr;
         const auto at = self->utf8.find(':');
-        return make_nsstring(at == std::string::npos ? ("//" + self->utf8) : self->utf8.substr(at + 1));
+        return made_string(at == std::string::npos ? ("//" + self->utf8) : self->utf8.substr(at + 1));
     });
     M(url, "isFileURL", +[](CFStringObj* self, SEL) -> bool { return self && self->utf8.find("://") == std::string::npos; });
     M(url, "hasDirectoryPath", +[](void* self, SEL) -> bool { return cf_string_utf8(fw_msg(self, "path")).ends_with('/'); });
@@ -2546,9 +2585,9 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             auto* u = static_cast<CFStringObj*>(objc::alloc_object(g_cls_nsurl, sizeof(CFStringObj)));
             new (&u->utf8) std::string(t);
             objc::set_object_dtor(u, &cf_string_obj_dtor);
-            return u;
+            return plus_0(u);
         }
-        return make_nsstring(t);
+        return plus_0(make_nsstring(t));
     };
     static std::string (*const join_path)(std::string, std::string) = +[](std::string a, std::string b) -> std::string {
         while (a.size() > 1 && a.back() == '/') a.pop_back();
@@ -2595,7 +2634,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
                                 "absoluteURL", "fileReferenceURL", "filePathURL"}) {
             M(c, sel, +[](void* self, SEL) -> void* { return self; });
         }
-        M(c, "relativePath", +[](void* self, SEL) -> void* { return self ? make_nsstring(cf_string_utf8(self)) : nullptr; });
+        M(c, "relativePath", +[](void* self, SEL) -> void* { return self ? made_string(cf_string_utf8(self)) : nullptr; });
         M(c, "getFileSystemRepresentation:maxLength:", +[](void* self, SEL, char* buf, uint64_t max) -> bool {
             if (!self || !buf || max == 0) return false;
             const std::string t = host_path(self);
@@ -2619,13 +2658,13 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     M(g_cls_nsstring, "absoluteString", +[](void* self, SEL) -> void* {
         if (!self) return nullptr;
         const std::string t = cf_string_utf8(self);
-        return make_nsstring(t.find("://") == std::string::npos ? "file://" + t : t);
+        return made_string(t.find("://") == std::string::npos ? "file://" + t : t);
     });
 
     // --- NSBundle ------------------------------------------------------------------------------------------------
     if (ObjcClass* b = objc::lookup_class("NSBundle")) {
-        M(b, "bundleURL", +[](void* self, SEL) -> void* { return nsurl_fileURLWithPath(g_cls_nsurl, nullptr, fw_msg(self, "bundlePath")); });
-        M(b, "executableURL", +[](void* self, SEL) -> void* { return nsurl_fileURLWithPath(g_cls_nsurl, nullptr, fw_msg(self, "executablePath")); });
+        M(b, "bundleURL", +[](void* self, SEL) -> void* { return plus_0(nsurl_fileURLWithPath(g_cls_nsurl, nullptr, fw_msg(self, "bundlePath"))); });
+        M(b, "executableURL", +[](void* self, SEL) -> void* { return plus_0(nsurl_fileURLWithPath(g_cls_nsurl, nullptr, fw_msg(self, "executablePath"))); });
         // -appStoreReceiptURL: <bundle>/Contents/_MASReceipt/receipt, the place macOS gives whether or not the file is
         // there. A Mac App Store game reads and checks the receipt itself; Resident Evil Village (App Store) got nil
         // here (an unimplemented selector) and quit with exit(173), "no valid receipt" (0.3.21 log from a Galaxy S26).
@@ -2646,7 +2685,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
                              "quits (exit 173)", path.c_str());
                 }
             });
-            return nsurl_fileURLWithPath(g_cls_nsurl, nullptr, make_nsstring(path));
+            return plus_0(file_url_of(path));
         });
         M(b, "localizedStringForKey:value:table:", +[](void*, SEL, void* key, void* value, void*) -> void* {
             return (value && !cf_string_utf8(value).empty()) ? value : key;
@@ -2759,19 +2798,19 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         });
         {
             ObjcClass* db = s_disk_bundle;
-            M(db, "bundlePath", +[](DiskBundleObj* self, SEL) -> void* { return make_nsstring(self->path); });
+            M(db, "bundlePath", +[](DiskBundleObj* self, SEL) -> void* { return stored_text(self->path); });
             M(db, "resourcePath", +[](DiskBundleObj* self, SEL) -> void* {
-                return make_nsstring(self->contents == self->path ? self->path : self->contents + "/Resources");
+                return stored_text(self->contents == self->path ? self->path : self->contents + "/Resources");
             });
-            M(db, "builtInPlugInsPath", +[](DiskBundleObj* self, SEL) -> void* { return make_nsstring(self->contents + "/PlugIns"); });
+            M(db, "builtInPlugInsPath", +[](DiskBundleObj* self, SEL) -> void* { return stored_text(self->contents + "/PlugIns"); });
             M(db, "executablePath", +[](DiskBundleObj* self, SEL) -> void* {
                 const std::string name = cf_info_string(self->info, "CFBundleExecutable");
                 if (name.empty()) return nullptr;
-                return make_nsstring(self->contents == self->path ? self->path + "/" + name : self->contents + "/MacOS/" + name);
+                return stored_text(self->contents == self->path ? self->path + "/" + name : self->contents + "/MacOS/" + name);
             });
             M(db, "bundleIdentifier", +[](DiskBundleObj* self, SEL) -> void* {
                 const std::string id = cf_info_string(self->info, "CFBundleIdentifier");
-                return id.empty() ? nullptr : make_nsstring(id);
+                return id.empty() ? nullptr : stored_text(id);
             });
             M(db, "objectForInfoDictionaryKey:", +[](DiskBundleObj* self, SEL, void* key) -> void* {
                 return nsdict_objectForKey(static_cast<CFDictObj*>(self->info), nullptr, key);
@@ -2789,14 +2828,14 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
                     if (sub && !cf_string_utf8(sub).empty()) dir += "/" + cf_string_utf8(sub);
                     const std::string path = dir + "/" + file;
                     darwin::DarwinStat st{};
-                    return (!file.empty() && darwin_stat(path.c_str(), &st) == 0) ? make_nsstring(path) : nullptr;
+                    return (!file.empty() && darwin_stat(path.c_str(), &st) == 0) ? made_string(path) : nullptr;
                 };
             M(db, "pathForResource:ofType:", +[](DiskBundleObj* self, SEL, void* n, void* t) -> void* { return resource(self, n, t, nullptr); });
             M(db, "pathForResource:ofType:inDirectory:",
               +[](DiskBundleObj* self, SEL, void* n, void* t, void* d) -> void* { return resource(self, n, t, d); });
             M(db, "URLForResource:withExtension:", +[](DiskBundleObj* self, SEL, void* n, void* t) -> void* {
                 void* p = resource(self, n, t, nullptr);
-                return p ? nsurl_fileURLWithPath(g_cls_nsurl, nullptr, p) : nullptr;
+                return p ? plus_0(nsurl_fileURLWithPath(g_cls_nsurl, nullptr, p)) : nullptr;
             });
             // Its code is not loaded through NSBundle: the runtime maps a game's images only through dlopen.
             for (const char* sel : {"load", "loadAndReturnError:", "preflightAndReturnError:"}) {
@@ -2815,25 +2854,25 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             M(fb, sel, +[](FrameworkBundleObj*, SEL) -> bool { return true; });
         }
         M(fb, "unload", +[](FrameworkBundleObj*, SEL) -> bool { return false; });
-        M(fb, "bundlePath", +[](FrameworkBundleObj* self, SEL) -> void* { return make_nsstring(self->path); });
+        M(fb, "bundlePath", +[](FrameworkBundleObj* self, SEL) -> void* { return stored_text(self->path); });
         M(fb, "resourcePath", +[](FrameworkBundleObj* self, SEL) -> void* {
-            return make_nsstring(self->path + "/Versions/A/Resources");
+            return stored_text(self->path + "/Versions/A/Resources");
         });
         M(fb, "executablePath", +[](FrameworkBundleObj* self, SEL) -> void* {
-            return make_nsstring(self->path + "/Versions/A/" + self->name);
+            return stored_text(self->path + "/Versions/A/" + self->name);
         });
         M(fb, "bundleIdentifier", +[](FrameworkBundleObj* self, SEL) -> void* {
-            return make_nsstring("com.apple." + self->name);
+            return stored_text("com.apple." + self->name);
         });
         M(fb, "principalClass", +[](FrameworkBundleObj*, SEL) -> void* { return nullptr; });
         M(fb, "classNamed:", +[](FrameworkBundleObj*, SEL, void* n) -> void* {
             return n ? objc::lookup_class(cf_string_utf8(n).c_str()) : nullptr;
         });
-        M(fb, "infoDictionary", +[](FrameworkBundleObj*, SEL) -> void* { return new_dict(); });
+        M(fb, "infoDictionary", +[](FrameworkBundleObj*, SEL) -> void* { return plus_0(new_dict()); });
         M(fb, "objectForInfoDictionaryKey:", +[](FrameworkBundleObj* self, SEL, void* key) -> void* {
             const std::string k = key ? cf_string_utf8(key) : std::string();
-            if (k == "CFBundleIdentifier") return make_nsstring("com.apple." + self->name);
-            if (k == "CFBundleName" || k == "CFBundleExecutable") return make_nsstring(self->name);
+            if (k == "CFBundleIdentifier") return stored_text("com.apple." + self->name);
+            if (k == "CFBundleName" || k == "CFBundleExecutable") return stored_text(self->name);
             MLR_LOGW(kTag, "-[NSBundle(%s) objectForInfoDictionaryKey:'%s']: nil", self->name.c_str(), k.c_str());
             return nullptr;
         });
@@ -2858,11 +2897,11 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     M(loc, "initWithLocaleIdentifier:", +[](void* self, SEL, void*) -> void* { return self; });
     // The phone's language and region (darwin::system_locale: the launcher's MACHLATOR_LOCALE).
     CM(loc, "preferredLanguages", +[](ObjcClass*, SEL) -> void* {
-        auto* r = new_array();
+        auto* r = array_of_made();
         r->items.push_back(make_nsstring(darwin::system_locale().tag));
         return r;
     });
-    M(loc, "localeIdentifier", +[](void*, SEL) -> void* { return make_nsstring(darwin::system_locale().identifier); });
+    M(loc, "localeIdentifier", +[](void*, SEL) -> void* { return stored_text(darwin::system_locale().identifier); });
     // +componentsFromLocaleIdentifier: "en-US", "zh-Hans_CN", "fr_FR@calendar=gregorian" -> language / script / country
     // (keys as Apple's NSLocaleLanguageCode... constants); a missing part is not in the dictionary. cocos2d-x's
     // getCurrentLanguage reads the language of AppleLanguages[0] this way (Astro Duel 2 crashed on the nil before).
@@ -2907,55 +2946,55 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             if (const std::string sc = part("kCFLocaleScriptCodeKey"); !sc.empty()) id += "_" + sc;
             if (const std::string cc = part("kCFLocaleCountryCodeKey"); !cc.empty()) id += "_" + cc;
         }
-        return objc::autorelease_owed(make_nsstring(id));
+        return owed_string(id);
     });
     CM(loc, "canonicalLocaleIdentifierFromString:", +[](ObjcClass*, SEL, void* str) -> void* {
         std::string t = str ? cf_string_utf8(str) : std::string();
         for (char& c : t) if (c == '-') c = '_';
-        return objc::autorelease_owed(make_nsstring(t));
+        return owed_string(t);
     });
     // A language is written with "-" ("zh-Hans", "en-US"), unlike a locale.
     CM(loc, "canonicalLanguageIdentifierFromString:", +[](ObjcClass*, SEL, void* str) -> void* {
         std::string t = str ? cf_string_utf8(str) : std::string();
         for (char& c : t) if (c == '_') c = '-';
-        return objc::autorelease_owed(make_nsstring(t));
+        return owed_string(t);
     });
-    M(loc, "languageCode", +[](void*, SEL) -> void* { return make_nsstring(darwin::system_locale().language); });
-    M(loc, "countryCode", +[](void*, SEL) -> void* { return make_nsstring(darwin::system_locale().country); });
+    M(loc, "languageCode", +[](void*, SEL) -> void* { return stored_text(darwin::system_locale().language); });
+    M(loc, "countryCode", +[](void*, SEL) -> void* { return stored_text(darwin::system_locale().country); });
     // How the language is written, where it is more than one way (nil otherwise): games ask it to tell the two Chinese apart.
     static const auto s_script = [](void) -> void* {
         const darwin::SystemLocale& l = darwin::system_locale();
         for (size_t a = 0; a < l.tag.size();) {
             const size_t b = std::min(l.tag.find('-', a), l.tag.size());
-            if (a && b - a == 4) return make_nsstring(l.tag.substr(a, 4));
+            if (a && b - a == 4) return stored_text(l.tag.substr(a, 4));
             a = b + 1;
         }
         if (l.language != "zh") return nullptr;
-        return make_nsstring(l.country == "TW" || l.country == "HK" || l.country == "MO" ? "Hant" : "Hans");
+        return stored_text(l.country == "TW" || l.country == "HK" || l.country == "MO" ? "Hant" : "Hans");
     };
     M(loc, "scriptCode", +[](void*, SEL) -> void* { return s_script(); });
     // languageIdentifier (macOS 13+): the language with its script / region parts, BCP 47 ("en-US"). Control asks it.
     M(loc, "languageIdentifier", +[](void*, SEL) -> void* {
         const auto& l = darwin::system_locale();
-        return make_nsstring(l.country.empty() ? l.language : l.language + "-" + l.country);
+        return stored_text(l.country.empty() ? l.language : l.language + "-" + l.country);
     });
-    M(loc, "regionCode", +[](void*, SEL) -> void* { return make_nsstring(darwin::system_locale().country); });
-    M(loc, "currencyCode", +[](void*, SEL) -> void* { return make_nsstring(darwin::system_locale().currency); });
-    M(loc, "currencySymbol", +[](void*, SEL) -> void* { return make_nsstring(darwin::system_locale().currency_symbol); });
-    M(loc, "decimalSeparator", +[](void*, SEL) -> void* { return make_nsstring(darwin::system_locale().decimal_separator); });
-    M(loc, "groupingSeparator", +[](void*, SEL) -> void* { return make_nsstring(darwin::system_locale().grouping_separator); });
+    M(loc, "regionCode", +[](void*, SEL) -> void* { return stored_text(darwin::system_locale().country); });
+    M(loc, "currencyCode", +[](void*, SEL) -> void* { return stored_text(darwin::system_locale().currency); });
+    M(loc, "currencySymbol", +[](void*, SEL) -> void* { return stored_text(darwin::system_locale().currency_symbol); });
+    M(loc, "decimalSeparator", +[](void*, SEL) -> void* { return stored_text(darwin::system_locale().decimal_separator); });
+    M(loc, "groupingSeparator", +[](void*, SEL) -> void* { return stored_text(darwin::system_locale().grouping_separator); });
     M(loc, "usesMetricSystem", +[](void*, SEL) -> bool { return darwin::system_locale().metric; });
     M(loc, "objectForKey:", +[](void*, SEL, void* key) -> void* {
         const std::string k = cf_string_utf8(key);
         const darwin::SystemLocale& l = darwin::system_locale();
-        if (k == "kCFLocaleLanguageCodeKey" || k == "languageCode") return make_nsstring(l.language);
-        if (k == "kCFLocaleCountryCodeKey" || k == "countryCode") return make_nsstring(l.country);
+        if (k == "kCFLocaleLanguageCodeKey" || k == "languageCode") return stored_text(l.language);
+        if (k == "kCFLocaleCountryCodeKey" || k == "countryCode") return stored_text(l.country);
         if (k == "kCFLocaleScriptCodeKey") return s_script();
-        if (k == "currency") return make_nsstring(l.currency);
-        if (k == "currencySymbol") return make_nsstring(l.currency_symbol);
-        if (k == "decimal") return make_nsstring(l.decimal_separator);
-        if (k == "grouping") return make_nsstring(l.grouping_separator);
-        if (k == "locale:identifier" || k == "kCFLocaleIdentifierKey") return make_nsstring(l.identifier);
+        if (k == "currency") return stored_text(l.currency);
+        if (k == "currencySymbol") return stored_text(l.currency_symbol);
+        if (k == "decimal") return stored_text(l.decimal_separator);
+        if (k == "grouping") return stored_text(l.grouping_separator);
+        if (k == "locale:identifier" || k == "kCFLocaleIdentifierKey") return stored_text(l.identifier);
         MLR_LOGW(kTag, "-[NSLocale objectForKey:'%s']: nil", k.c_str());
         return nullptr;
     });
@@ -3230,7 +3269,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         defaults_load_locked();
         d->kv = g_defaults;
         for (const auto& [k, v] : g_registered_defaults) d->kv.emplace(k, v);
-        return make_owning_dict(d);
+        return plus_0(make_owning_dict(d));
     });
 
     // --- NSNull: one object, +null (Unity's player imports the class; it was a placeholder that answered nil) ------
@@ -3241,7 +3280,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             return s_null;
         });
         M(nn, "isEqual:", +[](void* self, SEL, void* other) -> bool { return self == other; });
-        M(nn, "description", +[](void*, SEL) -> void* { return make_nsstring("<null>"); });
+        M(nn, "description", +[](void*, SEL) -> void* { return stored_text("<null>"); });
     }
 
     // --- NSCondition / NSLock ------------------------------------------------------------------------------------
@@ -3335,6 +3374,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             bool hidden = false;
             void* submenu = nullptr;
             void* represented = nullptr;
+            void* tip = nullptr;
             void* menu = nullptr;  // the menu it was added to
         };
         struct Menu {
@@ -3365,7 +3405,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             std::lock_guard l(s_menu_mtx);
             auto it = s_items.find(o);
             if (it == s_items.end()) return;
-            for (void* f : {it->second.title, it->second.key, it->second.submenu, it->second.represented}) drop(f);
+            for (void* f : {it->second.title, it->second.key, it->second.submenu, it->second.represented, it->second.tip}) drop(f);
             s_items.erase(it);
         };
         M(mi, "initWithTitle:action:keyEquivalent:", +[](ObjcObject* self, SEL, void* title, SEL action, void* key) -> void* {
@@ -3412,6 +3452,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         MLR_MI_OBJ("keyEquivalent", "setKeyEquivalent:", key)
         MLR_MI_OBJ("submenu", "setSubmenu:", submenu)
         MLR_MI_OBJ("representedObject", "setRepresentedObject:", represented)
+        MLR_MI_OBJ("toolTip", "setToolTip:", tip)
 #undef MLR_MI_OBJ
         M(mi, "target", +[](ObjcObject* self, SEL) -> void* {  // weak in AppKit: not retained
             std::lock_guard l(s_menu_mtx);
@@ -3575,6 +3616,25 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             }
             return nullptr;
         });
+        static auto titled = +[](ObjcObject* self, void* title) -> int64_t {
+            auto it = s_menus.find(self);
+            if (it == s_menus.end() || !title) return -1;
+            const std::string want = cf_string_utf8(title);
+            for (size_t i = 0; i < it->second.items.size(); ++i) {
+                auto item = s_items.find(it->second.items[i]);
+                if (item != s_items.end() && item->second.title && cf_string_utf8(item->second.title) == want) return static_cast<int64_t>(i);
+            }
+            return -1;
+        };
+        M(menu, "indexOfItemWithTitle:", +[](ObjcObject* self, SEL, void* title) -> int64_t {
+            std::lock_guard l(s_menu_mtx);
+            return titled(self, title);
+        });
+        M(menu, "itemWithTitle:", +[](ObjcObject* self, SEL, void* title) -> void* {
+            std::lock_guard l(s_menu_mtx);
+            const int64_t i = titled(self, title);
+            return i < 0 ? nullptr : s_menus[self].items[static_cast<size_t>(i)];
+        });
         M(menu, "itemArray", +[](ObjcObject* self, SEL) -> void* {
             std::vector<const void*> items;
             {
@@ -3619,7 +3679,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             std::lock_guard l(s_tf_mtx);
             auto it = s_tf.find(o);
             if (it == s_tf.end()) return;
-            for (void* f : {it->second.text, it->second.placeholder}) {
+            for (void* f : {it->second.text, it->second.placeholder, it->second.font, it->second.color}) {
                 if (f) objc::release_object(static_cast<ObjcObject*>(f));
             }
             s_tf.erase(it);
@@ -3698,7 +3758,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             std::lock_guard l(s_tf_mtx);
             s_tf[self].alignment = v;
         });
-        // Font and colour: kept as given (not retained, as the game keeps its fonts), never drawn.
+        // Font and colour: held, never drawn.
         M(tf, "font", +[](ObjcObject* self, SEL) -> void* {
             std::lock_guard l(s_tf_mtx);
             auto it = s_tf.find(self);
@@ -3706,8 +3766,9 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         });
         M(tf, "setFont:", +[](ObjcObject* self, SEL, void* f) {
             objc::set_object_dtor(self, tf_dtor);
+            ns_value_retain(f);
             std::lock_guard l(s_tf_mtx);
-            s_tf[self].font = f;
+            ns_value_release(std::exchange(s_tf[self].font, f));
         });
         M(tf, "textColor", +[](ObjcObject* self, SEL) -> void* {
             std::lock_guard l(s_tf_mtx);
@@ -3716,8 +3777,9 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         });
         M(tf, "setTextColor:", +[](ObjcObject* self, SEL, void* c) {
             objc::set_object_dtor(self, tf_dtor);
+            ns_value_retain(c);
             std::lock_guard l(s_tf_mtx);
-            s_tf[self].color = c;
+            ns_value_release(std::exchange(s_tf[self].color, c));
         });
         M(tf, "intValue", +[](ObjcObject* self, SEL) -> int {
             void* s = objc::mlr_objc_msgSend(self, objc::register_selector("stringValue"));
@@ -3920,7 +3982,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             auto* info = new_dict();
             info->kv["NSLocalizedDescription"] = make_nsstring("Game Center is not available on this device");
             static void* const s_domain = make_nsstring("GKErrorDomain");
-            return make_error(s_domain, 6 /* GKErrorNotAuthenticated */, info);
+            return error_with(s_domain, 6 /* GKErrorNotAuthenticated */, info);
         };
         struct GuestBlock {
             void* isa;
@@ -4355,7 +4417,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
                     static void* const s_domain = make_nsstring("SKErrorDomain");
                     auto* info = new_dict();
                     info->kv["NSLocalizedDescription"] = make_nsstring("Cannot connect to the App Store");
-                    fw_msg<void>(d, "request:didFailWithError:", r, make_error(s_domain, 0 /* SKErrorUnknown */, info));
+                    fw_msg<void>(d, "request:didFailWithError:", r, plus_0(error_with(s_domain, 0 /* SKErrorUnknown */, info)));
                 }
                 give_back(d);
                 give_back(r);
@@ -4981,7 +5043,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         });
         M(fmc, "URLForUbiquityContainerIdentifier:", +[](ObjcObject*, SEL, void* ident) -> void* {
             const std::string dir = ubiquity_root(ident);
-            return objc::autorelease_object(static_cast<ObjcObject*>(nsurl_fileURLWithPath(g_cls_nsurl, nullptr, make_nsstring(dir))));
+            return objc::autorelease_object(static_cast<ObjcObject*>(file_url_of(dir)));
         });
         M(fmc, "removeItemAtURL:error:", +[](ObjcObject*, SEL, void* url, void** err) -> bool {
             const std::string t = host_path(url);
@@ -5201,7 +5263,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             if (!self) return nullptr;
             const std::string k = cf_string_utf8(attr);
             if (k == "NSMetadataItemURLKey") {
-                return objc::autorelease_object(static_cast<ObjcObject*>(nsurl_fileURLWithPath(g_cls_nsurl, nullptr, make_nsstring(self->path))));
+                return objc::autorelease_object(static_cast<ObjcObject*>(file_url_of(self->path)));
             }
             if (k == "NSMetadataItemPathKey" || k == "NSMetadataItemFSNameKey") {
                 if (k == "NSMetadataItemFSNameKey") {
@@ -5446,7 +5508,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             return objc::autorelease_object(new_array());
         });
         M(fv, "URL", +[](FileVersionObj* self, SEL) -> void* {
-            return self ? objc::autorelease_object(static_cast<ObjcObject*>(nsurl_fileURLWithPath(g_cls_nsurl, nullptr, make_nsstring(self->url_str)))) : nullptr;
+            return self ? objc::autorelease_object(static_cast<ObjcObject*>(file_url_of(self->url_str))) : nullptr;
         });
         M(fv, "modificationDate", +[](FileVersionObj* self, SEL) -> void* {
             ObjcClass* dt = objc::lookup_class("NSDate");
@@ -5540,6 +5602,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
 }  // namespace
 
 void register_swift_containers(loader::SymbolResolver& resolver);  // frameworks_swift.inl
+void register_copies();                                             // there too
 
 void register_foundation_extras(loader::SymbolResolver& resolver) {
     register_foundation_extras_impl(resolver);
@@ -5548,6 +5611,7 @@ void register_foundation_extras(loader::SymbolResolver& resolver) {
     register_property_lists(resolver);
     register_foundation_more(resolver);
     register_controls(resolver);
+    register_copies();
     if (objc::raw_class_identity()) register_swift_containers(resolver);
     auto reg_cf = [&](const char* name, auto ptr) {
         resolver.register_host_library_symbol("CoreFoundation", name, ::machlator::x86::host_fn(ptr));

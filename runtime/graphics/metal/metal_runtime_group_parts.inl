@@ -6,6 +6,7 @@
 //     translated kernel on the disk stays as it is, so nothing changes for another GPU.
 //   * Any GPU: a group with more threads than the device allows is dispatched in parts, one pipeline each. When its threads
 //     wait for each other, there is one pipeline, in which each thread does the work of several (metal_runtime_group_join.hpp).
+//   * Adreno 6xx and 7xx with Turnip only: a large group loses the mark for fair threadgroups (metal_runtime_fair_groups.hpp).
 //   * Mali only: when the GPU is lost, the kernels with barriers of the command buffer it was in are named and written to
 //     the dump folder: one of them is the cause of a fault 0x55, and no such chip is at hand to try it on.
 
@@ -67,9 +68,15 @@ VkShaderModule make_module(const std::vector<uint32_t>& words, std::vector<VkSha
     return m;
 }
 
-// The changed module of a kernel, in `temp`; null when the kernel is to be compiled as it is.
-VkShaderModule changed_module(MlrMTLFunction* fn, std::vector<VkShaderModule>& temp) {
-    if (!on_mali() || !fn || fn->is_fallback) return VK_NULL_HANDLE;
+// The changed module of a kernel for groups of so many threads, in `temp`; null when it is to be compiled as it is.
+VkShaderModule changed_module(MlrMTLFunction* fn, uint32_t threads, std::vector<VkShaderModule>& temp) {
+    if (!fn || fn->is_fallback) return VK_NULL_HANDLE;
+    if (fair_groups::too_many(threads) && g_vk->gpu().turnip() && g_vk->gpu().arch >= vk::GpuArch::kA6xxGen1 &&
+        g_vk->gpu().arch <= vk::GpuArch::kA7xxOther) {
+        std::vector<uint32_t> words;
+        return words_of(fn, words) && fair_groups::drop_mark(words) ? make_module(words, temp) : VkShaderModule(VK_NULL_HANDLE);
+    }
+    if (!on_mali()) return VK_NULL_HANDLE;
     const uint8_t known = fn->group_rule.load(std::memory_order_relaxed);
     if (known != kNotLooked && known != kChanged) return VK_NULL_HANDLE;
     std::vector<uint32_t> words;

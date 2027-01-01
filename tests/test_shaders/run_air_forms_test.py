@@ -586,10 +586,325 @@ entry:
 !6 = !{i32 3, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"id"}
 """
 
-RUN = {"math_float": math_kernel(False), "math_half": math_kernel(True), "integers": int_kernel(), "memory": memory_kernel(),
+
+class PackedWords(Kernel):
+    """16-bit halves and bytes written into memory that is declared as words: 32 threads side by side in a threadgroup array,
+    where a write must leave the neighbours in the same word alone, and each thread in words of its own."""
+
+    @staticmethod
+    def half(i: int) -> int:
+        return i * 2003 + 17 & 0xFFFF
+
+    @staticmethod
+    def byte(i: int) -> int:
+        return i * 37 + 11 & 0xFF
+
+    def __init__(self):
+        super().__init__()
+        self.input += bytes(16)
+        for i in range(32):
+            j, w, b = (i + 5) % 32, i // 2 * 2, i // 4 * 4
+            own = 0x11223344 & 0xFFFF | self.half(i) << 16
+            own = own & ~0xFF00 | self.byte(i) << 8
+            self.want.append((f"thread {i}: a half and a byte of its neighbour, a word of halves, one of bytes, its own", "I",
+                              [self.half(j) | self.byte(j) << 16, self.half(w) | self.half(w + 1) << 16,
+                               sum(self.byte(b + n) << 8 * n for n in range(4)), own], 0.0))
+
+    def ir(self) -> str:
+        return PRELUDE + r"""
+@halves = internal addrspace(3) global [16 x i32] undef, align 4
+@bytes = internal addrspace(3) global [8 x i32] undef, align 4
+declare void @air.wg.barrier(i32, i32)
+define void @k(ptr addrspace(1) %in, ptr addrspace(1) %out, i32 %id) {
+entry:
+  %own = alloca [2 x i32], align 4
+  %i = zext i32 %id to i64
+  %h0 = mul i32 %id, 2003
+  %h1 = add i32 %h0, 17
+  %h = trunc i32 %h1 to i16
+  %b0 = mul i32 %id, 37
+  %b1 = add i32 %b0, 11
+  %b = trunc i32 %b1 to i8
+  %ph = getelementptr inbounds i16, ptr addrspace(3) @halves, i64 %i
+  store i16 %h, ptr addrspace(3) %ph, align 2
+  %pb = getelementptr inbounds i8, ptr addrspace(3) @bytes, i64 %i
+  store i8 %b, ptr addrspace(3) %pb, align 1
+  call void @air.wg.barrier(i32 2, i32 1)
+  %j1 = add i32 %id, 5
+  %j2 = and i32 %j1, 31
+  %j = zext i32 %j2 to i64
+  %pjh = getelementptr inbounds i16, ptr addrspace(3) @halves, i64 %j
+  %jh = load i16, ptr addrspace(3) %pjh, align 2
+  %pjb = getelementptr inbounds i8, ptr addrspace(3) @bytes, i64 %j
+  %jb = load i8, ptr addrspace(3) %pjb, align 1
+  %jhw = zext i16 %jh to i32
+  %jbw = zext i8 %jb to i32
+  %jbs = shl i32 %jbw, 16
+  %x = or i32 %jhw, %jbs
+  %w2 = lshr i64 %i, 1
+  %pw = getelementptr inbounds [16 x i32], ptr addrspace(3) @halves, i64 0, i64 %w2
+  %y = load i32, ptr addrspace(3) %pw, align 4
+  %w4 = lshr i64 %i, 2
+  %pv = getelementptr inbounds [8 x i32], ptr addrspace(3) @bytes, i64 0, i64 %w4
+  %z = load i32, ptr addrspace(3) %pv, align 4
+  %side = and i64 %i, 1
+  %po = getelementptr inbounds [2 x i32], ptr %own, i64 0, i64 %side
+  store i32 287454020, ptr %po, align 4
+  %n0 = shl i64 %side, 1
+  %n1 = or i64 %n0, 1
+  %pn = getelementptr inbounds i16, ptr %own, i64 %n1
+  store i16 %h, ptr %pn, align 2
+  %m0 = shl i64 %side, 2
+  %m1 = or i64 %m0, 1
+  %pm = getelementptr inbounds i8, ptr %own, i64 %m1
+  store i8 %b, ptr %pm, align 1
+  %w = load i32, ptr %po, align 4
+  %r0 = insertelement <4 x i32> undef, i32 %x, i64 0
+  %r1 = insertelement <4 x i32> %r0, i32 %y, i64 1
+  %r2 = insertelement <4 x i32> %r1, i32 %z, i64 2
+  %r3 = insertelement <4 x i32> %r2, i32 %w, i64 3
+  %pr = getelementptr inbounds <4 x i32>, ptr addrspace(1) %out, i64 %i
+  store <4 x i32> %r3, ptr addrspace(1) %pr, align 16
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"in"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4", !"air.arg_name", !"out"}
+!5 = !{i32 2, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"id"}
+"""
+
+
+class RandomFlow(Kernel):
+    """A made-up tangle of loops, switches and early exits (reducible, as compilers write them). Every block hashes what its
+    phis bring together with a value of a block that every way to it passes, and picks where to go by the hash; 32 threads
+    take 32 different ways. A value that the translator ends too early (AirLowering::end_value) changes the hash."""
+
+    FUEL = 90  # a jump back is taken only while there is some left; each block takes one
+
+    def __init__(self, seed: int, blocks: int):
+        super().__init__()
+        self.input += bytes(16)
+        rnd = random.Random(seed)
+        last = blocks - 1
+        ahead = [[] for _ in range(blocks)]
+        for b in range(last):
+            for _ in range(rnd.choice((1, 1, 2, 2, 2, 3, 4))):
+                span = last - b if rnd.random() < 0.3 else min(3, last - b)
+                ahead[b].append(b + rnd.randint(1, span))
+            ahead[b] = list(dict.fromkeys(ahead[b]))
+        doms = {0: [0]}  # block -> the blocks every way to it passes, itself last; a missing one is never reached
+        for b in range(1, blocks):
+            ways = [doms[p] for p in range(b) if p in doms and b in ahead[p]]
+            if ways:
+                doms[b] = [d for d in ways[0] if all(d in w for w in ways)] + [b]
+        self.blocks = [b for b in range(blocks) if b in doms]
+        if last not in doms:  # every way ends in the last block, or in a block that leads nowhere else
+            raise ValueError("the last block is never reached")
+        self.ahead, self.back, self.other, self.const = ahead, {}, {}, {}
+        for b in self.blocks[1:]:
+            self.other[b] = rnd.choice(doms[b][:-1])
+            if b != last and rnd.random() < 0.35:
+                self.back[b] = rnd.choice([d for d in doms[b] if d != 0] or [b])
+        self.last, self.shown = last, (doms[last] * 2)[-3:-1]
+        self.preds = {b: [p for p in self.blocks if b in ahead[p] or self.back.get(p) == b] for b in self.blocks}
+        for b in self.blocks[1:]:
+            for p in self.preds[b]:
+                self.const[b, p] = rnd.randrange(1 << 32)
+        for i in range(32):
+            x, fuel, z = self.walk(i)
+            self.want.append((f"thread {i}: the last hash, what is left of its steps, two hashes of earlier blocks", "I",
+                              [x, fuel, *z], 0.0))
+
+    def walk(self, i: int):
+        value, b, came, x, fuel = {}, 0, 0, (i * 40503 + 977) & 0xFFFFFFFF, self.FUEL
+        while True:
+            z = self.const.get((b, came), 0)
+            x = (x * 1664525 + (z ^ x >> 13) + value.get(self.other.get(b), 0) + b * 1013904223) & 0xFFFFFFFF
+            value[b], fuel = x, fuel - 1
+            if b == self.last:
+                return x, fuel & 0xFFFFFFFF, [value[d] for d in self.shown]
+            came = b
+            if b in self.back and fuel > 0 and x >> 28 & 3:
+                b = self.back[b]
+            else:
+                b = self.ahead[b][(x >> 17 & 0xFF) % len(self.ahead[b])]
+
+    def ir(self) -> str:
+        t = []
+        for b in self.blocks:
+            t.append(f"b{b}:" if b else "entry:")
+            at = lambda p: (f"%t{p}" if p in self.back and b in self.ahead[p] else f"%b{p}") if p else "%entry"
+            if b:
+                # A block that jumps back to b and also reaches it ahead would come twice; `back` leaves such a pair out.
+                edges = [(p, f"%b{p}" if self.back.get(p) == b and b not in self.ahead[p] else at(p)) for p in self.preds[b]]
+                t.append(f"  %x{b} = phi i32 " + ", ".join(f"[ %v{p}, {e} ]" for p, e in edges))
+                t.append(f"  %f{b} = phi i32 " + ", ".join(f"[ %g{p}, {e} ]" for p, e in edges))
+                t.append(f"  %z{b} = phi i32 " + ", ".join(f"[ {signed(self.const[b, p])}, {e} ]" for p, e in edges))
+            else:
+                t += ["  %i = zext i32 %id to i64", "  %x_ = mul i32 %id, 40503", "  %x0 = add i32 %x_, 977"]
+            z, f = (f"%z{b}", f"%f{b}") if b else ("0", str(self.FUEL))
+            t += [f"  %h{b} = lshr i32 %x{b}, 13", f"  %k{b} = xor i32 {z}, %h{b}" if b else f"  %k{b} = xor i32 %h{b}, 0",
+                  f"  %m{b} = mul i32 %x{b}, 1664525", f"  %a{b} = add i32 %m{b}, %k{b}",
+                  f"  %c{b} = add i32 %a{b}, " + (f"%v{self.other[b]}" if b else "0"),
+                  f"  %v{b} = add i32 %c{b}, {signed(b * 1013904223 & 0xFFFFFFFF)}", f"  %g{b} = add i32 {f}, -1"]
+            if b == self.last:
+                t += [f"  %r0 = insertelement <4 x i32> undef, i32 %v{b}, i64 0", f"  %r1 = insertelement <4 x i32> %r0, i32 %g{b}, i64 1",
+                      f"  %r2 = insertelement <4 x i32> %r1, i32 %v{self.shown[0]}, i64 2",
+                      f"  %r3 = insertelement <4 x i32> %r2, i32 %v{self.shown[1]}, i64 3",
+                      "  %pr = getelementptr inbounds <4 x i32>, ptr addrspace(1) %out, i64 %i",
+                      "  store <4 x i32> %r3, ptr addrspace(1) %pr, align 16", "  ret void"]
+                continue
+            if b in self.back:
+                t += [f"  %l{b} = icmp sgt i32 %g{b}, 0", f"  %n{b} = and i32 %v{b}, 805306368", f"  %o{b} = icmp ne i32 %n{b}, 0",
+                      f"  %q{b} = and i1 %l{b}, %o{b}", f"  br i1 %q{b}, label %b{self.back[b]}, label %t{b}", f"t{b}:"]
+            to = self.ahead[b]
+            t += [f"  %s{b} = lshr i32 %v{b}, 17", f"  %u{b} = and i32 %s{b}, 255", f"  %w{b} = urem i32 %u{b}, {len(to)}"]
+            if len(to) == 1:
+                t.append(f"  br label %b{to[0]}")
+            elif len(to) == 2:
+                t += [f"  %y{b} = icmp eq i32 %w{b}, 0", f"  br i1 %y{b}, label %b{to[0]}, label %b{to[1]}"]
+            else:
+                t.append(f"  switch i32 %w{b}, label %b{to[0]} [ " + " ".join(f"i32 {k}, label %b{x}" for k, x in enumerate(to) if k) + " ]")
+        head, tail = PackedWords().ir().split("@halves", 1)[0], "!air.kernel" + PackedWords().ir().split("!air.kernel", 1)[1]
+        return head + "define void @k(ptr addrspace(1) %in, ptr addrspace(1) %out, i32 %id) {\n" + "\n".join(t) + "\n}\n" + tail
+
+
+def random_flows(count: int) -> dict:
+    found, seed = {}, 0
+    while len(found) < count:
+        seed += 1
+        try:
+            found[f"random_flow_{len(found)}"] = RandomFlow(seed, 8 + 6 * len(found))
+        except ValueError:
+            pass
+    return found
+
+
+class LaneReads(Kernel):
+    """simd_shuffle with a lane the shader works out itself: the first or last running one (from the mask of running lanes, the
+    way SPIRV-Cross writes GLSL's and HLSL's), a neighbour, one of each thread's own. `lanes`: the width of a SIMD-group."""
+
+    def __init__(self, lanes: int = 32):
+        super().__init__()
+        self.input += struct.pack("<4I", 0, 0, 0, 0)  # the flag that says which of two ways gives the mask
+        v = lambda i: i * 7 + 3
+        for i in range(32):
+            g = [j for j in range(32) if j // lanes == i // lanes]
+            third = [j for j in g if j % 3 == 1]
+            there = v(third[0]) * 1000 + v(third[-1]) if i % 3 == 1 else 0
+            total = sum(v(next(j for j in g if j % 5 >= t)) for t in range(i % 5 + 1))
+            left = v(next(j for j in g if j % 5 >= i % 5))
+            below = sum(v(i - d) if i - d >= g[0] else 0 for d in (1, 16)) + (v(i + 2) if i + 2 <= g[-1] else 0)
+            self.want.append((f"thread {i}: the first and last running lane in a branch, the first one in each turn of a loop and "
+                              "in its last turn once it has ended, the neighbours", "I", [there, total, left, below], 0.0))
+            self.want.append((f"thread {i}: a lane of its own", "I", [v(i ^ 5), 0, 0, 0], 0.0))
+
+    def ir(self) -> str:
+        first = lambda n, mask: f"""  %{n}r = call i32 @air.reverse_bits.i32(i32 {mask})
+  %{n}z = call i32 @air.clz.i32(i32 %{n}r, i1 false)
+  %{n}e = icmp eq i32 {mask}, 0
+  %{n}s = select i1 %{n}e, i32 -1, i32 %{n}z
+  %{n} = trunc i32 %{n}s to i16
+"""
+        neighbour = lambda n, d, test: f"""  %{n}l = add i32 %lane, {d}
+  %{n}t = trunc i32 %{n}l to i16
+  %{n}v = call i32 @air.simd_shuffle.u.i32(i32 %v, i16 %{n}t)
+  %{n}i = icmp {test}
+  %{n} = select i1 %{n}i, i32 %{n}v, i32 0
+"""
+        return PRELUDE + r"""
+declare i64 @air.simd_ballot.i64(i1)
+declare i32 @air.simd_or.u.i32(i32)
+declare i32 @air.simd_max.u.i32(i32)
+declare i32 @air.reverse_bits.i32(i32)
+declare i32 @air.clz.i32(i32, i1)
+declare i32 @air.simd_shuffle.u.i32(i32, i16)
+define void @k(ptr addrspace(2) %in, ptr addrspace(1) %out, i32 %id, i32 %lane) {
+entry:
+  %v0 = mul i32 %id, 7
+  %v = add i32 %v0, 3
+  %flag = load i32, ptr addrspace(2) %in, align 4
+  %plain = icmp eq i32 %flag, 0
+  %top = call i32 @air.simd_max.u.i32(i32 %lane)
+  %m3 = urem i32 %id, 3
+  %one = icmp eq i32 %m3, 1
+  br i1 %one, label %some, label %all
+some:
+  br i1 %plain, label %by_ballot, label %by_or
+by_ballot:
+  %b = call i64 @air.simd_ballot.i64(i1 true)
+  %bv = bitcast i64 %b to <2 x i32>
+  br label %have
+by_or:
+  %bit = shl i32 1, %lane
+  %o = call i32 @air.simd_or.u.i32(i32 %bit)
+  %ov = insertelement <2 x i32> zeroinitializer, i32 %o, i64 0
+  br label %have
+have:
+  %mv = phi <2 x i32> [ %bv, %by_ballot ], [ %ov, %by_or ]
+  %mask = extractelement <2 x i32> %mv, i64 0
+""" + first("fl", "%mask") + r"""  %lz = call i32 @air.clz.i32(i32 %mask, i1 false)
+  %ll = sub i32 31, %lz
+  %llt = trunc i32 %ll to i16
+  %fv = call i32 @air.simd_shuffle.u.i32(i32 %v, i16 %fl)
+  %lv = call i32 @air.simd_shuffle.u.i32(i32 %v, i16 %llt)
+  %f1000 = mul i32 %fv, 1000
+  %there0 = add i32 %f1000, %lv
+  br label %all
+all:
+  %there = phi i32 [ 0, %entry ], [ %there0, %have ]
+  %turns = urem i32 %id, 5
+  br label %loop
+loop:
+  %t = phi i32 [ 0, %all ], [ %tn, %loop ]
+  %sum = phi i32 [ 0, %all ], [ %sn, %loop ]
+  %w = call i64 @air.simd_ballot.i64(i1 true)
+  %wm = trunc i64 %w to i32
+""" + first("wl", "%wm") + r"""  %wv = call i32 @air.simd_shuffle.u.i32(i32 %v, i16 %wl)
+  %sn = add i32 %sum, %wv
+  %tn = add i32 %t, 1
+  %more = icmp ult i32 %t, %turns
+  br i1 %more, label %loop, label %after
+after:
+  %left = call i32 @air.simd_shuffle.u.i32(i32 %v, i16 %wl)
+""" + neighbour("n1", -1, "sgt i32 %n1l, -1") + neighbour("n16", -16, "sgt i32 %n16l, -1") \
+            + neighbour("up2", 2, "ule i32 %up2l, %top") + r"""  %b1 = add i32 %n1, %n16
+  %below = add i32 %b1, %up2
+  %own = xor i32 %lane, 5
+  %ownt = trunc i32 %own to i16
+  %ov2 = call i32 @air.simd_shuffle.u.i32(i32 %v, i16 %ownt)
+  %r0 = insertelement <4 x i32> undef, i32 %there, i64 0
+  %r1 = insertelement <4 x i32> %r0, i32 %sn, i64 1
+  %r2 = insertelement <4 x i32> %r1, i32 %left, i64 2
+  %r3 = insertelement <4 x i32> %r2, i32 %below, i64 3
+  %q = insertelement <4 x i32> zeroinitializer, i32 %ov2, i64 0
+  %i0 = zext i32 %id to i64
+  %i2 = shl i64 %i0, 1
+  %pr = getelementptr inbounds <4 x i32>, ptr addrspace(1) %out, i64 %i2
+  store <4 x i32> %r3, ptr addrspace(1) %pr, align 16
+  %i3 = or i64 %i2, 1
+  %pq = getelementptr inbounds <4 x i32>, ptr addrspace(1) %out, i64 %i3
+  store <4 x i32> %q, ptr addrspace(1) %pq, align 16
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"in"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4", !"air.arg_name", !"out"}
+!5 = !{i32 2, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"id"}
+!6 = !{i32 3, !"air.thread_index_in_simdgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"lane"}
+"""
+
+
+RUN = {"lane_reads": LaneReads(), "math_float": math_kernel(False), "math_half": math_kernel(True), "integers": int_kernel(), "memory": memory_kernel(),
        "static_init": static_init_kernel(), "atomics_64": atomic64_kernel(), "group_argument": GroupArgument(),
        "widths": widths_kernel(), "bits": bits_kernel(), "nil": nil_kernel(), "loops": loops_kernel(),
-       "kept_in_floats": kept_kernel(),
+       "kept_in_floats": kept_kernel(), "packed_words": PackedWords(), **random_flows(10),
        "entry_second": second_kernel()}
 
 # --- modules that must be valid / refused --------------------------------------------------------------------------
@@ -764,7 +1079,120 @@ UNREAD_ADDRESS = '''entry:
   store i32 %s, ptr addrspace(1) %b, align 4
   ret void'''
 
+
+
+def texture_atomic(name: str, value: str, elem: str, array: bool, offset: str | None) -> str:
+    """An atomic on a texture as Metal 4's compiler writes it, `offset` behind the place, or as the older ones do (None)."""
+    layer = ", i32" if array else ""
+    types = f"ptr addrspace(1), <2 x i32>{layer}{', <2 x i32>' if offset else ''}, {value}, i32, i32"
+    n = value[1]
+    kind = "texture2d_array" if array else "texture2d"
+    return tex_kernel("ptr addrspace(1) %a, <2 x i32> %at, i32 %id", f'''
+  %e = zext i32 %id to i64
+  %w = {"add i64 %e, 5" if elem == "i64" else "add i32 %id, 5"}
+  %v0 = insertelement {value} zeroinitializer, {elem} %w, i64 0
+  %v = shufflevector {value} %v0, {value} undef, <{n} x i32> zeroinitializer
+  %r = call {value} @{name}(ptr addrspace(1) %a, <2 x i32> %at{", i32 %id" if array else ""}'''
+                      + (f", <2 x i32> {offset}" if offset else "") + f", {value} %v, i32 0, i32 3)",
+                      f"\ndeclare {value} @{name}({types})",
+                      [tex(0, 0, "read_write", f"{kind}<{'ulong' if elem == 'i64' else 'uint'}, read_write>"),
+                       '!{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"at"}',
+                       '!{i32 2, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"id"}'])
+
+
+def turns(look: str, on: str, decls: str) -> str:
+    """A loop that goes on while %on is true, once `look` has been at the buffer."""
+    return kernel(f'''entry:
+  %e = alloca i32, align 4
+  br label %loop
+loop:
+  %t = phi i32 [ 0, %entry ], [ %tn, %latch ]
+  %tn = add i32 %t, 1
+{look}
+latch:
+  {on}
+  br i1 %on, label %loop, label %out
+out:
+  %p9 = getelementptr inbounds i32, ptr addrspace(1) %b, i64 9
+  store i32 %tn, ptr addrspace(1) %p9, align 4
+  ret void''', decls)
+
+
+ATOMIC = "declare i32 @air.atomic.global.{}.i32(ptr addrspace(1), {}i32, i32, i1)\n"
+OR, ADD, XCHG = (ATOMIC.format(op, "i32, ") for op in ("or.u", "add.u", "xchg"))
+LOOK = ATOMIC.format("load", "")
+CAS = "declare i32 @air.atomic.global.cmpxchg.weak.i32(ptr addrspace(1), ptr, i32, i32, i32, i32, i1)\n"
+READ = "  %a = call i32 @air.atomic.global.{}.i32(ptr addrspace(1) %b, {}i32 0, i32 2, i1 true)\n"
+# Loops that wait for another threadgroup (air_waiting_loops.hpp), and some that do not.
+WAITING = {
+    "waits_for_a_count": turns(READ.format("load", "") + "  br label %latch", "%on = icmp ne i32 %a, 0", LOOK),
+    "waits_or_0": turns(READ.format("or.u", "i32 0, ") + "  br label %latch", "%on = icmp ne i32 %a, 0", OR),
+    "waits_for_a_lock": turns(READ.format("xchg", "i32 1, ") + "  br label %latch", "%on = icmp ne i32 %a, 0", XCHG),
+    # One thread looks and the others are told, as a flag from two ways.
+    "waits_for_one_lane": turns('''  %f = call i1 @air.simd_is_first()
+  br i1 %f, label %first, label %told
+first:
+''' + READ.format("or.u", "i32 0, ") + '''  br label %told
+told:
+  %c = phi i32 [ 0, %loop ], [ %a, %first ]
+  %all = call i32 @air.simd_or.u.i32(i32 %c)
+  %z = icmp eq i32 %all, 0
+  br i1 %z, label %done, label %busy
+done:
+  br label %latch
+busy:
+  br label %latch''', "%on = phi i1 [ false, %done ], [ true, %busy ]",
+                                OR + "declare i1 @air.simd_is_first()\ndeclare i32 @air.simd_or.u.i32(i32)\n"),
+}
+NOT_WAITING = {
+    "takes_work": turns(READ.format("add.u", "i32 1, ") + "  br label %latch", "%on = icmp ult i32 %a, 100", ADD),
+    "tries_again": turns('''  store i32 0, ptr %e, align 4
+  %a = call i32 @air.atomic.global.cmpxchg.weak.i32(ptr addrspace(1) %b, ptr %e, i32 1, i32 0, i32 0, i32 2, i1 true)
+  %was = load i32, ptr %e, align 4
+  br label %latch''', "%on = icmp eq i32 %a, 7", CAS),
+    "way_out_now_and_then": turns('''  %m = and i32 %tn, 1023
+  %z = icmp eq i32 %m, 0
+  br i1 %z, label %ask, label %go
+ask:
+''' + READ.format("load", "") + '''  %s = icmp eq i32 %a, 0
+  br i1 %s, label %go, label %out
+go:
+  br label %latch''', "%on = icmp ult i32 %tn, 5000", LOOK),
+    "looks_before_the_loop": kernel("entry:\n" + READ.format("load", "") + '''  br label %loop
+loop:
+  %t = phi i32 [ 0, %entry ], [ %tn, %loop ]
+  %tn = add i32 %t, 1
+  %on = icmp ult i32 %tn, %a
+  br i1 %on, label %loop, label %out
+out:
+  store i32 %tn, ptr addrspace(1) %b, align 4
+  ret void''', LOOK),
+}
+
+
+def spirv_ops(spv: bytes) -> list:
+    """(operation, operand words) of every instruction."""
+    w, i, ops = struct.unpack(f"<{len(spv) // 4}I", spv), 5, []
+    while i < len(w):
+        ops.append((w[i] & 0xFFFF, w[i + 1:i + (w[i] >> 16)]))
+        i += w[i] >> 16
+    return ops
+
+
+def fair_groups_asked(spv: bytes) -> bool:
+    ops = spirv_ops(spv)
+    sets = [o[0] for op, o in ops if op == 11 and struct.pack(f"<{len(o) - 1}I", *o[1:]).split(b"\0")[0] == b"NonSemantic.dxil-spirv.quirks"]
+    return any(op == 12 and o[2] in sets and o[3] == 15 for op, o in ops)
+
+
+ATOMIC_MAX, ATOMIC_MAX_ARRAY = (f"air.atomic_fetch_max_explicit_texture_2d{a}.u.v4i32" for a in ("", "_array"))
 VALID = {
+    "texture_atomic": ("cs", texture_atomic(ATOMIC_MAX, "<4 x i32>", "i32", False, None)),
+    "texture_atomic_at_0": ("cs", texture_atomic(ATOMIC_MAX, "<4 x i32>", "i32", False, "zeroinitializer")),
+    "texture_atomic_offset": ("cs", texture_atomic(ATOMIC_MAX, "<4 x i32>", "i32", False, "<i32 3, i32 4>")),
+    "texture_atomic_array_at_0": ("cs", texture_atomic(ATOMIC_MAX_ARRAY, "<4 x i32>", "i32", True, "zeroinitializer")),
+    "texture_atomic_64": ("cs", texture_atomic("air.atomic_max_explicit_texture_2d.u.v4i64", "<4 x i64>", "i64", False, None)),
+    "texture_atomic_64_at_0": ("cs", texture_atomic("air.atomic_max_explicit_texture_2d.u.v4i64", "<4 x i64>", "i64", False, "zeroinitializer")),
     "kept_addresses": ("cs", kernel(KEPT_ADDRESSES)),
     "unread_address": ("cs", kernel(UNREAD_ADDRESS)),
     "half_derivatives": ("fs", HALF_DERIVATIVES),
@@ -772,7 +1200,10 @@ VALID = {
     "compare_grad": ("fs", COMPARE_GRAD),
     "local_against_null": ("cs", kernel(LOCAL_NULL)),
     "debug_calls": ("cs", DEBUG_CALLS),
+    **{c: ("cs", ir) for c, ir in {**WAITING, **NOT_WAITING}.items()},
 }
+# The same shader with Metal 4's offset of 0 as without one.
+SAME = [("texture_atomic", "texture_atomic_at_0"), ("texture_atomic_64", "texture_atomic_64_at_0")]
 REFUSED = {
     "two_ways_into_a_loop": ("cs", kernel('''entry:
   %a = load i32, ptr addrspace(1) %b, align 4
@@ -921,9 +1352,21 @@ def main() -> int:
             bad.append("loops that end past their count: the shader is the usual one")
         elif exe:
             bad += [f"loops that end past their count: {w}" for w in run_kernel(exe, work, spv, RUN["loops"]) or []]
+    spv_of = lambda c: (out_dir / f"0000_cs_{c}_cs_abcdef0123456789.spv").read_bytes()
+    bad += [f"{b}: not the shader of {a}" for a, b in SAME if got_first[a][0] and got_first[b][0] and spv_of(a) != spv_of(b)]
     lost = set(KEPT) - float_constants((out_dir / "0000_cs_kept_in_floats_cs_abcdef0123456789.spv").read_bytes())
     if lost:
         bad.append("kept_in_floats: these bits are not among the constants: " + ", ".join(f"{x:#010x}" for x in sorted(lost)))
+    # Reads of a lane that all agree on, or a fixed step away, are no loop in the driver; the other two stay what they were.
+    # Drivers other than Turnip get neither those nor the mark of a kernel that waits.
+    others, others_dir = translate(work / "others", {c: modules[c] for c in ("lane_reads", *WAITING)}, {"MLR_CORPUS_SG_ACTIVE_SOURCE": "1"})
+    for folder, waits, reads in ((out_dir, True, (2, 2, 1)), (others_dir, False, (8, 0, 0))):
+        here = lambda c: (folder / f"0000_cs_{c}_cs_abcdef0123456789.spv").read_bytes()
+        ops = [op for op, _ in spirv_ops(here("lane_reads"))]
+        if tuple(ops.count(op) for op in (345, 347, 348)) != reads:
+            bad.append(f"lane_reads: shuffles, up and down {[ops.count(op) for op in (345, 347, 348)]}, expected {reads}")
+        bad += [f"{c}: the mark for fair threadgroups {'is missing' if waits else 'is there'}" for c in WAITING if fair_groups_asked(here(c)) != waits]
+    bad += [f"{c}: marked as one that waits" for c in (*NOT_WAITING, *RUN) if fair_groups_asked(spv_of(c))]
     # On a thread of a game that takes tiny floats for 0 and rounds down: the same shaders to the byte.
     flushed, flushed_dir = translate(work / "flush", modules, {"MLR_CORPUS_FLUSH": "1"})
     other = [c for c, (stage, _) in modules.items() if flushed[c][0] != got_first[c][0] or flushed[c][0] and

@@ -159,6 +159,16 @@
     <string name="free_game_add">Añadir</string>
     <string name="free_game_not_added">Steam no añadió %1$s a tu cuenta: %2$s</string>
     <string name="free_game_to_account">%1$s es gratis en Steam, pero aún no está en tu cuenta. Machlator lo añadirá, como hace el botón Instalar de Steam, y después lo descargará.</string>
+    <string name="intel32_can_be_tried">Estos juegos se pueden probar: Configuración → Juegos para Mac con Intel → Juegos de 32 bits.</string>
+    <string name="intel32_is_off">Programa antiguo de 32 bits: estos juegos están desactivados en la configuración</string>
+    <string name="intel32_note">Un programa antiguo con código de 32 bits para Mac con Intel, que los Mac nuevos tampoco ejecutan: su código se traduce mientras se ejecuta. Esta función es nueva y puede que el juego no arranque.</string>
+    <string name="intel32_store_mark">32 bits, para Mac con Intel antiguos: código traducido, experimental</string>
+    <string name="intel32_switch">Juegos de 32 bits (experimental)</string>
+    <string name="intel32_switch_note">Muestra e inicia también juegos antiguos que solo tienen código de 32 bits para Mac con Intel. Los Mac nuevos tampoco los ejecutan. Esta función es nueva: muchos todavía no arrancarán.</string>
+    <string name="intel32_verdict">32 bits, experimental</string>
+    <string name="list_part_intel32">32 bits, para Mac con Intel antiguos, experimental</string>
+    <string name="store_program_32_bit_off">Comprobado ahora mismo: el archivo de la tienda %1$s es un programa antiguo de 32 bits (%2$s). Estos juegos están desactivados: Configuración → Juegos para Mac con Intel → Juegos de 32 bits.</string>
+    <string name="switch_x86_32_log">Escribe en el registro qué funciones de macOS pide un juego de 32 bits y cuáles no obtiene. Para un juego que no arranca.</string>
     <string name="intel_can_be_tried">Estos juegos se pueden probar: Configuración → Juegos para Mac con Intel.</string>
     <string name="intel_games">Juegos para Mac con Intel</string>
     <string name="intel_note">Creado solo para Mac con Intel: su código se traduce mientras se ejecuta. Es experimental.</string>
@@ -170,6 +180,11 @@
     <string name="intel_speed_note">Ejecuta las mismas tareas con el código del propio teléfono y con código Intel. Tarda unos 20 segundos.</string>
     <string name="intel_speed_running">Midiendo…</string>
     <string name="intel_speed_start">Iniciar</string>
+    <string name="list_part_native">Para Apple silicon</string>
+    <string name="list_part_intel">Para Mac con Intel, experimental</string>
+    <string name="list_part_not_known">No se sabe si se ejecutarán</string>
+    <string name="list_part_not_here">No se ejecutarán aquí</string>
+    <string name="old_32_bit_program_will_not_run">Programa antiguo de 32 bits: no se ejecutará aquí</string>
     <string name="intel_store_mark">Para Mac con Intel: código traducido, experimental</string>
     <string name="intel_switch">Juegos para Mac con Intel (experimental)</string>
     <string name="intel_switch_note">Muestra e inicia juegos creados solo para Mac con Intel. Su código se traduce mientras se ejecutan, por eso son más lentos y algunos no arrancan. Los juegos para Apple Silicon funcionan como antes.</string>
@@ -197,9 +212,15 @@
     <string name="switch_shaders_ahead">Juegos empaquetados por nxnative: un sombreador se compila en cuanto el juego lo ha cargado, antes de dibujar con él. \"0\" = solo en el primer dibujo, y la imagen lo espera.</string>
     <string name="switch_shaders_steady">Juegos empaquetados por nxnative: los sombreadores compilados por adelantado van de uno en uno o de dos en dos y no usan los núcleos más rápidos, así el teléfono se calienta menos. \"0\" = hasta cuatro a la vez en cualquier núcleo.</string>
     <string name="switch_limit_at_present">Juegos empaquetados por nxnative: el límite de fotogramas se aplica donde se muestra la imagen, para que los fotogramas sean regulares. \"0\" = donde el juego pide la siguiente imagen, como antes.</string>
+    <string name="switch_pool_objects">Todos los juegos: las cadenas, números, listas y datos creados para una sola llamada se liberan tras usarlos, como en un Mac. \"0\" = quedan hasta que termina el juego y la memoria crece. Desmarca si un juego comenzó a fallar y compara.</string>
+    <string name="switch_frame_first">Todos los juegos: cuando los hilos que escriben las órdenes de la GPU tienen que esperar un núcleo del procesador, pasan antes que los demás hilos del juego. \"0\" = todos esperan igual. Desmarca y compara los fotogramas por segundo.</string>
+    <string name="switch_freed_objects">Para buscar un cierre inesperado: anota en el registro qué cadena, lista o número ya liberado sigue usando el juego. Consume más memoria.</string>
     <string name="switch_factory_objects">Juegos empaquetados por nxnative: los archivos, textos y descripciones de sombreadores leídos para el juego se liberan tras usarlos. \"0\" = quedan en memoria hasta que termina el juego.</string>
     <string name="switch_fetch_readers">Activado por defecto, solo con Turnip: en los juegos cuyos shaders leen el fotograma que están dibujando (Sniper Elite 4, Paralives, Saleblazers), solo esperan al dibujo anterior las llamadas que lo leen. Sin la marca esperan todas las de esa pasada, como hasta la 0.6.51, y es más lento. Quite la marca si la luz, el cielo o los objetos se ven mal, y compare. No tiene efecto en otros juegos.</string>
     <string name="switch_gl_wait">Activado por defecto, para juegos con OpenGL: el juego prepara el siguiente fotograma mientras el chip gráfico aún dibuja este. Sin la marca espera al chip al final de cada fotograma, como hasta la 0.6.62, y es más lento. Quite la marca si la imagen parpadea o muestra partes de un fotograma anterior.</string>
+    <string name="switch_gl_keep">Juegos con OpenGL cuyos hilos se turnan con un mismo contexto (las versiones para Mac de Feral Interactive): el hilo que trabaja solo lo conserva entre turno y turno en lugar de devolverlo miles de veces por fotograma. \"0\" = se devuelve cada vez, como hasta la 0.6.75. Desmarca si un juego así se cuelga o dibuja mal.</string>
+    <string name="switch_feral_turns">Juegos para Intel de Feral Interactive con OpenGL (Sleeping Dogs, Deus Ex: Mankind Divided): el entorno toma el contexto de OpenGL para cada llamada de su Direct3D en un solo paso, donde el propio juego hace diez llamadas. \"0\" = con el código del juego. Desmarca si un juego así se cuelga o dibuja mal.</string>
+    <string name="switch_hold_clock">Todos los juegos limitados por el procesador, en teléfonos que no dejan a una app subir la frecuencia (Oppo y otros): cuando los hilos del juego se esperan por turnos, el sistema baja la frecuencia y todo va más lento. El runtime llena el tiempo libre de dos núcleos para que la frecuencia se mantenga, lo activa y desactiva por turnos durante medio minuto y lo conserva solo si así los fotogramas son más cortos; se apaga cuando el teléfono está caliente. Gasta un poco más de energía. \"0\" = nunca. Desmarca y compara los fotogramas por segundo y el calor.</string>
     <string name="switch_mesh_shaders">Activado por defecto: lo que un juego dibuja con mesh shaders (hierba, hojas, el suelo en algunos juegos) pasa por los mesh shaders del propio controlador gráfico, si ofrece VK_EXT_mesh_shader. \"0\" = lo calculan compute shaders, como en los controladores que no los tienen (véase MACHLATOR_MESH_FALLBACK).</string>
     <string name="switch_mesh_fallback">Activado por defecto: si el controlador gráfico no tiene mesh shaders (VK_EXT_mesh_shader), o MACHLATOR_MESH_SHADERS es \"0\", lo que un juego dibuja con ellos lo calculan compute shaders antes del pase de dibujo. \"0\" = esos dibujos se omiten, como hasta la 0.6.10.</string>
     <string name="switch_metal4_scaler">Juegos empaquetados por nxnative con MetalFX elegido en sus ajustes: MetalFX amplía la imagen. \"0\" = el juego no lo encuentra y amplía la imagen a su manera.</string>
@@ -232,6 +253,7 @@
     <string name="switch_x86_order">Los accesos a memoria del código traducido del juego no se mantienen en orden. Más rápido, pero el juego puede cerrarse o colgarse.</string>
     <string name="switch_x86_store">El código del juego se traduce de nuevo en cada inicio y no se guarda. Sirve para saber si el código guardado causa un error.</string>
     <string name="switch_x86_tier">Las partes más usadas del código traducido del juego no se agrupan. Para comparar la velocidad, o si un juego ha empezado a cerrarse.</string>
+    <string name="switch_x86_loads">Las lecturas de memoria del código traducido del juego, como hasta la versión 0.6.77. Para comparar la velocidad en teléfonos con un núcleo Cortex-X3, X4, X925 o C1; en los demás no cambia nada.</string>
     <string name="translated_code_ask">¿Eliminar el código traducido?</string>
     <string name="translated_code_delete">Eliminar el código traducido</string>
     <string name="translated_code_deleted">Código traducido eliminado</string>
@@ -1431,7 +1453,7 @@
     <string name="show_for_editing">Mostrar en el editor</string>
     <string name="show_for_editing_note">Solo los controles visibles en el juego o en sus menús.</string>
     <string name="show_more_lines">Mostrar más</string>
-    <string name="show_only_games_that_run_here">Mostrar solo juegos que se ejecutan aquí (ARM64)</string>
+    <string name="show_only_games_that_run_here">Mostrar solo juegos que pueden ejecutarse aquí</string>
     <string name="show_the_code">Mostrar el código</string>
     <string name="show_their_tiles">Mostrar sus mosaicos</string>
     <string name="sign_in">Inicio de sesión: %1$s</string>
@@ -1602,7 +1624,7 @@
     <string name="that_did_not_work">Eso no funcionó</string>
     <string name="the_account_has_no_add_ons">La cuenta no tiene complementos para este juego y el juego no tiene paquetes de idiomas.</string>
     <string name="the_account_has_no_games_for">La cuenta no tiene juegos para Mac.</string>
-    <string name="the_account_has_no_games_with">La cuenta no tiene juegos con una versión arm64 para Mac.</string>
+    <string name="the_account_has_no_games_with">La cuenta no tiene juegos que puedan ejecutarse aquí.</string>
     <string name="the_account_has_no_licence_for">La cuenta no tiene licencia para los archivos Mac de este juego</string>
     <string name="the_account_has_no_licence_for_2">La cuenta no tiene licencia para los archivos Mac de este juego.</string>
     <string name="the_app_cannot_write_there">la aplicación no puede escribir allí</string>

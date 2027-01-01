@@ -52,10 +52,15 @@ extern Class __CFConstantStringClassReference[];
 @interface NSApplication : NSObject
 + (NSApplication*)sharedApplication; - (void)postEvent:(NSEvent*)e atStart:(BOOL)s; - (void)updateWindows; - (void)sendEvent:(NSEvent*)e;
 - (NSEvent*)nextEventMatchingMask:(NSUInteger)m untilDate:(NSDate*)d inMode:(NSString*)o dequeue:(BOOL)q;
+- (void)run; - (void)stop:(id)s; - (BOOL)isRunning; - (void)setDelegate:(id)d;
 - (void*)beginModalSessionForWindow:(id)w; - (NSInteger)runModalSession:(void*)s; - (void)endModalSession:(void*)s;
+@end
+@interface NSTimer : NSObject
++ (id)scheduledTimerWithTimeInterval:(double)s target:(id)t selector:(SEL)a userInfo:(id)i repeats:(BOOL)r;
 @end
 extern NSString* const NSDefaultRunLoopMode;
 int usleep(unsigned);
+uint64_t clock_gettime_nsec_np(int clock);
 NSString* CFStringCreateWithFormatAndArguments(void*, void*, NSString*, va_list);
 
 static NSEvent* own(short subtype, NSInteger a, NSInteger b)
@@ -96,6 +101,22 @@ static NSInteger by_last(id a, id b, void* sign)
 }
 @end
 
+// An application that runs, is stopped, and goes on: its own loop, then -run once more.
+static int g_launched, g_ticks;
+@interface Delegate : NSObject
+@end
+@implementation Delegate
+- (void)applicationDidFinishLaunching:(id)n
+{
+    g_launched++;
+}
+- (void)tick:(id)t
+{
+    g_ticks += [[NSApplication sharedApplication] isRunning];
+    [[NSApplication sharedApplication] stop:nil];
+}
+@end
+
 int main(void)
 {
     NSAutoreleasePool* pool = [[NSAutoreleasePool alloc] init];
@@ -126,6 +147,18 @@ int main(void)
     r = [text rangeOfCharacterFromSet:digits options:4 range:all];
     check(r.location == 7, "from the end");
     check([[text dataUsingEncoding:4 allowLossyConversion:1] length] == 8, "the bytes of a string");
+    id delegate = [Delegate new];
+    [app setDelegate:delegate];
+    for (int i = 1; i <= 2; i++) {
+        [NSTimer scheduledTimerWithTimeInterval:0.02 target:delegate selector:@selector(tick:) userInfo:nil repeats:0];
+        [app run];
+        check(g_ticks == i && g_launched == 1 && ![app isRunning], "-stop: ends -run; the launch is told once");
+        [app postEvent:own(3, i, 0) atStart:0];
+        check([next(~0ul, [NSDate distantFuture], 1) data1] == i, "an event after it");
+        uint64_t before = clock_gettime_nsec_np(4);
+        check(next(~0ul, [NSDate dateWithTimeIntervalSinceNow:0.05], 1) == nil && clock_gettime_nsec_np(4) - before > 40000000,
+              "and a wait for one lasts");
+    }
     int sign = -1;
     NSArray* sorted = [[NSArray arrayWithObjects:@"x1", @"y3", @"z2", nil] sortedArrayUsingFunction:by_last context:&sign];
     check([sorted count] == 3 && strcmp([[sorted objectAtIndex:0] UTF8String], "y3") == 0 && strcmp([[sorted objectAtIndex:2] UTF8String], "x1") == 0,

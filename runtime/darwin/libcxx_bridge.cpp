@@ -46,6 +46,8 @@
 #include "../vfs/net_vfs.hpp"
 
 #include <fcntl.h>
+#include <linux/futex.h>
+#include <sys/syscall.h>
 
 // The game's own file calls (darwin_errno_fs.cpp).
 extern "C" {
@@ -887,6 +889,120 @@ void d_cv_dtor(DarwinPthreadCond* c) {
     if (c) darwin_pthread_cond_destroy(c);
 }
 
+// std::__1::timed_mutex and recursive_timed_mutex: the program's own code (try_lock_until, a template) uses the same fields.
+struct AppleTimedMutex {
+    DarwinPthreadMutex mut;
+    DarwinPthreadCond cv;
+    bool locked;
+};
+struct AppleRecursiveTimedMutex {
+    DarwinPthreadMutex mut;
+    DarwinPthreadCond cv;
+    size_t count;
+    pthread_t owner;  // as the program's pthread_self() names it
+};
+static_assert(sizeof(AppleTimedMutex) == 120 && offsetof(AppleTimedMutex, locked) == 112);
+static_assert(sizeof(AppleRecursiveTimedMutex) == 128 && offsetof(AppleRecursiveTimedMutex, count) == 112);
+
+template <typename M> void d_timed_ctor(M* m) {
+    std::memset(static_cast<void*>(m), 0, sizeof(*m));
+    m->mut.sig = machlator::darwin::kDarwinMutexSigInit;
+    m->cv.sig = machlator::darwin::kDarwinCondSigInit;
+}
+template <typename M> void d_timed_dtor(M* m) {
+    darwin_pthread_mutex_lock(&m->mut);  // who unlocked it last may still be in there
+    darwin_pthread_mutex_unlock(&m->mut);
+    darwin_pthread_cond_destroy(&m->cv);
+    darwin_pthread_mutex_destroy(&m->mut);
+}
+void d_timed_lock(AppleTimedMutex* m) {
+    darwin_pthread_mutex_lock(&m->mut);
+    while (m->locked) darwin_pthread_cond_wait(&m->cv, &m->mut);
+    m->locked = true;
+    darwin_pthread_mutex_unlock(&m->mut);
+}
+// libc++ only tries the inner lock too, and so may say no for a mutex that is free or the caller's own while another thread
+// looks at it. That lock is never held for longer than a look, so it is waited for here.
+bool d_timed_try_lock(AppleTimedMutex* m) {
+    darwin_pthread_mutex_lock(&m->mut);
+    const bool taken = !m->locked;
+    m->locked = true;
+    darwin_pthread_mutex_unlock(&m->mut);
+    return taken;
+}
+void d_timed_unlock(AppleTimedMutex* m) {
+    darwin_pthread_mutex_lock(&m->mut);
+    m->locked = false;
+    darwin_pthread_mutex_unlock(&m->mut);
+    darwin_pthread_cond_signal(&m->cv);
+}
+void d_rtimed_lock(AppleRecursiveTimedMutex* m) {
+    const pthread_t self = machlator::darwin::guest_pthread_self();
+    darwin_pthread_mutex_lock(&m->mut);
+    if (m->owner != self) {
+        while (m->count != 0) darwin_pthread_cond_wait(&m->cv, &m->mut);
+        m->owner = self;
+    }
+    ++m->count;
+    darwin_pthread_mutex_unlock(&m->mut);
+}
+bool d_rtimed_try_lock(AppleRecursiveTimedMutex* m) {
+    const pthread_t self = machlator::darwin::guest_pthread_self();
+    darwin_pthread_mutex_lock(&m->mut);
+    const bool taken = m->count == 0 || m->owner == self;
+    if (taken) {
+        ++m->count;
+        m->owner = self;
+    }
+    darwin_pthread_mutex_unlock(&m->mut);
+    return taken;
+}
+void d_rtimed_unlock(AppleRecursiveTimedMutex* m) {
+    darwin_pthread_mutex_lock(&m->mut);
+    const bool last = m->count == 0 || --m->count == 0;
+    if (last) m->owner = 0;
+    darwin_pthread_mutex_unlock(&m->mut);
+    if (last) darwin_pthread_cond_signal(&m->cv);
+}
+
+// std::atomic's wait and notify (what libc++'s atomic.cpp does): a thread sleeps on a number that stands for the address, and
+// for every other address that falls on the same place of the table. The program's inline code asks for the number (monitor),
+// looks at its value once more and waits while the number is the same; a notify comes after the value was changed and moves the
+// number on. Whom one notify is for cannot be told from here, so notify_one wakes all of them, as libc++'s does.
+struct alignas(64) WaitPlace {
+    std::atomic<uint32_t> turn{0};
+    std::atomic<uint32_t> asleep{0};
+};
+WaitPlace& wait_place(const volatile void* p) {
+    static WaitPlace s_places[256];
+    const auto a = reinterpret_cast<uintptr_t>(p);
+    return s_places[(a >> 2 ^ a >> 10 ^ a >> 18) & 255];
+}
+void wait_while(WaitPlace& w, uint32_t turn) {
+    const timespec at_most{2, 0};  // the caller looks at its value again after any return
+    w.asleep.fetch_add(1);
+    if (w.turn.load() == turn) {
+        syscall(SYS_futex, reinterpret_cast<uint32_t*>(&w.turn), FUTEX_WAIT_PRIVATE, turn, &at_most, nullptr, 0);
+    }
+    w.asleep.fetch_sub(1);
+}
+int64_t d_atomic_monitor(const volatile void* p) { return wait_place(p).turn.load(); }
+void d_atomic_wait(const volatile void* p, int64_t seen) { wait_while(wait_place(p), static_cast<uint32_t>(seen)); }
+void d_atomic_notify(const volatile void* p) {
+    WaitPlace& w = wait_place(p);
+    w.turn.fetch_add(1);
+    if (w.asleep.load() != 0) {
+        syscall(SYS_futex, reinterpret_cast<uint32_t*>(&w.turn), FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+    }
+}
+// An atomic of 64 bits (std::atomic_signed_lock_free) is that number itself.
+int64_t d_atomic_monitor_own(const volatile int64_t* p) { return __atomic_load_n(p, __ATOMIC_SEQ_CST); }
+void d_atomic_wait_own(const volatile int64_t* p, int64_t seen) {
+    WaitPlace& w = wait_place(p);
+    const uint32_t turn = w.turn.load();
+    if (__atomic_load_n(p, __ATOMIC_SEQ_CST) == seen) wait_while(w, turn);
+}
+
 // Binary-identical layout to Apple std::__1::__shared_mutex_base (168 bytes) and
 // std::__1::shared_timed_mutex so inline ~__shared_mutex_base() field dtors work safely.
 struct DarwinSharedMutexBase {
@@ -1638,6 +1754,7 @@ extern void* ndk_ztv_bad_exception[] __asm__("_ZTVSt13bad_exception");
 extern void* ndk_zti_bad_typeid[] __asm__("_ZTISt10bad_typeid");
 extern void* ndk_zti_bad_exception[] __asm__("_ZTISt13bad_exception");
 extern void* ndk_ztv_bad_fn[] __asm__("_ZTVNSt6__ndk117bad_function_callE");
+extern void* ndk_zti_bad_fn[] __asm__("_ZTINSt6__ndk117bad_function_callE");
 extern void* ndk_zti_char[] __asm__("_ZTIc");
 extern void* ndk_zti_float[] __asm__("_ZTIf");
 extern void* ndk_zti_uchar[] __asm__("_ZTIh");
@@ -2133,10 +2250,14 @@ SiTypeInfo g_assoc_sub_state_ti{nullptr, "NSt3__117__assoc_sub_stateE", nullptr}
 extern "C" char** darwin_backtrace_symbols(void* const* addrs, int n);  // darwin_sysctl_env.cpp (C linkage)
 
 // An engine module's observer of the game's C++ throws (set_throw_observer): Unity's IL2CPP describes its managed
-// exceptions there (engines/unity/il2cpp_exceptions.cpp; here up to 0.4.13).
+// exceptions there (engines/unity/il2cpp_exceptions.cpp; here up to 0.4.13). This file is built twice (libcxx_layout.hpp);
+// the observer is one: up to 0.6.72 the build for Intel programs had its own, which nobody could set.
+#ifndef MLR_LIBCXX_X86_64
 std::atomic<ThrowObserver> g_throw_observer{nullptr};
 
 void set_throw_observer(ThrowObserver fn) { g_throw_observer.store(fn, std::memory_order_release); }
+ThrowObserver throw_observer() { return g_throw_observer.load(std::memory_order_acquire); }
+#endif
 
 // A value aligned to 16 bytes goes in the next two registers by Apple's arm64 convention, and in a pair that starts at an
 // even one by the standard one: behind an odd number of arguments our function would look for it, and for all that follow,
@@ -2180,7 +2301,7 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
             MLR_LOGW("MLR_CXX", "__cxa_throw(obj=%p, type %s, tinfo=%p): throw #%llu of this type", thrown, name, tinfo,
                      static_cast<unsigned long long>(n));
         }
-        if (const ThrowObserver obs = g_throw_observer.load(std::memory_order_acquire); obs && tinfo) {
+        if (const ThrowObserver obs = darwin::throw_observer(); obs && tinfo) {
             const auto raw = reinterpret_cast<uintptr_t>(static_cast<const char* const*>(tinfo)[1]);
             if (const auto masked = raw & ~(uintptr_t{1} << 63)) obs(thrown, reinterpret_cast<const char*>(masked));
         }
@@ -2498,6 +2619,26 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNSt3__115recursive_mutex4lockEv", &d_rmutex_lock);
     reg("__ZNSt3__115recursive_mutex6unlockEv", &d_rmutex_unlock);
 
+    reg("__ZNSt3__111timed_mutexC1Ev", &ThisReturning<&d_timed_ctor<AppleTimedMutex>>::call);
+    reg("__ZNSt3__111timed_mutexD1Ev", &ThisReturning<&d_timed_dtor<AppleTimedMutex>>::call);
+    reg("__ZNSt3__111timed_mutex4lockEv", &d_timed_lock);
+    reg("__ZNSt3__111timed_mutex8try_lockEv", &d_timed_try_lock);
+    reg("__ZNSt3__111timed_mutex6unlockEv", &d_timed_unlock);
+    reg("__ZNSt3__121recursive_timed_mutexC1Ev", &ThisReturning<&d_timed_ctor<AppleRecursiveTimedMutex>>::call);
+    reg("__ZNSt3__121recursive_timed_mutexD1Ev", &ThisReturning<&d_timed_dtor<AppleRecursiveTimedMutex>>::call);
+    reg("__ZNSt3__121recursive_timed_mutex4lockEv", &d_rtimed_lock);
+    reg("__ZNSt3__121recursive_timed_mutex8try_lockEv", &d_rtimed_try_lock);
+    reg("__ZNSt3__121recursive_timed_mutex6unlockEv", &d_rtimed_unlock);
+#define MLR_OWN "KNS_17__cxx_atomic_implIxNS_22__cxx_atomic_base_implIxEEEE"
+    reg("__ZNSt3__123__libcpp_atomic_monitorEPVKv", &d_atomic_monitor);
+    reg("__ZNSt3__120__libcpp_atomic_waitEPVKvx", &d_atomic_wait);
+    reg("__ZNSt3__123__cxx_atomic_notify_oneEPVKv", &d_atomic_notify);
+    reg("__ZNSt3__123__cxx_atomic_notify_allEPVKv", &d_atomic_notify);
+    reg("__ZNSt3__123__libcpp_atomic_monitorEPV" MLR_OWN, &d_atomic_monitor_own);
+    reg("__ZNSt3__120__libcpp_atomic_waitEPV" MLR_OWN "x", &d_atomic_wait_own);
+    reg("__ZNSt3__123__cxx_atomic_notify_oneEPV" MLR_OWN, &d_atomic_notify);
+    reg("__ZNSt3__123__cxx_atomic_notify_allEPV" MLR_OWN, &d_atomic_notify);
+#undef MLR_OWN
     reg("__ZNSt3__118shared_timed_mutexC1Ev", &ThisReturning<&d_shared_mutex_ctor>::call);
     reg("__ZNSt3__118shared_timed_mutex4lockEv", &d_shared_mutex_lock);
     reg("__ZNSt3__118shared_timed_mutex8try_lockEv", &d_shared_mutex_try_lock);
@@ -2692,6 +2833,7 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNKSt13bad_exception4whatEv", &ndk_bad_exception_what);
     reg("___cxa_throw_bad_array_new_length", &__cxa_throw_bad_array_new_length);
     reg("__ZTVNSt3__117bad_function_callE", ndk_ztv_bad_fn);
+    reg("__ZTINSt3__117bad_function_callE", ndk_zti_bad_fn);
     reg("__ZTIc", ndk_zti_char);
     reg("__ZTIf", ndk_zti_float);
     reg("__ZTIh", ndk_zti_uchar);

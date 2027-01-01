@@ -520,6 +520,9 @@ public:
                      "streamer counts freed textures as taken");
         } else {
             objc::add_game_memory_root("FApplePlatformObject");
+            // The fence of every command buffer is a plain NSObject with one member of its own: the NSCondition it waits on, given
+            // back by its .cxx_destruct. Without it 12 to 42 thousand NSCondition a minute stayed (Lies of P, 0.1.22 to 0.6.51).
+            objc::add_dealloc_root("CommandBufferFenceImpl");
         }
         // ADPF: Unreal builds a frame on GameThread, "RenderThread N" and RHIThread. The core's list has GameThread and
         // the committing thread (the RHI thread); without this the render thread got no hint.

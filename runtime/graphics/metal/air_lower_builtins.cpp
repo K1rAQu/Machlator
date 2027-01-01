@@ -360,6 +360,22 @@ uint32_t AirLowering::sg_read_first_of(uint32_t val, uint32_t rt, uint32_t air_t
     return r;
 }
 
+// Value of `val` in cluster lane `lane` (u32), which all running lanes of a cluster have alike (lane_for_all) but the two
+// clusters of a wave need not: each cluster's number is read from its first running lane, then both are the same for the wave.
+// Turnip only: a cluster with no running lane reads one that is not running, as in sg_read_first_of.
+uint32_t AirLowering::sg_read_lane_of_all(uint32_t val, uint32_t rt, uint32_t air_t, uint32_t lane) {
+    const uint32_t bal = sg_ballot_vec(spv.const_bool(true));
+    uint32_t of[2];
+    for (uint32_t c = 0; c < 2; ++c) {
+        const uint32_t word = spv.alloc_id(), first = spv.alloc_id(), id = spv.alloc_id();
+        spv.emit_op(81 /* OpCompositeExtract */, {t_u32, word, bal, c});
+        spv.emit_op(12 /* OpExtInst */, {t_u32, first, glsl_ext, 73 /* FindILsb */, word});
+        spv.emit_op(197 /* OpBitwiseOr */, {t_u32, id, sg_and(first, 31u), spv.const_u32(32 * c)});
+        of[c] = sg_xfer(337 /* OpGroupNonUniformBroadcast */, lane, t_u32, UINT32_MAX, id);
+    }
+    return sg_cluster_read(val, rt, air_t, of[0], of[1]);
+}
+
 // simd_broadcast_first `bf` heads a waterfall (scalarization) loop:
 //   H: r = simd_broadcast_first(v); c = icmp eq r, v; br c, T, L
 //   L: phis + one integer icmp + br {H, exit}   (latch)
@@ -3641,6 +3657,50 @@ uint32_t AirLowering::constant_lane(uint32_t vid) {
     return ~0u;
 }
 
+// The C of a lane written as `[[thread_index_in_simdgroup]] + C`, 1..31 either way; 0 for any other value. Hillis and Steele's
+// running sums read the neighbours at -1, -2, -4, -8 and -16 so. As an absolute shuffle each one is a loop in Turnip; it is what
+// simd_shuffle_up / _down do in one instruction. A lane outside the group is undefined in Metal in both.
+int32_t AirLowering::lane_step(uint32_t vid) {
+    int32_t step = 0;
+    for (int k = 0; k < 8 && vid < mod.values.size(); ++k) {
+        const AirValue& v = mod.values[vid];
+        if (v.kind == AirValue::Param) {
+            for (const AirParamMeta& pm : mod.param_meta) {
+                if (pm.arg_idx == v.param_idx) return pm.semantic == "air.thread_index_in_simdgroup" ? step : 0;
+            }
+            return 0;
+        }
+        const AirInst* d = def_of(vid);
+        if (!d || d->args.empty()) return 0;
+        if (d->rec_code == 3 /* CAST */ && d->op_kind <= 2 /* TRUNC, ZEXT, SEXT */) {
+            const uint32_t t = v.type_id;
+            if (t >= mod.types.size() || mod.types[t].kind != AirType::Int || mod.types[t].bits < 16) return 0;
+            vid = d->args[0];
+            continue;
+        }
+        if (step != 0 || d->rec_code != 2 /* BINOP */ || d->op_kind != 0 /* add */ || d->args.size() != 2) return 0;
+        const uint32_t c = d->args[1];
+        if (c >= mod.values.size()) return 0;
+        const AirValue& cv = mod.values[c];
+        if (cv.kind != AirValue::Const || cv.is_undef || cv.is_null || cv.ce_rec_code != 0 || !cv.elems.empty()) return 0;
+        const uint32_t bits = cv.type_id < mod.types.size() ? mod.types[cv.type_id].bits : 0;
+        step = bits == 16 ? static_cast<int16_t>(cv.u_val) : bits == 32 ? static_cast<int32_t>(cv.u_val) : 0;
+        if (step == 0 || step > 31 || step < -31) return 0;
+        vid = d->args[0];
+    }
+    return 0;
+}
+
+// simd_shuffle(x, lane) where every running lane of the SIMD-group names the same one (air_group_same.hpp).
+bool AirLowering::lane_for_all(const AirInst& shuffle) {
+    if (fn.stage != ShaderStage::Compute || subgroup_inactive_source_unsafe()) return false;
+    // MLR_MESH_BEGIN
+    if (mesh_kind != MeshKind::None) return false;
+    // MLR_MESH_END
+    if (!group_same) group_same = std::make_unique<GroupSame>(mod);
+    return group_same->holds(shuffle.args[1], shuffle.bb_idx);
+}
+
 // air.simd_shuffle., air.simd_shuffle_xor., air.quad_shuffle_xor., air.simd_shuffle_up., air.simd_shuffle_down.
 bool AirLowering::call_simd_shuffle(const AirInst& inst, const std::string& cname) {
     if (!((cname.rfind("air.simd_shuffle.", 0) == 0 || cname.rfind("air.simd_shuffle_xor.", 0) == 0 ||
@@ -3668,6 +3728,12 @@ bool AirLowering::call_simd_shuffle(const AirInst& inst, const std::string& cnam
     }
     uint32_t rt = map_type(inst.explicit_type);
     uint32_t res = 0;
+    if (op == 345 && var_sg_lane != 0 && fn.stage == ShaderStage::Compute && !subgroup_inactive_source_unsafe()) {
+        if (const int32_t step = lane_step(inst.args[1]); step != 0) {
+            op = step < 0 ? 347 : 348;  // up reads the lane below
+            lane = spv.const_u32(static_cast<uint32_t>(step < 0 ? -step : step));
+        }
+    }
     if (var_sg_lane != 0 && op != 346) {
         // 32-lane SIMD-group (see var_sg_lane): source lane inside this lane's cluster. Metal leaves
         // a source outside the group undefined; up/down keep the own value there.
@@ -3713,6 +3779,8 @@ bool AirLowering::call_simd_shuffle(const AirInst& inst, const std::string& cnam
             res = sg_cluster_read(x, rt, inst.explicit_type, c, c);
         } else if (op == 345 && (pred = ballot_ctz_pred(inst.args[1])) != 0) {
             res = sg_read_first_of(x, rt, inst.explicit_type, sg_ballot_vec(pred));
+        } else if (op == 345 && lane_for_all(inst)) {
+            res = sg_read_lane_of_all(x, rt, inst.explicit_type, lane);
         } else if (op == 345) {  // simd_shuffle(x, lane), lane divergent: absolute shuffle
             uint32_t src = spv.alloc_id();
             spv.emit_op(197 /* OpBitwiseOr */, {t_u32, src, sg_and(wl, ~31u), sg_and(lane, 31u)});

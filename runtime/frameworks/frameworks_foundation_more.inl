@@ -9,9 +9,16 @@
 
 extern "C" char*** darwin_NSGetArgv();
 extern "C" void* mlr_fw_set_with_objects(void*, const char*, void*, ...);
+extern "C" void* mlr_fw_set_init_with_objects(void*, const char*, void*, ...);
 #if defined(__aarch64__)
 // +setWithObjects: takes its objects as Darwin's anonymous arguments, on the stack (see compat_fw_arr_with_objects).
 __asm__(".text\n"
+        ".globl mlr_fw_set_init_with_objects\n"
+        ".type mlr_fw_set_init_with_objects, %function\n"
+        ".p2align 2\nmlr_fw_set_init_with_objects:\n"
+        "    mov x3, sp\n"
+        "    b mlr_fw_set_init_with_objects_impl\n"
+        ".size mlr_fw_set_init_with_objects, .-mlr_fw_set_init_with_objects\n"
         ".globl mlr_fw_set_with_objects\n"
         ".type mlr_fw_set_with_objects, %function\n"
         ".p2align 2\nmlr_fw_set_with_objects:\n"
@@ -731,7 +738,7 @@ void run_url_task(UrlTaskObj* t) {
                 make_dirs(parent_of(file), true);
                 if (!write_file_whole(host, std::string(resp.body.begin(), resp.body.end()))) file.clear();
             }
-            void* location = file.empty() ? nullptr : nsurl_fileURLWithPath(g_cls_nsurl, nullptr, make_nsstring(file));
+            void* location = file.empty() ? nullptr : objc::autorelease_object(static_cast<objc::ObjcObject*>(file_url_of(file)));
             invoke_block(t->handler, location, response, error);
             if (!file.empty()) ::unlink(darwin::remap_darwin_path(file.c_str()).c_str());
         } else {
@@ -872,6 +879,13 @@ extern "C" void* mlr_fw_set_with_objects_impl(void* cls, objc::SEL, void* first,
         for (size_t i = 0; i < 4096 && va[i]; ++i) objects.push_back(reinterpret_cast<void*>(va[i]));
     }
     return set_with(static_cast<objc::ObjcClass*>(cls), objects);
+}
+extern "C" void* mlr_fw_set_init_with_objects_impl(void* self, objc::SEL, void* first, const uint64_t* va) {
+    if (self && first) {
+        set_add(static_cast<SetObj*>(self), first);
+        for (size_t i = 0; i < 4096 && va[i]; ++i) set_add(static_cast<SetObj*>(self), reinterpret_cast<void*>(va[i]));
+    }
+    return self;
 }
 
 void* cf_key_object(const DictStore& kv, const std::string& k, bool* made) {
@@ -1098,11 +1112,11 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
     // --- NSNumber ------------------------------------------------------------------------------------------------
     {
         ObjcClass* n = g_cls_nsnumber;
-        ACM(n, "numberWithUnsignedChar:", +[](ObjcClass*, SEL, uint8_t v) -> void* { return objc::autorelease_object(new_number(v, v, false)); });
-        ACM(n, "numberWithUnsignedShort:", +[](ObjcClass*, SEL, uint16_t v) -> void* { return objc::autorelease_object(new_number(v, v, false)); });
-        ACM(n, "numberWithUnsignedInt:", +[](ObjcClass*, SEL, uint32_t v) -> void* { return objc::autorelease_object(new_number(v, v, false)); });
-        ACM(n, "numberWithInt:", +[](ObjcClass*, SEL, int32_t v) -> void* { return objc::autorelease_object(new_number(v, v, false)); });
-        ACM(n, "numberWithInteger:", +[](ObjcClass*, SEL, int64_t v) -> void* { return objc::autorelease_object(new_number(v, static_cast<double>(v), false)); });
+        ACM(n, "numberWithUnsignedChar:", +[](ObjcClass* c, SEL, uint8_t v) -> void* { return made_number(c, v, v, false); });
+        ACM(n, "numberWithUnsignedShort:", +[](ObjcClass* c, SEL, uint16_t v) -> void* { return made_number(c, v, v, false); });
+        ACM(n, "numberWithUnsignedInt:", +[](ObjcClass* c, SEL, uint32_t v) -> void* { return made_number(c, v, v, false); });
+        ACM(n, "numberWithInt:", +[](ObjcClass* c, SEL, int32_t v) -> void* { return made_number(c, v, v, false); });
+        ACM(n, "numberWithInteger:", +[](ObjcClass* c, SEL, int64_t v) -> void* { return made_number(c, v, static_cast<double>(v), false); });
         AM(n, "initWithUnsignedChar:", +[](ObjcObject* self, SEL, uint8_t v) -> void* { return fw_msg(self, "initWithLongLong:", static_cast<int64_t>(v)); });
         AM(n, "initWithUnsignedShort:", +[](ObjcObject* self, SEL, uint16_t v) -> void* { return fw_msg(self, "initWithLongLong:", static_cast<int64_t>(v)); });
         AM(n, "charValue", +[](ObjcObject* self, SEL) -> int8_t { return static_cast<int8_t>(number_as_int(self)); });
@@ -1668,6 +1682,8 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
         });
         CM(s, "setWithObjects:", &mlr_fw_set_with_objects);
     nil_ended(&mlr_fw_set_with_objects);
+    M(s, "initWithObjects:", &mlr_fw_set_init_with_objects);
+    nil_ended(&mlr_fw_set_init_with_objects);
         M(s, "init", +[](SetObj* self, SEL) -> void* {
             if (self) set_items(self);
             return self;
@@ -2080,7 +2096,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             std::sort(names.begin(), names.end());
             auto* r = new_owning_array();
             for (const std::string& n : names) {
-                void* u = nsurl_fileURLWithPath(g_cls_nsurl, nullptr, make_nsstring(join(dir, n)));
+                void* u = file_url_of(join(dir, n));
                 arr_insert(r, r->items.size(), u);
                 release_any(u);
             }
@@ -2108,7 +2124,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             for (const std::string& p : rel) {
                 if ((opts & 4) && (p[0] == '.' || p.find("/.") != std::string::npos)) continue;  // hidden files
                 if ((opts & 1) && p.find('/') != std::string::npos) continue;  // NSDirectoryEnumerationSkipsSubdirectoryDescendants
-                void* u = nsurl_fileURLWithPath(g_cls_nsurl, nullptr, make_nsstring(join(dir, p)));
+                void* u = file_url_of(join(dir, p));
                 arr_insert(r, r->items.size(), u);
                 release_any(u);
             }
@@ -2141,7 +2157,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
         }
         AM(fm, "homeDirectoryForCurrentUser", +[](void*, SEL) -> void* {
             const char* h = std::getenv("HOME");
-            return objc::autorelease_object(static_cast<ObjcObject*>(nsurl_fileURLWithPath(g_cls_nsurl, nullptr, make_nsstring(h ? h : "/"))));
+            return objc::autorelease_object(static_cast<ObjcObject*>(file_url_of(h ? h : "/")));
         });
         AM(fm, "temporaryDirectory", +[](void*, SEL) -> void* {
             void* t = foundation_temp_dir();
@@ -2250,7 +2266,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
                     set_cocoa_error(error, 259, "The bookmark could not be resolved.");
                     return nullptr;
                 }
-                return objc::autorelease_object(static_cast<ObjcObject*>(nsurl_fileURLWithPath(g_cls_nsurl, nullptr, make_nsstring(t.substr(13)))));
+                return objc::autorelease_object(static_cast<ObjcObject*>(file_url_of(t.substr(13))));
             }));
         ACM(g_cls_nsurl, "fileURLWithPathComponents:", +[](ObjcClass*, SEL, void* parts) -> void* {
             return objc::autorelease_object(static_cast<ObjcObject*>(nsurl_fileURLWithPath(
@@ -2266,7 +2282,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
         });
         AM(g_cls_nsurl, "initWithString:", +[](void* self, SEL, void* s) -> void* {
             release_any(self);
-            return retain_any(fw_msg(g_cls_nsurl, "URLWithString:", s));
+            return new_url(nullptr, cf_string_utf8(s));
         });
         // An address read against another one (RFC 3986, 5.2, without the "." and ".." of a path, which opening it resolves).
         // Sniper Elite 4 makes the names of its files so (issue 137). A file URL is a path here, and one that names a folder
@@ -2276,9 +2292,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             if (b.empty() || (coded && (t.find("://") != std::string::npos || t.rfind("file:", 0) == 0))) return t;
             const size_t scheme = b.find("://");
             if (scheme == std::string::npos) {
-                if (coded) {
-                    if (void* plain = fw_msg(make_nsstring(t), "stringByRemovingPercentEncoding")) t = cf_string_utf8(plain);
-                }
+                if (coded) t = percent_decoded(t);
                 if (t.empty() || t[0] == '/') return t.empty() ? b : t;
                 struct stat st {};
                 if (b.back() == '/') return b + t;
@@ -2296,23 +2310,22 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             return (cut == std::string::npos || cut < path ? b.substr(0, path) + "/" : b.substr(0, cut + 1)) + t;
         };
         ACM(g_cls_nsurl, "URLWithString:relativeToURL:", +[](ObjcClass*, SEL, void* s, void* base) -> void* {
-            return s ? objc::autorelease_object(static_cast<ObjcObject*>(fw_msg(g_cls_nsurl, "URLWithString:", make_nsstring(against(cf_string_utf8(s), base, true)))))
+            return s ? objc::autorelease_object(static_cast<ObjcObject*>(new_url(nullptr, against(cf_string_utf8(s), base, true))))
                      : nullptr;
         });
         AM(g_cls_nsurl, "initWithString:relativeToURL:", +[](void* self, SEL, void* s, void* base) -> void* {
             release_any(self);
-            return s ? fw_msg(g_cls_nsurl, "URLWithString:", make_nsstring(against(cf_string_utf8(s), base, true))) : nullptr;
+            return s ? new_url(nullptr, against(cf_string_utf8(s), base, true)) : nullptr;
         });
         ACM(g_cls_nsurl, "fileURLWithPath:relativeToURL:", +[](ObjcClass*, SEL, void* p, void* base) -> void* {
-            return p ? objc::autorelease_object(static_cast<ObjcObject*>(nsurl_fileURLWithPath(
-                           g_cls_nsurl, nullptr, make_nsstring(against(cf_string_utf8(p), base, false))))) : nullptr;
+            return p ? objc::autorelease_object(static_cast<ObjcObject*>(file_url_of(against(cf_string_utf8(p), base, false)))) : nullptr;
         });
         ACM(g_cls_nsurl, "fileURLWithPath:isDirectory:relativeToURL:", +[](ObjcClass*, SEL, void* p, bool, void* base) -> void* {
             return fw_msg(g_cls_nsurl, "fileURLWithPath:relativeToURL:", p, base);
         });
         AM(g_cls_nsurl, "initFileURLWithPath:relativeToURL:", +[](void* self, SEL, void* p, void* base) -> void* {
             release_any(self);
-            return p ? nsurl_fileURLWithPath(g_cls_nsurl, nullptr, make_nsstring(against(cf_string_utf8(p), base, false))) : nullptr;
+            return p ? file_url_of(against(cf_string_utf8(p), base, false)) : nullptr;
         });
         AM(g_cls_nsurl, "initFileURLWithPath:isDirectory:relativeToURL:", +[](void* self, SEL, void* p, bool, void* base) -> void* {
             return fw_msg(self, "initFileURLWithPath:relativeToURL:", p, base);
@@ -2538,7 +2551,7 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             if (!cf_is_string(v)) return nullptr;
             std::string t = cf_string_utf8(v);
             if (t.rfind("file://", 0) == 0) t.erase(0, 7);
-            return objc::autorelease_object(static_cast<ObjcObject*>(nsurl_fileURLWithPath(g_cls_nsurl, nullptr, make_nsstring(t))));
+            return objc::autorelease_object(static_cast<ObjcObject*>(file_url_of(t)));
         });
         AM(ud, "setURL:forKey:", +[](void* self, SEL, void* url, void* k) {
             fw_msg<void>(self, "setObject:forKey:", url ? fw_msg(url, "absoluteString") : nullptr, k);

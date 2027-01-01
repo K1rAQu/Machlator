@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -27,14 +28,24 @@
 #include "frameworks/frameworks_ext.hpp"
 #include "frameworks/host_net.hpp"
 #include "game/engine_module.hpp"
+#include "game/game_runner.hpp"
 #include "graphics/gl/gl_api.hpp"
 #include "graphics/gl/gl_frame_shot.hpp"
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan_core.h>
+#include "graphics/mvk/mvk_guest.hpp"
+#include "graphics/mvk/mvk_names.hpp"
 #include "loader/dyld_compat.hpp"
+#include "loader/name_constants.hpp"
 #include "objc/objc_runtime.hpp"
+#include "darwin/thread_placement.hpp"
 #include "x86/guest.hpp"
 #include "x86/speed_test.hpp"
 
+void register_bench_steam(machlator::loader::SymbolResolver&, machlator::loader::DyldRuntime&);  // bench_steam.cpp
 using namespace machlator;
+
+double bench_heard(long index);  // bench_media.cpp
 
 namespace machlator::darwin {
 void init_darwin_sys_context(loader::DyldRuntime* dyld, const std::string& exe_path);
@@ -67,11 +78,72 @@ long bench_position(BenchPosition at, void* fn, void* self)
     return r.off + r.state[0] + r.state[127];
 }
 
+// Vulkan functions for programs/vulkan.c, called as a driver's are.
+VkResult vk_create_buffer(VkDevice d, const VkBufferCreateInfo* ci, const VkAllocationCallbacks* callbacks, VkBuffer* out)
+{
+    if (callbacks) return VK_ERROR_UNKNOWN;
+    *out = reinterpret_cast<VkBuffer>(reinterpret_cast<uint64_t>(d) + ci->size);
+    return VK_SUCCESS;
+}
+void vk_depth_bias(float* to, float a, float b, float c) { to[0] = a, to[1] = b, to[2] = c; }
+void vk_barrier(uint64_t* to, uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint64_t e, uint32_t f, uint64_t g, uint32_t h, uint64_t i)
+{
+    const uint64_t all[] = {a, b, c, d, e, f, g, h, i};
+    memcpy(to, all, sizeof all);
+}
+void vk_draw_indexed(int64_t* to, uint32_t a, uint32_t b, uint32_t c, int32_t d, uint32_t e) { to[0] = a, to[1] = b, to[2] = c, to[3] = d, to[4] = e; }
+void vk_new_thing(double* to, uint32_t a, float b, const void* c) { to[0] = a, to[1] = b, to[2] = c == to; }
+PFN_vkVoidFunction bench_vulkan(const char* name)
+{
+    const std::string n = name;
+    void* const fn = n.starts_with("vkCreate") ? reinterpret_cast<void*>(&vk_create_buffer) : n == "vkCmdSetDepthBias" ? reinterpret_cast<void*>(&vk_depth_bias)
+        : n == "vkCmdPipelineBarrier" ? reinterpret_cast<void*>(&vk_barrier) : n == "vkCmdDrawIndexed" ? reinterpret_cast<void*>(&vk_draw_indexed)
+        : reinterpret_cast<void*>(&vk_new_thing);
+    return gfx::mvk::guest::given(name, reinterpret_cast<PFN_vkVoidFunction>(fn), false);
+}
+int vk_missing(const char* name) { return strcmp(name, "vkNotHere") ? 1 : -7; }
+int write_code(void* at, const void* code, size_t n)
+{
+    void* const page = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(at) & ~uintptr_t{4095});
+    if (mprotect(page, 8192, PROT_READ | PROT_WRITE)) return 0;
+    memcpy(at, code, n);
+    __builtin___clear_cache(static_cast<char*>(at), static_cast<char*>(at) + n);
+    return mprotect(page, 8192, x86::active() ? PROT_READ : PROT_READ | PROT_EXEC) == 0;
+}
+int bench_lead(void* at, const char* name)
+{
+    using namespace gfx::mvk;
+    const auto target = reinterpret_cast<uint64_t>(bench_vulkan(name));
+    uint8_t x86_code[kX86JumpBytes];
+    uint32_t code[kJumpBytes / 4];
+    encode_x86_jump(x86_code, target);
+    encode_jump(code, target);
+    return x86::active() ? write_code(at, x86_code, sizeof x86_code) : write_code(at, code, sizeof code);
+}
+int bench_lead_missing(void* at, const char* name)
+{
+    using namespace gfx::mvk;
+    const auto text = reinterpret_cast<uint64_t>(name), target = reinterpret_cast<uint64_t>(x86::host_fn(&vk_missing));
+    uint8_t x86_code[kX86NamedStubBytes];
+    uint32_t code[kNamedStubBytes / 4];
+    encode_x86_named_stub(x86_code, text, target);
+    encode_named_stub(code, text, target);
+    return x86::active() ? write_code(at, x86_code, sizeof x86_code) : write_code(at, code, sizeof code);
+}
+
 long bench_call_back(long (*fn)(long, void*), long n, void* arg)
 {
     long sum = 0;
     for (long i = 0; i < n; i++) sum += fn(i, arg);
     return sum;
+}
+long bench_call_back_held(long (*fn)(long, void*), long n, void* arg, int* left)
+{
+    struct Held {
+        int* left;
+        ~Held() { ++*left; }
+    } held{left};
+    return bench_call_back(fn, n, arg);
 }
 }
 
@@ -123,6 +195,12 @@ void on_crash(int sig, siginfo_t* si, void* raw) {
         std::fprintf(stderr, "  host %#llx\n", static_cast<unsigned long long>(f[1]));
         if (f[0] <= fp) break;
         fp = f[0];
+    }
+    uint32_t small[8] = {}, eip[24] = {};
+    for (int i = 0, n = x86::program_calls32(raw, small, eip, 24); i < n; ++i) {
+        char where[256];
+        x86::program_name32(eip[i], where, sizeof(where));
+        std::fprintf(stderr, "  %s %s\n", i ? "by" : "32-bit program at", where);
     }
     uint64_t rip = 0, gpr[16] = {};
     if (x86::program_state(raw, &rip, gpr)) {
@@ -205,6 +283,16 @@ void* tell_stacks(void*) {
     return nullptr;
 }
 
+// A constant nobody provides, as game_runner.cpp does it
+void* name_constant_slot(const std::string& sym) {
+    const std::string text = loader::name_constant_text(sym);
+    if (text.empty()) return nullptr;
+    static std::unordered_map<std::string, void**> s_made;
+    void**& slot = s_made[sym];
+    if (!slot) slot = new void*(frameworks::framework_string_constant(text.c_str()));
+    return slot;
+}
+
 // An import nobody provides: a stub that says its name when it is called and answers 0, as on a phone.
 void* unresolved(const std::string& lib, const std::string& sym, loader::ImportUse use) {
     static std::unordered_map<std::string, void*> s_made;
@@ -258,6 +346,7 @@ void* run_program(void* p) {
     for (const auto& s : img->parsed.segments) {
         if (s.segname == "__PAGEZERO" && x86::active()) darwin::allow_low_memory(s.vmsize);
     }
+    game::run_image_hooks(*img, game::RunnerConfig{});  // what an engine changes in its program (engines/feral)
     objc::register_macho_objc_metadata(*img);
     darwin_set_program_args(run->argc, run->argv);
     g_dyld->run_all_initializers();
@@ -322,6 +411,7 @@ int bench(int argc, char** argv) {
     sa.sa_sigaction = &on_crash;
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE, SIGABRT}) sigaction(s, &sa, nullptr);
+    darwin::placement::note_main_thread();
 
     if (std::getenv("BENCH_STACKS")) {
         sa.sa_sigaction = &on_stack_signal;
@@ -345,6 +435,8 @@ int bench(int argc, char** argv) {
     if (std::getenv("BENCH_SLIDE")) {  // the program does not get the address it would like
         ::mmap(reinterpret_cast<void*>(0x100000000), 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     }
+    const bool small = x86::is_program32(argv[1]);
+    if (small && !x86::begin(x86::Guest::kIntel32)) return 6;
     if (is_intel(argv[1]) && !x86::begin(x86::Guest::kIntel)) return 6;
     static loader::SymbolResolver resolver;
     static loader::DyldRuntime dyld(resolver);
@@ -375,6 +467,9 @@ int bench(int argc, char** argv) {
     // the order of game_runner.cpp
     darwin::register_darwin_symbols(resolver, &dyld, program);
     darwin::register_libcxx_symbols(resolver);
+    const char* const pools = std::getenv("BENCH_POOLS");  // 0: strings and containers stay after their pool, as up to 0.6.74
+    objc::set_pool_rules(!(pools && *pools == '0'));
+    objc::set_watch_freed(true);  // run_runtime_test.py fails a program whose log names a use of a freed object
     objc::register_objc_runtime(resolver);
     frameworks::register_framework_shims(resolver);
     frameworks::register_extended_framework_shims(resolver);
@@ -386,6 +481,7 @@ int bench(int argc, char** argv) {
     gfx::gl::register_opengl_framework(resolver, nullptr);  // over bench_gl.cpp
     if (const char* shots = std::getenv("BENCH_SHOT")) gfx::gl::watch_for_frame_shot(shots);  // the folder to put machlator_probe in
     x86::register_intel_symbols(resolver);
+    register_bench_steam(resolver, dyld);
     resolver.register_host_symbol("_bench_take_the_game", x86::host_fn(&take_the_game));
     resolver.register_host_symbol("_bench_big", x86::host_fn(&bench_big));
     resolver.register_host_symbol("_bench_mixed", x86::host_fn(&bench_mixed));
@@ -393,10 +489,46 @@ int bench(int argc, char** argv) {
     resolver.register_host_symbol("_bench_four", x86::host_fn(&bench_four));
     resolver.register_host_symbol("_bench_many", x86::host_fn(&bench_many));
     resolver.register_host_symbol("_bench_call_back", x86::host_fn(&bench_call_back));
+    resolver.register_host_symbol("_bench_call_back_held", x86::host_fn(&bench_call_back_held));
+    resolver.register_host_symbol("_bench_vulkan", x86::host_fn_as<void* (*)(const char*)>(reinterpret_cast<void*>(&bench_vulkan)));
+    resolver.register_host_symbol("_bench_lead", x86::host_fn(&bench_lead));
+    resolver.register_host_symbol("_bench_lead_missing", x86::host_fn(&bench_lead_missing));
     resolver.register_host_symbol("_bench_register", x86::host_fn(+[](long which) -> long {
         x86::Registers r;
         return x86::caller_registers(r) ? static_cast<long>(r.gpr[which & 15]) : -1;
     }));
+    // The C++ throws of the program as an engine module sees them: the name of the last one's type, and the register rbx of
+    // the function that threw.
+    static struct {
+        long n = 0, rbx = 0;
+        char type[64] = {};
+    } s_thrown;
+    darwin::set_throw_observer(+[](void*, const char* type) {
+        ++s_thrown.n;
+        std::snprintf(s_thrown.type, sizeof(s_thrown.type), "%s", type);
+        x86::Registers r;
+        s_thrown.rbx = x86::caller_registers(r) ? static_cast<long>(r.gpr[3]) : -1;
+    });
+    static std::map<std::string, int64_t> s_live;
+    resolver.register_host_symbol("_bench_live_mark", x86::host_fn(+[]() -> void {
+        s_live.clear();
+        for (auto& [name, n] : objc::live_by_class()) s_live[name] = n;
+    }));
+    resolver.register_host_symbol("_bench_live_grown", x86::host_fn(+[](long limit) -> long {
+        long more = 0;
+        std::string names;
+        for (auto& [name, n] : objc::live_by_class()) {
+            const int64_t d = n - (s_live.count(name) ? s_live[name] : 0);
+            more += d;
+            if (d > 0) names += " " + name + "+" + std::to_string(d);
+        }
+        if (more > limit) std::printf("     grown:%s\n", names.c_str());
+        return more;
+    }));
+    resolver.register_host_symbol("_bench_throws", x86::host_fn(+[]() -> long { return s_thrown.n; }));
+    resolver.register_host_symbol("_bench_thrown_type", x86::host_fn(+[]() -> const char* { return s_thrown.type; }));
+    resolver.register_host_symbol("_bench_thrown_rbx", x86::host_fn(+[]() -> long { return s_thrown.rbx; }));
+    resolver.register_host_symbol("_bench_heard", x86::host_fn(&bench_heard));
     resolver.register_host_symbol("_bench_pad_present", x86::host_fn(+[] { frameworks::set_gamepad_present(true); }));
     resolver.register_host_symbol("_bench_pad_press", x86::host_fn(+[] {
         frameworks::VirtualGamepadState st;
@@ -405,6 +537,7 @@ int bench(int argc, char** argv) {
         frameworks::hid_gamepad_feed(st);
     }));
     resolver.set_unresolved_handler(&unresolved);
+    resolver.set_constant_finder(&name_constant_slot);
     darwin::init_darwin_sys_context(&dyld, program);
     dyld.set_image_mapped_hook([](loader::LoadedImage& img) {
         objc::register_macho_objc_metadata(img);
@@ -424,6 +557,11 @@ int bench(int argc, char** argv) {
     static std::vector<char*> s_argv{argv[1]};
     for (std::string& a : s_args) s_argv.push_back(a.data());
     s_argv.push_back(nullptr);
+    if (small) {
+        darwin_set_program_args(static_cast<int>(s_argv.size()) - 1, s_argv.data());
+        const int ret = x86::run_program32(resolver, program, static_cast<int>(s_argv.size()) - 1, s_argv.data(), environ);
+        reinterpret_cast<void (*)(int)>(resolver.find("", "_exit"))(ret);
+    }
     Run run{program, static_cast<int>(s_argv.size()) - 1, s_argv.data(), 0};
     run_program(&run);
     return run.ret;

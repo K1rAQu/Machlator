@@ -40,6 +40,7 @@ TESTS = {
     "placed_move": ["tests/test_metal_logic/placed_move_test.cpp"],
     "kgsl_range": ["tests/test_metal_logic/kgsl_range_test.cpp"],
     "event_order": ["tests/test_metal_logic/event_order_test.cpp"],
+    "enqueue_order": ["tests/test_metal_logic/enqueue_order_test.cpp"],
     "queue_ahead": ["tests/test_metal_logic/queue_ahead_test.cpp"],
     "queue_ahead_runtime": ["tests/test_metal_logic/queue_ahead_runtime_test.cpp"],
     "flash_rule": ["tests/test_metal_logic/flash_rule_test.cpp"],
@@ -51,6 +52,7 @@ TESTS = {
     "icb_batches": ["tests/test_metal_logic/icb_batches_test.cpp"],
     "lost_report": ["tests/test_metal_logic/lost_report_test.cpp"],
     "driver_crowd": ["tests/test_metal_logic/driver_crowd_test.cpp"],
+    "function_constants": ["tests/test_metal_logic/function_constants_test.cpp"],
     "driver_heap": ["tests/test_metal_logic/driver_heap_test.cpp"],
     "heat_hold": ["tests/test_metal_logic/heat_hold_test.cpp"],
     "hid_pad": ["tests/test_metal_logic/hid_pad_test.cpp"],  # the gamepad's: no other test here has its headers
@@ -63,6 +65,7 @@ TESTS = {
     "show_note": ["tests/test_metal_logic/show_note_test.cpp"],
     "format_blocks": ["tests/test_metal_logic/format_blocks_test.cpp"],  # the Vulkan context's
     "format_rules": ["tests/test_metal_logic/format_rules_test.cpp"],
+    "fair_groups": ["tests/test_metal_logic/fair_groups_test.cpp"],
     "function_index": ["tests/test_metal_logic/function_index_test.cpp"],
     "gpu_addresses": ["tests/test_metal_logic/gpu_addresses_test.cpp"],
     "map_packer": ["tests/test_metal_logic/map_packer_test.cpp"],

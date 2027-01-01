@@ -99,7 +99,134 @@ static void lead() {
     CHECK(lead_cores(k8sGen4, {2016000, 2803200, 2500000, 3206400}, frame, 2) == 0);
 }
 
+// The fastest core for the thread a translated game waits for.
+static void own() {
+    std::vector<CoreClass> oppo = {{2016000, cores({0, 1}), 569}, {2803200, cores({5, 6}), 792},
+                                   {3014400, cores({2, 3, 4}), 852}, {3206400, cores({7}), 1024}};
+    const CoreMask all = 0xFF;
+    // Not known to be a Cortex-X: as cpu_capacity says.
+    CHECK(own_core(oppo, {2016000, 2803200, 3014400, 3206400}, all, false) == cores({7}));
+    CHECK(own_core(oppo, {1080000, 2803200, 1630000, 1670000}, all, false) == 0);
+    oppo.back().big = true;
+    CHECK(own_core(oppo, {2016000, 2803200, 3014400, 3206400}, all, false) == cores({7}));
+    CHECK(own_core(oppo, {1080000, 2803200, 1630000, 3206400}, all, false) == cores({7}));  // Sleeping Dogs, warm
+    CHECK(own_core(oppo, {1080000, 2803200, 1630000, 1670000}, all, false) == cores({7}));  // Deus Ex, hot
+    CHECK(own_core(oppo, {1080000, 2803200, 3014400, 1200000}, all, false) == 0);
+    // Near the edge the answer stays what it was.
+    CHECK(own_core(oppo, {1080000, 1630000, 3014400, 1600000}, all, false) == 0);
+    CHECK(own_core(oppo, {1080000, 1630000, 3014400, 1600000}, all, true) == cores({7}));
+    CHECK(own_core(oppo, {1080000, 1630000, 3014400, 1400000}, all, true) == 0);
+    CHECK(own_core(oppo, {0, 0, 0, 0}, all, false) == 0);  // the files are closed
+    CHECK(own_core(oppo, {}, all, false) == 0);
+    CHECK(own_core({}, {}, all, false) == 0);
+    CHECK(own_core(oppo, {2016000, 2803200, 3014400, 3206400}, cores({4, 5, 6, 7}), false) == 0);  // too few are left
+    // Without the fastest class the next one is three cores: none to give away.
+    CHECK(own_core(oppo, {2016000, 2803200, 3014400, 3206400}, cores({0, 1, 2, 3, 4, 5, 6}), false) == 0);
+    CHECK(own_core(k8Elite, {3532800, 4320000}, all, false) == 0);  // two fastest cores: the system's choice
+    // Both the fastest and the next class are Cortex-X (Dimensity 9400): cpu_capacity compares them well.
+    const std::vector<CoreClass> two = {{2400000, cores({0, 1, 2, 3}), 400}, {3300000, cores({4, 5, 6}), 900, true},
+                                        {3620000, cores({7}), 1024, true}};
+    CHECK(own_core(two, {2400000, 3300000, 3620000}, all, false) == 0);
+    CHECK(own_core(two, {2400000, 2000000, 3620000}, all, false) == cores({7}));
+
+    // The thread: the busiest, and the one that has the core keeps it although it needs less of the faster core.
+    CHECK(own_core_thread({}, 0) == 0);
+    CHECK(own_core_thread({{1, 0.40}, {2, 0.50}}, 0) == 0);
+    CHECK(own_core_thread({{1, 0.73}, {2, 0.61}, {3, 0.57}}, 0) == 1);
+    CHECK(own_core_thread({{1, 0.45}, {2, 0.61}, {3, 0.57}}, 1) == 1);
+    CHECK(own_core_thread({{1, 0.30}, {2, 0.61}, {3, 0.57}}, 1) == 2);
+    CHECK(own_core_thread({{1, 0.20}, {2, 0.35}}, 1) == 0);
+    CHECK(own_core_thread({{2, 0.61}}, 1) == 2);  // it has ended
+
+    // What the phones say about their cores.
+    const std::vector<uint32_t> parts = core_parts(
+        "processor\t: 0\nBogoMIPS\t: 38.40\nCPU implementer\t: 0x41\nCPU architecture: 8\nCPU part\t: 0xd81\nCPU revision\t: 0\n\n"
+        "processor\t: 2\nCPU implementer\t: 0x41\nCPU part\t: 0xd82\n\nHardware\t: x\nprocessor\t: 3\nCPU implementer\t: 0x51\nCPU part\t: 0x001");
+    CHECK(parts.size() == 4 && parts[0] == 0x410d81 && parts[1] == 0 && parts[2] == 0x410d82 && parts[3] == 0x510001);
+    CHECK(!is_big_core(parts[0]) && !is_big_core(parts[1]) && is_big_core(parts[2]) && !is_big_core(parts[3]));
+    CHECK(core_parts("").empty() && core_parts("CPU part : 0xd82\n").empty() && core_parts("processor : 4000000000\n").empty());
+    CHECK(slow_ldapur(parts) && !slow_ldapur({parts[0], parts[1], parts[3]}));  // one Cortex-X4 decides for all
+    CHECK(slow_ldapur({0x410d4e}) && slow_ldapur({0x410d80, 0x410d85}) && !slow_ldapur({0x510002, 0x510002}) && !slow_ldapur({0x510d82}));
+    CHECK(slow_ldapur({}) && slow_ldapur({0, 0}));  // nothing is known
+
+    using Event = OwnCoreTrial::Event;
+    auto ticks = [](OwnCoreTrial& o, int n, double ms, double target = 16.7) {
+        Event last = Event::kNone;
+        for (int i = 0; i < n; ++i) {
+            if (const Event e = o.tick(true, ms, target); e != Event::kNone) last = e;
+        }
+        return last;
+    };
+    {
+        OwnCoreTrial o;
+        CHECK(ticks(o, 5, 60.0) == Event::kNone && !o.on());
+        CHECK(o.tick(true, 60.0, 16.7) == Event::kTrial && o.on());
+        CHECK(o.tick(true, 200.0, 16.7) == Event::kNone);  // the change itself does not count
+        CHECK(ticks(o, 7, 45.0) == Event::kNone);
+        CHECK(o.tick(true, 45.0, 16.7) == Event::kKept && o.on() && o.before_ms() == 60.0 && o.after_ms() == 45.0);
+        CHECK(ticks(o, 100, 90.0) == Event::kNone && o.on());  // another view: no reason
+        // Not wanted for a moment: nothing. For longer: given back.
+        for (int i = 0; i < 3; ++i) CHECK(o.tick(false, 45.0, 16.7) == Event::kNone && o.on());
+        CHECK(ticks(o, 1, 45.0) == Event::kNone && o.on());
+        for (int i = 0; i < 3; ++i) CHECK(o.tick(false, 45.0, 16.7) == Event::kNone);
+        CHECK(o.tick(false, 45.0, 16.7) == Event::kOff && !o.on());
+        CHECK(ticks(o, 6, 45.0) == Event::kTrial);
+        o.pause();
+        CHECK(!o.on());
+    }
+    {  // Longer frames: given back, and the next trial comes later and later.
+        OwnCoreTrial o;
+        CHECK(ticks(o, 6, 40.0) == Event::kTrial);
+        CHECK(ticks(o, 9, 44.0) == Event::kWorse && !o.on());
+        CHECK(ticks(o, OwnCoreTrial::kFirstWait, 40.0) == Event::kNone && !o.on());
+        o.pause();  // loading does not end the wait below
+        CHECK(ticks(o, 6, 40.0) == Event::kTrial);
+        CHECK(ticks(o, 9, 44.0) == Event::kWorse);
+        o.pause();
+        CHECK(ticks(o, 2 * OwnCoreTrial::kFirstWait + 5, 40.0) == Event::kNone);
+        CHECK(ticks(o, 1, 40.0) == Event::kTrial);
+        CHECK(ticks(o, 9, 40.0) == Event::kKept);
+    }
+    {  // The frame limit changes in the middle: measured afresh.
+        OwnCoreTrial o;
+        CHECK(ticks(o, 5, 25.0) == Event::kNone);
+        CHECK(ticks(o, 5, 36.0, 33.3) == Event::kNone);
+        CHECK(ticks(o, 1, 36.0, 33.3) == Event::kTrial && o.before_ms() == 36.0);
+        CHECK(ticks(o, 5, 36.0, 33.3) == Event::kNone);
+        CHECK(ticks(o, 8, 30.0) == Event::kNone);
+        CHECK(ticks(o, 1, 30.0) == Event::kKept && o.after_ms() == 30.0);
+    }
+    {  // The screen's tick is never the same twice: no new limit.
+        OwnCoreTrial o;
+        for (int i = 0; i < 5; ++i) CHECK(o.tick(true, 40.0, 16.6 + 0.01 * i) == Event::kNone);
+        CHECK(o.tick(true, 40.0, 16.71) == Event::kTrial);
+    }
+    {  // Never wanted, or no numbers.
+        OwnCoreTrial o;
+        for (int i = 0; i < 20; ++i) CHECK(o.tick(false, 40.0, 16.7) == Event::kNone && !o.on());
+        for (int i = 0; i < 20; ++i) CHECK(o.tick(true, 0.0, 16.7) == Event::kNone && !o.on());
+    }
+}
+
 // A loading game: the main thread alone keeps a core busy.
+static void queue() {
+    // Deus Ex: two threads that write command buffers, the one that shows the picture, the main thread; job threads
+    std::vector<QueueInfo> t = {{true, 0.70, 0.072, false}, {true, 0.27, 0.166, false}, {true, 0.61, 0.03, false},
+                                {true, 0.20, 0.125, false}, {false, 0.57, 0.2, false},  {false, 0.34, 0.12, false}};
+    CHECK((first_in_queue(t) == std::vector<bool>{true, true, true, true, false, false}));
+    for (size_t i = 0; i < 4; ++i) t[i].before = true, t[i].waited = 0.0;  // they wait no more: they keep their place
+    CHECK((first_in_queue(t) == std::vector<bool>{true, true, true, true, false, false}));
+    t[1].share = 0.03;  // it has nothing to do
+    CHECK((first_in_queue(t) == std::vector<bool>{true, false, true, true, false, false}));
+    // a game with cores to spare is left as it is, and so is a thread that hardly runs
+    CHECK((first_in_queue({{true, 0.90, 0.01, false}, {true, 0.05, 0.50, false}}) == std::vector<bool>{false, false}));
+    // the busiest of many
+    std::vector<QueueInfo> many(8, QueueInfo{true, 0.3, 0.1, false});
+    many[6].share = many[7].share = 0.5;
+    CHECK((first_in_queue(many) == std::vector<bool>{true, true, false, false, false, false, true, true}));
+    CHECK(first_in_queue({}).empty());
+}
+
 static void solo() {
     SoloJudge j;
     CHECK(!j.tick(0.97));
@@ -518,10 +645,119 @@ static void boost() {
     }
 }
 
+// The clock held up from outside: which cores, and for which game.
+static void clock_hold() {
+    const CoreMask all = 0xFF;
+    CHECK((hold_cores(k8sGen4, all, cores({2, 3, 4, 7}), cores({7})) == HoldCores{7, 4}));
+    CHECK((hold_cores(k8sGen4, all, cores({2, 3, 4, 7}), 0) == HoldCores{7, 4}));
+    CHECK((hold_cores(k8sGen4, all, 0, 0) == HoldCores{7, 4}));
+    CHECK((hold_cores(k8sGen4, all, cores({2, 3, 4}), 0) == HoldCores{4, 7}));
+    CHECK((hold_cores(k8Elite, all, cores({6, 7}), cores({7})) == HoldCores{7, 5}));
+    CHECK((hold_cores(k8Elite, all, cores({6, 7}), cores({6})) == HoldCores{6, 5}));
+    CHECK((hold_cores(k8Gen2, all, cores({3, 4, 5, 6, 7}), cores({7})) == HoldCores{7, 6}));
+    // The player's own choice of cores, and a phone whose cores are all alike.
+    CHECK((hold_cores(k8sGen4, cores({2, 3}), 0, 0) == HoldCores{3, -1}));
+    CHECK((hold_cores(k8sGen4, cores({0, 1, 5}), cores({7}), cores({7})) == HoldCores{5, 1}));
+    CHECK((hold_cores({{2000000, all}}, all, 0, 0) == HoldCores{7, -1}));
+    CHECK((hold_cores({}, all, 0, 0) == HoldCores{}));
+    CHECK((hold_cores(k8sGen4, 0, 0, 0) == HoldCores{}));
+
+    // While the controller's own trial runs it is on, and only where it can help.
+    constexpr int kFull = BoostController::kFull;
+    ClockHold h;
+    const BoostInput dogs{53.9, 16.7, 6.0, 40.0, false, 0.0, false, 75.0};  // Sleeping Dogs, 2026-12-31
+    h.tick(0, false, dogs);
+    CHECK(!h.lead && !h.others);  // not before the controller raises the clock
+    h.tick(kFull, true, dogs);
+    CHECK(h.lead && h.others);
+    const BoostInput deus{27.0, 16.7, 19.0, 17.0, false, 0.0, false, 130.0};  // Deus Ex: the GPU needs the power
+    ClockHold d;
+    d.tick(kFull, true, deus);
+    CHECK(!d.lead && !d.others);
+    // At the edge it does not come and go.
+    BoostInput edge{30.0, 16.7, 14.0, 12.0, false, 0.0, false, 18.0};
+    ClockHold e;
+    e.tick(kFull, true, edge);
+    CHECK(e.lead && e.others);
+    edge.gpu_ms = 18.0;
+    edge.all_cpu_ms = 14.0;
+    e.tick(kFull, true, edge);
+    CHECK(e.lead && e.others);
+    edge.all_cpu_ms = 12.0;
+    e.tick(kFull, true, edge);
+    CHECK(e.lead && !e.others);
+    edge.gpu_ms = 20.0;
+    e.tick(kFull, true, edge);
+    CHECK(!e.lead && !e.others);
+    edge.gpu_ms = 18.0;
+    e.tick(kFull, true, edge);
+    CHECK(!e.lead);
+    h.tick(0, false, dogs);  // the phone is hot, or the game keeps its rate
+    CHECK(!h.lead && !h.others);
+    h.tick(kFull, true, BoostInput{});
+    CHECK(!h.lead);
+
+    // The proof: off and on in turn. `gain`: what it takes off a frame; the view changes all the time by itself.
+    using Event = ClockHold::Event;
+    const auto prove = [&](ClockHold& c, double gain, double drift, int& seconds) {
+        BoostInput in = dogs;
+        int on = 0;
+        Event got = Event::kNone;
+        for (seconds = 0; got == Event::kNone && seconds < 1000; ++seconds) {
+            in.period_ms = (40.0 + drift * seconds + (seconds % 5) * 0.5) * (c.lead ? 1.0 - gain : 1.0);
+            on += c.lead;
+            got = c.tick(kFull, false, in);
+        }
+        CHECK(on >= ClockHold::kTurns * ClockHold::kTurn - 1 && on <= ClockHold::kTurns * ClockHold::kTurn);
+        return got;
+    };
+    int seconds = 0;
+    ClockHold good;
+    good.tick(kFull, true, dogs);
+    // On from the trial: that second is still the trial's.
+    CHECK(good.lead);
+    ClockHold fresh;
+    CHECK(prove(fresh, 0.12, 0.0, seconds) == Event::kKept && fresh.lead && seconds <= 26);
+    CHECK(fresh.with_ms() < fresh.without_ms() * 0.9);
+    // It stays for its time, then it is looked at again, and what does not help any more goes.
+    int kept = 0;
+    while (fresh.lead && kept < 1000) {
+        fresh.tick(kFull, false, dogs);
+        ++kept;
+    }
+    CHECK(kept >= ClockHold::kProven && kept <= ClockHold::kProven + 2);
+    // Sleeping Dogs in the log of 0.6.79: nothing gained, though the frames got shorter from the first second to the last.
+    for (const double drift : {0.0, -0.2, 0.2}) {
+        ClockHold c;
+        CHECK(prove(c, 0.0, drift, seconds) == Event::kNoGain && !c.lead && seconds <= 26);
+        // Given up for a while, longer each time.
+        int rest = 0;
+        for (; !c.lead && rest < 2000; ++rest) c.tick(kFull, false, dogs);
+        CHECK(rest >= ClockHold::kFirstRest && rest <= ClockHold::kFirstRest + ClockHold::kTurn + 2);
+        Event again = Event::kNone;
+        for (int k = 0; k < 40 && again == Event::kNone; ++k) again = c.tick(kFull, false, dogs);
+        CHECK(again == Event::kNoGain);
+        for (rest = 0; !c.lead && rest < 2000; ++rest) c.tick(kFull, true, dogs);  // nor does the controller's trial bring it back
+        CHECK(rest >= 2 * ClockHold::kFirstRest && rest <= 2 * ClockHold::kFirstRest + 2);
+    }
+    // A pause in the middle: it begins anew, and a refusal is not forgotten.
+    ClockHold p;
+    for (int k = 0; k < 10; ++k) p.tick(kFull, false, dogs);
+    p.stop();
+    CHECK(!p.lead && prove(p, 0.0, 0.0, seconds) == Event::kNoGain);
+    p.stop();
+    for (int k = 0; k < 50; ++k) {
+        p.tick(kFull, false, dogs);
+        CHECK(!p.lead);
+    }
+}
+
 int main() {
     darwin_priorities();
     masks();
     lead();
+    own();
+    queue();
     solo();
     compile_threads();
     game_compilers();
@@ -529,6 +765,7 @@ int main() {
     unnamed_roles();
     compiler_roles();
     boost();
+    clock_hold();
     std::printf("thread_placement_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

@@ -435,4 +435,23 @@ bool build_structured_plan(const std::vector<BlockTerm>& terms, std::vector<Plan
     return true;
 }
 
+std::vector<std::vector<uint32_t>> blocks_in_loops(const std::vector<PlanItem>& plan, uint32_t num_blocks) {
+    std::vector<std::vector<uint32_t>> in(num_blocks);
+    std::vector<uint32_t> open;  // headers of the loops around this place of the plan
+    for (const PlanItem& it : plan) {
+        if (it.op == Op::LoopBegin) open.push_back(it.a);
+        if (it.op == Op::LoopEnd && !open.empty()) open.pop_back();
+        if (it.op != Op::StorePhis && it.op != Op::Code) continue;
+        const uint32_t b = it.op == Op::Code ? it.a : it.b;
+        for (uint32_t h : open) {
+            if (h != b && h < num_blocks) in[h].push_back(b);
+        }
+    }
+    for (std::vector<uint32_t>& v : in) {
+        std::sort(v.begin(), v.end());
+        v.erase(std::unique(v.begin(), v.end()), v.end());
+    }
+    return in;
+}
+
 }  // namespace machlator::gfx::metal::cfg

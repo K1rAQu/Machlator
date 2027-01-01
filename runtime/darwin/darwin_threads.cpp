@@ -324,7 +324,12 @@ extern "C" int darwin_pthread_mutex_destroy(DarwinPthreadMutex* m) {
 }
 
 extern "C" int darwin_pthread_mutex_lock(DarwinPthreadMutex* m) {
-    return to_darwin(pthread_mutex_lock(ensure_mutex(m)));
+    pthread_mutex_t* const host = ensure_mutex(m);
+    if (machlator::darwin::keeps_something()) {
+        if (const int r = pthread_mutex_trylock(host); r != EBUSY) return to_darwin(r);
+        machlator::darwin::let_go();
+    }
+    return to_darwin(pthread_mutex_lock(host));
 }
 
 extern "C" int darwin_pthread_mutex_trylock(DarwinPthreadMutex* m) {
@@ -469,10 +474,12 @@ extern "C" int darwin_pthread_rwlock_destroy(DarwinPthreadRwlock* rw) {
 }
 
 extern "C" int darwin_pthread_rwlock_rdlock(DarwinPthreadRwlock* rw) {
+    machlator::darwin::let_go();
     return to_darwin(pthread_rwlock_rdlock(ensure_rwlock(rw)));
 }
 
 extern "C" int darwin_pthread_rwlock_wrlock(DarwinPthreadRwlock* rw) {
+    machlator::darwin::let_go();
     return to_darwin(pthread_rwlock_wrlock(ensure_rwlock(rw)));
 }
 
@@ -794,6 +801,7 @@ const CpuLayout& cpu_layout() {
         }
         std::sort(keys.begin(), keys.end());
         keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+        const std::vector<uint32_t> parts = placement::core_parts();
         size_t off = 0;
         const size_t cap = sizeof(l.classes);
         // Unreadable cores (key 0) come first as "unknown".
@@ -822,6 +830,9 @@ const CpuLayout& cpu_layout() {
                 for (int c : members) cls.cores |= placement::CoreMask{1} << c;
                 std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpu_capacity", members.front());
                 cls.capacity = read_sys_u64(path);
+                cls.big = std::all_of(members.begin(), members.end(), [&](int c) {
+                    return static_cast<size_t>(c) < parts.size() && placement::is_big_core(parts[static_cast<size_t>(c)]);
+                });
                 l.by_speed.push_back(cls);
             }
         }
@@ -1427,7 +1438,8 @@ extern "C" int darwin_pthread_create(
         start_routine = &guest_start;
         const int creator = gettid();
         arg = new GuestStart{handle, start_routine_in, arg_in,
-                             placement::is_frame_thread(creator) || placement::is_compile_thread(creator)};
+                             placement::is_frame_thread(creator) || placement::is_compile_thread(creator) ||
+                                 placement::goes_first(creator)};
     }
     pthread_t host_thread = 0;
     const int rc_out = pthread_create_host(&host_thread, attr, start_routine, arg,
@@ -2080,6 +2092,7 @@ void log_yield_stats() {
 }  // namespace
 
 extern "C" int darwin_sched_yield() {
+    machlator::darwin::let_go();
     const uintptr_t caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
     YieldThread& t = t_yield;
     if (t.shard == UINT32_MAX) t.shard = g_yield_next_shard.fetch_add(1, std::memory_order_relaxed) % kYieldShards;

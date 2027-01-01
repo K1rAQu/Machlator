@@ -410,6 +410,25 @@ bool is_bundle_dir(const std::string& path) {
     return false;
 }
 
+// A UTType: what a file is, by its name (uniform_types.hpp). One object for a type, so two of them are the same when their
+// addresses are.
+struct TypeObj : objc::ObjcObject {
+    std::string id;
+};
+TypeObj* uniform_type(std::string id) {
+    if (const types::Type* const known = types::by_id(id)) id = known->id;
+    static std::mutex s_mtx;
+    static std::unordered_map<std::string, TypeObj*> s_types;
+    std::lock_guard lock(s_mtx);
+    TypeObj*& t = s_types[id];
+    if (!t) {
+        t = objc::make_object<TypeObj>(objc::lookup_class("UTType"));
+        t->id = id;
+        objc::make_immortal(t);
+    }
+    return t;
+}
+
 // -[NSURL getResourceValue:forKey:error:] -> YES with *value (nil for a property not available), or NO with
 // *value = nil for a missing file (the error is not filled in).
 bool url_resource_value(const std::string& raw_path, const std::string& key, void** value) {
@@ -445,6 +464,11 @@ bool url_resource_value(const std::string& raw_path, const std::string& key, voi
     if (key == "NSURLIsRegularFileKey") { *value = S_ISREG(st.st_mode) ? g_cf_boolean_true_ptr : g_cf_boolean_false_ptr; return true; }
     if (key == "NSURLIsSymbolicLinkKey") { *value = g_cf_boolean_false_ptr; return true; }  // stat follows links
     if (key == "NSURLIsPackageKey") { *value = is_bundle_dir(path) ? g_cf_boolean_true_ptr : g_cf_boolean_false_ptr; return true; }
+    if (key == "NSURLContentTypeKey" || key == "NSURLTypeIdentifierKey") {
+        const std::string type = types::of_file(path, S_ISDIR(st.st_mode), (st.st_mode & 0111) != 0);
+        *value = key == "NSURLContentTypeKey" ? static_cast<void*>(uniform_type(type)) : objc::autorelease_object(make_nsstring(type));
+        return true;
+    }
     if (key == "NSURLFileSizeKey" || key == "NSURLTotalFileSizeKey") {
         if (!S_ISREG(st.st_mode)) return true;  // nil value, YES: what Foundation answers for a folder
         *value = objc::autorelease_object(new_number(st.st_size, double(st.st_size), false));
@@ -720,9 +744,8 @@ void register_appkit_files_and_images(loader::SymbolResolver& resolver) {
             auto* arr = new_array();
             std::lock_guard lock(g_images_mtx);
             auto it = g_images.find(self);
-            // Arrays here do not retain their items (nsarr_*); the image keeps the rep alive.
             if (it != g_images.end() && it->second.rep) arr->items.push_back(it->second.rep);
-            return objc::autorelease_object(arr);
+            return objc::autorelease_object(own_if_mutable(arr));
         });
         M(img, "TIFFRepresentation", +[](void* self, SEL) -> void* {
             BitmapRepObj* r = nullptr;

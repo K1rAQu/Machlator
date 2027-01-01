@@ -42,12 +42,13 @@ size_t mappings() {
     return n;
 }
 
-void a_piece_at_an_address() {
+// `direct`: the pieces come from mmap itself, as for a dma-buf.
+void a_piece_at_an_address(bool direct) {
     // Two objects one behind the other in the descriptor, the second one is ours.
     const size_t size = 16 * kPage;
     const int fd = shared_file(size * 2);
     CHECK(fd >= 0);
-    const MemoryObject o{fd, static_cast<off_t>(size), size};
+    const MemoryObject o{fd, static_cast<off_t>(size), size, direct};
     auto* const own = static_cast<uint8_t*>(::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, o.at));
     for (size_t i = 0; i < 16; ++i) own[i * kPage] = static_cast<uint8_t>(i + 1);
     uint8_t* const pool = reserve(8 * kPage);
@@ -66,7 +67,7 @@ void a_piece_at_an_address() {
     // Refused: past the end, not on pages, no descriptor.
     CHECK(map_piece(o, 15 * kPage, 2 * kPage, pool, kPage) == MAP_FAILED && errno == EINVAL);
     CHECK(map_piece(o, 1, kPage, pool, kPage) == MAP_FAILED);
-    CHECK(map_piece({-1, 0, size}, 0, kPage, pool, kPage) == MAP_FAILED);
+    CHECK(map_piece({-1, 0, size, direct}, 0, kPage, pool, kPage) == MAP_FAILED);
     CHECK(pool[0] == 1);
     // Nothing is left behind.
     const size_t before = mappings();
@@ -87,6 +88,10 @@ void a_line_of_the_maps() {
     CHECK(!object_of_line("7c1000000-7c1200000 rw-p 004d2000 00:17 1234 /dev/kgsl-3d0\n", 0x7c1000000, "/dev/kgsl-3d0", at));
     CHECK(!object_of_line("7c1000000-7c1200000 rw-s 00000000 00:01 77 /dmabuf:system\n", 0x7c1000000, "/dev/kgsl-3d0", at));
     CHECK(!object_of_line("7c1000000-7c1200000 rw-p 00000000 00:00 0 \n", 0x7c1000000, "/dev/kgsl-3d0", at));
+    // Kernel 6.6: no object has a place in the descriptor any more, or it has a file of its own.
+    CHECK(!object_of_line("7131ade000-7131ede000 rw-s 00000000 00:12 1670 /dev/kgsl-3d0\n", 0x7131ade000, "/dev/kgsl-3d0", at));
+    CHECK(!object_of_line("7c1000000-7c1200000 rw-s 00000000 00:01 5123 /kgsl-3d0 (deleted)\n", 0x7c1000000, "/dev/kgsl-3d0", at));
+    CHECK(at == 0x4d2000);
 }
 
 // A console game's pool as the runtime keeps it: pieces of physical memory mapped into a range, replaced and taken away
@@ -97,7 +102,7 @@ struct Object {
     MemoryObject o;
     uint8_t* own = nullptr;
 };
-void a_pool_of_pieces() {
+void a_pool_of_pieces(bool direct) {
     using Table = MemoryViewTable<Object>;
     constexpr size_t kObjects = 4, kObjectPages = 32, kPoolPages = 64;
     Table t;
@@ -105,7 +110,7 @@ void a_pool_of_pieces() {
     for (size_t i = 0; i < kObjects; ++i) {
         auto r = std::make_shared<Object>();
         r->id = static_cast<int>(i);
-        r->o = {shared_file(kObjectPages * kPage), 0, kObjectPages * kPage};
+        r->o = {shared_file(kObjectPages * kPage), 0, kObjectPages * kPage, direct};
         r->own = static_cast<uint8_t*>(::mmap(nullptr, r->o.size, PROT_READ | PROT_WRITE, MAP_SHARED, r->o.fd, 0));
         for (size_t p = 0; p < kObjectPages; ++p) {
             r->own[p * kPage] = static_cast<uint8_t>(i + 1);
@@ -167,9 +172,11 @@ void a_pool_of_pieces() {
 }  // namespace
 
 int main() {
-    a_piece_at_an_address();
     a_line_of_the_maps();
-    a_pool_of_pieces();
+    for (const bool direct : {false, true}) {
+        a_piece_at_an_address(direct);
+        a_pool_of_pieces(direct);
+    }
     std::printf("%d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

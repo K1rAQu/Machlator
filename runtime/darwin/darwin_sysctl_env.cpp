@@ -1,4 +1,5 @@
 #include "darwin_abi.hpp"
+#include "net_interfaces.hpp"
 #include "thread_policy.hpp"
 
 #include <dlfcn.h>
@@ -345,7 +346,22 @@ extern "C" int darwin_sysctlbyname(
     if (k == "hw.l2cachesize") {
         return write_sysctl_val<int64_t>(oldp, oldlenp, 4 * 1024 * 1024);
     }
-    if (x86::active()) {
+    if (k == "hw.cacheconfig" || k == "hw.cachesize") {
+        // Ten 64-bit numbers each, by level: how many processors share the memory, one L1, one L2 (an Apple silicon Mac has
+        // no L3: 0, for a translated Intel program too), and how large each is. Feral's Mac ports take both unasked for
+        // errors: with no answer Shadow of Mordor sized a buffer on its stack by what lay there, 1.8 GB (0.6.89, 2027-01-01).
+        struct Levels {
+            uint64_t v[10];
+        } levels{};
+        if (k == "hw.cachesize") {
+            levels = {{get_safe_memsize_bytes(), 64 * 1024, 4 * 1024 * 1024}};
+        } else {
+            const auto cpus = static_cast<uint64_t>(cpu_count_answer(name));
+            levels = {{cpus, 1, std::min<uint64_t>(cpus, 4)}};
+        }
+        return write_sysctl_val<Levels>(oldp, oldlenp, levels);
+    }
+    if (x86::intel()) {
         // An Intel Mac, as Rosetta shows one: the processor the translator is (third_party/aarchx, cpuid).
         if (k == "hw.machine") return write_sysctl_str(oldp, oldlenp, "x86_64");
         if (k == "hw.model") return write_sysctl_str(oldp, oldlenp, "MacBookPro18,3");
@@ -452,12 +468,16 @@ extern "C" int darwin_sysctlbyname(
 }
 
 // --- en0: every Mac has it, and GameMaker's Mac runner hashes its link address into its device ID (if_nametoindex,
-// then sysctl NET_RT_IFLIST): with no en0 the ID was nil and Nuclear Throne crashed. It has an index of its own and
-// the address the player set for receipt checks (frameworks::set_mac_address), else 02:00:00:00:00:00, the address
-// Android gives apps for any interface.
+// then sysctl NET_RT_IFLIST): with no en0 the ID was nil and Nuclear Throne crashed. It is the interface whose network
+// is in use (net_interfaces.hpp) and has the address the player set for receipt checks (frameworks::set_mac_address), else
+// the interface's own, else 02:00:00:00:00:00, the address Android gives apps for any interface. All answers about it come
+// from the same list as getifaddrs'.
 namespace {
-constexpr unsigned kEn0Index = 0x7fff;
-uint8_t g_en0_address[6] = {0x02, 0, 0, 0, 0, 0};  // set before the game starts
+uint8_t g_en0_address[6];  // set before the game starts
+bool g_en0_address_set = false;
+}  // namespace
+extern "C" const uint8_t* darwin_en0_address() { return g_en0_address_set ? g_en0_address : nullptr; }
+namespace {
 
 // en0's RTM_IFINFO message: Darwin's struct if_msghdr, then its sockaddr_dl.
 struct En0Message {
@@ -474,39 +494,57 @@ struct En0Message {
 static_assert(sizeof(En0Message) == 112 + 20);
 
 En0Message en0_message() {
+    unsigned index = netif::kMadeUpIndex;
+    const uint8_t* address = g_en0_address_set ? g_en0_address : netif::kHiddenAddress;
+    netif::Ifaddrs* list = netif::current_list(darwin_en0_address());
+    if (const netif::Ifaddrs* link = netif::link_entry(list, "en0")) {
+        const auto* dl = static_cast<const uint8_t*>(link->ifa_addr);
+        index = netif::index_in(link);
+        if (dl[6] == 6) address = dl + 8 + dl[5];
+    }
     En0Message m{};
     m.ifm_msglen = sizeof(m);
     m.ifm_version = 5;                        // RTM_VERSION
     m.ifm_type = 0xe;                         // RTM_IFINFO
     m.ifm_addrs = 0x10;                       // RTA_IFP
     m.ifm_flags = 0x1 | 0x2 | 0x40 | 0x8000;  // IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_MULTICAST
-    m.ifm_index = kEn0Index;
+    m.ifm_index = static_cast<uint16_t>(index);
     m.ifm_data.ifi_type = 6;  // IFT_ETHER
     m.ifm_data.ifi_addrlen = 6;
     m.ifm_data.ifi_hdrlen = 14;
     m.ifm_data.ifi_mtu = 1500;
     m.sdl_len = 20;
     m.sdl_family = 18;  // AF_LINK
-    m.sdl_index = kEn0Index;
+    m.sdl_index = static_cast<uint16_t>(index);
     m.sdl_type = 6;  // IFT_ETHER
     m.sdl_nlen = 3;
     m.sdl_alen = 6;
     std::memcpy(m.sdl_data, "en0", 3);
-    std::memcpy(m.sdl_data + 3, g_en0_address, 6);
+    std::memcpy(m.sdl_data + 3, address, 6);
+    netif::free_list(list);
     return m;
 }
 }  // namespace
 
 extern "C" void darwin_set_en0_address(const uint8_t* address) {
-    static constexpr uint8_t kDefault[6] = {0x02, 0, 0, 0, 0, 0};
-    std::memcpy(g_en0_address, address ? address : kDefault, 6);
+    g_en0_address_set = address != nullptr;
+    if (address) std::memcpy(g_en0_address, address, 6);
 }
 
 extern "C" unsigned darwin_if_nametoindex(const char* name) {
-    if (name && std::strcmp(name, "en0") == 0) return kEn0Index;
-    const unsigned r = name ? ::if_nametoindex(name) : 0;
+    const unsigned r = netif::index_of_name(name);
     if (!r) *darwin_errno_ptr() = kDarwinENXIO;
     return r;
+}
+
+extern "C" char* darwin_if_indextoname(unsigned index, char* name) {
+    if (index == netif::kMadeUpIndex) {
+        std::memcpy(name, "en0", 4);
+        return name;
+    }
+    if (netif::name_of_index(index, name)) return name;
+    *darwin_errno_ptr() = kDarwinENXIO;
+    return nullptr;
 }
 
 extern "C" int darwin_sysctl(
@@ -567,13 +605,12 @@ extern "C" int darwin_sysctl(
         }
     } else if (name[0] == kCtlNet && namelen == 6 && name[1] == 17 && name[4] == 3 && (name[3] == 0 || name[3] == 18)) {
         // PF_ROUTE (17), 0, AF_LINK (18) or 0, NET_RT_IFLIST (3), interface index (0: all): en0 is the only one.
-        if (name[5] == 0 || static_cast<unsigned>(name[5]) == kEn0Index) {
-            return write_sysctl_val(oldp, oldlenp, en0_message());
-        }
+        const En0Message en0 = en0_message();
+        if (name[5] == 0 || static_cast<unsigned>(name[5]) == en0.ifm_index) return write_sysctl_val(oldp, oldlenp, en0);
         if (oldlenp) *oldlenp = 0;
         return 0;
     } else if (name[0] == kCtlHw) {
-        if (name[1] == kHwMachine) return write_sysctl_str(oldp, oldlenp, x86::active() ? "x86_64" : "arm64");
+        if (name[1] == kHwMachine) return write_sysctl_str(oldp, oldlenp, x86::intel() ? "x86_64" : "arm64");
         if (name[1] == kHwModel) return write_sysctl_str(oldp, oldlenp, "Mac14,2");
         if (name[1] == kHwNcpu) return write_sysctl_val<int32_t>(oldp, oldlenp, cpu_count_answer("sysctl HW_NCPU"));
         if (name[1] == kHwAvailcpu) {

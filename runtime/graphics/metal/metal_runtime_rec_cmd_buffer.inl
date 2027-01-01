@@ -270,6 +270,7 @@ PsoVariant* add_pso_variant(MlrMTLRenderPipelineState* pso, const RtSignature& s
                  sig.color[0], sig.color[1], sig.color[2], sig.color[3], sig.ds, fn_name_or(pso->fragment_fn, "none"));
     }
     const VkPipeline cached = background ? gfx_build_from_cache(b) : VK_NULL_HANDLE;
+    if (background && cached == VK_NULL_HANDLE) pso_remember_large(b);
     std::lock_guard lock(g_pso_variant_mtx);
     if (PsoVariant* v = find_pso_variant(pso, sig, debug_vs, clamp, topo, variant)) {  // another recording thread was first
         gfx_build_discard(cached);

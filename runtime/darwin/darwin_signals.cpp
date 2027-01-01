@@ -22,6 +22,7 @@
 #include "../loader/lazy_code.hpp"
 #include "../x86/guest.hpp"
 #include "no_stop.hpp"
+#include "thread_placement.hpp"
 
 extern "C" bool darwin_is_jit_address(uintptr_t addr);  // darwin_memory.cpp
 
@@ -502,6 +503,9 @@ void disarm_guest_handler_watch() {
     t_watch_slot = -1;
 }
 
+// In si_errno of a signal for_the_main_thread passed on, with the signal's own si_code in the low half.
+constexpr int kPassedOn = 0x4d4c0000;
+
 // Entry of every guest signal handler (darwin_sigaction): the handler gets the Darwin signal number and, with
 // SA_SIGINFO, Darwin's siginfo_t and a ucontext_t with the interrupted thread's registers. The thread goes on with what the
 // handler left there: .NET's collector stops a thread by a signal, waits in the handler, moves objects and writes their
@@ -540,8 +544,9 @@ void call_guest_handler(int lsig, siginfo_t* info, void* uctx) {
     duc.uc_mcsize = sizeof(DarwinMcontext64);
     duc.uc_mcontext = &mc;
     if (info) {
-        dinfo.d_errno = info->si_errno;
-        if (info->si_code > 0) {  // raised by the kernel for this thread: a fault code and address
+        const bool passed = info->si_code == SI_QUEUE && (info->si_errno & ~0xffff) == kPassedOn;
+        dinfo.d_errno = passed ? 0 : info->si_errno;
+        if (info->si_code > 0 && lsig != SIGCHLD) {  // raised by the kernel for this thread: a fault code and address
             dinfo.d_code = linux_fault_code_to_darwin(lsig, info->si_code);
             dinfo.d_addr = info->si_addr;
             dinfo.d_pid = getpid();
@@ -549,7 +554,10 @@ void call_guest_handler(int lsig, siginfo_t* info, void* uctx) {
         } else {  // sent (kill, pthread_kill, sigqueue, a timer): SI_USER is 0 on both systems
             dinfo.d_pid = info->si_pid;
             dinfo.d_uid = info->si_uid;
-            if (lsig == SIGCHLD) dinfo.d_status = info->si_status;
+            if (lsig == SIGCHLD) {  // the CLD_ codes are the same numbers on both
+                dinfo.d_status = info->si_status;
+                dinfo.d_code = passed ? info->si_errno & 0xffff : info->si_code;
+            }
         }
     }
     if (x86::active()) {
@@ -594,8 +602,33 @@ void call_guest_handler(int lsig, siginfo_t* info, void* uctx) {
     errno = saved_errno;
 }
 
+// A signal sent to the whole process (alarm, kill, a child's end) is taken by any thread that does not block it, the first
+// one of the process before all others. On a Mac that is the program's main thread; on Android it is the app's own, which
+// draws the launcher and the overlay: the crash handler of Resident Evil Requiem's program sets an alarm, and its handler for
+// that never came back, so Android ended the whole app as not responding (2026-12-31). The program's main thread gets it here
+// too. A signal sent to one thread stays with that thread, and so does a fault.
+bool for_the_main_thread(int lsig, const siginfo_t* info) {
+    const pid_t self = static_cast<pid_t>(syscall(SYS_gettid));
+    if (!info || self != getpid() || info->si_code == SI_TKILL) return false;
+    if (lsig == SIGSEGV || lsig == SIGBUS || lsig == SIGILL || lsig == SIGFPE || lsig == SIGTRAP || lsig == SIGSYS || lsig == SIGABRT) return false;
+    if (g_guest_actions[lsig].sa_flags & 0x0004 /* SA_RESETHAND */) return false;  // the kernel has forgotten the handler already
+    const pid_t main = placement::main_tid();
+    if (main <= 0 || main == self) return false;
+    siginfo_t to = *info;
+    to.si_errno = kPassedOn | (info->si_code & 0xffff);
+    to.si_code = SI_QUEUE;  // what the kernel lets a thread send to another one
+    return syscall(SYS_rt_tgsigqueueinfo, getpid(), main, lsig, &to) == 0;
+}
+
 // The kernel's entry for a guest handler: the handler alone (as before).
-void guest_signal_thunk(int lsig, siginfo_t* info, void* uctx) { call_guest_handler(lsig, info, uctx); }
+void guest_signal_thunk(int lsig, siginfo_t* info, void* uctx) {
+    const int saved_errno = errno;
+    if (lsig > 0 && lsig < 65 && for_the_main_thread(lsig, info)) {
+        errno = saved_errno;
+        return;
+    }
+    call_guest_handler(lsig, info, uctx);
+}
 
 // The kernel's entry for a traced signal (trace_guest_fault, darwin_sigaction): the runtime's crash report first, then the
 // guest's handler, unchanged. A fault in JIT code the guest turns into an exception is handled as without the trace

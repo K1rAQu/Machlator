@@ -13,6 +13,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <map>
 
 #include "../../core/logger.hpp"
 
@@ -86,6 +87,8 @@ void AirLowering::struct_close_loop() {
     SCtx c = std::move(sctx.back());
     if (!block_terminated) spv.emit_op(249 /* OpBranch */, {c.merge});
     spv.add_label_id(c.cont);
+    if (c.kind == cfg::Op::LoopBegin)  // no value of one turn is read in the next, except by a phi (see end_value)
+        for (size_t i = c.spills; i < spill_made.size(); ++i) end_value(spill_made[i].first, spill_made[i].second);
     spv.emit_op(249 /* OpBranch */, {c.hdr});
     sctx.pop_back();
     spv.add_label_id(c.merge);
@@ -136,6 +139,7 @@ void AirLowering::struct_exec(const cfg::PlanItem& it) {
             c.kind = it.op;
             c.node = it.a;
             c.fall = it.op == Op::LoopBegin ? it.fall : it.a;
+            c.spills = spill_made.size();
             c.hdr = spv.alloc_id();
             c.merge = spv.alloc_id();
             c.cont = spv.alloc_id();
@@ -148,6 +152,8 @@ void AirLowering::struct_exec(const cfg::PlanItem& it) {
             spv.add_label_id(body);
             block_terminated = false;
             sctx.push_back(std::move(c));
+            if (it.op == Op::LoopBegin)
+                for (uint32_t v : loop_phis[it.a]) end_value(struct_phi_var[v], struct_phi_type[v]);
             break;
         }
         case Op::BlockEnd:
@@ -565,6 +571,7 @@ void AirLowering::lower_phi(const AirInst& inst) {
         }
         if (auto lp = local_ptrs.find(rep); lp != local_ptrs.end()) local_ptrs[inst.val_idx] = lp->second;
         if (auto pp = local_paths.find(rep); pp != local_paths.end()) local_paths[inst.val_idx] = pp->second;
+        if (const auto n = narrow_ptrs.find(rep); n != narrow_ptrs.end()) narrow_ptrs[inst.val_idx] = NarrowLocal(n->second);
         mod.values[inst.val_idx].spv_id = mod.values[rep].spv_id;
         mod.values[inst.val_idx].spv_type = mod.values[rep].spv_type;
         return;
@@ -996,6 +1003,15 @@ bool AirLowering::plan_control_flow() {
                 const uint32_t ty = map_type(ins.explicit_type);
                 struct_phi_var[ins.val_idx] = new_entry_var(ty);
                 struct_phi_type[ins.val_idx] = ty;
+            }
+            const auto inside = cfg::blocks_in_loops(struct_plan, static_cast<uint32_t>(struct_phis_of_bb.size()));
+            for (uint32_t h = 0; h < inside.size(); ++h) {
+                for (uint32_t b : inside[h]) {
+                    for (uint32_t pi : struct_phis_of_bb[b]) {
+                        const uint32_t v = mod.insts[pi].val_idx;
+                        if (v < nv && struct_phi_var[v] != 0) loop_phis[h].push_back(v);
+                    }
+                }
             }
             plan_matrix_loops();
             MLR_LOGD("AIR2SPV",

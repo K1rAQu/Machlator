@@ -105,7 +105,7 @@ VkPipeline build_compute(VkShaderModule mod, const VkSpecializationInfo& spec, c
     VkPipeline pipe = VK_NULL_HANDLE;
     VkResult r;
     {
-        const DriverTurn turn;
+        const DriverTurn turn(fn_words(fn));
         const int64_t t0 = steady_now_ns();
         r = vkCreateComputePipelines(g_vk->device(), g_vk->pipeline_cache(), 1, &ci, nullptr, &pipe);
         g_pipeline_compile_ns.fetch_add(static_cast<uint64_t>(steady_now_ns() - t0), std::memory_order_relaxed);

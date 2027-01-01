@@ -355,7 +355,8 @@ void split_resource_array_params(AirModule& m);
 // air.sample_depth_2d / air.gather_depth_2d / air.read_depth_2d (and _array) become the calls of the colour texture functions: the same
 // arguments but the i32 before the coordinate, the depth in the red channel.
 // air.simd_broadcast.* is air.simd_shuffle.* (every thread names the same lane).
-// The texel reads of Metal 4's compiler (air.get_read_sampler and an offset among their arguments) become those from before it.
+// The texel reads and texture atomics of Metal 4's compiler (air.get_read_sampler, an offset among their arguments) become those
+// from before it.
 void canonical_calls(AirModule& m);
 
 // Ray generation kernels: merges the linked functions into the kernel's module and inlines them; air.intersect

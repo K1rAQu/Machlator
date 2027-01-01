@@ -250,7 +250,8 @@ std::atomic<uint32_t> g_bc_seq{0};
 std::array<std::string, kBcSlots> g_bc_desc;                     // guarded by g_trace_mtx
 std::unordered_map<const void*, std::vector<uint32_t>> g_cb_bc;  // command buffer -> its breadcrumbs, in order
 struct SubmittedBreadcrumbs {
-    uint64_t submit_no = 0;
+    uint64_t submit_no = 0;  // place in g_submit_bc
+    uint64_t seq = 0;        // the command buffer's submit_seq
     uint64_t frame = 0;
     int64_t submit_ns = 0;  // mono_now_ns() at commit (split chunks went to the queue earlier)
     std::vector<uint32_t> seqs;
@@ -440,6 +441,7 @@ void trace_submit(MlrMTLCommandBuffer* cb, uint64_t frame) {
         cb->shown};
     SubmittedBreadcrumbs& sb = g_submit_bc[g_recent_submit_seq % g_submit_bc.size()];
     sb.submit_no = g_recent_submit_seq;
+    sb.seq = cb->submit_seq;
     sb.frame = frame;
     sb.submit_ns = mono_now_ns();
     sb.seqs.clear();
@@ -1590,6 +1592,10 @@ bool dump_unit_resources(uint32_t s) {
     return bad;
 }
 
+// What the shader of dispatch `s` was given, into the log and a file beside the shader dumps (metal_runtime_diag_arguments.inl).
+// Caller holds g_trace_mtx.
+void dump_unit_arguments(uint32_t s, const std::vector<BcRes>& given);
+
 // Why the breadcrumbs are read: the device is lost; the GPU has been in one command buffer for 5 s; it faulted, the kernel
 // skipped the rest of that submission and the game goes on (nothing is blamed or remembered for a later report then).
 enum class BcDump { kLost, kStuck, kWentOn };
@@ -1757,16 +1763,21 @@ void dump_breadcrumbs(BcDump why = BcDump::kLost) {
         if (after_landed != 0) {
             MLR_LOGE("MLR_MTL", "  %u units queued after the suspect landed: the GPU went on past it", after_landed);
         }
+        int with_arguments = 0;
         for (const Step& st : slow) {
             if (st.ns < 50'000'000) continue;
-            MLR_LOGE("MLR_MTL", "  slow step %.0f ms: #%u %s", static_cast<double>(st.ns) * 1e-6, st.seq,
-                     g_bc_desc[st.seq % kBcSlots].c_str());
+            const std::string& desc = g_bc_desc[st.seq % kBcSlots];
+            MLR_LOGE("MLR_MTL", "  slow step %.0f ms: #%u %s", static_cast<double>(st.ns) * 1e-6, st.seq, desc.c_str());
+            if (why != BcDump::kWentOn && desc.rfind("dispatch", 0) == 0 && with_arguments++ < 3) {
+                dump_unit_arguments(st.seq, g_bc_res[st.seq % kBcSlots]);
+            }
         }
     } else {
         MLR_LOGE("MLR_MTL", "  timing: no landing time recorded before the suspect (%u timed units)", timed);
     }
     MLR_LOGE("MLR_MTL", "  resources of the suspect #%u:", seqs[sus_idx]);
     const bool sus_data_bad = dump_unit_resources(seqs[sus_idx]);
+    if (why != BcDump::kWentOn) dump_unit_arguments(seqs[sus_idx], g_bc_res[seqs[sus_idx] % kBcSlots]);
     if (why == BcDump::kWentOn) {
         g_lost_suspect_trace = suspect_before;
         g_bc_reported_upto = sus_sb->submit_no;
@@ -1985,6 +1996,60 @@ long long gpu_resets() { return read_sysfs_ll("/sys/class/kgsl/kgsl-3d0/reset_co
 // driver. Control on an Adreno 740 (issue 222): fifteen pauses of 0.6 - 0.7 s with next to nothing for the GPU to do, a black
 // picture at three of them, and no fault told of. `resets_before`: read while the work already stood, so the GPU did not sleep.
 constexpr int64_t kLongStandNs = 400'000'000;
+
+// The steps of that command buffer the GPU spent longest on, and what the slowest dispatches were given (first three such
+// command buffers, only with GPU breadcrumbs). Resident Evil Requiem on 0.6.83 went round 1.8 s in a loop whose count was
+// wrong and then on: no fault, no hang, and so no report with that number. The game has not been told of the end yet, so its
+// buffers still hold what the GPU read.
+constexpr int64_t kSlowStepNs = 200'000'000;
+void name_slow_steps(uint64_t seq) {
+    static uint32_t s_reports = 0;
+    if (!g_bc_forensic || !g_breadcrumb_buf.mapped || s_reports >= 3) return;
+    bc_sample_landings(true);
+    const auto* slots = static_cast<const uint32_t*>(g_breadcrumb_buf.mapped);
+    const uint32_t issued = g_bc_seq.load(std::memory_order_relaxed);
+    std::lock_guard lock(g_trace_mtx);
+    const auto found = std::find_if(g_submit_bc.begin(), g_submit_bc.end(),
+                                    [seq](const SubmittedBreadcrumbs& b) { return b.seq == seq && !b.seqs.empty(); });
+    if (found == g_submit_bc.end()) return;
+    const SubmittedBreadcrumbs& sb = *found;
+    std::array<std::pair<int64_t, uint32_t>, 4> slow{};
+    int64_t prev = sb.submit_ns;  // the first step's time holds what the queue still had to do before
+    for (const uint32_t s : sb.seqs) {
+        if (issued - s >= kBcSlots || __atomic_load_n(&slots[s % kBcSlots], __ATOMIC_ACQUIRE) != s) continue;
+        const int64_t t = g_bc_land_ns[s % kBcSlots].load(std::memory_order_relaxed);
+        if (t == 0) continue;
+        std::pair<int64_t, uint32_t> step{t - prev, s};
+        for (auto& x : slow) {
+            if (step.first > x.first) std::swap(step, x);
+        }
+        prev = std::max(prev, t);
+    }
+    if (slow[0].first < kSlowStepNs) {
+        MLR_LOGW("MLR_MTL", "  no single step of command buffer #%llu was seen to take long (%zu units with breadcrumbs)",
+                 static_cast<unsigned long long>(seq), sb.seqs.size());
+        return;
+    }
+    ++s_reports;
+    for (const auto& [ns, s] : slow) {
+        if (ns < kSlowStepNs) break;
+        const std::string& desc = g_bc_desc[s % kBcSlots];
+        MLR_LOGW("MLR_MTL", "  slow step of command buffer #%llu, %.0f ms (host samples, ~0.1 s resolution): #%u %s",
+                 static_cast<unsigned long long>(seq), static_cast<double>(ns) * 1e-6, s, desc.c_str());
+    }
+    // The samples are coarse: the time may belong to a neighbour. The dispatches around the slowest step, itself first.
+    const auto at = std::find(sb.seqs.begin(), sb.seqs.end(), slow[0].second);
+    const size_t mid = static_cast<size_t>(at - sb.seqs.begin());
+    int written = 0;
+    for (const size_t k : {mid, mid - 1, mid - 2, mid + 1}) {
+        if (k >= sb.seqs.size() || written >= 3) continue;
+        const uint32_t s = sb.seqs[k];
+        if (g_bc_desc[s % kBcSlots].rfind("dispatch", 0) != 0) continue;
+        ++written;
+        dump_unit_arguments(s, g_bc_res[s % kBcSlots]);
+    }
+}
+
 void name_long_stand(uint64_t seq, int64_t stood_ns, long long resets_before) {
     static uint32_t s_named = 0;
     if (++s_named > 24) return;
@@ -1998,6 +2063,7 @@ void name_long_stand(uint64_t seq, int64_t stood_ns, long long resets_before) {
     MLR_LOGW(kTag, "Command buffer #%llu took %.0f ms: %s%s%s", static_cast<unsigned long long>(seq),
              static_cast<double>(stood_ns) / 1e6, kernel.c_str(), place.empty() ? "" : " | faults by the kernel's count: ",
              place.c_str());
+    name_slow_steps(seq);
     if (s_named > 6) return;
     std::lock_guard lock(g_trace_mtx);
     for (const RecentSubmit& r : g_recent_submits) {

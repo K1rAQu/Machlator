@@ -42,6 +42,8 @@ using LazyProvider = void* (*)(const std::string& lib_basename, const std::strin
 // The class or metaclass object of the runtime behind "_OBJC_CLASS_$_X" / "_OBJC_METACLASS_$_X" when no table has the
 // symbol; nullptr: the runtime has no such class.
 using ClassFinder = void* (*)(const char* class_name, bool metaclass);
+// The variable behind a constant of the system no table has (name_constants.hpp); nullptr: the name is none of those.
+using ConstantFinder = void* (*)(const std::string& sym_name);
 // May replace the address of an export of a loaded image (diagnostic wrappers); returns the address to bind.
 using ExportInterceptor = std::function<void*(const std::string& image_basename, const std::string& name, void* addr)>;
 
@@ -61,6 +63,8 @@ public:
     void replace_host_symbol(const std::string& name, void* addr);
     // What resolve() finds in the tables, without its fallback for a missing name (nullptr then, nothing logged).
     void* find(const std::string& lib_name, const std::string& sym_name) const;
+    // The same by name alone, with what is bound on first use and the constants that read as their name (guest32.cpp).
+    void* find_any(const std::string& sym_name) const;
     void register_host_library_symbol(const std::string& lib_basename, const std::string& name, void* addr);
     // True when symbols were registered for that library name (host shims of a system framework such as "Metal",
     // or a loaded image's exports): the runtime provides at least part of it.
@@ -105,6 +109,7 @@ public:
     void set_export_interceptor(ExportInterceptor interceptor) { export_interceptor_ = std::move(interceptor); }
     void set_lazy_provider(LazyProvider provider) { lazy_provider_ = provider; }
     void set_class_finder(ClassFinder finder) { class_finder_ = finder; }
+    void set_constant_finder(ConstantFinder finder) { constant_finder_ = finder; }
 
     // Not synchronized (a reference into the list): for tests and reports while no image is being loaded.
     const std::vector<std::string>& unresolved_log() const MLR_NO_THREAD_SAFETY_ANALYSIS { return unresolved_symbols_; }
@@ -130,6 +135,7 @@ private:
     ExportInterceptor export_interceptor_;
     std::atomic<LazyProvider> lazy_provider_{nullptr};
     std::atomic<ClassFinder> class_finder_{nullptr};
+    std::atomic<ConstantFinder> constant_finder_{nullptr};
     mutable std::mutex unresolved_mtx_;
     std::vector<std::string> unresolved_symbols_ MLR_GUARDED_BY(unresolved_mtx_);
 };

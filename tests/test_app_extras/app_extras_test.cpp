@@ -72,6 +72,8 @@ static void check_text(int line, const std::string& got, const std::string& want
 #define CHECK_TEXT(got, want) check_text(__LINE__, got, want)
 
 static std::string g_log;
+static int g_freed_used = 0;  // strings, lists ... used after their last release (objc::set_watch_freed)
+static bool g_rules = false;  // POOL_RULES=1: the program's pools have the strings, lists ... they are given (objc::set_pool_rules)
 namespace machlator {
 void log_msg(LogLevel, const char*, const char* fmt, ...) {
     char b[4096];
@@ -81,6 +83,9 @@ void log_msg(LogLevel, const char*, const char* fmt, ...) {
     va_end(ap);
     g_log += b;
     g_log += '\n';
+    if (std::strstr(b, "Used after its last release") || std::strstr(b, "[freed ")) {
+        if (++g_freed_used <= 20) std::printf("FAILED: %s\n", b);
+    }
     if (std::getenv("APP_EXTRAS_LOG")) std::printf("    [log] %s\n", b);
 }
 bool log_first_time(const char*) { return true; }
@@ -1583,9 +1588,9 @@ static void test_wait_for_events() {
         date();  // never waited for: somebody may hold it by plain pointer
         CHECK(g_dates_freed == 0);
     }
-    CHECK(g_dates_freed == 10);
+    CHECK(g_dates_freed == (g_rules ? 11 : 10));  // with the pool's rules the one never waited for goes too
     msg<void>(kept, "release");
-    CHECK(g_dates_freed == 11);
+    CHECK(g_dates_freed == (g_rules ? 12 : 11));
 }
 // Clicks and events the game looks at later than they came: a press and its release between two turns of the run loop are
 // both shown, in order, and an event of a kind the game does not ask for now waits for the call that does.
@@ -2753,7 +2758,7 @@ static void test_arc_program(const std::string& dir) {
     const int64_t before = live_objects();
     for (int i = 0; i < 50; ++i) round();
     const int64_t elsewhere = live_objects() - before;
-    CHECK(elsewhere > 50 * 20);
+    CHECK(g_rules ? elsewhere == 0 : elsewhere > 50 * 20);
 
     objc::set_arc_program(true);
     objc::set_fresh_objects_freed(false);  // the switch in the launcher: as it was up to 0.5.82
@@ -3314,6 +3319,9 @@ int main(int argc, char** argv) {
     fw::set_display_config({2560, 1440, 60.0f, 1.0f});
     fw::set_app_paths(argv[1], "/tmp");
     fw::set_app_identity("test.game", "game");
+    g_rules = std::getenv("POOL_RULES") != nullptr;
+    objc::set_pool_rules(g_rules);
+    objc::set_watch_freed(true);
     objc::register_objc_runtime(g_resolver);
     fw::register_framework_shims(g_resolver);
     fw::register_extended_framework_shims(g_resolver);
@@ -3368,7 +3376,7 @@ int main(int argc, char** argv) {
     test_sound_nodes();
     test_bitmap_data();
     test_bitmap_pool();
-    std::printf("%d checks, %d failed\n", g_checks, g_failed);
+    std::printf("%d checks, %d failed, %d uses of freed objects%s\n", g_checks, g_failed, g_freed_used, g_rules ? " (pool rules)" : "");
     std::fflush(stdout);
-    _Exit(g_failed ? 1 : 0);
+    _Exit(g_failed || g_freed_used ? 1 : 0);
 }

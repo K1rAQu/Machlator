@@ -27,7 +27,10 @@ struct Region {
     uint32_t buffers = 0;  // VkBuffers bound to it
     int views = 0;         // addresses in the program's memory where it (or a part of it) is: MemoryViewTable counts
     bool mapped = false;   // at its own address, by Vulkan
-    off_t object = -1;     // its place in the kernel driver's descriptor, once asked for (object_of)
+    // Its place in the kernel driver's descriptor and its size there (allocate_region), or -1 until asked for (object_of).
+    off_t object = -1;
+    uint64_t object_size = 0;
+    int file = -1;  // or a dma-buf of its own (Twice::kFile), `object` is a place in that
     // VkAllocatedBuffer::alias_addr of its first byte: two buffers over the same memory have addresses of their own, and a
     // copy into one before a copy out of the other needs its barrier. Above the sparse heaps' (metal_runtime_mem_heaps.inl).
     const uint64_t alias_base = (3ULL << 61) + ((next_id() & 0x1fffffULL) << 40);
@@ -35,6 +38,12 @@ struct Region {
         static std::atomic<uint64_t> s_id{0};
         return s_id.fetch_add(1, std::memory_order_relaxed);
     }
+    Region() = default;
+    ~Region() {
+        if (file >= 0) ::close(file);
+    }
+    Region(const Region&) = delete;
+    Region& operator=(const Region&) = delete;
 };
 using Table = MemoryViewTable<Region>;
 
@@ -159,6 +168,42 @@ bool put_ordinary_pages(uintptr_t lo, uintptr_t hi, const void* from) {
     return false;
 }
 
+// How memory of a region gets a second address (metal_runtime_shared_views.inl finds out which one works here).
+enum class Twice {
+    kNo,
+    kObject,  // an ordinary allocation, by the kernel driver's number of it
+    kFile,    // an allocation that is a dma-buf: kernel 6.6
+};
+Twice twice();  // g_mtx held
+
+// The memory of a region of r.size bytes, such as can be mapped at a second address one day. The kernel driver's number of
+// it comes from the allocation itself: the KGSL of kernel 6.6 (Snapdragon 8s Gen 4, 8 Elite) shows offset 0 for every object
+// in /proc/self/maps.
+bool allocate_region(Region& r, Twice way) {
+    if (way == Twice::kObject) {
+        uint32_t id = 0;
+        uint64_t whole = 0;
+        if (g_vk->allocate_piece(r.size, r.mem_type, r.mem, id, &whole)) {
+            r.object = static_cast<off_t>(id) * getpagesize();
+            r.object_size = whole;
+            return true;
+        }
+    } else if (way == Twice::kFile) {
+        const char* why = nullptr;
+        if (g_vk->allocate_exported(r.size, r.mem_type, r.mem, r.file, why)) {
+            r.object = 0;
+            r.object_size = r.size;
+            return true;
+        }
+        static std::atomic<uint32_t> s_n{0};
+        if (s_n.fetch_add(1, std::memory_order_relaxed) < 8) {
+            MLR_LOGW(kTag, "Shared memory: %llu KiB of dma-buf memory could not be had: %s; ordinary GPU memory instead, which "
+                     "stays at one address", static_cast<unsigned long long>(r.size >> 10), why ? why : "?");
+        }
+    }
+    return g_vk->allocate_block(r.size, r.mem_type, r.mem);
+}
+
 // Makes [lo, hi) GPU memory. `inside`: regions wholly in it, whose place it takes. `read_only_too`: also where the program
 // has write-protected all of it. g_mtx held.
 Table::Ptr make_region(uintptr_t lo, uintptr_t hi, uint32_t mem_type, const std::vector<Table::Entry>& inside,
@@ -173,7 +218,7 @@ Table::Ptr make_region(uintptr_t lo, uintptr_t hi, uint32_t mem_type, const std:
     auto r = std::make_shared<Region>();
     r->size = size;
     r->mem_type = mem_type;
-    if (!g_vk->allocate_block(size, mem_type, r->mem)) {
+    if (!allocate_region(*r, twice())) {
         why = "no GPU memory for it";
         return nullptr;
     }
@@ -265,7 +310,21 @@ bool place(void* ctx, const vk::MemoryPlaceRequest& req, vk::MemoryPlacement& ou
             return false;
         case Table::Fit::kFree:
         case Table::Fit::kCovers:
-            r = make_region(lo, hi, req.mem_type, found, want->why);
+            // Buffers over the regions whose place it takes keep the memory as it is now: from here on neither the CPU nor the
+            // new buffer sees what the GPU writes through them, and they see nothing of theirs. Only where the graphics driver
+            // cannot put a buffer together from pieces (wants_pieces).
+            for (const Table::Entry& e : found) {
+                static std::atomic<uint64_t> s_n{0};
+                if (e.region->buffers == 0) continue;
+                const uint64_t n = s_n.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n > 8 && (n & (n - 1)) != 0) continue;
+                MLR_LOGW(kTag, "Shared memory: a buffer over %p (%zu KiB) takes the place of one at %p that is still in use (#%llu): "
+                         "the two no longer share what is written", reinterpret_cast<void*>(lo), (hi - lo) >> 10,
+                         reinterpret_cast<void*>(e.start), static_cast<unsigned long long>(n));
+            }
+            // Also where the program has write-protected all of it: it does so to learn of the next write, and a copy would
+            // never get that one.
+            r = make_region(lo, hi, req.mem_type, found, want->why, true);
             break;
     }
     if (!r) return false;
@@ -366,6 +425,57 @@ bool show_twice(void* src, size_t len, void* dst) {
                  static_cast<unsigned long long>(n), why ? why : "?");
     }
     return ok;
+}
+
+// For the report after a GPU hang: up to `most` bytes from `offset` on of the buffer `b` as the GPU sees them, and in `state`
+// whether that is what the program sees at its address. Empty: they cannot be read. No waiting for the lock: the report may
+// come from a thread that holds it.
+std::vector<uint8_t> gpu_bytes(const vk::VkAllocatedBuffer& b, uint64_t size, uint64_t offset, size_t most, std::string& state) {
+    state.clear();
+    if (offset >= size) return {};
+    std::vector<uint8_t> out(static_cast<size_t>(std::min<uint64_t>(most, size - offset)));
+    const auto host = [&]() -> std::vector<uint8_t> {
+        if (!b.mapped) return {};
+        out.resize(core::read_own_memory(out.data(), static_cast<const uint8_t*>(b.mapped) + offset, out.size()));
+        return out;
+    };
+    if (!g_on.load(std::memory_order_acquire) || !b.mapped) return host();
+    std::unique_lock lock(g_mtx, std::defer_lock);
+    for (int i = 0; i < 50 && !lock.try_lock(); ++i) {
+        const timespec nap{0, 1000000};
+        ::nanosleep(&nap, nullptr);
+    }
+    if (!lock.owns_lock()) {
+        state = "not known whether shared";
+        return host();
+    }
+    const auto it = g_by_buffer.find(reinterpret_cast<uint64_t>(b.buffer));
+    if (it == g_by_buffer.end()) {
+        state = "memory of its own";
+        return host();
+    }
+    const Bound& bound = it->second;
+    const auto lo = reinterpret_cast<uintptr_t>(b.mapped);
+    size_t pieces = 0, gone = 0;
+    for (const Table::Entry& e : g_table.pieces(lo, lo + static_cast<size_t>(size))) {
+        ++pieces;
+        if (!e.region || std::find(bound.begin(), bound.end(), e.region) == bound.end()) ++gone;
+    }
+    state = "shared with the program, " + std::to_string(pieces) + " piece(s)";
+    if (gone == 0) return host();
+    state += ", " + std::to_string(gone) + " of them NO LONGER WHAT THE PROGRAM SEES THERE";
+    const Table::Ptr& r = bound.front();
+    void* at = nullptr;
+    if (bound.size() != 1 || r->mapped || r->mem == VK_NULL_HANDLE || b.alias_addr < r->alias_base ||
+        vkMapMemory(g_vk->device(), r->mem, 0, VK_WHOLE_SIZE, 0, &at) != VK_SUCCESS || !at) {
+        state += " (what follows is the program's)";
+        return host();
+    }
+    const uint64_t from = b.alias_addr - r->alias_base + offset;
+    out.resize(from < r->size ? static_cast<size_t>(std::min<uint64_t>(out.size(), r->size - from)) : 0);
+    std::memcpy(out.data(), static_cast<const uint8_t*>(at) + from, out.size());
+    vkUnmapMemory(g_vk->device(), r->mem);
+    return out;
 }
 
 void note(const Want& w, bool shared) {

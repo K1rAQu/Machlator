@@ -6,6 +6,8 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.app.Dialog
 import android.content.res.ColorStateList
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -139,7 +141,19 @@ class StoreTab(
         GogStore.load(activity)
         EpicStore.load(activity)
         val redraw = { activity.runOnUiThread { if (!activity.isFinishing && !activity.isDestroyed) render() } }
-        val archRedraw = { activity.runOnUiThread { if (!activity.isFinishing && !activity.isDestroyed) { renderRows(); renderCheckLine() } } }
+        // A game that was looked at goes to its part of the list. Not at once for each, or the rows would never stand still.
+        val archRedraw = {
+            activity.runOnUiThread {
+                if (!activity.isFinishing && !activity.isDestroyed) renderCheckLine()
+                if (!archDue) {
+                    archDue = true
+                    Handler(Looper.getMainLooper()).postDelayed({
+                        archDue = false
+                        if (!activity.isFinishing && !activity.isDestroyed) renderRows()
+                    }, 1500)
+                }
+            }
+        }
         SteamStore.onChange = redraw
         SteamStore.onArch = archRedraw
         GogStore.onChange = redraw
@@ -439,17 +453,20 @@ class StoreTab(
 
     private var listed: List<Line> = emptyList()
     private var rowsShown = ""
+    /** The parts of the list with their titles, and the last of their cards. */
+    private var listBox: LinearLayout? = null
     private var listCard: LinearLayout? = null
     private var rowsBuilt = 0
+    private var archDue = false
     /** After a turn of the phone: how many rows there were, so that the place on the page is there again. */
     private var keepRows = 0
     private var footer: View? = null
     private val columns: Int get() = if (ui.landscape && activity.resources.configuration.smallestScreenWidthDp >= 600) 2 else 1
 
     /**
-     * The list ([StoreListing]): the short one (the default; user, 2026-12-10: what can run here) leaves out the games
-     * known not to run, the long one ([SteamStore.showAll]) holds every Mac game, those that run first. A game that could
-     * not be checked is in both. Built anew only when something in it changed.
+     * The list ([StoreListing]), in parts: the long one ([SteamStore.showAll], the default) holds every Mac game, the short
+     * one leaves out those known not to run. A game that could not be checked is in both. Built anew only when something in
+     * it changed.
      */
     private fun renderRows() {
         val host = listHost ?: return
@@ -458,7 +475,7 @@ class StoreTab(
         val games = s.games().filter { it.state != null }
         val q = query.trim().lowercase()
         val found = games.filter { q.isEmpty() || it.name.lowercase().contains(q) }
-        val picked = found.filter { StoreListing.shown(it.state!!, all, it.declaredArm) }.let { l -> if (all) l.sortedBy { StoreListing.rank(it.state!!) } else l }
+        val picked = found.filter { StoreListing.shown(it.state!!, all, it.declaredArm) }.sortedBy { StoreListing.rank(it.state!!) }
         val hidden = found.count { it.state != StoreListing.State.CHECKING && !StoreListing.shown(it.state!!, all, it.declaredArm) }
         val installDir = DmgInstallUi.defaultInstallDir(activity)
         val folders = games.associate { it.id to StoreJob.folderFor(installDir, it.name, "${s.tag} ${it.id}").absolutePath }
@@ -472,24 +489,22 @@ class StoreTab(
         if (now == rowsShown) return
         rowsShown = now
         // As many rows as there were stay there, so that the page does not jump under the finger.
-        val keep = if (rowsBuilt > 0 && listCard?.parent === host) rowsBuilt else keepRows
+        val keep = if (rowsBuilt > 0 && listBox?.parent === host) rowsBuilt else keepRows
         keepRows = 0
         host.removeAllViews()
         listed = lines
         rowsBuilt = 0
         footer = null
+        listCard = null
         if (lines.isEmpty()) {
-            listCard = null
+            listBox = null
             host.addView(ui.body(emptyText(s.checking), Ui.MUTED, 14f).apply {
                 gravity = Gravity.CENTER
                 setPadding(dp(16), dp(28), dp(16), dp(28))
             })
         } else {
-            listCard = column().apply {
-                background = RoundDrawable(Ui.SURFACE, 0, 0f, dp(22f))
-                setPadding(dp(14), dp(4), dp(14), dp(4))
-            }
-            host.addView(listCard, LinearLayout.LayoutParams(match, wrap))
+            listBox = column()
+            host.addView(listBox, LinearLayout.LayoutParams(match, wrap))
             addRows(maxOf(keep, ROWS_AT_ONCE))
         }
         // How many Mac games the list leaves out, with the touch that shows them, and back.
@@ -511,10 +526,34 @@ class StoreTab(
         if (at[1] + card.height < scroll.height * 2) addRows(rowsBuilt + ROWS_AT_ONCE)
     }
 
+    private fun partTitle(part: StoreListing.Part): String = str(when (part) {
+        StoreListing.Part.NATIVE -> R.string.list_part_native
+        StoreListing.Part.INTEL -> R.string.list_part_intel
+        StoreListing.Part.INTEL_32 -> R.string.list_part_intel32
+        StoreListing.Part.NOT_KNOWN -> R.string.list_part_not_known
+        StoreListing.Part.NOT_HERE -> R.string.list_part_not_here
+    }) + " · " + listed.count { StoreListing.part(it.state) == part }
+
+    /** The card of a new part, with its title; a list of native games alone needs none. */
+    private fun addPart(part: StoreListing.Part): LinearLayout? {
+        val box = listBox ?: return null
+        if (listed.any { StoreListing.part(it.state) != StoreListing.Part.NATIVE })
+            box.addView(ui.section(partTitle(part)).apply { if (box.childCount > 0) setPadding(paddingLeft, dp(20), paddingRight, paddingBottom) },
+                LinearLayout.LayoutParams(match, wrap))
+        return column().apply {
+            background = RoundDrawable(Ui.SURFACE, 0, 0f, dp(22f))
+            setPadding(dp(14), dp(4), dp(14), dp(4))
+            box.addView(this, LinearLayout.LayoutParams(match, wrap))
+            listCard = this
+        }
+    }
+
     private fun addRows(upTo: Int) {
-        val card = listCard ?: return
         while (rowsBuilt < minOf(upTo, listed.size)) {
-            if (rowsBuilt > 0) card.addView(View(activity).apply { setBackgroundColor(Ui.LINE) },
+            val part = StoreListing.part(listed[rowsBuilt].state)
+            val first = rowsBuilt == 0 || StoreListing.part(listed[rowsBuilt - 1].state) != part
+            val card = (if (first) addPart(part) else listCard) ?: return
+            if (!first) card.addView(View(activity).apply { setBackgroundColor(Ui.LINE) },
                 LinearLayout.LayoutParams(match, dp(1).coerceAtLeast(1)).apply { leftMargin = if (columns == 1) dp(66) else 0 })
             if (columns == 1) {
                 card.addView(row(listed[rowsBuilt++]), LinearLayout.LayoutParams(match, wrap))
@@ -524,7 +563,7 @@ class StoreTab(
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 for (c in 0 until columns) {
-                    val l = listed.getOrNull(rowsBuilt)
+                    val l = listed.getOrNull(rowsBuilt)?.takeIf { StoreListing.part(it.state) == part }
                     if (l != null) rowsBuilt++
                     addView(if (l != null) row(l) else View(activity), LinearLayout.LayoutParams(0, wrap, 1f).apply { if (c > 0) leftMargin = dp(28) })
                 }
@@ -552,7 +591,9 @@ class StoreTab(
             ellipsize = android.text.TextUtils.TruncateAt.END
         })
         g.sub().let { if (it.isNotEmpty()) texts.addView(ui.body(it, Ui.MUTED, 12.5f).apply { setPadding(0, dp(1), 0, 0) }) }
-        for ((text, color) in marksOf(l.state, s.name, g.wrapper(), g.notes(), s.checking))
+        // What the title of a part says is not said under every game of it.
+        val said = if (l.state == StoreListing.State.TRANSLATED || l.state == StoreListing.State.TRANSLATED_32) StoreListing.State.ARM else l.state
+        for ((text, color) in marksOf(said, s.name, g.wrapper(), g.notes(), s.checking))
             texts.addView(ui.body(text, color, 12.5f).apply { setPadding(0, dp(2), 0, 0) })
         val manage = if (l.here) g.manage() else null
         val action: View = when {
@@ -605,7 +646,10 @@ class StoreTab(
         StoreListing.State.ARM, StoreListing.State.DECLARED -> null
         StoreListing.State.EON -> str(R.string.eon_a_windows_game_with_its) to Ui.WARN
         StoreListing.State.TRANSLATED -> str(R.string.intel_store_mark) to Ui.WARN
-        StoreListing.State.INTEL -> str(R.string.intel_only_needs_rosetta_will_not) to Ui.DANGER
+        StoreListing.State.TRANSLATED_32 -> str(R.string.intel32_store_mark) to Ui.WARN
+        // With the games for Intel Macs on it is a 32-bit one, whose switch is off, or one for a PowerPC.
+        StoreListing.State.INTEL -> str(if (MachO.runs32) R.string.old_32_bit_program_will_not_run else if (MachO.intelRuns) R.string.intel32_is_off
+            else R.string.intel_only_needs_rosetta_will_not) to Ui.DANGER
         StoreListing.State.WRAPPER -> wrapperMark(wrapper ?: "Wine") to Ui.DANGER
         StoreListing.State.CONFLICT -> str(R.string.the_publisher_says_apple_silicon_the) to Ui.WARN
         StoreListing.State.UNREAD -> str(R.string.could_not_be_checked_did_not, shop) to Ui.WARN
@@ -961,7 +1005,7 @@ class StoreTab(
         // A wrapper with its own translator for arm64 (newer eON ports): nothing speaks against trying it.
         val tryWrapper = exe?.info?.hasArm64 == true && wrapper?.translatesForArm == true
         val arm = exe?.info?.hasArm64 == true && (wrapper == null || tryWrapper)
-        val translated = !arm && exe?.info?.runs == MachO.CPU_X86_64 && wrapper == null
+        val translated = !arm && exe?.info?.runs in listOf(MachO.CPU_X86_64, MachO.CPU_I386) && wrapper == null
         // Nothing the launcher could start or put among the games: said before the gigabytes, not after them (Saints Row:
         // The Third and Serious Sam 3 of Steam, 2026-12-30: 15 GB, then no tile and no word).
         val noProgram = exe == null && wrapper == null && StoreListing.bundles(plan.files.map { it.path }, emptyList()).isEmpty()
@@ -975,8 +1019,9 @@ class StoreTab(
             !exe.info.isMachO -> line(str(R.string.what_the_game_starts_with_is, exe.path), Ui.WARN)
             // arm64 is what most listed games are: nothing to say (the player's remark: too much text here).
             arm -> {}
-            translated -> line(str(R.string.intel_note), Ui.WARN)
-            // No 64-bit code at all: it would not run with Rosetta either.
+            translated -> line(str(if (exe.info.hasX86_64) R.string.intel_note else R.string.intel32_note), Ui.WARN)
+            !exe.info.hasX86_64 && exe.info.hasI386 -> line(str(R.string.store_program_32_bit_off, exe.path, exe.info.describe()), Ui.DANGER)
+            // No Intel code at all: it would not run with Rosetta either.
             !exe.info.hasX86_64 -> line(str(R.string.store_program_is_32_bit, exe.path, exe.info.describe()), Ui.DANGER)
             // The file the answer was read from is named: the player may have read elsewhere that the game has an arm64
             // build (2026-12-15, Mafia III), and what counts is what this store gives.

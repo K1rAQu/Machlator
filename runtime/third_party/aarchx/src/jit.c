@@ -1211,6 +1211,15 @@ static int g_no_lazyflags;
 static int g_no_ras;
 
 static int g_no_ldapr;
+/* Machlator: OCERZ_NO_LDAPUR=1, set by the runtime for processors with a Cortex-X3, X4, X925 or a later one (Arm's erratum
+   3877900): LDAPUR waits there like LDAR, for every release store before it to reach the cache, where LDAPR does not. A
+   load is an ldapr then, after an add when it has an offset. */
+static int no_ldapur(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("OCERZ_NO_LDAPUR") != NULL;
+    return on;
+}
 
 static int g_no_oolslow;
 static void ea_cache_reset(void);
@@ -1439,7 +1448,7 @@ static OcerzHostFn *g_host_fn;   /* Machlator: the host function the block being
 
 static int jit_decode(uint64_t pc, X86Insn *out, int mode32)
 {
-    if (!ocerz_guest_code(pc)) {
+    if (!mode32 && !ocerz_guest_code(pc)) {
         /* Machlator: not the guest's code. A host function is one ret, and the block made for it calls the function first
            (emit_host_call); anything else is no code at all. */
         static const uint8_t ret = 0xc3;
@@ -1455,6 +1464,8 @@ static int jit_decode(uint64_t pc, X86Insn *out, int mode32)
         g_tc_bad = 1;   /* nothing in guest memory to cache it by */
         return ocerz_decode_mode(stub, sizeof stub, pc, out, 1);
     }
+    if (mode32 && !ocerz_guest_code(pc))   /* Machlator: an i386 program's functions of the host are the traps above */
+        return OCERZ_EUNSUP;
     const uint8_t *code = (const uint8_t *)ocerz_g2h(pc);
     int rc = ocerz_decode_mode(code, 15, pc, out, mode32);
     if (rc == OCERZ_OK && g_tc_rec) {
@@ -4554,7 +4565,11 @@ static int emit_cmp_test_narrow(A64Buf *b, const X86Insn *insn, uint64_t need,
             return 1;
         }
         if (is_sub) emit_defer_flags(b, ocerz_cc_pack(OCERZ_CC_SUB, size, 0), JT0, JT1);
-        else { a64_and_reg(b, 1, JT2, JT0, JT1, 0); emit_defer_flags(b, ocerz_cc_pack(OCERZ_CC_LOGIC, size, 0), JT2, JT2); }
+        else {
+            a64_ands_reg(b, 1, JT2, JT0, JT1, 0);
+            if (need) emit_defer_flags(b, ocerz_cc_pack(OCERZ_CC_LOGIC, size, 0), JT2, JT2);
+            if (g_nzcv_want) { g_nzcv_kind = OCERZ_CC_LOGIC; g_nzcv_from = g_cur_insn_idx; }
+        }
         return 1;
     }
 
@@ -6339,6 +6354,23 @@ static void emit_guest_store_ordered(A64Buf *b, int size, int rv, int ra, int sc
     a64_patch_b(to_done, a64_label(b));
 }
 
+/*
+ * Machlator: the ordered load at ra + disp, disp in LDAPUR's range (no_ldapur). Without LDAPUR the address needs a
+ * register: the loaded one when it is a temporary, else JTU, which an operand with a larger displacement takes in the same
+ * places. Never a register of the guest: a fault at the load must find them as they were before the instruction.
+ */
+static void emit_ldapur(A64Buf *b, int size, int rd, int ra, int32_t disp)
+{
+    if (!no_ldapur()) { a64_ldapur(b, size, rd, ra, disp); return; }
+    if (disp) {
+        const int at = rd >= JT0 && rd <= JTU ? rd : JTU;
+        if (disp > 0) a64_add_imm(b, 1, at, ra, (uint32_t)disp);
+        else          a64_sub_imm(b, 1, at, ra, (uint32_t)-disp);
+        ra = at;
+    }
+    a64_ldapr(b, size, rd, ra);
+}
+
 static void emit_guest_load_ordered(A64Buf *b, int size, int rd, int ra, int scratch)
 {
     if (g_plain_mem || g_ea_plain || hw_tso_ordered()) {
@@ -6361,7 +6393,7 @@ static void emit_guest_load_ordered(A64Buf *b, int size, int rd, int ra, int scr
         }
     }
     if (!g_align_guard && !g_no_ldapr && !align_test_all()) {
-        a64_ldapur(b, size, rd, ra, 0);
+        emit_ldapur(b, size, rd, ra, 0);
         return;
     }
     emit_granule_cross_test(b, size, ra, scratch);
@@ -6400,10 +6432,10 @@ static void emit_gpr_ld_at(A64Buf *b, int size, int rd, int ra, int32_t disp, in
         return;
     }
     if (!g_align_guard || size == 1) {
-        if (disp >= -256 && disp <= 255) { a64_ldapur(b, size, rd, ra, disp); return; }
+        if (disp >= -256 && disp <= 255) { emit_ldapur(b, size, rd, ra, disp); return; }
         if (scaled && disp <= 4095) a64_add_imm(b, 1, JTA, ra, (uint32_t)disp);
         else { a64_mov_imm64(b, JTU, (uint64_t)(int64_t)disp); a64_add_reg(b, 1, JTA, ra, JTU, 0); }
-        a64_ldapur(b, size, rd, JTA, 0);
+        emit_ldapur(b, size, rd, JTA, 0);
         return;
     }
     if (disp == 0) { emit_guest_load_ordered(b, size, rd, ra, JTU); return; }
@@ -6414,7 +6446,7 @@ static void emit_gpr_ld_at(A64Buf *b, int size, int rd, int ra, int32_t disp, in
 }
 static void emit_gpr_lds_at(A64Buf *b, int size, int sf, int rd, int ra, int32_t disp)
 {
-    if (g_no_ldapr || (g_align_guard && size != 1)) {
+    if (g_no_ldapr || no_ldapur() || (g_align_guard && size != 1)) {   /* there is no ldapr that extends the sign */
         emit_gpr_ld_at(b, size, JT1, ra, disp, 0);
         if (size == 1)      a64_sxtb(b, sf, rd, JT1);
         else if (size == 2) a64_sxth(b, sf, rd, JT1);
@@ -6546,13 +6578,13 @@ static void emit_v_ld_at_(A64Buf *b, int size, int vd, int ra, int32_t disp, int
     }
     if (disp >= -256 && disp <= 255) {
         if (scaled) a64_ldr_v(b, size, vd, ra, (uint32_t)disp); else a64_ldur_v(b, size, vd, ra, disp);
-        a64_ldapur(b, 1, JTU, ra, disp);
+        emit_ldapur(b, 1, JTU, ra, disp);
     } else {
         if (disp > 0 && disp <= 4095) a64_add_imm(b, 1, JTA, ra, (uint32_t)disp);
         else if (disp < 0 && -disp <= 4095) a64_sub_imm(b, 1, JTA, ra, (uint32_t)-disp);
         else { a64_mov_imm64(b, JTU, (uint64_t)(int64_t)disp); a64_add_reg(b, 1, JTA, ra, JTU, 0); }
         a64_ldr_v(b, size, vd, JTA, 0);
-        a64_ldapur(b, 1, JTU, JTA, 0);
+        emit_ldapur(b, 1, JTU, JTA, 0);
     }
 }
 static void emit_v_st_at(A64Buf *b, int size, int vs, int ra, int32_t disp, int plain)
@@ -8508,6 +8540,65 @@ static int nzcv_gap_load(const X86Insn *in)
     }
 }
 /*
+ * More that compilers put between a compare and its branch, and that ended the window (Machlator).  With the flags' way
+ * through the record in memory each such pair cost 20 instructions and more in place of 2: 4.7% of the second tier's
+ * code in a game's hot functions.
+ *
+ * nzcv_gap_plain: x86 leaves the flags alone and the translation is moves, bitfield and address arithmetic only, so
+ * NZCV stands: a move into a byte or word register (mov dl, 1 between cmp and jne is how clang answers "return
+ * true"), an extension of a register, the address of a rip-relative operand, a nop.
+ *
+ * nzcv_gap_scanned: a store of a register or a constant, a load of a byte, a word or an extended value.  It can fault
+ * or take a slow path, so it is treated as nzcv_gap_load's loads are: the producer keeps its record, and what the
+ * instruction was translated to is looked through (a64_words_keep_nzcv) and NZCV built again from the record when it
+ * does not stand.
+ *
+ * OCERZ_NO_NZCV_WIDE_GAP=1 ends the window at them again, and at an instruction that writes one of the producer's
+ * registers.  OCERZ_NZCV_PROD_CHECK=1 stops at a plain one whose translation does touch NZCV.
+ */
+static int nzcv_wide_gap(void)
+{
+    static int off = -1;
+    if (off < 0) off = getenv("OCERZ_NO_NZCV_WIDE_GAP") ? 1 : 0;
+    return !off && g_pin_class == 3;
+}
+static int nzcv_gap_reg_ok(const X86Operand *o)
+{
+    return o->kind == OCERZ_OPK_REG && pin_slot(o->reg) >= 0 && o->reg != OCERZ_RSP;
+}
+static int nzcv_gap_plain(const X86Insn *in)
+{
+    if (in->mode32 || in->seg != OCERZ_SEG_NONE || !nzcv_wide_gap()) return 0;
+    if (in->op == OCERZ_OP_NOP) return 1;
+    if (in->nops != 2 || !nzcv_gap_reg_ok(&in->ops[0])) return 0;
+    const X86Operand *d = &in->ops[0], *s = &in->ops[1];
+    switch (in->op) {
+    case OCERZ_OP_MOV:
+        return (d->size == 1 || d->size == 2) && (s->kind == OCERZ_OPK_IMM || (nzcv_gap_reg_ok(s) && s->size == d->size));
+    case OCERZ_OP_MOVZX: case OCERZ_OP_MOVSX:
+        return !d->high8 && (d->size == 4 || d->size == 8) && nzcv_gap_reg_ok(s) && (s->size == 1 || s->size == 2);
+    case OCERZ_OP_MOVSXD:
+        return !d->high8 && d->size == 8 && nzcv_gap_reg_ok(s) && s->size == 4;
+    case OCERZ_OP_LEA:
+        return !d->high8 && d->size == 8 && in->addrsize == 8 && s->kind == OCERZ_OPK_MEM && s->riprel;
+    default: return 0;
+    }
+}
+static int nzcv_gap_scanned(const X86Insn *in)
+{
+    if (in->nops != 2 || in->mode32 || in->lock || in->seg != OCERZ_SEG_NONE || in->addrsize != 8 || !nzcv_wide_gap())
+        return 0;
+    const X86Operand *d = &in->ops[0], *s = &in->ops[1];
+    if (in->op == OCERZ_OP_MOV && d->kind == OCERZ_OPK_MEM)
+        return s->size == d->size && (s->kind == OCERZ_OPK_IMM || nzcv_gap_reg_ok(s));
+    if (!nzcv_gap_reg_ok(d) || d->high8 || s->kind != OCERZ_OPK_MEM) return 0;
+    switch (in->op) {
+    case OCERZ_OP_MOV: return s->size == d->size && (d->size == 1 || d->size == 2);
+    case OCERZ_OP_MOVZX: case OCERZ_OP_MOVSX: return s->size == 1 || s->size == 2;
+    default: return 0;
+    }
+}
+/*
  * A side exit reading the producer's flags may sit in the window too: cmp,
  * je to one place, jb to another is how compilers write a three-way branch,
  * and the second jcc read the flags back from a record the first one's fall
@@ -8538,7 +8629,7 @@ static int nzcv_gap_shape(const X86Insn *in)
         const X86Operand *d = &in->ops[0];
         return d->kind == OCERZ_OPK_REG && !d->high8 && d->size == 1 && g_pin_class == 3;
     }
-    if (nzcv_gap_load(in)) return 1;
+    if (nzcv_gap_load(in) || nzcv_gap_scanned(in) || nzcv_gap_plain(in)) return 1;
     return flag_neutral_ok(in);
 }
 static int nzcv_dc_for(unsigned kind, unsigned cc);
@@ -8565,13 +8656,15 @@ static int nzcv_gap_ok(const X86Insn *insns, int m, int k)
         int dc = nzcv_dc_for(kind, in->cc);
         return dc >= 0 && dc != A64_AL && dc != A64_NV;
     }
-    if (nzcv_gap_load(in)) return 1;
+    if (nzcv_gap_load(in) || nzcv_gap_scanned(in) || nzcv_gap_plain(in)) return 1;
     return flag_neutral_ok(in);
 }
 static int nzcv_fuse_producer_core(const X86Insn *insns, int ci);
 static int nzcv_regen_producer(const X86Insn *p)
 {
     if (p->nops != 2 || p->seg != OCERZ_SEG_NONE || p->mode32) return 0;
+    /* a compare of any two operands, and a test: the record has them, or the test's result, as the compare had them */
+    if (nzcv_wide_gap() && (p->op == OCERZ_OP_CMP || p->op == OCERZ_OP_TEST)) return 1;
     if (p->op != OCERZ_OP_CMP && p->op != OCERZ_OP_SUB && p->op != OCERZ_OP_ADD) return 0;
     const X86Operand *d = &p->ops[0], *r = &p->ops[1];
     if (d->kind != OCERZ_OPK_REG || d->high8 || (d->size != 4 && d->size != 8)) return 0;
@@ -8581,7 +8674,7 @@ static int nzcv_regen_producer(const X86Insn *p)
 static int nzcv_window_has_load(const X86Insn *insns, int k, int ci)
 {
     for (int m = k + 1; m < ci; m++)
-        if (nzcv_gap_load(&insns[m])) return 1;
+        if (nzcv_gap_load(&insns[m]) || nzcv_gap_scanned(&insns[m])) return 1;
     return 0;
 }
 static int nzcv_fuse_producer(const X86Insn *insns, int ci)
@@ -8677,8 +8770,10 @@ static void nzcv_regen_scan(const X86Insn *insns, int n)
             continue;
         int k = nzcv_producer_of(insns, ci);
         if (k < 0) continue;
-        for (int m = k + 1; m < ci; m++)
-            if (nzcv_gap_load(&insns[m])) g_nzcv_regen[m] = (int16_t)k;
+        int looked = nzcv_window_has_load(insns, k, ci);
+        for (int m = k + 1; m < ci; m++)   /* a plain one too, when there is a load or a store: two may be translated as one */
+            if (nzcv_gap_load(&insns[m]) || nzcv_gap_scanned(&insns[m]) || (looked && nzcv_gap_plain(&insns[m])))
+                g_nzcv_regen[m] = (int16_t)k;
     }
 }
 /*
@@ -8693,6 +8788,10 @@ static void nzcv_regen_scan(const X86Insn *insns, int n)
  */
 static int a64_word_keeps_nzcv(uint32_t w)
 {
+    if ((w & 0xfffff01fu) == 0xd503301fu && ((w >> 5) & 7) >= 4)   /* dsb, dmb, isb: an ordered store's */
+        return 1;
+    if ((w & 0x0e000000u) == 0x0e000000u)                /* FP and SIMD: all but fcmp, fcmpe, fccmp, fccmpe */
+        return !((w & 0x5f200000u) == 0x1e200000u && ((w & 0x3c00u) == 0x2000u || (w & 0xc00u) == 0x400u));
     if ((w & 0x0a000000u) == 0x08000000u)               /* loads and stores */
         return 1;
     if ((w & 0x1c000000u) == 0x10000000u) {             /* data processing, immediate */
@@ -8749,6 +8848,8 @@ static int nzcv_regen_from_regs(const X86Insn *p)
 {
     static int on = -1;
     if (on < 0) on = getenv("OCERZ_NO_NZCV_REGS_REGEN") ? 0 : 1;
+    if (p->op == OCERZ_OP_TEST || p->ops[0].kind != OCERZ_OPK_REG || p->ops[0].size < 4 || p->ops[1].kind == OCERZ_OPK_MEM)
+        return 0;
     /* rsp's register may be a host pointer, or lag behind (lazy rsp): its record stays */
     return on && p->ops[0].reg != OCERZ_RSP && (p->ops[1].kind != OCERZ_OPK_REG || p->ops[1].reg != OCERZ_RSP);
 }
@@ -8757,7 +8858,8 @@ static void nzcv_regen_emit(A64Buf *b, const X86Insn *p, int k)
     int sf = p->ops[0].size == 8;
     if (!nzcv_regen_from_regs(p) || !g_nzcv_regs_ok[k]) {
         a64_ldp_off(b, JT0, JT1, 20, (int)CC_SRC_OFF);
-        if (p->op == OCERZ_OP_ADD) a64_adds_reg(b, sf, A64_ZR, JT0, JT1, 0);
+        if (p->op == OCERZ_OP_TEST) a64_ands_reg(b, sf, A64_ZR, JT1, JT1, 0);
+        else if (p->op == OCERZ_OP_ADD) a64_adds_reg(b, sf, A64_ZR, JT0, JT1, 0);
         else a64_subs_reg(b, sf, A64_ZR, JT0, JT1, 0);
         return;
     }
@@ -8788,6 +8890,8 @@ static int nzcv_regen_recipes(const X86Insn *insns, int k, int ci, JitFaultFlagR
         (r->kind == OCERZ_OPK_REG && r->high8))
         return 0;   /* fault_recipe_rhs takes an operand of the producer's size only */
     uint8_t kind = p->op == OCERZ_OP_CMP ? JFF_CMP_OPS : p->op == OCERZ_OP_SUB ? JFF_SUB_RESULT_SRC : JFF_ADD_RESULT_SRC;
+    for (int m = k + 1; m < ci; m++)
+        if (nzcv_gap_scanned(&insns[m])) return 0;   /* the record stays */
     for (int m = k + 1; m < ci; m++)
         if (nzcv_gap_load(&insns[m]) && recipes[m].kind != JFF_NONE &&
             (recipes[m].kind != kind || recipes[m].producer != (uint8_t)k))
@@ -8823,8 +8927,13 @@ static int nzcv_fuse_producer_core(const X86Insn *insns, int ci)
          * A setcc or cmovcc reads the forwarded NZCV, never the producer's
          * registers, so a sibling consumer in the gap may write one of them
          * (cmp [rcx],eax ; setg al ; setl dl).  A jcc can re-derive its
-         * condition from them, so it keeps the rule.
+         * condition from them, so it keeps the rule: in value_cond_fuse_producer,
+         * which looks at such writes itself, and in the forms joined with the
+         * compare, which look too (side_gap_fuse_ok, emit_cmp_test_jcc), so the
+         * wide window lets any instruction in it write them (cmp rax, 115 ;
+         * lea rax, [rax+1] ; ja, a table search).
          */
+        if (nzcv_wide_gap()) continue;
         if ((c->op == OCERZ_OP_SETCC || c->op == OCERZ_OP_CMOVCC || c->op == OCERZ_OP_ADC || c->op == OCERZ_OP_SBB) &&
             (insns[m].op == OCERZ_OP_SETCC || insns[m].op == OCERZ_OP_CMOVCC) && !ENV_ON("OCERZ_NO_NZCV_SIBLING"))
             continue;
@@ -8895,7 +9004,8 @@ static int nzcv_fuse_producer_core(const X86Insn *insns, int ci)
             if (p->op != OCERZ_OP_CMP || !mem_inline_ok(p, d) || sr->kind == OCERZ_OPK_MEM) return -1;
         } else return -1;
         if (p->op == OCERZ_OP_TEST) {
-            if (sr->kind != OCERZ_OPK_IMM) return -1;
+            /* test al, al, a bool just returned, with the next call's arguments stored before the branch */
+            if (sr->kind != OCERZ_OPK_IMM && !(nzcv_wide_gap() && nzcv_gap_reg_ok(sr))) return -1;
             if (cc != OCERZ_CC_E && cc != OCERZ_CC_NE) return -1;
         } else if (p->op == OCERZ_OP_CMP) {
             if (sr->kind == OCERZ_OPK_REG) { if (pin_slot(sr->reg) < 0 || (rsp_is_ptr() && sr->reg == OCERZ_RSP)) return -1; }
@@ -8917,7 +9027,8 @@ static int nzcv_fuse_producer_core(const X86Insn *insns, int ci)
         return k;
     }
     if (d->kind == OCERZ_OPK_MEM && (p->op == OCERZ_OP_CMP || p->op == OCERZ_OP_TEST) &&
-        (c->op == OCERZ_OP_SETCC || c->op == OCERZ_OP_CMOVCC || c->op == OCERZ_OP_ADC || c->op == OCERZ_OP_SBB) &&
+        (c->op == OCERZ_OP_SETCC || c->op == OCERZ_OP_CMOVCC || c->op == OCERZ_OP_ADC || c->op == OCERZ_OP_SBB ||
+         (c->op == OCERZ_OP_JCC && nzcv_wide_gap())) &&
         (d->size == 4 || d->size == 8) && sr->size == d->size) {
         if (!rmw_nzcv_ok(p, d)) return -1;
         if (sr->kind == OCERZ_OPK_REG) {
@@ -27419,7 +27530,7 @@ static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
     g_tc_dbar = 0;
     g_tc_img_lo = g_tc_img_hi = g_tc_img_id = 0;
     g_trap_block = mode32 && rip - OCERZ_DYLDAPI_LO < (uint64_t)(OCERZ_DYLDAPI_HI - OCERZ_DYLDAPI_LO);
-    g_host_fn = ocerz_guest_code(rip) ? NULL : ocerz_host_get(rip);
+    g_host_fn = mode32 || ocerz_guest_code(rip) ? NULL : ocerz_host_get(rip);
     if (tcm != OCERZ_TC_OFF)
         tc_log_init();
     if (tcm == OCERZ_TC_ROUNDTRIP && tc_usable(jit))
@@ -28497,6 +28608,12 @@ static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
                 nzcv_regen_emit(&b, &blk->insns[regen_k], regen_k);
             regen_after = -1;
             regen_from = NULL;
+        }
+        if (i > 0 && ENV_ON("OCERZ_NZCV_PROD_CHECK") && nzcv_gap_plain(&blk->insns[i - 1]) && g_cur_insn_idx == i - 1 &&
+            !b.overflow && !a64_words_keep_nzcv(g_cur_insn_start, b.p)) {
+            fprintf(stderr, "ocerz: NZCV-GAP rip=%#llx: a plain instruction's translation touches NZCV\n",
+                    (unsigned long long)blk->insns[i - 1].rip);
+            abort();
         }
         if (g_nzcv_regen[i] >= 0) {
             if (regen_after < 0)
@@ -30477,14 +30594,16 @@ int ocerz_jit_hotpatch_align(struct OcerzVM *vm, const void *host_pc)
     if (arms >= AL_ARMS_MAX) return 0;
     uint32_t opc = (w >> 22) & 3;
     int is_acc = (w & 0x3f200c00u) == 0x19000000u;
+    int is_ldapr = no_ldapur() && (w & 0x3ffffc00u) == 0x38bfc000u;   /* Machlator: what stands for ldapur (emit_ldapur) */
     int is_lds = is_acc && opc >= 2;
     int lds_sf = opc == 2;
-    int is_ld = is_acc && opc != 0;
+    int is_ld = (is_acc && opc != 0) || is_ldapr;
     int is_st = is_acc && opc == 0;
     if (!is_ld && !is_st) return 0;
     int size = 1 << (w >> 30);
     if (size < 2 || (is_lds && size == 8)) return 0;
     int32_t imm9 = (int32_t)((w >> 12) & 0x1ff); if (imm9 & 0x100) imm9 -= 0x200;
+    if (is_ldapr) imm9 = 0;
     int rn = (int)((w >> 5) & 31), rt = (int)(w & 31);
     if (rn == 31 || (rt == 31 && !is_st)) return 0;
     int pair = 0;
@@ -30539,7 +30658,7 @@ int ocerz_jit_hotpatch_align(struct OcerzVM *vm, const void *host_pc)
         }
         uint32_t *once = a64_label(&b);
         if (is_lds) a64_ldapurs(&b, size, lds_sf, rt, ta, 0);
-        else if (is_ld) a64_ldapur(&b, size, rt, ta, 0);
+        else if (is_ld) emit_ldapur(&b, size, rt, ta, 0);
         else { a64_stlur(&b, size, rt, ta, 0); if (pair) a64_stlur(&b, 8, JTU, ta, 8); }
         a64_ldp_post(&b, ta, s1, 31, 16);
         uint32_t *back1 = a64_label(&b); a64_b(&b, 0);
@@ -30575,30 +30694,29 @@ int ocerz_jit_hotpatch_align(struct OcerzVM *vm, const void *host_pc)
         int ok = !b.overflow && a64_try_patch_b(back1, back) && a64_try_patch_b(back2, back);
         /* for the tests: as if all memory were a buffer of the GPU */
         if (ok && ENV_ON("OCERZ_ARM_PIECES")) *once = 0x14000000u | ((uint32_t)(pieces - once) & 0x3ffffffu);
-        if (ok) {
-            uint32_t saved = *site;
-            *site = 0x14000000u;
-            if (a64_try_patch_b(site, arm)) {
-                if (pool >= 0)
-                    jit->veneer_used[pool] += (unsigned)(((uint8_t *)b.p - (uint8_t *)arm +
-                                                          VENEER_BYTES - 1) / VENEER_BYTES);
-                else
-                    jit->code_cur = b.p;
-                sys_icache_invalidate(arm, (size_t)((uint8_t *)b.p - (uint8_t *)arm));
-                sys_icache_invalidate(site, 4);
-                rc = 1;
-                unsigned at = g_al_arms_n;
-                if (at < AL_ARMS_MAX) {
-                    g_al_arms[at].lo = arm;
-                    g_al_arms[at].hi = b.p;
-                    g_al_arms[at].site = site;
-                    g_al_arms[at].once = once;
-                    g_al_arms[at].pieces = pieces;
-                    __atomic_store_n(&g_al_arms_n, at + 1, __ATOMIC_RELEASE);
-                }
-            } else {
-                *site = saved;
+        /* Machlator: other threads may be running this very access. The branch to the arm is the last word written: once the
+           arm is in the instruction caches of every core and in the list the fault handler reads. It used to come first,
+           and a thread that took it at that moment ran into what the memory had held before, an undefined instruction. */
+        const ptrdiff_t to_arm = arm - site;
+        if (ok && to_arm >= -(ptrdiff_t)(1 << 25) && to_arm < (ptrdiff_t)(1 << 25)) {
+            if (pool >= 0)
+                jit->veneer_used[pool] += (unsigned)(((uint8_t *)b.p - (uint8_t *)arm +
+                                                      VENEER_BYTES - 1) / VENEER_BYTES);
+            else
+                jit->code_cur = b.p;
+            sys_icache_invalidate(arm, (size_t)((uint8_t *)b.p - (uint8_t *)arm));
+            unsigned at = g_al_arms_n;
+            if (at < AL_ARMS_MAX) {
+                g_al_arms[at].lo = arm;
+                g_al_arms[at].hi = b.p;
+                g_al_arms[at].site = site;
+                g_al_arms[at].once = once;
+                g_al_arms[at].pieces = pieces;
+                __atomic_store_n(&g_al_arms_n, at + 1, __ATOMIC_RELEASE);
             }
+            __atomic_store_n(site, 0x14000000u | ((uint32_t)to_arm & 0x3ffffffu), __ATOMIC_RELEASE);
+            sys_icache_invalidate(site, 4);
+            rc = 1;
         }
         pthread_jit_write_protect_np(1);
     }

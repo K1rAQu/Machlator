@@ -160,14 +160,14 @@ void register_names(auto& reg) {
         return s ? msg(msg(objc::lookup_class("NSAttributedString"), "alloc"), "initWithString:attributes:", s, attributes) : nullptr;
     });
     reg(cf, "_CFBundleCopyLocalizationsForPreferences", +[](void* list, void* preferences) -> void* {
-        return list ? kept(msg(objc::lookup_class("NSBundle"), "preferredLocalizationsFromArray:forPreferences:", list, preferences)) : nullptr;
+        return list ? KEPT(msg(objc::lookup_class("NSBundle"), "preferredLocalizationsFromArray:forPreferences:", list, preferences)) : nullptr;
     });
     reg(cf, "_CFBundleCopyLocalizedString", +[](void* bundle, const void* key, const void* value, const void* table) -> void* {
         const bool plugin = [bundle] {
             std::lock_guard lock(g_plugin_mtx);
             return plugin_of(bundle) != nullptr;
         }();
-        return kept(msg(plugin ? main_bundle() : bundle, "localizedStringForKey:value:table:", key, value, table));
+        return KEPT(msg(plugin ? main_bundle() : bundle, "localizedStringForKey:value:table:", key, value, table));
     });
     reg(cf, "_CFRunLoopGetNextTimerFireDate", +[](void*, void*) -> double { return 0.0; });
     reg(cf, "_CFRunLoopTimerGetContext", +[](void* timer, CfTimerContext* out) {
@@ -176,9 +176,9 @@ void register_names(auto& reg) {
         if (timer && objc::object_class(timer) == cf_timer_class()) out->info = static_cast<CfTimerObj*>(timer)->info;
     });
     reg(cf, "_CFURLCreateCopyAppendingPathExtension",
-        +[](void*, void* url, const void* end) -> void* { return url && end ? kept(msg(url, "URLByAppendingPathExtension:", end)) : nullptr; });
+        +[](void*, void* url, const void* end) -> void* { return url && end ? KEPT(msg(url, "URLByAppendingPathExtension:", end)) : nullptr; });
     reg(cf, "_CFURLCreateCopyDeletingPathExtension",
-        +[](void*, void* url) -> void* { return url ? kept(msg(url, "URLByDeletingPathExtension")) : nullptr; });
+        +[](void*, void* url) -> void* { return url ? KEPT(msg(url, "URLByDeletingPathExtension")) : nullptr; });
     reg(cf, "_CFURLCreateData", +[](void*, void* url, uint32_t, uint8_t) -> void* { return url ? data_of(text_of(msg(url, "absoluteString"))) : nullptr; });
     reg(cf, "_CFURLHasDirectoryPath", +[](void* url) -> uint8_t { return url && text_of(msg(url, "path")).ends_with('/'); });
 
@@ -196,9 +196,7 @@ void register_names(auto& reg) {
         if (out) *out = nullptr;
         return kDenied;
     });
-    reg(cs, "_FSSetCatalogInfo", +[](const void*, uint32_t, const void*) -> int32_t { return 0; });
     reg("ForceFeedback", "_FFDeviceEscape", +[](void*, void*) -> int32_t { return static_cast<int32_t>(0x80000001); });  // FFERR_UNSUPPORTED
-    reg("AudioUnit", "_AudioUnitReset", +[](void*, uint32_t, uint32_t) -> int32_t { return 0; });
     reg("Security", "_SecRequirementCreateWithData", +[](const void*, uint32_t, void** out) -> int32_t {
         if (out) *out = nullptr;
         return -67072;  // errSecCSUnimplemented

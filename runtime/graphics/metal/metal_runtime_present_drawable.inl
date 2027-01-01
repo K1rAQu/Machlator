@@ -343,13 +343,9 @@ void pace_next_drawable() {
     }
 }
 
-namespace enqueue_order {
-void release_all();  // metal_runtime_submit_completion.inl
-}
 // `own`: the frame is drawn into this texture of the caller's and not into one of the layer's (a game that calls Vulkan
 // itself, metal_runtime_vk_direct.inl); it is always composited into the swapchain image.
 MlrCAMetalDrawable* next_drawable(MlrCAMetalLayer* l, MlrMTLTexture* own, const void* caller) {
-    enqueue_order::release_all();  // a present held behind an earlier-enqueued buffer goes before the acquire below
     if (static std::atomic<int> s_n{0}; s_n.fetch_add(1, std::memory_order_relaxed) < 6) {
         MLR_LOGI(kTag, "nextDrawable #%d on thread %d (caller %p)", s_n.load(std::memory_order_relaxed),
                  static_cast<int>(gettid()), caller);
