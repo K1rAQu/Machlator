@@ -1511,6 +1511,7 @@
     <string name="steam_client_not_downloaded">Cliente Steam não baixado</string>
     <string name="steam_client_offer">Saiu a versão %1$s, %2$s. Você tem a %3$s. Os jogos iniciados com a Steam funcionam por este cliente.</string>
     <string name="steam_cloud_sync">Sincronizar dados salvos</string>
+    <string name="steam_cloud_sync_in_background">Sincronizar em segundo plano</string>
     <string name="steam_cloud_sync_note">Antes de iniciar com a Steam, os saves mais novos são baixados do Steam Cloud; o que o jogo mudou volta para a nuvem quando ele termina. Se os dois mudaram, o Machlator pergunta quais manter. A cópia substituída fica no celular. Desativado: os saves não são alterados.</string>
     <string name="steam_cloud_which_saves_to_keep">Steam Cloud: quais dados salvos manter?</string>
     <string name="steam_could_not_reach_a_server">Não foi possível contatar um servidor da Steam. Verifique a rede e tente novamente.</string>

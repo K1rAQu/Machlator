@@ -1531,6 +1531,7 @@
     <string name="steam_client_not_downloaded">Клієнт Steam не завантажено</string>
     <string name="steam_client_offer">Вийшла версія %1$s, %2$s. У вас %3$s. Через цей клієнт працюють ігри, запущені зі Steam.</string>
     <string name="steam_cloud_sync">Синхронізація збережень</string>
+    <string name="steam_cloud_sync_in_background">Синхронізувати у фоні</string>
     <string name="steam_cloud_sync_note">Перед запуском через Steam новіші збереження беруться зі Steam Cloud, а після виходу змінені вивантажуються назад. Якщо змінилися і ті, і ті, Machlator запитає, які залишити. Замінена копія лишається на телефоні. Вимкнено: збереження не чіпаються.</string>
     <string name="steam_cloud_which_saves_to_keep">Steam Cloud: які збереження залишити?</string>
     <string name="steam_could_not_reach_a_server">Не вдалося зв\'язатися із сервером Steam. Перевірте мережу та спробуйте ще раз.</string>

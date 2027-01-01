@@ -1556,6 +1556,7 @@
     <string name="steam_client_not_downloaded">Steam client not downloaded</string>
     <string name="steam_client_offer">Version %1$s is out, %2$s. You have %3$s. Games started with Steam work through this client.</string>
     <string name="steam_cloud_sync">Sync saves</string>
+    <string name="steam_cloud_sync_in_background">Sync in background</string>
     <string name="steam_cloud_sync_note">Before a start with Steam, newer saves are taken from Steam Cloud; what the game changed goes back to it when the game ends. If both changed, Machlator asks which to keep. A replaced copy stays on the phone. Off: the saves are left alone.</string>
     <string name="steam_cloud_which_saves_to_keep">Steam Cloud: which saves to keep?</string>
     <string name="steam_could_not_reach_a_server">Could not reach a Steam server. Check the network and try again.</string>
