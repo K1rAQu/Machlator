@@ -288,6 +288,10 @@ object EpicStore {
         return StoreListing.state(c?.result, c?.wrapper.orEmpty(), c?.evidence.orEmpty(), false, failures.containsKey(g.appName), MachO.intelRuns, MachO.runs32)
     }
 
+    /** Which code its program has ([StoreListing.code]). */
+    fun codeOf(g: EpicSession.Game): StoreListing.Code? =
+        verified[g.appName]?.let { StoreListing.code(it.result, it.wrapper, it.evidence, false) }
+
     /**
      * For every game whose current build was not looked at yet: its manifest, then Info.plist and the first piece of
      * the executable it names. A few games at a time; nothing is written to the games' folders. [again]: the list was

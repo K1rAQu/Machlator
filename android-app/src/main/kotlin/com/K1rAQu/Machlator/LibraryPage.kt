@@ -19,10 +19,17 @@ fun GameEntry.driveAway(): Boolean = !isNet && StoragePaths.missingVolume(appDir
 /** Whether the game runs, in a word or two, and the colour that goes with it. */
 fun GameEntry.verdictText(): Pair<String, Int> = when (verdict()) {
     GameEntry.Verdict.SUPPORTED -> str(R.string.supported) to Ui.OK
-    GameEntry.Verdict.TRY -> str(if (intel32) R.string.intel32_verdict else if (intelOnly) R.string.intel_verdict else R.string.experimental) to Ui.WARN
+    GameEntry.Verdict.TRY -> str(R.string.experimental) to Ui.WARN
     GameEntry.Verdict.BROKEN -> str(R.string.will_not_run) to Ui.DANGER
     // A game on a USB drive or a memory card that is not plugged in is not lost: it is back with the drive.
     GameEntry.Verdict.MISSING -> if (driveAway()) str(R.string.drive_not_connected) to Ui.WARN else str(R.string.folder_not_found) to Ui.DANGER
+}
+
+/** What the mark of a game's code says. The names of Intel's two are the same in every language. */
+fun codeName(code: StoreListing.Code): String = when (code) {
+    StoreListing.Code.NATIVE -> str(R.string.code_native)
+    StoreListing.Code.X64 -> "x64"
+    StoreListing.Code.X86 -> "x86"
 }
 
 /** The store the game is from; "" when that is not known. */
@@ -379,7 +386,7 @@ class LibraryPage(private val activity: Activity, private val ui: UiKit, private
                 addView(LinearLayout(activity).apply {
                     orientation = LinearLayout.VERTICAL
                     addView(TextView(activity).apply {
-                        text = str(if (played) R.string.continue_text else R.string.ready_to_play)
+                        text = str(if (played) R.string.continue_text else R.string.ready_to_play) + (e.code?.let { " · " + codeName(it) } ?: "")
                         setTextColor(0xD0FFFFFF.toInt())
                         textSize = 13f
                     })
@@ -480,6 +487,10 @@ class LibraryPage(private val activity: Activity, private val ui: UiKit, private
                 background = RoundDrawable(0x99000000.toInt(), 0, 0f, dp(14).toFloat())
                 contentDescription = str(R.string.runs_from_a_pc)
             }, corner(Gravity.TOP or Gravity.START, 28, if (small) 6 else 10))
+            e.code?.let { code ->
+                addView(ui.pill(codeName(code), 0xFFFFFFFF.toInt()).apply { background = RoundDrawable(0xB0000000.toInt(), 0, 0f, dp(9).toFloat()) },
+                    FrameLayout.LayoutParams(wrap, wrap, Gravity.BOTTOM or Gravity.START).apply { dp(if (small) 6 else 10).let { setMargins(it, it, it, it) } })
+            }
         }
         return tile(cover, e.name, line(e, small), small).apply {
             if (!away) tag = playAction(e)
@@ -489,7 +500,7 @@ class LibraryPage(private val activity: Activity, private val ui: UiKit, private
     }
 
     /** A dot in the colour of the verdict; beside it where the game is from and how large, or what is wrong with it. */
-    private fun line(e: GameEntry, short: Boolean, sizeOnly: Boolean = short): View {
+    private fun line(e: GameEntry, short: Boolean, sizeOnly: Boolean = short, mark: Boolean = false): View {
         val (verdict, color) = e.verdictText()
         val from = e.sourceName().ifEmpty { e.engine.ifEmpty { e.version } }
         val size = GameSizes.get(activity, e).let { if (it > 0) sizeText(it) else "" }
@@ -499,6 +510,7 @@ class LibraryPage(private val activity: Activity, private val ui: UiKit, private
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             addView(View(activity).apply { background = RoundDrawable(color, 0, 0f, dp(4).toFloat()) }, LinearLayout.LayoutParams(dp(8), dp(8)))
+            if (mark) e.code?.let { addView(ui.codeMark(it), LinearLayout.LayoutParams(wrap, wrap).apply { leftMargin = dp(7) }) }
             addView(TextView(activity).apply {
                 val newer = SteamUpdates.of(e) != null
                 this.text = if (newer) str(R.string.update_available) else text + if (e.updated) str(R.string.updated) else ""
@@ -508,7 +520,7 @@ class LibraryPage(private val activity: Activity, private val ui: UiKit, private
                 ellipsize = android.text.TextUtils.TruncateAt.END
                 setPadding(dp(6), 0, 0, 0)
             })
-            contentDescription = "$verdict. $text" + if (SteamUpdates.of(e) != null) ". " + str(R.string.update_available) else ""
+            contentDescription = "$verdict. " + (e.code?.let { codeName(it) + ". " } ?: "") + text + if (SteamUpdates.of(e) != null) ". " + str(R.string.update_available) else ""
         }
     }
 
@@ -572,7 +584,7 @@ class LibraryPage(private val activity: Activity, private val ui: UiKit, private
         val more = ui.iconButton(Icon.MORE, Ui.MUTED, filled = false) { host.menu(e) }.apply { contentDescription = str(R.string.actions_with, e.name) }
         val play = ui.iconButton(Icon.PLAY, Ui.TEXT) { host.play(e) }.apply { contentDescription = "${str(R.string.play)}: ${e.name}" }
         val picture = Covers.small(activity, e.name, GameIcons.get(activity, e.id), null, dp(52), dp(14).toFloat()).apply { if (away) alpha = 0.45f }
-        return row(picture, e.name, line(e, false, sizeOnly = host.width() < dp(340)), *(if (away) arrayOf(more) else arrayOf(more, play))).apply {
+        return row(picture, e.name, line(e, false, sizeOnly = host.width() < dp(340), mark = true), *(if (away) arrayOf(more) else arrayOf(more, play))).apply {
             if (!away) tag = playAction(e)
             ui.once(this) { host.open(e) }
             setOnLongClickListener { host.menu(e); true }

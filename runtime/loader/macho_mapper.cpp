@@ -6,11 +6,14 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string_view>
 #include <unordered_set>
+#include <utility>
 
 #ifndef PR_SET_VMA
 #define PR_SET_VMA 0x53564d41
@@ -374,6 +377,7 @@ bool apply_chained_fixups(
                         } else {
                             *reinterpret_cast<uint64_t*>(chain_addr) = unpacked + static_cast<uint64_t>(img.slide);
                         }
+                        if (unpacked >> 56 == 0x80) img.marked_pointers.push_back(chain_addr);
                         ++rebased;
                     }
 
@@ -387,6 +391,49 @@ bool apply_chained_fixups(
     MLR_LOGI(kTag, "Applied chained fixups: %zu rebased, %zu bound (%zu imports)",
              rebased, bound, imports.size());
     return true;
+}
+
+// A C++ type defined in a header has a type_info of its own in every library of an arm64 Mac program: no library shows it to the
+// others, bit 63 of the pointer to its name says so, and the Mac's libc++abi then compares the names. The NDK's compares the
+// pointers to them, so an exception thrown by one library passed the catch of another and ended the program (Resident Evil 2,
+// 2027-01-01), and dynamic_cast failed between them. So all type_infos of one name get one pointer. The names stay where they
+// are: images are not unmapped while the program runs.
+void share_type_names(LoadedImage& img, SymbolResolver& resolver) {
+    const std::vector<uintptr_t> at = std::exchange(img.marked_pointers, {});
+    if (at.empty()) return;
+    constexpr uint64_t kMark = uint64_t{1} << 63;
+    static const std::array<uintptr_t, 5> s_kinds = [&] {
+        std::array<uintptr_t, 5> k{};
+        size_t n = 0;
+        for (const char* name : {"__ZTVN10__cxxabiv117__class_type_infoE", "__ZTVN10__cxxabiv120__si_class_type_infoE",
+                                 "__ZTVN10__cxxabiv121__vmi_class_type_infoE", "__ZTVN10__cxxabiv119__pointer_type_infoE",
+                                 "__ZTVN10__cxxabiv120__function_type_infoE"}) {
+            void* const table = resolver.find("libc++.1.dylib", name);
+            k[n++] = table ? reinterpret_cast<uintptr_t>(table) + 16 : 0;
+        }
+        return k;
+    }();
+    static std::mutex s_mtx;
+    static std::unordered_set<std::string_view> s_names;
+    size_t types = 0, known = 0;
+    std::lock_guard lock(s_mtx);
+    for (const uintptr_t slot : at) {
+        if (slot < img.span_start + 8) continue;
+        const uintptr_t kind = reinterpret_cast<const uintptr_t*>(slot)[-1];
+        if (!kind || std::find(s_kinds.begin(), s_kinds.end(), kind) == s_kinds.end()) continue;
+        uint64_t& word = *reinterpret_cast<uint64_t*>(slot);
+        const uintptr_t text = static_cast<uintptr_t>(word & ~kMark);
+        if (text < img.span_start || text >= img.span_start + img.span_size) continue;
+        const auto [it, fresh] = s_names.emplace(reinterpret_cast<const char*>(text));
+        ++types;
+        if (fresh) continue;
+        word = reinterpret_cast<uintptr_t>(it->data()) | kMark;
+        ++known;
+    }
+    if (known) {
+        MLR_LOGI(kTag, "%s: %zu of its %zu C++ types that no library shows to the others are in another one too: the same types",
+                 img.parsed.path.c_str(), known, types);
+    }
 }
 
 // Classic (LC_DYLD_INFO) fixups: a slot outside its segment, a pointer type other than REBASE/BIND_TYPE_POINTER
@@ -435,6 +482,7 @@ bool apply_dyld_info_rebase(LoadedImage& img, std::string& out_error) {
         if (void* ptr = img.vm_to_host(vm)) {
             uint64_t val = *reinterpret_cast<uint64_t*>(ptr);
             *reinterpret_cast<uint64_t*>(ptr) = static_cast<uint64_t>(static_cast<int64_t>(val) + img.slide);
+            if (val >> 56 == 0x80) img.marked_pointers.push_back(reinterpret_cast<uintptr_t>(ptr));
             ++count;
         }
     };
@@ -1137,6 +1185,7 @@ std::unique_ptr<LoadedImage> map_macho_image(
     } else if (img->parsed.has_symtab && img->parsed.has_dysymtab) {
         if (!apply_old_fixups(*img, resolver, out_error)) return nullptr;
     }
+    share_type_names(*img, resolver);
 
     // Initialize Darwin TLS descriptors (__thread_vars)
     register_image_tls(img->id, img->parsed, img->span_start, min_vm, img->tls_template);

@@ -1,6 +1,10 @@
 /* Draws one triangle with translated shaders (AIR -> SPIR-V) on this PC's graphics card (Windows) and writes the colours:
  * what gpu_exec.c does for kernels.
  *   draw_exec <vertex or mesh.spv> <fragment.spv> <out.bin> [object.spv]
+ *   draw_exec <vertex.spv> <fragment.spv> <out.bin> <control.spv> <evaluation.spv>
+ * The second form draws PATCHES patches of three control points from number PATCH_START on, as enc_draw_patches_impl does:
+ * DATA is a file of 64 KiB with the vertex stage's buffers, 4 KiB each from number 0 on, the sixteenth the factors; buffer 0
+ * is fetched as attribute 0, a float4 of each control point.
  * The target is 16 x 16 of four floats. A module whose execution model is MeshEXT is drawn with one mesh or object group of
  * GROUP threads (1 by itself). Exit code 3: no Vulkan
  * device here, or one without what the pair needs. */
@@ -28,8 +32,9 @@ static uint32_t model(const uint32_t* c, size_t n) {
 }
 int main(int argc, char** argv) {
     if (argc < 4) return 2;
-    size_t words[3] = {0}; uint32_t* code[3] = {load(argv[1], &words[0]), load(argv[2], &words[1]), argc > 4 ? load(argv[4], &words[2]) : NULL};
-    const int mesh = model(code[0], words[0]) == 5365u, object = code[2] != NULL;
+    size_t words[4] = {0}; uint32_t* code[4] = {load(argv[1], &words[0]), load(argv[2], &words[1]), argc > 4 ? load(argv[4], &words[2]) : NULL,
+                                                argc > 5 ? load(argv[5], &words[3]) : NULL};
+    const int mesh = model(code[0], words[0]) == 5365u, tess = code[3] != NULL, object = code[2] != NULL && !tess;
 #ifdef _WIN32
     HMODULE lib = LoadLibraryA("vulkan-1.dll"); if (!lib) { fprintf(stderr, "no Vulkan\n"); return 3; }
     PFN_vkGetInstanceProcAddr gpa = (PFN_vkGetInstanceProcAddr)GetProcAddress(lib, "vkGetInstanceProcAddr");
@@ -49,7 +54,7 @@ int main(int argc, char** argv) {
     F(vkCreateGraphicsPipelines); F(vkCreateCommandPool); F(vkAllocateCommandBuffers); F(vkBeginCommandBuffer); F(vkCmdBindPipeline);
     F(vkCmdPushConstants); F(vkCmdDraw); F(vkEndCommandBuffer); F(vkQueueSubmit); F(vkCreateFence); F(vkWaitForFences); F(vkCreateImage);
     F(vkGetImageMemoryRequirements); F(vkBindImageMemory); F(vkCreateImageView); F(vkCmdBeginRendering); F(vkCmdEndRendering);
-    F(vkCmdPipelineBarrier); F(vkCmdCopyImageToBuffer); F(vkCmdDrawMeshTasksEXT);
+    F(vkCmdPipelineBarrier); F(vkCmdCopyImageToBuffer); F(vkCmdDrawMeshTasksEXT); F(vkCmdBindVertexBuffers);
     uint32_t n = 1; VkPhysicalDevice pd = NULL; vkEnumeratePhysicalDevices(inst, &n, &pd); if (!pd) { fprintf(stderr, "no device\n"); return 3; }
     static VkExtensionProperties ext[1024]; uint32_t ne = 1024; vkEnumerateDeviceExtensionProperties(pd, NULL, &ne, ext);
     int has_mesh = 0, has_bary = 0;
@@ -75,7 +80,7 @@ int main(int argc, char** argv) {
     VkDevice dev; CHECK(vkCreateDevice(pd, &dci, NULL, &dev));
     VkQueue queue; vkGetDeviceQueue(dev, 0, 0, &queue);
     VkPhysicalDeviceMemoryProperties mp; vkGetPhysicalDeviceMemoryProperties(pd, &mp);
-    VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, TOTAL, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, TOTAL, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT};
     VkBuffer buf; CHECK(vkCreateBuffer(dev, &bci, NULL, &buf));
     VkMemoryRequirements req; vkGetBufferMemoryRequirements(dev, buf, &req);
     uint32_t type = 0; while (!((req.memoryTypeBits >> type) & 1) || (mp.memoryTypes[type].propertyFlags & 6) != 6) ++type;
@@ -85,6 +90,14 @@ int main(int argc, char** argv) {
     uint8_t* host; CHECK(vkMapMemory(dev, mem, 0, VK_WHOLE_SIZE, 0, (void**)&host)); memset(host, 0, TOTAL);
     VkBufferDeviceAddressInfo ai = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, NULL, buf};
     const uint64_t tables_at = vkGetBufferDeviceAddress(dev, &ai) + ((IMAGE + 65535) & ~65535);
+    const uint32_t patches = getenv("PATCHES") ? (uint32_t)atoi(getenv("PATCHES")) : 1, patch_start = getenv("PATCH_START") ? (uint32_t)atoi(getenv("PATCH_START")) : 0;
+    if (tess) {  /* the StageArgs table: the buffers' addresses, then the factors' address and the first patch (metal_tess.hpp) */
+        uint8_t* table = host + ((IMAGE + 65535) & ~65535); const uint64_t data = tables_at + 65536;
+        FILE* d = fopen(getenv("DATA") ? getenv("DATA") : "", "rb"); if (!d) { fprintf(stderr, "no DATA\n"); return 2; }
+        fread(table + 65536, 1, 65536, d); fclose(d);
+        for (int i = 0; i < 15; ++i) ((uint64_t*)table)[i] = data + 4096ull * (uint64_t)i;
+        ((uint64_t*)table)[72] = data + 4096ull * 15; ((uint32_t*)table)[146] = patch_start;
+    }
     VkImage img; VkImageView view;
     {
         VkImageCreateInfo ic = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_R32G32B32A32_SFLOAT, {SIDE, SIDE, 1}, 1, 1,
@@ -104,16 +117,20 @@ int main(int argc, char** argv) {
     VkPipelineLayout pl; CHECK(vkCreatePipelineLayout(dev, &plci, NULL, &pl));
     const uint32_t size[3] = {getenv("GROUP") ? (uint32_t)atoi(getenv("GROUP")) : 1, 1, 1};
     VkSpecializationMapEntry me[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}}; VkSpecializationInfo si = {3, me, 12, size};
-    const VkShaderStageFlagBits kind[3] = {mesh ? VK_SHADER_STAGE_MESH_BIT_EXT : VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_TASK_BIT_EXT};
-    VkPipelineShaderStageCreateInfo st[3]; memset(st, 0, sizeof(st));
-    for (int i = 0; i < 2 + object; ++i) {
+    const VkShaderStageFlagBits kind[4] = {mesh ? VK_SHADER_STAGE_MESH_BIT_EXT : VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT,
+        tess ? VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT : VK_SHADER_STAGE_TASK_BIT_EXT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT};
+    VkPipelineShaderStageCreateInfo st[4]; memset(st, 0, sizeof(st));
+    for (int i = 0; i < 2 + object + 2 * tess; ++i) {
         VkShaderModuleCreateInfo smci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, words[i] * 4, code[i]};
         st[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO; st[i].stage = kind[i]; st[i].pName = "main";
         st[i].pSpecializationInfo = i != 1 && mesh ? &si : NULL; CHECK(vkCreateShaderModule(dev, &smci, NULL, &st[i].module));
     }
     if (object) { const VkPipelineShaderStageCreateInfo t = st[2]; st[2] = st[1]; st[1] = st[0]; st[0] = t; }  /* in the order they run */
     VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    VkPipelineInputAssemblyStateCreateInfo as = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    VkPipelineInputAssemblyStateCreateInfo as = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0, tess ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    const VkVertexInputBindingDescription vb = {0, 16, VK_VERTEX_INPUT_RATE_VERTEX}; const VkVertexInputAttributeDescription va = {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0};
+    if (tess) { vi.vertexBindingDescriptionCount = vi.vertexAttributeDescriptionCount = 1; vi.pVertexBindingDescriptions = &vb; vi.pVertexAttributeDescriptions = &va; }
+    VkPipelineTessellationStateCreateInfo ts = {VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO, NULL, 0, 3};
     VkViewport vp = {0, SIDE, SIDE, -SIDE, 0, 1};  /* upside down, as the runtime has it for Metal */ VkRect2D sc = {{0, 0}, {SIDE, SIDE}};
     VkPipelineViewportStateCreateInfo vs = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, NULL, 0, 1, &vp, 1, &sc};
     VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO}; rs.lineWidth = 1;
@@ -122,7 +139,7 @@ int main(int argc, char** argv) {
     VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, NULL, 0, 0, 0, 1, &ba};
     const VkFormat fmt = VK_FORMAT_R32G32B32A32_SFLOAT;
     VkPipelineRenderingCreateInfo pr = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, NULL, 0, 1, &fmt};
-    VkGraphicsPipelineCreateInfo gp = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &pr, 0, 2 + object, st, &vi, &as, NULL, &vs, &rs, &ms, NULL, &cb, NULL, pl};
+    VkGraphicsPipelineCreateInfo gp = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &pr, 0, 2 + object + 2 * tess, st, &vi, &as, tess ? &ts : NULL, &vs, &rs, &ms, NULL, &cb, NULL, pl};
     VkPipeline pipe; CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gp, NULL, &pipe));
     VkCommandPoolCreateInfo cpi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; VkCommandPool pool; CHECK(vkCreateCommandPool(dev, &cpi, NULL, &pool));
     VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
@@ -138,8 +155,11 @@ int main(int argc, char** argv) {
     vkCmdBeginRendering(cmd, &ri);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     uint64_t pc[32] = {0}; for (int i = 0; i < 4; ++i) pc[i] = tables_at + (uint64_t)i % 3 * 65536;
+    if (tess) pc[1] = pc[2] = pc[3] = tables_at + 2 * 65536;  /* zeros */
     vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_ALL, 0, 256, pc);
-    if (mesh) vkCmdDrawMeshTasksEXT(cmd, 1, 1, 1); else vkCmdDraw(cmd, 3, 1, 0, 0);
+    const VkDeviceSize at_points = tables_at + 65536 - vkGetBufferDeviceAddress(dev, &ai);
+    if (tess) { vkCmdBindVertexBuffers(cmd, 0, 1, &buf, &at_points); vkCmdDraw(cmd, patches * 3, 1, patch_start * 3, 0); }
+    else if (mesh) vkCmdDrawMeshTasksEXT(cmd, 1, 1, 1); else vkCmdDraw(cmd, 3, 1, 0, 0);
     vkCmdEndRendering(cmd);
     ib.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT; ib.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT; ib.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &ib);

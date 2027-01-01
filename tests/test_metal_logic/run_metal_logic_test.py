@@ -37,6 +37,7 @@ TESTS = {
     "fault_point": ["tests/test_metal_logic/fault_point_test.cpp"],
     "fetch_order": ["tests/test_metal_logic/fetch_order_test.cpp"],
     "gpu_pauses": ["tests/test_metal_logic/gpu_pauses_test.cpp"],
+    "gpu_ticks": ["tests/test_metal_logic/gpu_ticks_test.cpp"],
     "placed_move": ["tests/test_metal_logic/placed_move_test.cpp"],
     "kgsl_range": ["tests/test_metal_logic/kgsl_range_test.cpp"],
     "event_order": ["tests/test_metal_logic/event_order_test.cpp"],
@@ -102,6 +103,7 @@ TESTS = {
     "link_rule": ["tests/test_metal_logic/link_rule_test.cpp"],
     "vis_slots": ["tests/test_metal_logic/vis_slots_test.cpp"],
     "varying_link": ["tests/test_metal_logic/varying_link_test.cpp"],
+    "patch_points": ["tests/test_metal_logic/patch_points_test.cpp"],
     "patient_waits": ["tests/test_metal_logic/patient_waits_test.cpp"],  # the Vulkan context's
     "arm_rules": ["tests/test_metal_logic/arm_rules_test.cpp"],
     "gpu_profile": ["tests/test_metal_logic/gpu_profile_test.cpp"],

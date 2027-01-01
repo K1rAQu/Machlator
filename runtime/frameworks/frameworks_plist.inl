@@ -1,13 +1,13 @@
 // Part of frameworks_core.cpp, after frameworks_app_extra.inl (BinaryPlist): NSPropertyListSerialization, both ways and
-// in both formats macOS writes (XML 1.0 and binary "bplist00"), registered with the other extras; the dictionaries and
-// arrays made from a file (part of the core's set) and a bundle's Info.plist.
+// in both formats macOS writes (XML 1.0 and binary "bplist00"), and the old text form it still reads, registered with the
+// other extras; the dictionaries and arrays made from a file (part of the core's set) and a bundle's Info.plist.
 //
 // Found with The Witcher: Enhanced Edition (0.5.8 log): eON keeps the Windows registry, the game's settings with it, in
 // one file of this kind, and nothing was ever written.
 namespace {
 
 constexpr uint64_t kPlistMutableContainers = 1, kPlistMutableLeaves = 2;
-constexpr uint64_t kPlistXml = 100, kPlistBinary = 200;
+constexpr uint64_t kPlistText = 1, kPlistXml = 100, kPlistBinary = 200;
 constexpr int kPlistMaxDepth = 512;
 
 // Makes the objects of a list: changeable ones where the caller asked for them. Everything is +1.
@@ -227,6 +227,179 @@ private:
     std::string error_;
 };
 
+// The text form of NeXTSTEP, { name = "a value"; list = (1, 2); bytes = <0fbd77>; }, and a .strings file, which is such a
+// dictionary without its braces. macOS reads both wherever it reads a property list; every value is text, a container or bytes.
+// Borderlands: The Pre-Sequel reads one of 296 bytes as it starts and was told that it is none (0.6.92).
+class TextPlistReader {
+public:
+    TextPlistReader(const std::string& text, const PlistObjects& make) : s_(text), make_(make) {}
+    void* read(std::string* error) {
+        if (s_.compare(0, 3, "\xEF\xBB\xBF") == 0) p_ = 3;
+        void* v = nullptr;
+        if (peek() == 0) {
+            fail("nothing in it");
+        } else {
+            const size_t from = p_;
+            v = value(0);
+            const char next = v ? peek() : 0;
+            if (next == '=' || next == ';') {  // the first name of a .strings file
+                release_any(v);
+                p_ = from;
+                v = pairs(0, 0);
+            } else if (next != 0) {
+                release_any(v);
+                v = nullptr;
+                fail("something after the end of the list");
+            }
+        }
+        if (!v) *error = (error_.empty() ? "unexpected end of file" : error_) + " around character " + std::to_string(p_);
+        return v;
+    }
+
+private:
+    void fail(const char* why) {
+        if (error_.empty()) error_ = why;
+    }
+    // The next character that is neither space nor comment, which stays to be read; 0: the end.
+    char peek() {
+        while (p_ < s_.size()) {
+            const char c = s_[p_];
+            if (c == ' ' || (c >= '\t' && c <= '\r')) {
+                ++p_;
+            } else if (s_.compare(p_, 2, "//") == 0) {
+                p_ = std::min(s_.find_first_of("\r\n", p_), s_.size());
+            } else if (s_.compare(p_, 2, "/*") == 0) {
+                const size_t end = s_.find("*/", p_ + 2);
+                p_ = end == std::string::npos ? s_.size() : end + 2;
+            } else {
+                return c;
+            }
+        }
+        return 0;
+    }
+    static bool is_plain(char c) { return std::isalnum(static_cast<unsigned char>(c)) || std::strchr("_$/:.-", c) != nullptr; }
+    static int hex(char c) {
+        return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+    }
+    // A name or a value: between quotes, or a word without them.
+    bool text(std::string& out) {
+        out.clear();
+        const char quote = peek();
+        if (quote != '"' && quote != '\'') {
+            while (p_ < s_.size() && s_[p_] && is_plain(s_[p_])) out += s_[p_++];
+            return !out.empty() || (fail("a character that begins nothing"), false);
+        }
+        std::u16string wide;  // \U sequences in a row: two may be one character
+        const auto flush = [&] {
+            if (!wide.empty()) out += utf16_to_utf8(wide.data(), wide.size());
+            wide.clear();
+        };
+        for (++p_; p_ < s_.size();) {
+            char c = s_[p_++];
+            if (c == quote) return flush(), true;
+            if (c != '\\') {
+                flush();
+                out += c;
+                continue;
+            }
+            if (p_ >= s_.size()) break;
+            c = s_[p_++];
+            if (c == 'U' || c == 'u') {
+                uint32_t v = 0;
+                for (int i = 0; i < 4 && p_ < s_.size() && hex(s_[p_]) >= 0; ++i) v = v << 4 | static_cast<uint32_t>(hex(s_[p_++]));
+                wide += static_cast<char16_t>(v);
+                continue;
+            }
+            flush();
+            if (c >= '0' && c <= '7') {
+                uint32_t v = static_cast<uint32_t>(c - '0');
+                for (int i = 0; i < 2 && p_ < s_.size() && s_[p_] >= '0' && s_[p_] <= '7'; ++i) v = v << 3 | static_cast<uint32_t>(s_[p_++] - '0');
+                append_utf32(out, v & 0xFF);
+                continue;
+            }
+            const char* const at = std::strchr("abfnrtv", c);
+            out += at && c ? "\a\b\f\n\r\t\v"[at - "abfnrtv"] : c;
+        }
+        fail("a text without its closing quote");
+        return false;
+    }
+    void* value(int depth) {
+        if (depth > kPlistMaxDepth) return fail("too many nested containers"), nullptr;
+        const char c = peek();
+        if (c == '{') return ++p_, pairs(depth, '}');
+        if (c == '(') return ++p_, array(depth);
+        if (c == '<') return ++p_, bytes();
+        std::string s;
+        return c && text(s) ? make_.text(s) : nullptr;
+    }
+    void* bytes() {
+        std::string out;
+        for (int high = -1;;) {
+            const char c = peek();
+            if (c) ++p_;
+            if (c == '>' && high < 0) return make_.data(out);
+            const int v = hex(c);
+            if (v < 0) return fail("bytes that are not hexadecimal"), nullptr;
+            if (high >= 0) out += static_cast<char>(high << 4 | v);
+            high = high >= 0 ? -1 : v;
+        }
+    }
+    void* array(int depth) {
+        CFArrayObj* a = make_.array();
+        for (;;) {
+            char c = peek();
+            if (c == ')') return ++p_, a;
+            void* v = value(depth + 1);
+            if (!v) break;
+            a->items.push_back(v);  // its +1 is the array's
+            c = peek();
+            if (c == ',') ++p_;
+            else if (c != ')') {
+                fail("no comma between two values");
+                break;
+            }
+        }
+        objc::release_object(a);
+        return nullptr;
+    }
+    // name = value; until `end` (0: of the file). A name alone is its own value.
+    void* pairs(int depth, char end) {
+        CFDictObj* d = make_.dict();
+        for (;;) {
+            const char c = peek();
+            if (c == end) {
+                if (c) ++p_;
+                return d;
+            }
+            std::string key;
+            if (!c || !text(key)) break;
+            void* v = nullptr;
+            if (peek() == '=') {
+                ++p_;
+                v = value(depth + 1);
+                if (!v) break;
+            } else {
+                v = make_.text(key);
+            }
+            void*& slot = d->kv[key];
+            release_any(slot);  // the last of equal names stays
+            slot = v;
+            if (peek() != ';') {
+                fail("no semicolon after a value");
+                break;
+            }
+            ++p_;
+        }
+        objc::release_object(d);
+        return nullptr;
+    }
+
+    const std::string& s_;
+    const PlistObjects& make_;
+    size_t p_ = 0;
+    std::string error_;
+};
+
 // Object `i` of a binary list (+1); nullptr: damaged, or a kind no property list has (a keyed archive's reference).
 void* binary_plist_value(const BinaryPlist& b, uint64_t i, const PlistObjects& make, int depth, size_t& budget) {
     // The same object may be used many times over: a small file must not become endless.
@@ -263,9 +436,18 @@ void* binary_plist_value(const BinaryPlist& b, uint64_t i, const PlistObjects& m
     }
 }
 
-// The whole list in `bytes`, XML or binary (+1); nullptr with the reason in `why`.
+uint64_t plist_format(const std::string& bytes) {
+    if (bytes.compare(0, 6, "bplist") == 0) return kPlistBinary;
+    const size_t first = bytes.find_first_not_of(" \t\r\n", bytes.compare(0, 3, "\xEF\xBB\xBF") == 0 ? 3 : 0);
+    // A list of bytes alone, <0fbd77>, is the one thing of the text form that begins as a tag does.
+    return first == std::string::npos || bytes[first] == '<' ? kPlistXml : kPlistText;
+}
+
+// The whole list in `bytes`, of any form (+1); nullptr with the reason in `why`.
 void* read_property_list(const std::string& bytes, const PlistObjects& make, std::string* why) {
-    if (bytes.compare(0, 6, "bplist") != 0) return XmlPlistReader(bytes, make).read(why);
+    const uint64_t format = plist_format(bytes);
+    if (format == kPlistXml) return XmlPlistReader(bytes, make).read(why);
+    if (format == kPlistText) return TextPlistReader(bytes, make).read(why);
     const BinaryPlist b(bytes);
     size_t budget = 16 * 1024 * 1024;
     void* const v = b.ok() ? binary_plist_value(b, b.top(), make, 0, budget) : nullptr;
@@ -655,7 +837,9 @@ void register_property_lists(loader::SymbolResolver& resolver) {
         const std::string bytes = data ? std::string(data->bytes.begin(), data->bytes.end()) : std::string();
         std::string why;
         if (void* v = read_property_list(bytes, PlistObjects(options), &why)) {
-            if (format) *format = bytes.compare(0, 6, "bplist") == 0 ? kPlistBinary : kPlistXml;
+            const uint64_t form = plist_format(bytes);
+            if (format) *format = form;
+            if (form == kPlistText) MLR_LOGI(kTag, "NSPropertyListSerialization: %zu bytes in the old text form are read", bytes.size());
             return objc::autorelease_object(static_cast<objc::ObjcObject*>(v));
         }
         MLR_LOGW(kTag, "NSPropertyListSerialization: %zu bytes are not a property list: %s", bytes.size(), why.c_str());

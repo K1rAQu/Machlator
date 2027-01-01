@@ -20,6 +20,7 @@
 #include <unordered_map>
 
 #include "../core/logger.hpp"
+#include "../darwin/working_folder.hpp"
 
 namespace machlator::vfs {
 namespace {
@@ -56,7 +57,7 @@ std::string absolute_normal(const std::string& p) {
     std::string in = p;
     if (in.empty() || in[0] != '/') {
         char cwd[PATH_MAX];
-        if (!::getcwd(cwd, sizeof(cwd))) return p;
+        if (!darwin::working_folder(cwd, sizeof(cwd))) return p;
         in = std::string(cwd) + "/" + in;
     } else if (in.find("/.") == std::string::npos && in.find("//") == std::string::npos &&
                (in.size() == 1 || in.back() != '/')) {

@@ -187,6 +187,19 @@ int main(int argc, char** argv) {
     check_path(data + "/PCBANKS/A.PAK", data + "/PCBANKS/a.pak", "the bundle's own files are found as before");
     check_path(data + upper(home) + "X/file", data + upper(home) + "X/file", "a name that only begins like it stays");
     check_path(root + "/other" + home + "/x", root + "/other" + home + "/x", "a copy of the path outside the bundle stays");
+    // A missing name in a folder that has not changed for a while is answered from its names.
+    const std::string store = home + "/Library/Store";
+    put(store + "/Base.db", "base");
+    timespec long_ago[2] = {{1000000, 0}, {1000000, 0}};
+    ::utimensat(AT_FDCWD, store.c_str(), long_ago, 0);
+    for (int i = 0; i < 3; ++i) {
+        check_path(store + "/Base.db-journal", store + "/Base.db-journal", "a missing name stays as it is");
+        check_path(store + "/BASE.DB", store + "/Base.db", "another letter case beside it is found");
+    }
+    put(store + "/Base.db-Journal", "new");
+    check_path(store + "/base.db-journal", store + "/Base.db-Journal", "a file made since is found in any letter case");
+    ::unlink((store + "/Base.db-Journal").c_str());
+    check_path(store + "/base.db-journal", store + "/base.db-journal", "... and not when it is gone");
     check_path("/Users/someone/Library", home + "/Library", "/Users/<name>");
     check_path("~/Library", home + "/Library", "~");
 

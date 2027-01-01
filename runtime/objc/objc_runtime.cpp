@@ -734,7 +734,7 @@ ObjcClass* make_isolated_class(const char* name, ObjcClass* superclass, size_t i
 }  // namespace
 
 namespace {
-bool of_program(const ObjcClass* c) { return c->from_game || c->made_by_program; }
+bool of_program(const ObjcClass* c) { return class_of_program(c); }
 // The runtime's own classes from `cls` down. Few and at start-up only: the table of all classes is walked. Caller holds
 // g_objc_mtx.
 template <typename Fn>
@@ -946,8 +946,13 @@ std::vector<ObjcClass*> game_classes_implementing(const char* sel) {
     if (!sel) return out;
     {
         std::lock_guard lock(g_objc_mtx);
-        for (const auto& [name, cls] : g_classes) {
-            if (cls && cls->from_game && cls->methods.find(std::string_view(sel)) != cls->methods.end()) out.push_back(cls);
+        // Classes the program made while it runs only when its images have none: a plug-in may have put one of its own over the
+        // delegate's class.
+        for (const bool made : {false, true}) {
+            for (const auto& [name, cls] : g_classes) {
+                if (cls && (made ? cls->made_by_program : cls->from_game) && cls->methods.find(std::string_view(sel)) != cls->methods.end()) out.push_back(cls);
+            }
+            if (!out.empty()) break;
         }
     }
     std::sort(out.begin(), out.end(), [](const ObjcClass* a, const ObjcClass* b) {
@@ -1761,6 +1766,7 @@ struct PoolTls {
     // Runtime audit O10: the object objc_autoreleaseReturnValue handed to the caller at +1 instead of autoreleasing
     // it; the caller's objc_retainAutoreleasedReturnValue (right after the `mov x29, x29` marker) takes it.
     ObjcObject* rv_handoff = nullptr;
+    const void* rv_ra = nullptr;  // where that caller goes on, if it has no marker (see autorelease_return_value)
     // Runtime audit O4: NSAutoreleasePool objects of drained pools (header magic cleared), reused by the next +alloc
     // on this thread instead of a free() + calloc() pair per pool.
     uint32_t n_free_pool_objs = 0;
@@ -1791,7 +1797,9 @@ struct PoolTls {
     void flush_handoff() {
         ObjcObject* h = rv_handoff;
         rv_handoff = nullptr;
-        stat_add(kStRvStale);
+        // Without the marker the claim was only a guess.
+        stat_add(!rv_ra ? kStRvStale : game_vm_of(rv_ra) != 0 ? kStRvNoMarker : kStRvOutside);
+        rv_ra = nullptr;
         autorelease_made(h);
     }
     // Thread exit: objc4 also releases what is left. Not a destructor: what is released here may use the pool again.
@@ -1908,6 +1916,7 @@ size_t set_pool_managed_by_prefix(std::initializer_list<const char*> prefixes) {
 
 void* autorelease_pool_push() {
     PoolTls& t = pool_tls();
+    if (t.rv_handoff) t.flush_handoff();  // it belongs to the pool around this one
     ++t.depth;
     count_event(kStArPushes, g_ar_pushes);
     // Token = number of objects below this pool + 1 (never null). Popping an outer pool also pops the inner ones.
@@ -2013,12 +2022,31 @@ bool owe_to_pool(ObjcObject* obj, HostObjHeader* hdr);
 ObjcObject* autorelease_object(ObjcObject* obj) { return autorelease_from(obj, __builtin_return_address(0)); }
 
 namespace {
+// What is autoreleased on threads without a pool stays until the thread ends: by class, for the "ObjC objects" log line.
+IgnoredCaller g_no_pool_classes[kIgnoredCallers];
+void note_no_pool(ObjcObject* obj) {
+    count_event(kStArNoPool, g_ar_no_pool);
+    const ObjcClass* const cls = !game_obj(obj) && !counts_itself(obj) && header_of(obj)->magic == kHostObjMagic ? header_of(obj)->cls
+                                                                                                                 : nullptr;
+    const uintptr_t key = cls ? reinterpret_cast<uintptr_t>(cls) : 1;
+    auto i = static_cast<unsigned>((static_cast<uint64_t>(key >> 4) * kImpHashMul) >> 58);
+    for (unsigned k = 0; k < 8; ++k, i = (i + 1) % kIgnoredCallers) {
+        IgnoredCaller& c = g_no_pool_classes[i];
+        uintptr_t cur = c.ra.load(std::memory_order_relaxed);
+        if (cur == 0 && c.ra.compare_exchange_strong(cur, key, std::memory_order_relaxed)) cur = key;
+        if (cur != key) continue;
+        c.cls.store(cls, std::memory_order_relaxed);
+        c.n.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+}
+
 // An object that counts for itself: the pool sends it -release (release_object).
 ObjcObject* autorelease_own_count(ObjcObject* obj) {
     PoolTls& t = pool_tls();
     t.objs.push_back(obj);
     count_event(kStArAdded, g_ar_added);
-    if (t.depth == 0) count_event(kStArNoPool, g_ar_no_pool);
+    if (t.depth == 0) note_no_pool(obj);
     return obj;
 }
 // `ra`: where the call came from (the game's code for objc_autorelease and -autorelease, ours otherwise).
@@ -2030,7 +2058,7 @@ ObjcObject* autorelease_from(ObjcObject* obj, const void* ra) {
         PoolTls& t = pool_tls();
         t.objs.push_back(obj);
         count_event(kStArAdded, g_ar_added);
-        if (t.depth == 0) count_event(kStArNoPool, g_ar_no_pool);
+        if (t.depth == 0) note_no_pool(obj);
         return obj;
     }
     auto* hdr = reinterpret_cast<HostObjHeader*>(reinterpret_cast<uint8_t*>(obj) - sizeof(HostObjHeader));
@@ -2061,7 +2089,7 @@ ObjcObject* autorelease_from(ObjcObject* obj, const void* ra) {
     if (t.depth == 0) {
         // No pool on this thread: the object lives until the thread exits, as with objc4 (which logs "autoreleased
         // with no pool in place - just leaking"). Named once per thread so that a busy pool-less thread shows up.
-        count_event(kStArNoPool, g_ar_no_pool);
+        note_no_pool(obj);
         if (!t.warned && t.objs.size() >= 4096) {
             t.warned = true;
             MLR_LOGW(kTag, "Autorelease: this thread has released no pool for %zu autoreleased objects (latest "
@@ -2098,7 +2126,7 @@ ObjcObject* autorelease_made(ObjcObject* obj) {
     PoolTls& t = pool_tls();
     t.objs.push_back(obj);
     count_event(kStArAdded, g_ar_added);
-    if (t.depth == 0) count_event(kStArNoPool, g_ar_no_pool);
+    if (t.depth == 0) note_no_pool(obj);
     return obj;
 }
 
@@ -2212,31 +2240,39 @@ ObjcObject* autorelease_return_value(ObjcObject* obj, const void* ra) {
         return autorelease_object(obj);
     }
     const auto ra_u = reinterpret_cast<uintptr_t>(ra);
-    if (game_vm_of(ra) == 0 || (ra_u & 3) != 0) {
-        stat_add(kStRvOutside);
-        return autorelease_made(obj);
-    }
     uint32_t insn = 0;
-    std::memcpy(&insn, ra, sizeof(insn));  // __TEXT of the game image is mapped r-x
-    if (insn != kArcReturnMarker) {
-        stat_add(kStRvNoMarker);
-        return autorelease_made(obj);
-    }
+    if (game_vm_of(ra) != 0 && (ra_u & 3) == 0) std::memcpy(&insn, ra, sizeof(insn));  // __TEXT of the game image is mapped r-x
     PoolTls& t = pool_tls();
     if (t.rv_handoff) t.flush_handoff();
     t.rv_handoff = obj;
+    // Programs made for macOS 13 and later have no marker: their compiler calls objc_claimAutoreleasedReturnValue right behind
+    // the method, and objc4 takes a claim for the object's whose own return address is the instruction after this one's. The same
+    // holds for the program's other images, whose code is not read here (claim_follows). A call from our own code never claims. Until
+    // 0.6.96 all of these went to the pool; on a thread without a pool (workers of Resident Evil 2's graphics layer, 160 a
+    // frame) for good: its texture views filled the table of 65534 within eight minutes, and new textures read as empty.
+    t.rv_ra = insn == kArcReturnMarker ? nullptr : ra;
     return obj;
 }
 
 // objc_retainAutoreleasedReturnValue / objc_claimAutoreleasedReturnValue / objc_unsafeClaimAutoreleasedReturnValue:
 // true when `obj` is the object handed over at +1 (that reference is now the caller's). A different pending object
-// was not claimed by its caller: it goes to the pool as objc_autoreleaseReturnValue would have put it.
-bool take_return_value(ObjcObject* obj) {
+// was not claimed by its caller: it goes to the pool as objc_autoreleaseReturnValue would have put it. `ra`: where the
+// claim returns to.
+inline bool claim_follows(const void* ra, const void* claim_ra) {
+    const auto d = reinterpret_cast<uintptr_t>(claim_ra) - reinterpret_cast<uintptr_t>(ra);
+#if defined(__aarch64__)
+    return d == 4 || d == 8;  // bl claim, or the marker and bl claim
+#else
+    return d == 5;  // mov %rax, %rdi; call *%reg (tests)
+#endif
+}
+bool take_return_value(ObjcObject* obj, const void* ra) {
     PoolTls& t = pool_tls();
     ObjcObject* h = t.rv_handoff;
     if (!h) return false;
-    if (h == obj) {
+    if (h == obj && (!t.rv_ra || claim_follows(t.rv_ra, ra))) {
         t.rv_handoff = nullptr;
+        t.rv_ra = nullptr;
         stat_add(kStRvElided);
         return true;
     }
@@ -2348,6 +2384,24 @@ void log_object_stats(double secs, uint64_t frames) {
             by_ignored += buf;
         }
     }
+    // The same for what was autoreleased on threads without a pool.
+    std::string without_pool;
+    {
+        static uint64_t s_had[kIgnoredCallers] = {};
+        std::vector<std::pair<uint64_t, const char*>> by;
+        for (unsigned i = 0; i < kIgnoredCallers; ++i) {
+            const uint64_t n = g_no_pool_classes[i].n.load(std::memory_order_relaxed);
+            const ObjcClass* const cls = g_no_pool_classes[i].cls.load(std::memory_order_relaxed);
+            if (n > s_had[i]) by.emplace_back(n - s_had[i], cls && cls->name ? cls->name : "the program's own");
+            s_had[i] = n;
+        }
+        std::sort(by.begin(), by.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (size_t i = 0; i < by.size() && i < 4; ++i) {
+            std::snprintf(buf, sizeof(buf), "%s%s %.1f", i ? ", " : " (", by[i].second, static_cast<double>(by[i].first) / f);
+            without_pool += buf;
+        }
+        if (!without_pool.empty()) without_pool += ")";
+    }
     const uint64_t added = g_ar_added.load(std::memory_order_relaxed) + stat_total(kStArAdded);
     const uint64_t released = g_ar_released.load(std::memory_order_relaxed) + stat_total(kStArReleased);
     const uint64_t no_pool = g_ar_no_pool.load(std::memory_order_relaxed) + stat_total(kStArNoPool);
@@ -2368,11 +2422,11 @@ void log_object_stats(double secs, uint64_t frames) {
         ckpt = buf;
     }
     MLR_LOGI(kTag, "ObjC objects %.1fs: %lld live | most live (created per frame):%s | autorelease%s: %.1f/frame "
-             "added, %.1f/frame released by pools, %.1f pools/frame, %.1f/frame on threads without a pool, %llu "
+             "added, %.1f/frame released by pools, %.1f pools/frame, %.1f/frame on threads without a pool%s, %llu "
              "waiting | frame-generation present checkpoint: %s | not pool-managed (autorelease ignored):%s",
              secs, static_cast<long long>(total_live), by_live.c_str(), autorelease_enabled() ? "" : " (OFF)",
              static_cast<double>(added - s_added) / f, static_cast<double>(released - s_released) / f,
-             static_cast<double>(pushes - s_pushes) / f, static_cast<double>(no_pool - s_no_pool) / f,
+             static_cast<double>(pushes - s_pushes) / f, static_cast<double>(no_pool - s_no_pool) / f, without_pool.c_str(),
              static_cast<unsigned long long>(added - released), ckpt.c_str(),
              by_ignored.empty() ? " none" : by_ignored.c_str());
     MLR_LOGI(kTag, "ObjC object life cycle (game classes, whole run): %s | .cxx_construct %llu, -dealloc %llu, "
@@ -2422,8 +2476,8 @@ void log_object_stats(double secs, uint64_t frames) {
     MLR_LOGI(kTag, "ObjC paths %.1fs: new | NSAutoreleasePool objects %.1f/frame reused from the thread's free list, "
              "%.1f/frame allocated | super sends %.1f/frame from the cache, %.1f/frame looked up under the mutex | "
              "isKindOfClass %.1f/frame without the mutex | return-value handshake: %.1f/frame elided, pooled "
-             "because: %.1f/frame class not pool-managed, %.1f/frame caller outside the game image, %.1f/frame no "
-             "mov x29,x29 marker; %llu unclaimed hand-offs",
+             "because: %.1f/frame class not pool-managed, %.1f/frame not claimed by code outside the main image, %.1f/frame "
+             "not claimed by the main image; %llu unclaimed hand-offs",
              secs, pf(kStPoolReused), pf(kStPoolFresh), pf(kStSuperHits), pf(kStSuperMisses), pf(kStKindOf),
              pf(kStRvElided), pf(kStRvNotManaged), pf(kStRvOutside), pf(kStRvNoMarker),
              static_cast<unsigned long long>(d[kStRvStale]));
@@ -3144,15 +3198,19 @@ void* rt_objc_autoreleaseReturnValue(void* obj) {
     return autorelease_return_value(static_cast<ObjcObject*>(obj), __builtin_return_address(0));
 }
 void* rt_objc_retainAutoreleasedReturnValue(void* obj) {
-    if (!legacy() && take_return_value(static_cast<ObjcObject*>(obj))) return obj;
+    if (!legacy() && take_return_value(static_cast<ObjcObject*>(obj), __builtin_return_address(0))) return obj;
     return rt_objc_retain(obj);
 }
-// Not imported by the 2.5 game binary (only objc_retainAutoreleasedReturnValue is); provided with objc4's semantics so
-// that the handshake is complete. claim = retain-or-take (no marker needed in objc4 since macOS 13); unsafeClaim =
-// the caller keeps nothing: a handed-over reference is released at once, otherwise the object stays in its pool.
-void* rt_objc_claimAutoreleasedReturnValue(void* obj) { return rt_objc_retainAutoreleasedReturnValue(obj); }
+// claim = retain-or-take (no marker needed in objc4 since macOS 13); unsafeClaim = the caller keeps nothing: a handed-over
+// reference is released at once, otherwise the object stays in its pool.
+void* rt_objc_claimAutoreleasedReturnValue(void* obj) {
+    if (!legacy() && take_return_value(static_cast<ObjcObject*>(obj), __builtin_return_address(0))) return obj;
+    return rt_objc_retain(obj);
+}
 void* rt_objc_unsafeClaimAutoreleasedReturnValue(void* obj) {
-    if (!legacy() && take_return_value(static_cast<ObjcObject*>(obj))) release_object(static_cast<ObjcObject*>(obj));
+    if (!legacy() && take_return_value(static_cast<ObjcObject*>(obj), __builtin_return_address(0))) {
+        release_object(static_cast<ObjcObject*>(obj));
+    }
     return obj;
 }
 void* rt_objc_retainAutorelease(void* obj) {

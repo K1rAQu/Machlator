@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <utility>
@@ -35,5 +36,13 @@ bool is_program(const std::string& exe_path);
 // `contents`: the app's Contents folder. `home`: the game's HOME. `get`: the environment, null for a variable not set.
 LaunchPlan plan_launch(const std::string& contents, const std::string& home,
                        const std::function<const char*(const char*)>& get);
+
+// The kernels in the app's table of its shaders (Resources/Shaders/index.txt: a line for each, "name stage flag flag x y z ..."),
+// by the name of their function in game.metallib. Empty when there is no such file.
+struct KernelGroup {
+    std::string function;
+    uint32_t x = 0, y = 0, z = 0;
+};
+std::vector<KernelGroup> kernel_groups(const std::string& index_file);
 
 }  // namespace machlator::profiles::re2recomp

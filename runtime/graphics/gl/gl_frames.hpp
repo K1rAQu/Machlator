@@ -195,6 +195,66 @@ inline void read_back_frame(const Egl* e, const LinearImage& image, uint32_t w, 
     if (buffer) e->BindBuffer(GL_PIXEL_PACK_BUFFER, static_cast<GLuint>(buffer));
 }
 
+// A picture of the runtime's own in the game's context: a framebuffer with one color buffer.
+struct OwnPicture {
+    GLuint framebuffer = 0, colors = 0;
+    uint32_t w = 0, h = 0;
+};
+// It has `w` x `h` pixels and is bound to GL_DRAW_FRAMEBUFFER. `name(gen)` makes an object's name with one of GL's glGen*.
+template <typename Name>
+void bind_own_picture(const Egl* e, OwnPicture& p, uint32_t w, uint32_t h, Name&& name) {
+    const bool made = p.framebuffer != 0;
+    if (!made) {
+        p.framebuffer = name(e->GenFramebuffers);
+        p.colors = name(e->GenRenderbuffers);
+    }
+    e->BindFramebuffer(GL_DRAW_FRAMEBUFFER, p.framebuffer);
+    if (made && p.w == w && p.h == h) return;
+    GLint old = 0;
+    e->GetIntegerv(GL_RENDERBUFFER_BINDING, &old);
+    e->BindRenderbuffer(GL_RENDERBUFFER, p.colors);
+    e->RenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, static_cast<GLsizei>(w), static_cast<GLsizei>(h));
+    e->BindRenderbuffer(GL_RENDERBUFFER, static_cast<GLuint>(old));
+    if (!made) e->FramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, p.colors);
+    p.w = w;
+    p.h = h;
+}
+
+// A Mac game may give its drawable a number of pixels of its own (kCGLCPSurfaceBackingSize), and the system shows that picture
+// over the whole view, whatever the view's size and shape: Aspyr's ports (Borderlands) draw every resolution but the screen's so.
+struct Stretch {
+    OwnPicture resolved;  // one sample a pixel: a picture with several can only be copied as large as it is
+    OwnPicture whole;     // the picture in the view's size, for the CPU to read
+};
+// Framebuffer 0, `w` x `h` pixels, over the whole of the framebuffer `into`, whose first row is the picture's top one. `into` 0:
+// the picture is bound to GL_READ_FRAMEBUFFER for read_back_frame instead. Framebuffer 0 is bound for reading, and nothing is on
+// that a blit obeys; the framebuffer bindings are the caller's to put back.
+template <typename Name>
+void stretch_frame(const Egl* e, Stretch& s, bool samples, uint32_t w, uint32_t h, GLuint into, uint32_t to_w, uint32_t to_h,
+                   Name&& name) {
+    const auto fw = static_cast<GLint>(w), fh = static_cast<GLint>(h), tw = static_cast<GLint>(to_w), th = static_cast<GLint>(to_h);
+    if (samples) {
+        bind_own_picture(e, s.resolved, w, h, name);
+        e->BlitFramebuffer(0, 0, fw, fh, 0, 0, fw, fh, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        e->BindFramebuffer(GL_READ_FRAMEBUFFER, s.resolved.framebuffer);
+    }
+    if (into) {
+        e->BindFramebuffer(GL_DRAW_FRAMEBUFFER, into);
+        e->BlitFramebuffer(0, 0, fw, fh, 0, th, tw, 0, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    } else {
+        bind_own_picture(e, s.whole, to_w, to_h, name);
+        e->BlitFramebuffer(0, 0, fw, fh, 0, 0, tw, th, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        e->BindFramebuffer(GL_READ_FRAMEBUFFER, s.whole.framebuffer);
+    }
+}
+// `here`: the current context is the one whose framebuffers they are; color buffers belong to all that share objects.
+inline void drop_stretch(const Egl* e, const Stretch& s, bool here) {
+    for (const OwnPicture* p : {&s.resolved, &s.whole}) {
+        if (p->framebuffer && here) e->DeleteFramebuffers(1, &p->framebuffer);
+        if (p->colors) e->DeleteRenderbuffers(1, &p->colors);
+    }
+}
+
 // What a frame shows, for the log.
 struct FrameLook {
     uint32_t lit = 0;    // pixels that are not black, in 1/1000 of the frame

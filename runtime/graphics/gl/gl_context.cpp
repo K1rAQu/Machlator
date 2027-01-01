@@ -30,6 +30,7 @@
 
 #include "../../core/logger.hpp"
 #include "../../darwin/darwin_sync.hpp"
+#include "../../frameworks/frameworks_core.hpp"
 #include "../../objc/objc_runtime.hpp"
 #include "../metal/metal_api.hpp"
 #include "../metal/metal_runtime_program.hpp"
@@ -95,6 +96,7 @@ enum : int32_t {
     kCpSurfaceBackingSize = 304, kCpCurrentRendererID = 309, kCpGpuVertexProcessing = 310,
     kCpGpuFragmentProcessing = 311, kCpHasDrawable = 314,
 };
+constexpr int32_t kCeSurfaceBackingSize = 305;  // CGLContextEnable: kCpSurfaceBackingSize counts
 
 // --- objects ----------------------------------------------------------------------------------------------------------
 
@@ -125,6 +127,7 @@ struct Presenter {
     EGLImage images[3] = {};
     GLuint textures[3] = {};
     GLuint framebuffers[3] = {};
+    Stretch stretch;               // framebuffer 0 has another size than the view
     EGLContext made_in = nullptr;  // the context the framebuffers belong to
     VkSemaphore drawn[3] = {};     // by image: OpenGL is done with it (frame_drawn)
     bool waits_here = false;       // the driver cannot say so to the queue: this thread waits for the frame
@@ -154,9 +157,13 @@ struct Context {
     std::mutex mtx;                  // the fields below
     void* view = nullptr;            // NSView (AppKit keeps no reference)
     std::atomic<EGLSurface> pbuffer{nullptr};
-    uint32_t width = 0, height = 0;
+    uint32_t width = 0, height = 0;       // framebuffer 0's: the view's, or what the game has set
+    uint32_t view_w = 0, view_h = 0;      // the view's, which the picture is shown over
+    int32_t backing[2] = {};              // kCpSurfaceBackingSize; 0 x 0: never set
+    bool backing_on = false;
+    bool samples = false;                 // framebuffer 0 has several samples a pixel
     uint32_t failed_w = 0, failed_h = 0;  // the size no pbuffer could be made for (not tried again)
-    uint32_t drawable_serial = 0;         // bumped by setView: and each new pbuffer: the presenter is made again
+    uint32_t drawable_serial = 0;         // bumped by setView:, each new pbuffer and view size: the presenter is made again
     bool bound = false;
     bool errors_reported = false;  // report_gl_errors was called
     pthread_t bound_thread{};
@@ -170,6 +177,7 @@ struct Context {
     std::atomic<int32_t> wanted{0};      // threads that wait for bound_thread to leave it
     uint32_t turns_alone = 0;            // one thread's turns in a row
     std::atomic<uint32_t> turns_parked{0};  // for log_turns
+    bool waited_in_vain = false;         // it was not given up in the time a wait has, and has been parked since (stays_parked)
     bool may_park = false;               // set once, in new_context
     pthread_t last_thread{};             // the one that had it last
     std::atomic<int64_t> no_park_until_ns{0};  // another thread had to wait long for a parked one (turn_ns)
@@ -177,6 +185,18 @@ struct Context {
     int32_t swap_interval = 1;
     int32_t opacity = 1;
     void* ns = nullptr;  // its NSOpenGLContext, if any (not retained: the object owns the context)
+    // The framebuffer objects the program has bound last (draw << 32 | read), and the EGL context it did that in: nullptr none yet,
+    // kGone one that is no more (follow_binding).
+    std::atomic<uint64_t> framebuffers{0};
+    std::atomic<EGLContext> framebuffers_in{nullptr};
+    // How far the program's viewports go (width << 32 | height): the last one, and all of this frame's in framebuffer 0.
+    std::atomic<uint64_t> viewport{0}, frame_extent{0};
+    struct {  // fit_to_picture, on the thread that shows frames
+        uint64_t extent = 0;  // what the last frames filled, and how many of them did
+        uint32_t frames = 0;
+        uint32_t changes = 0;
+        uint32_t full_w = 0, full_h = 0;  // the screen's own size, while it is told to be another one; 0: it is not
+    } fit;
     Presenter present;   // only on the thread that has it current
 };
 
@@ -188,6 +208,7 @@ struct Mine {
     uint32_t width = 0, height = 0;
 };
 thread_local Mine t_mine;
+const EGLContext kGone = reinterpret_cast<EGLContext>(uintptr_t{1});
 thread_local const Context* t_unlocked = nullptr;  // the context this thread has left the game's lock of last (put_down)
 thread_local Context* t_parked = nullptr;          // t_mine is still this one's, although t_current is none (park)
 pthread_key_t g_thread_key;
@@ -342,6 +363,25 @@ void no_queue(const Egl* e) { e->Enable(GL_DEBUG_OUTPUT_SYNCHRONOUS); }
 // The queue of the context that is current here has been worked off when this returns: a call with an answer waits for it.
 void work_off(const Egl* e) { e->GetString(0x1F02 /* GL_VERSION */); }
 
+// The program's framebuffer binding, where another thread's context has it. Unity 4 in full screen with another resolution than
+// the screen's makes a framebuffer object on its main thread and leaves it bound; the thread that draws asked what is bound,
+// heard "none", drew the whole game into a corner of framebuffer 0 and then the object's empty texture over it: a black screen
+// (Caveman World). The objects themselves are the share group's in Mesa; a binding is a context's own.
+void follow_binding(const Egl* e, Context* c) {
+    EGLContext in = c->framebuffers_in.load(std::memory_order_acquire);
+    if (!in || in == t_mine.context || !t_mine.context) return;
+    const uint64_t names = c->framebuffers.load(std::memory_order_relaxed);
+    const auto draw = static_cast<GLuint>(names >> 32), read = static_cast<GLuint>(names);
+    e->BindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
+    e->BindFramebuffer(GL_READ_FRAMEBUFFER, read);
+    if (in == kGone) c->framebuffers_in.compare_exchange_strong(in, t_mine.context, std::memory_order_acq_rel);
+    static std::atomic<uint32_t> s_logged{0};
+    if (draw && s_logged.load(std::memory_order_relaxed) < 4 && s_logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+        MLR_LOGI(kTag, "Context %p: framebuffer %u, which the program has bound on another thread, is bound on this one too",
+                 static_cast<void*>(c), draw);
+    }
+}
+
 // The EGL context for a pixel format; nullptr when EGL refuses.
 EGLContext new_egl_context(const Egl* e, const PixelFormat* pf, EGLConfig cfg, EGLContext share) {
     std::vector<EGLint> attrs;
@@ -399,6 +439,7 @@ Context* new_context(PixelFormat* pf, Context* share, CGLError& err) {
     constexpr EGLint kSizes[7] = {EGL_RED_SIZE, EGL_GREEN_SIZE, EGL_BLUE_SIZE, EGL_ALPHA_SIZE, EGL_DEPTH_SIZE, EGL_STENCIL_SIZE,
                                   EGL_SAMPLES};
     for (int i = 0; i < 7; ++i) e->GetConfigAttrib(e->dpy, cfg, kSizes[i], &bits[i]);
+    c->samples = bits[6] > 1;
     MLR_LOGI(kTag, "Context %p: %s, color bits %d %d %d %d, depth %d stencil %d samples %d%s", static_cast<void*>(c),
              pf->core() ? "4.1 core" : "compatibility", bits[0], bits[1], bits[2], bits[3], bits[4], bits[5], bits[6],
              share ? ", sharing objects with another" : "");
@@ -445,12 +486,21 @@ EGLSurface new_pbuffer(const Egl* e, const Context* c, uint32_t w, uint32_t h, b
     return s ? s : create(false);
 }
 
-// Framebuffer 0 for the view's size: a new pbuffer. Caller holds c->mtx.
+// Framebuffer 0 for the view's size, or for the one the game has set: a new pbuffer. Caller holds c->mtx.
 bool make_drawable_locked(Context* c) {
     const Egl* e = egl();
     uint32_t w = 0, h = 0;
     view_size(c->view, w, h);
     if (w == 0 || h == 0) return false;
+    if (w != c->view_w || h != c->view_h) {
+        c->view_w = w;
+        c->view_h = h;
+        ++c->drawable_serial;
+    }
+    if (c->backing_on && c->backing[0] > 0 && c->backing[1] > 0) {
+        w = static_cast<uint32_t>(c->backing[0]);
+        h = static_cast<uint32_t>(c->backing[1]);
+    }
     if ((c->pbuffer || c->failed_w) && w == (c->pbuffer ? c->width : c->failed_w) &&
         h == (c->pbuffer ? c->height : c->failed_h)) {
         return c->pbuffer != nullptr;
@@ -470,7 +520,11 @@ bool make_drawable_locked(Context* c) {
     c->width = w;
     c->height = h;
     ++c->drawable_serial;
-    MLR_LOGI(kTag, "Context %p: framebuffer 0 is %ux%u%s", static_cast<void*>(c), w, h,
+    char over[64] = "";
+    if (w != c->view_w || h != c->view_h) {
+        std::snprintf(over, sizeof(over), ", as the game wants it, over the whole view of %ux%u", c->view_w, c->view_h);
+    }
+    MLR_LOGI(kTag, "Context %p: framebuffer 0 is %ux%u%s%s", static_cast<void*>(c), w, h, over,
              srgb ? ", sRGB-capable" : (e->colorspace ? ", not sRGB-capable (the config refuses)" : ""));
     return true;
 }
@@ -480,6 +534,10 @@ bool has_helper(Context* c) {
     return t_mine.context != c->egl_context;
 }
 
+// The thread that keeps `c` after the program has left it was waited for in vain already: it computes without a call, and each
+// further turn of another thread would cost the whole wait again. Caller holds c->mtx.
+bool stays_parked(const Context* c) { return c->parked && c->waited_in_vain; }
+
 // The context is another thread's, and this one has the game's lock on it. Threads that take turns with one context do
 // CGLLockContext, CGLSetCurrentContext, their work, CGLUnlockContext and only then CGLSetCurrentContext(NULL) (the games of
 // Feral Interactive): the next thread is here before the one before is out, which EGL makes slow, since it ends with a flush.
@@ -487,7 +545,7 @@ bool has_helper(Context* c) {
 // it wrote to address zero; Deus Ex drew without its vertex array. So the thread before is waited for. Not where threads keep
 // the context after the lock: the first one that does costs this short wait once.
 void wait_until_left(Context* c, std::unique_lock<std::mutex>& lock) {
-    if (c->kept_after_lock || !pthread_equal(c->lock_owner.load(std::memory_order_relaxed), pthread_self())) return;
+    if (c->kept_after_lock || stays_parked(c) || !pthread_equal(c->lock_owner.load(std::memory_order_relaxed), pthread_self())) return;
     darwin::WaitNote note(darwin::WaitFor::kPicture);
     const auto most = std::chrono::milliseconds(c->left_after_lock ? 5000 : 250);
     ++c->wanted;
@@ -496,6 +554,7 @@ void wait_until_left(Context* c, std::unique_lock<std::mutex>& lock) {
     if (left) return;
     if (c->parked) {  // left on that thread a moment before this one came, which goes on without a call here
         c->no_park_until_ns = INT64_MAX;
+        c->waited_in_vain = true;
         MLR_LOGW(kTag, "Context %p: the thread that left it as this one came did not give it up in 5 s: not kept on threads any more",
                  static_cast<void*>(c));
         return;
@@ -506,8 +565,10 @@ void wait_until_left(Context* c, std::unique_lock<std::mutex>& lock) {
 }
 
 // The context is another thread's that the program has left it on (park): that thread gives it up at its next call here or
-// before it sleeps. One that works for long without either is not left with a context for a while.
+// before it sleeps, and one that polls at the next lock it takes (if_wanted). One that works for long without any of them is not
+// left with a context for a while.
 void wait_for_parked(Context* c, std::unique_lock<std::mutex>& lock) {
+    if (stays_parked(c)) return;
     darwin::WaitNote note(darwin::WaitFor::kPicture);
     constexpr int64_t kLong = 20'000'000, kPause = 5'000'000'000;
     const pthread_t from = c->bound_thread;
@@ -522,6 +583,7 @@ void wait_for_parked(Context* c, std::unique_lock<std::mutex>& lock) {
     if (took > kLong) c->no_park_until_ns = now + kPause;
     if (!left) {
         c->no_park_until_ns = INT64_MAX;
+        c->waited_in_vain = true;
         MLR_LOGW(kTag, "Context %p: the thread the program has left it on did not give it up in 5 s: not kept on threads any more",
                  static_cast<void*>(c));
     }
@@ -564,8 +626,9 @@ void hand_over(const Egl* e, Context* c, const Mine& had) {
 // Sleeping Dogs does so 8000 times a frame, for each call of the Direct3D it was written for. Each time EGL and Mesa bind the
 // framebuffers anew and the next draw sets them again. So with a thread that has had many turns in a row the context stays as it
 // is, and only the program is told that there is none. EGL can take a context from no other thread than the one that has it: that
-// one gives it up (leave_parked) at its next call here if somebody waits for it (Context::wanted), when it asks for a lock or a
-// context somebody else has, and before it sleeps or stands in line for anything (darwin::let_go).
+// one gives it up (leave_parked) at its next call here or the next lock it takes if somebody waits for it (Context::wanted,
+// darwin::let_go_if_wanted), when it asks for a lock or a context somebody else has, and before it sleeps or stands in line for
+// anything (darwin::let_go).
 //
 // All of it happens thousands of times a frame, so nothing is locked here. This thread is the one EGL has the context on, and
 // Context::bound, which says so to the others, does not change: a thread that asks meanwhile waits as before, `wanted` is
@@ -612,6 +675,8 @@ void put_down(const Egl* e, Context* c, const Mine& had) {
             return;
         }
     }
+    EGLContext last = had.context;
+    c->framebuffers_in.compare_exchange_strong(last, kGone, std::memory_order_acq_rel);
     e->DestroyContext(e->dpy, had.context);
     if (had.surface) e->DestroySurface(e->dpy, had.surface);
     c->helpers.fetch_sub(1, std::memory_order_relaxed);
@@ -665,7 +730,11 @@ bool take_parked(Context* c) {
             if (others() && c->parked) wait_for_parked(c, lock);
             if (old != c && others()) wait_until_left(c, lock);
             helper = others();
-            if (old == c && (had.context != c->egl_context ? helper : c->bound_surface == c->pbuffer)) return kCGLNoError;
+            if (old == c && (had.context != c->egl_context ? helper : c->bound_surface == c->pbuffer)) {
+                lock.unlock();
+                follow_binding(e, c);
+                return kCGLNoError;
+            }
             if (!helper) {
                 now = {c->egl_context.load(), nullptr, 0, 0};
                 c->bound = true;  // taken before EGL is asked: no other thread tries
@@ -735,6 +804,7 @@ bool take_parked(Context* c) {
     t_mine = now;
     pthread_setspecific(g_thread_key, c);
     t_current = c;
+    if (c) follow_binding(e, c);
     // The thread holds a reference to its current context, as on macOS.
     if (c != old) {
         if (c) c->refs.fetch_add(1, std::memory_order_relaxed);
@@ -762,6 +832,8 @@ void take_over(const Egl* e, Context* c) {
     c->failed_w = c->failed_h = 0;
     ++c->drawable_serial;
     if (!c->bound) {
+        EGLContext last = before;
+        c->framebuffers_in.compare_exchange_strong(last, kGone, std::memory_order_acq_rel);
         e->DestroyContext(e->dpy, before);
         c->helpers.fetch_sub(1, std::memory_order_relaxed);
     }
@@ -809,6 +881,22 @@ void set_view(Context* c, void* view) {
     if (rebind) make_current(c);
 }
 
+// The game changes the size it has set for framebuffer 0, or whether that counts. At once where the context is current, as the
+// game goes on with a viewport of the new size; current on another thread: from its next makeCurrent or flush there.
+template <typename F>
+void change_backing(Context* c, F&& change) {
+    if (t_parked == c) leave_parked();
+    bool rebind = false;
+    {
+        std::lock_guard lock(c->mtx);
+        const EGLSurface before = c->pbuffer;
+        change();
+        if (c->view) make_drawable_locked(c);
+        rebind = c->pbuffer != before && c->bound && pthread_equal(c->bound_thread, pthread_self());
+    }
+    if (rebind) make_current(c);
+}
+
 // --- present ----------------------------------------------------------------------------------------------------------
 
 template <typename F>
@@ -829,6 +917,8 @@ void destroy_imports(Context* c) {
         p.framebuffers[i] = p.textures[i] = 0;
         p.images[i] = nullptr;
     }
+    if (e && t_current == c) drop_stretch(e, p.stretch, p.made_in == t_mine.context);
+    p.stretch = Stretch{};
 }
 
 void destroy_swapchain(Context* c) {
@@ -1030,6 +1120,7 @@ bool make_presenter(Context* c, void* view, uint32_t w, uint32_t h, uint32_t ser
         return fail("no surface on the view's layer");
     }
     p.serial = serial;
+    p.made_in = t_mine.context;
     const char* const wait = std::getenv("MACHLATOR_GL_WAIT");  // Debug, Runtime switches
     p.waits_here = !e->CreateSync || (wait && std::strcmp(wait, "1") == 0);
     bool ready = false;
@@ -1086,7 +1177,8 @@ bool frame_look_due(uint32_t n) {
 // What the game drew and what the shown image holds, at a few frames: a black screen whose frames come regularly is
 // either the game's drawing or the way to the screen, and nothing else in the log tells which (The Witcher, log
 // 2026-12-19 172656). Over once a picture was seen. Framebuffer 0 is bound for reading; the frame is finished.
-void log_frame_look(const Egl* e, Context* c, uint32_t n, const LinearImage& shown, uint32_t w, uint32_t h) {
+void log_frame_look(const Egl* e, Context* c, uint32_t n, const LinearImage& shown, uint32_t w, uint32_t h, uint32_t shown_w,
+                    uint32_t shown_h) {
     if (!frame_look_due(n) || !can_read_back(e)) return;
     std::vector<uint8_t> frame(size_t{w} * h * 4);
     LinearImage copy;
@@ -1097,7 +1189,7 @@ void log_frame_look(const Egl* e, Context* c, uint32_t n, const LinearImage& sho
     char arrived[96] = "its memory is not visible here";
     bool dark = false;
     if (shown.pixels) {
-        const FrameLook l = look_at(shown.pixels, shown.pitch, w, h);
+        const FrameLook l = look_at(shown.pixels, shown.pitch, shown_w, shown_h);
         std::snprintf(arrived, sizeof(arrived), "%u.%u %% lit, mean color %u %u %u %u", l.lit / 10, l.lit % 10, l.mean[0],
                       l.mean[1], l.mean[2], l.mean[3]);
         dark = drawn.lit > 0 && l.lit == 0;
@@ -1128,12 +1220,45 @@ void log_turns(Context* c) {
              static_cast<double>(now - from) * 1e-9, left, frames, flushed, parked, waits, static_cast<double>(longest) * 1e-6);
 }
 
+// A game with an engine of its own asks for a window of 1024 x 768 and draws 1024 x 768 from then on, without a look at what it
+// got. The window is the screen here, so its picture stood in a corner of it. Once its frames have filled just the size it asked
+// for for a second, the screen it is told of has that size: the picture is shown over the whole screen and the pointer is counted
+// in it, as on a display in that mode. When the game draws more than that later, the screen's own size is back.
+void fit_to_picture(Context* c, void* view, uint32_t width, uint32_t height) {
+    constexpr uint32_t kLong = 60, kShort = 3, kMost = 8;
+    uint64_t extent = c->frame_extent.exchange(0, std::memory_order_relaxed);
+    if (!extent && c->framebuffers.load(std::memory_order_relaxed) >> 32 == 0) extent = c->viewport.load(std::memory_order_relaxed);
+    auto& f = c->fit;
+    if (!extent || !view || c->backing_on || f.changes >= kMost) return;
+    if (extent != f.extent) f.extent = extent, f.frames = 0;
+    const auto w = static_cast<uint32_t>(extent >> 32), h = static_cast<uint32_t>(extent);
+    if ((w == width && h == height) || f.frames > kLong) return;
+    ++f.frames;
+    const bool over = f.full_w && (w > width || h > height);
+    if (over ? f.frames != kShort : f.frames != kLong) return;
+    if (over) {
+        MLR_LOGI(kTag, "Context %p: the game's frames are %ux%u now: the screen has its own %ux%u again", static_cast<void*>(c), w, h, f.full_w,
+                 f.full_h);
+        frameworks::request_display_resize(f.full_w, f.full_h);
+        f.full_w = f.full_h = 0;
+    } else {
+        if (!frameworks::window_was_asked_at(view, w, h)) return;
+        MLR_LOGI(kTag, "Context %p: the game asked for a window of %ux%u and draws only that part of the %ux%u it has: the screen it is "
+                 "told of gets that size", static_cast<void*>(c), w, h, width, height);
+        if (!f.full_w) f.full_w = width, f.full_h = height;
+        frameworks::request_display_resize(w, h);
+    }
+    ++f.changes;
+    f.extent = 0;
+}
+
 // Framebuffer 0 into the next swapchain image, then the present. On the thread that has `c` current.
 void present(Context* c) {
     const Egl* e = egl();
     EGLSurface pbuffer = nullptr;
     void* view = nullptr;
-    uint32_t width = 0, height = 0, serial = 0;
+    uint32_t width = 0, height = 0, serial = 0;  // framebuffer 0's size
+    uint32_t shown_w = 0, shown_h = 0;           // the view's: macOS stretches the one over the other
     {
         // A new view or view size: a new pbuffer, and below a new swapchain.
         std::lock_guard lock(c->mtx);
@@ -1142,15 +1267,18 @@ void present(Context* c) {
         pbuffer = c->pbuffer;
         width = c->width;
         height = c->height;
+        shown_w = c->view_w;
+        shown_h = c->view_h;
         serial = c->drawable_serial;
     }
     if (c->bound_surface != pbuffer) make_current(c);
     frame_shot_boundary(width, height);
+    fit_to_picture(c, view, width, height);
     if (const std::string line = answers_of_frame(); !line.empty()) MLR_LOGI(kTag, "%s", line.c_str());
     log_turns(c);
     Presenter& p = c->present;
     if (p.serial != serial) destroy_presenter(c);
-    if (!make_presenter(c, view, width, height, serial)) {
+    if (!make_presenter(c, view, shown_w, shown_h, serial)) {
         e->Flush();
         return;
     }
@@ -1185,21 +1313,28 @@ void present(Context* c) {
     e->BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
     e->GetIntegerv(GL_READ_BUFFER, &read_buffer);
     e->ReadBuffer(GL_BACK);
-    if (p.way == FrameWay::kReadBack) {
-        read_back_frame(e, p.linear[idx], width, height);  // returns with the pixels written
-    } else {
-        e->BindFramebuffer(GL_DRAW_FRAMEBUFFER, p.framebuffers[idx]);
+    const bool stretched = width != shown_w || height != shown_h;
+    const bool reads_back = p.way == FrameWay::kReadBack;
+    if (stretched || !reads_back) {
         if (scissor) e->Disable(GL_SCISSOR_TEST);
         if (srgb) e->Disable(GL_FRAMEBUFFER_SRGB);
         if (discard) e->Disable(GL_RASTERIZER_DISCARD);
-        // GL's rows go up from the bottom, the image's down from the top.
-        e->BlitFramebuffer(0, 0, static_cast<GLint>(width), static_cast<GLint>(height), 0,
-                           static_cast<GLint>(height), static_cast<GLint>(width), 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        if (stretched) {
+            stretch_frame(e, p.stretch, c->samples, width, height, reads_back ? 0 : p.framebuffers[idx], shown_w, shown_h,
+                          [c](auto gen) { return new_name(c, gen); });
+        } else {
+            // GL's rows go up from the bottom, the image's down from the top.
+            e->BindFramebuffer(GL_DRAW_FRAMEBUFFER, p.framebuffers[idx]);
+            e->BlitFramebuffer(0, 0, static_cast<GLint>(width), static_cast<GLint>(height), 0,
+                               static_cast<GLint>(height), static_cast<GLint>(width), 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        }
         if (discard) e->Enable(GL_RASTERIZER_DISCARD);
         if (srgb) e->Enable(GL_FRAMEBUFFER_SRGB);
         if (scissor) e->Enable(GL_SCISSOR_TEST);
         e->BindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(draw_fb));
     }
+    if (reads_back) read_back_frame(e, p.linear[idx], shown_w, shown_h);  // returns with the pixels written
+    if (stretched) e->BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
     static std::atomic<uint32_t> s_frames{0};
     const uint32_t n = s_frames.fetch_add(1, std::memory_order_relaxed);
     // The image is complete before the present reads it. The GPU waits for that, not this thread: the game goes on with its
@@ -1215,7 +1350,7 @@ void present(Context* c) {
             metal::note_opengl_gpu_time(static_cast<uint64_t>(p.last_done_ns - from), /*waited_for=*/false);
         }
     }
-    log_frame_look(e, c, n, p.linear[idx], width, height);
+    log_frame_look(e, c, n, p.linear[idx], width, height, shown_w, shown_h);
     e->ReadBuffer(static_cast<GLenum>(read_buffer));
     e->BindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(read_fb));
 
@@ -1260,7 +1395,10 @@ void flush(Context* c) {
         }
     }
     c->shown.store(true, std::memory_order_relaxed);
-    if (t_current == c) return present(c);
+    if (t_current == c) {
+        present(c);
+        return follow_binding(e, c);
+    }
     // Not current here: current for the flush if no thread has it, as macOS allows.
     // The thread's reference to `old` is dropped while `c` is current: hold one so it can be made current again.
     {
@@ -1279,6 +1417,9 @@ void flush(Context* c) {
     if (make_current(c) == kCGLNoError) {
         if (!has_helper(c)) present(c);
         make_current(old);
+        // Not kept on this thread, which has done its part of the frame and may compute without a call from here on: whoever takes
+        // the context for the next one would wait for it (wait_for_parked).
+        if (t_parked == c) leave_parked();
     }
     release_context(old);
 }
@@ -1378,6 +1519,7 @@ CGLError cgl_lock_context(Context* c) {
     }
     c->lock_depth = 1;
     c->lock_owner.store(pthread_self(), std::memory_order_relaxed);
+    if (t_current == c) follow_binding(egl(), c);
     return kCGLNoError;
 }
 CGLError cgl_unlock_context(Context* c) {
@@ -1397,6 +1539,11 @@ CGLError cgl_unlock_context(Context* c) {
 CGLError cgl_set_parameter(Context* c, int32_t param, const int32_t* v) {
     if (!c) return kCGLBadContext;
     if (!v) return kCGLBadValue;
+    if (param == kCpSurfaceBackingSize) {
+        if (v[0] <= 0 || v[1] <= 0) return kCGLBadValue;
+        change_backing(c, [&] { c->backing[0] = v[0], c->backing[1] = v[1]; });
+        return kCGLNoError;
+    }
     std::lock_guard lock(c->mtx);
     switch (param) {
     case kCpSwapInterval: c->swap_interval = v[0]; break;  // the player's setting decides the pacing
@@ -1412,7 +1559,10 @@ CGLError cgl_get_parameter(Context* c, int32_t param, int32_t* v) {
     switch (param) {
     case kCpSwapInterval: v[0] = c->swap_interval; break;
     case kCpSurfaceOpacity: v[0] = c->opacity; break;
-    case kCpSurfaceBackingSize: v[0] = static_cast<int32_t>(c->width); v[1] = static_cast<int32_t>(c->height); break;
+    case kCpSurfaceBackingSize:
+        v[0] = c->backing[0] > 0 ? c->backing[0] : static_cast<int32_t>(c->width);
+        v[1] = c->backing[0] > 0 ? c->backing[1] : static_cast<int32_t>(c->height);
+        break;
     case kCpCurrentRendererID: v[0] = kRendererId; break;
     case kCpGpuVertexProcessing: case kCpGpuFragmentProcessing: v[0] = 1; break;
     case kCpHasDrawable: v[0] = c->view ? 1 : 0; break;
@@ -1420,11 +1570,17 @@ CGLError cgl_get_parameter(Context* c, int32_t param, int32_t* v) {
     }
     return kCGLNoError;
 }
-CGLError cgl_enable(Context* c, int32_t) { return c ? kCGLNoError : kCGLBadContext; }
-CGLError cgl_disable(Context* c, int32_t) { return c ? kCGLNoError : kCGLBadContext; }
-CGLError cgl_is_enabled(Context* c, int32_t, int32_t* enable) {
+CGLError switch_enable(Context* c, int32_t what, bool on) {
     if (!c) return kCGLBadContext;
-    if (enable) *enable = 0;
+    if (what == kCeSurfaceBackingSize) change_backing(c, [&] { c->backing_on = on; });
+    return kCGLNoError;
+}
+CGLError cgl_enable(Context* c, int32_t what) { return switch_enable(c, what, true); }
+CGLError cgl_disable(Context* c, int32_t what) { return switch_enable(c, what, false); }
+CGLError cgl_is_enabled(Context* c, int32_t what, int32_t* enable) {
+    if (!c) return kCGLBadContext;
+    std::lock_guard lock(c->mtx);
+    if (enable) *enable = what == kCeSurfaceBackingSize && c->backing_on;
     return kCGLNoError;
 }
 CGLError cgl_update_context(Context* c) { return c ? kCGLNoError : kCGLBadContext; }
@@ -1432,6 +1588,11 @@ CGLError cgl_clear_drawable(Context* c) {
     if (!c) return kCGLBadContext;
     set_view(c, nullptr);
     return kCGLNoError;
+}
+// Up to Mac OS X 10.6: a drawable without a window, the size of the screen, which is what a view made here says it is.
+void fill_screen(Context* c) {
+    static void* const s_view = msg(msg(objc::lookup_class("NSView"), "alloc"), "init");
+    if (c && !c->view) set_view(c, s_view);
 }
 CGLError cgl_set_virtual_screen(Context* c, int32_t) { return c ? kCGLNoError : kCGLBadContext; }
 CGLError cgl_get_virtual_screen(Context* c, int32_t* screen) {
@@ -1478,8 +1639,15 @@ CGLError cgl_describe_renderer(void* rend, int32_t index, int32_t prop, int32_t*
     switch (prop) {
     case 70: *v = kRendererId; break;                                    // kCGLRPRendererID
     case 73: case 83: case 129: *v = 1; break;                           // Accelerated, Compliant, Online
+    case 54: case 76: case 80: *v = 1; break;                            // FullScreen, BackingStore, Window
     case 84: *v = 1; break;                                              // DisplayMask
-    case 131: case 132: *v = 4096; break;                                // Video / texture memory, MB
+    case 105: *v = 0x1C01; break;                                        // DepthModes: none, 16, 24 and 32 bits
+    case 106: *v = 0x81; break;                                          // StencilModes: none and 8 bits
+    // Video / texture memory: in bytes up to Mac OS X 10.6, a number with a sign, so less than is there; in MB after that.
+    // Hearts of Iron III reads the first two and warned that it needs 128 MB and has 0 (2027-01-01).
+    case 120: case 121: *v = 1 << 30; break;
+    case 131: case 132: *v = 4096; break;
+    case 122: case 123: *v = 1; break;                                   // vertex and fragment programs run on the GPU
     case 133: *v = 4; break;                                             // MajorGLVersion
     case 128: *v = 1; break;                                             // RendererCount
     default: *v = 0; break;
@@ -1626,6 +1794,8 @@ void register_classes() {
     objc::register_method(ctx, "clearDrawable", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL) {
         if (Context* c = ns_context(self)) set_view(c, nullptr);
     }));
+    // Up to Mac OS X 10.6, as CGLSetFullScreen.
+    objc::register_method(ctx, "setFullScreen", ::machlator::x86::host_fn(+[](ObjcObject* self, SEL) { fill_screen(ns_context(self)); }));
     // The view's size is followed at each flush.
     objc::register_method(ctx, "update", ::machlator::x86::host_fn(+[](ObjcObject*, SEL) {}));
     objc::register_method(ctx, "setValues:forParameter:",
@@ -1744,11 +1914,49 @@ void register_classes() {
     }));
 }
 
+#include "gl_agl.inl"
+#include "gl_utility.inl"
+
 }  // namespace
 
 CurrentProfile current_profile() {
     if (!t_current) return CurrentProfile::kNone;
     return t_current->pf->core() ? CurrentProfile::kCore : CurrentProfile::kLegacy;
+}
+
+void follow_framebuffer() noexcept {
+    if (Context* const c = t_current) follow_binding(egl(), c);
+}
+
+void framebuffer_bound(GLenum target, GLuint name) noexcept {
+    Context* const c = t_current;
+    if (!c || !t_mine.context) return;
+    uint64_t names = c->framebuffers.load(std::memory_order_relaxed);
+    if (target != GL_READ_FRAMEBUFFER) names = (names & 0xFFFFFFFFu) | uint64_t{name} << 32;
+    if (target != GL_DRAW_FRAMEBUFFER) names = (names & ~uint64_t{0xFFFFFFFFu}) | name;
+    c->framebuffers.store(names, std::memory_order_relaxed);
+    c->framebuffers_in.store(t_mine.context, std::memory_order_release);
+}
+
+void framebuffers_deleted(GLsizei n, const GLuint* names) noexcept {
+    const Context* const c = t_current;
+    if (!c || !names) return;
+    for (GLsizei i = 0; i < n; ++i) {
+        const uint64_t now = c->framebuffers.load(std::memory_order_relaxed);
+        if (names[i] && names[i] == static_cast<GLuint>(now >> 32)) framebuffer_bound(GL_DRAW_FRAMEBUFFER, 0);
+        if (names[i] && names[i] == static_cast<GLuint>(now)) framebuffer_bound(GL_READ_FRAMEBUFFER, 0);
+    }
+}
+
+void viewport_set(GLint x, GLint y, GLsizei width, GLsizei height) noexcept {
+    Context* const c = t_current;
+    if (!c || width <= 0 || height <= 0 || x + width <= 0 || y + height <= 0) return;
+    const auto w = static_cast<uint32_t>(x + width), h = static_cast<uint32_t>(y + height);
+    c->viewport.store(uint64_t{w} << 32 | h, std::memory_order_relaxed);
+    if (c->framebuffers.load(std::memory_order_relaxed) >> 32 != 0) return;
+    const uint64_t so_far = c->frame_extent.load(std::memory_order_relaxed);
+    const uint64_t all = uint64_t{std::max(w, static_cast<uint32_t>(so_far >> 32))} << 32 | std::max(h, static_cast<uint32_t>(so_far));
+    if (all != so_far) c->frame_extent.store(all, std::memory_order_relaxed);
 }
 
 void settle() noexcept {
@@ -1771,8 +1979,17 @@ void before_sleep() noexcept {
     }
 }
 
+void if_wanted() noexcept {
+    const Context* const c = t_parked;
+    if (!c || c->wanted.load(std::memory_order_relaxed) <= 0) return;
+    const int saved = errno;  // the callers are functions that leave it alone
+    leave_parked();
+    errno = saved;
+}
+
 void register_opengl_framework(loader::SymbolResolver& resolver, vk::VkContext* vk_ctx) {
     darwin::set_before_sleep(&before_sleep);
+    darwin::set_if_wanted(&if_wanted);
     g_vk = vk_ctx;
     pthread_key_create(&g_thread_key, thread_exit);
     auto reg = [&](const char* name, auto fn) {
@@ -1805,14 +2022,10 @@ void register_opengl_framework(loader::SymbolResolver& resolver, vk::VkContext* 
     reg("_CGLSetVirtualScreen", &cgl_set_virtual_screen);
     reg("_CGLGetVirtualScreen", &cgl_get_virtual_screen);
     reg("_CGLGetVersion", &cgl_get_version);
-    // up to 10.6: a drawable without a window, the size of the screen, which is what a view made here says it is
-    static void (*const s_full_screen)(void*) = +[](void* context) {
-        static void* const s_view = msg(msg(objc::lookup_class("NSView"), "alloc"), "init");
-        auto* const c = static_cast<Context*>(context);
-        if (c && !c->view) set_view(c, s_view);
-    };
-    reg("_CGLSetFullScreen", +[](void* c) -> int32_t { return s_full_screen(c), 0; });
-    reg("_CGLSetFullScreenOnDisplay", +[](void* c, uint32_t) -> int32_t { return s_full_screen(c), 0; });
+    reg("_CGLSetFullScreen", +[](Context* c) -> int32_t { return fill_screen(c), 0; });
+    reg("_CGLSetFullScreenOnDisplay", +[](Context* c, uint32_t) -> int32_t { return fill_screen(c), 0; });
+    register_agl(resolver);
+    glu::register_all(resolver);
     reg("_CGLTexImageIOSurface2D", &cgl_tex_image_io_surface);
     reg("_CGLErrorString", &cgl_error_string);
     reg("_CGLGetShareGroup", &cgl_get_share_group);

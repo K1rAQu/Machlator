@@ -873,9 +873,19 @@ void* dev_new_command_queue_max(MlrMTLDevice* self, objc::SEL sel, uint64_t) {
     return dev_new_command_queue(self, sel);
 }
 
+// A 32-bit program gets no Metal device and takes OpenGL, as on the Macs such programs were made for. Metal would need every
+// buffer inside the program's 4 GB and its arrays of objects and offsets translated, and no such program needs it: the first
+// that took it (Hunger Dungeon, Unity 5.6, 2027-01-01) has OpenGL as well.
+bool no_metal_for_program() {
+    if (!x86::intel() || x86::active()) return false;
+    static std::atomic<bool> s_told{false};
+    if (!s_told.exchange(true)) MLR_LOGI(kTag, "A 32-bit program asks for Metal: it is told there is no device, and can take OpenGL");
+    return true;
+}
+
 void* mtl_copy_all_devices() {
     MLR_LOGI(kTag, "MTLCopyAllDevices() called");
-    void* dev = mtl_create_system_default_device();
+    void* dev = no_metal_for_program() ? nullptr : mtl_create_system_default_device();
     auto* arr_cls = objc::lookup_class("NSMutableArray");
     void* arr = objc::mlr_objc_msgSend(arr_cls, objc::register_selector("new"));  // a "Copy" function: the caller releases
     if (arr && dev) {
@@ -899,14 +909,17 @@ constexpr uint64_t kGpuZeroMinBytes = 1ULL << 20;
 constexpr uint64_t kBigBufferCallerBytes = 8ULL << 20;
 // The game's own calls on the current stack, innermost first (up to `most`), found by walking the frame-pointer
 // chain (the Apple arm64 ABI keeps frame records; so does the NDK's arm64 code). The game is mapped at its link
-// address (slide 0), so the numbers match the binary and work/cp2077_export_labels.tsv.
+// address (slide 0), so the numbers match the binary and work/cp2077_export_labels.tsv. Code without frame records leaves
+// anything in the register (Resident Evil 2's own, 2027-01-01: past the end of its thread's stack), so a record is only looked
+// at once the kernel has read it.
 int game_addresses(uintptr_t* out, int most) {
     constexpr uintptr_t kGameLo = 0x100000000ULL, kGameHi = 0x100000000ULL + (256ULL << 20);
     auto fp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
     int found = 0;
     for (int depth = 0; depth < 40 && fp != 0 && found < most; ++depth) {
         if (fp & 0xF) break;
-        const auto* rec = reinterpret_cast<const uintptr_t*>(fp);
+        uintptr_t rec[2];
+        if (core::read_own_memory(rec, reinterpret_cast<const void*>(fp), sizeof(rec)) != sizeof(rec)) break;
         const uintptr_t next = rec[0];
         const uintptr_t lr = rec[1] & 0x0000FFFFFFFFFFFFULL;  // no pointer authentication in this build, mask anyway
         if (lr >= kGameLo && lr < kGameHi) out[found++] = lr - 4;

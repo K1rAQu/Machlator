@@ -332,7 +332,7 @@ ConstexprSampler parse_sampler_args(const Declarator& d) {
 // (common_type). Long / ULong: 64 bits (AIR i64), also what an address is computed in.
 enum class SK : uint8_t { Bool, Int, UInt, Half, Float, Short, UShort, Char, UChar, Long, ULong };
 enum class TexKind : uint8_t { T1D, T2D, T2DArray, T3D, Cube, CubeArray, Depth2D, Depth2DArray, DepthCube, T2DMS, T2DMSArray,
-                               Depth2DMS, DepthCubeArray, TexBuffer };
+                               Depth2DMS, DepthCubeArray, TexBuffer, T1DArray };
 
 struct MType {
     // PatchCP: patch_control_point<T> (elem = T, a struct), the control points of a post-tessellation vertex
@@ -714,7 +714,7 @@ private:
             {"depthcube", TexKind::DepthCube},      {"depthcube_array", TexKind::DepthCubeArray},
             {"texture2d_ms", TexKind::T2DMS},       {"texture2d_ms_array", TexKind::T2DMSArray},
             {"depth2d_ms", TexKind::Depth2DMS},
-            {"texture_buffer", TexKind::TexBuffer}};
+            {"texture_buffer", TexKind::TexBuffer}, {"texture1d_array", TexKind::T1DArray}};
         for (const auto& [nm, k] : kTex) {
             if (n == nm) {
                 out = k;
@@ -2984,7 +2984,11 @@ void Compiler::decl(const Stmt& s, bool global) {
             // Threadgroup memory of a kernel (HLSLcc's hull kernel keeps its patches there): a module-level
             // addrspace(3) global with an undef initializer, as Apple's compiler emits it (Workgroup storage).
             if (!in_threadgroup()) fail(d.loc, "threadgroup variable outside a kernel, mesh or object function");
-            if (init) fail(d.loc, "a threadgroup variable cannot be initialized");
+            // `threadgroup uint n = 0;`, which the Mac's compiler takes: Tomb Raider's hull kernels begin with it, and one thread
+            // alone writes the number all of them read behind the barrier. Every thread storing the 0 could undo that.
+            if (init && !(init->kind != Expr::InitList && is_num(t) && is_const(convert(rv(*init), t, init->loc).v))) {
+                fail(d.loc, "a threadgroup variable cannot be initialized");
+            }
             AirValue gv;
             gv.kind = AirValue::Global;
             gv.type_id = air_t(t);
@@ -4189,12 +4193,14 @@ bool Compiler::is_texel_sampler(uint32_t smp) {
            s.s_address == 0 && s.t_address == 0 && s.compare_func == 0;
 }
 
-// The texel of a pixel coordinate, as uint2 / uint3: `float3(i)` of integers is i; any other coordinate is rounded down, what lies
+// The texel of a pixel coordinate, as uint / uint2 / uint3: `float3(i)` of integers is i; any other coordinate is rounded down, what lies
 // before the first texel to a number no texture has.
 RVal Compiler::texel_of(const Expr& e, int n) {
-    const int ft = t_vec(SK::Float, n), ut = t_vec(SK::UInt, n);
+    const auto of = [&](SK s) { return n == 1 ? t_scalar(s) : t_vec(s, n); };
+    const int ft = of(SK::Float), ut = of(SK::UInt);
+    const std::string lanes = n == 1 ? "" : std::to_string(n);
     RVal c{};
-    if (e.kind == Expr::Call && e.kids.size() == 2 && e.kids[0]->kind == Expr::Ident && e.kids[0]->name == "float" + std::to_string(n)) {
+    if (e.kind == Expr::Call && e.kids.size() == 2 && e.kids[0]->kind == Expr::Ident && e.kids[0]->name == "float" + lanes) {
         const RVal in = rv(*e.kids[1]);
         if (is_num(in.t) && is_int_sk(sk(in.t)) && !is_wide_sk(sk(in.t)) && width(in.t) == static_cast<uint32_t>(n)) return convert(in, ut, e.loc);
         c = construct(ft, {in}, e.loc);
@@ -4202,11 +4208,11 @@ RVal Compiler::texel_of(const Expr& e, int n) {
         c = convert(rv(e), ft, e.loc);
     }
     auto all = [&](double x) { return convert({c_f32(x), t_scalar(SK::Float)}, ft, e.loc).v; };
-    const std::string sfx = "v" + std::to_string(n) + "f32";
+    const std::string sfx = (n == 1 ? "" : "v" + lanes) + "f32";
     const uint32_t down = i_call("air.floor." + sfx, air_t(ft), {c.v});
     const uint32_t low = i_call("air.fmax." + sfx, air_t(ft), {down, all(-1.0)});
     const uint32_t in_range = i_call("air.fmin." + sfx, air_t(ft), {low, all(65536.0)});
-    return convert(convert({in_range, ft}, t_vec(SK::Int, n), e.loc), ut, e.loc);
+    return convert(convert({in_range, ft}, of(SK::Int), e.loc), ut, e.loc);
 }
 
 RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr& call, SrcLoc l) {
@@ -4257,18 +4263,21 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
     const bool depth = tt.tex == TexKind::Depth2D || tt.tex == TexKind::Depth2DArray || depth_cube;
     const bool multisampled = tt.tex == TexKind::T2DMS || tt.tex == TexKind::T2DMSArray || tt.tex == TexKind::Depth2DMS;
     const bool cube = tt.tex == TexKind::Cube || tt.tex == TexKind::CubeArray || depth_cube;
+    // A 1D texture is a 2D one of height 1 here: its calls carry a scalar coordinate, the translator puts the row in.
+    const bool line = tt.tex == TexKind::T1D || tt.tex == TexKind::T1DArray;
     const bool arrayed = tt.tex == TexKind::T2DArray || tt.tex == TexKind::Depth2DArray || tt.tex == TexKind::CubeArray ||
-                         tt.tex == TexKind::DepthCubeArray;
+                         tt.tex == TexKind::DepthCubeArray || tt.tex == TexKind::T1DArray;
     // The 2D forms of a depth texture's sample / gather / read: the same call on the colour view of the texture (every
     // depth texture has one, with the depth in the red channel).
     const bool flat = tt.tex == TexKind::T2D || tt.tex == TexKind::T2DArray || tt.tex == TexKind::Depth2D ||
                       tt.tex == TexKind::Depth2DArray;
     const int f1 = t_scalar(SK::Float), u1 = t_scalar(SK::UInt);
-    // read() and write() take the texel (uint3 of a 3D texture, else uint2), of a cube the face, of an array the layer. A cube
+    // read() and write() take the texel (uint3 of a 3D texture, uint of a 1D one, else uint2), of a cube the face, of an array the layer. A cube
     // is read and written as the 2D array of its faces (which its texture and storage views in those tables are): six layers a cube.
     const size_t places = 1u + (cube ? 1u : 0u) + (arrayed ? 1u : 0u);
     auto texel = [&](size_t at) {
-        std::vector<uint32_t> out{tex.v, convert(rv(*plain[at]), t_vec(SK::UInt, tt.tex == TexKind::T3D ? 3 : 2), plain[at]->loc).v};
+        const int place_t = line ? u1 : t_vec(SK::UInt, tt.tex == TexKind::T3D ? 3 : 2);
+        std::vector<uint32_t> out{tex.v, convert(rv(*plain[at]), place_t, plain[at]->loc).v};
         if (places == 1) return out;
         RVal layer = convert(rv(*plain[at + 1]), u1, plain[at + 1]->loc);
         if (cube && arrayed) {
@@ -4285,10 +4294,12 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
             case TexKind::CubeArray:
             case TexKind::DepthCubeArray:
             case TexKind::DepthCube: return t_vec(SK::Float, 3);
+            case TexKind::T1D:
+            case TexKind::T1DArray: return f1;
             default: return t_vec(SK::Float, 2);
         }
     };
-    const int off_t = t_vec(SK::Int, tt.tex == TexKind::T3D ? 3 : 2);
+    const int off_t = line ? t_scalar(SK::Int) : t_vec(SK::Int, tt.tex == TexKind::T3D ? 3 : 2);
     // A trailing integer vector of the offset's width is the offset. read() and write() take no offset: their
     // trailing argument is the lod (until 2026-12-09 write(color, coord, lod) took it for an offset and failed).
     const bool atomic = method.rfind("atomic_", 0) == 0;
@@ -4378,10 +4389,10 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
         if (plain.size() != 2 || lod != Lod::Implicit || component != nullptr || has_offset) {
             fail(l, method + "() takes a sampler and the coordinate");
         }
-        if (tt.tex == TexKind::T1D || (!flat && !cube && tt.tex != TexKind::T3D)) fail(l, method + "() on this texture type is not supported");
+        if (!flat && !cube && !line && tt.tex != TexKind::T3D) fail(l, method + "() on this texture type is not supported");
         const uint32_t smp = sampler_arg(plain[0]);
         const RVal coord = convert(rv(*plain[1]), coord_t(), plain[1]->loc);
-        const char* kind = tt.tex == TexKind::T3D ? "_texture_3d" : cube ? "_texture_cube" : "_texture_2d";
+        const char* kind = tt.tex == TexKind::T3D ? "_texture_3d" : cube ? "_texture_cube" : line ? "_texture_1d" : "_texture_2d";
         return {i_call("air." + method + kind + (arrayed ? "_array" : "") + ".f32", air_t(f1), {tex.v, smp, coord.v}), f1};
     }
     if (method == "sample") {
@@ -4400,8 +4411,8 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
         // games write it (Rise of the Tomb Raider, Deus Ex: Mankind Divided), of 3D and layered textures and of any level too.
         // Vulkan has such a sampler for the first level of a plain 1D or 2D image only. A fetch takes them all, and outside
         // of the texture it gives zero as well (robustImageAccess).
-        if ((flat || tt.tex == TexKind::T3D) && (lod == Lod::Implicit || lod == Lod::Level) && is_texel_sampler(smp)) {
-            const int n = tt.tex == TexKind::T3D ? 3 : 2;
+        if ((flat || line || tt.tex == TexKind::T3D) && (lod == Lod::Implicit || lod == Lod::Level) && is_texel_sampler(smp)) {
+            const int n = tt.tex == TexKind::T3D ? 3 : line ? 1 : 2;
             RVal at = texel_of(*plain[1], n);
             if (has_offset) at = arith("+", at, convert(offset, at.t, l), l);
             std::vector<uint32_t> av{tex.v, at.v};
@@ -4412,13 +4423,14 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
                                                  : convert(arith("+", lod_v, {c_f32(0.5), f1}, l), u1, l).v;
             }
             av.insert(av.end(), {level, c_i32(0)});
-            const char* fetch = n == 3 ? "air.read_texture_3d." : arrayed ? "air.read_texture_2d_array." : "air.read_texture_2d.";
+            const std::string fetch = "air.read_texture_" + std::to_string(n) + (arrayed ? "d_array." : "d.");
             return result(i_call(fetch + elem_sfx, air_t(ret4), av));
         }
         const RVal coord = convert(rv(*plain[1]), coord_t(), plain[1]->loc);
         std::vector<uint32_t> av{tex.v, smp, coord.v};
         if (arrayed) av.push_back(convert(rv(*plain[2]), u1, plain[2]->loc).v);
         if (cube && has_offset) fail(l, "an offset on a cube texture");
+        if (line && (has_offset || lod == Lod::Grad)) fail(l, "sample() of a 1D texture takes no offset and no gradient");
         const uint32_t off = has_offset ? offset.v : zero_off;
         std::string fn;
         switch (tt.tex) {
@@ -4427,6 +4439,8 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
             case TexKind::T2DArray:
             case TexKind::Depth2DArray: fn = "air.sample_texture_2d_array"; break;
             case TexKind::T3D: fn = "air.sample_texture_3d"; break;
+            case TexKind::T1D: fn = "air.sample_texture_1d"; break;
+            case TexKind::T1DArray: fn = "air.sample_texture_1d_array"; break;
             case TexKind::Cube:
             case TexKind::DepthCube: fn = "air.sample_texture_cube"; break;
             case TexKind::DepthCubeArray:
@@ -4550,7 +4564,7 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
             if (tt.tex == TexKind::Depth2DMS) return {i_extract(texel, c_i32(0), a_scalar(tt.s)), t_scalar(tt.s)};
             return {texel, ret4};
         }
-        if (!flat && !cube && tt.tex != TexKind::T3D) {
+        if (!flat && !cube && !line && tt.tex != TexKind::T3D) {
             fail(l, "read() on this texture type is not supported");
         }
         if (plain.size() != places && plain.size() != places + 1) fail(l, "read() takes the coordinate, [face,] [layer,] [lod]");
@@ -4558,7 +4572,10 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
         const uint32_t lodv = plain.size() > places ? convert(rv(*plain[places]), u1, plain[places]->loc).v : c_i32(0);
         // (tex, uint2, [layer,] uint lod, i32 access) -- access 0: a sampled texture, 3: read_write
         av.insert(av.end(), {lodv, c_i32(tt.n == 3 ? 3 : 0)});
-        const char* fn = tt.tex == TexKind::T3D ? "air.read_texture_3d." : places > 1 ? "air.read_texture_2d_array." : "air.read_texture_2d.";
+        const char* fn = tt.tex == TexKind::T3D ? "air.read_texture_3d."
+                         : line                 ? (arrayed ? "air.read_texture_1d_array." : "air.read_texture_1d.")
+                         : places > 1           ? "air.read_texture_2d_array."
+                                                : "air.read_texture_2d.";
         if (wide) {  // the texel's two words
             const int u4 = t_vec(SK::UInt, 4), w1 = t_scalar(SK::ULong);
             const RVal two{i_call(std::string(fn) + "u.v4i32", air_t(u4), av), u4};
@@ -4572,7 +4589,7 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
     }
     if (method == "write") {
         if (lod != Lod::Implicit || component != nullptr || has_offset) fail(l, "write() takes no options");
-        if (tt.tex != TexKind::T2D && tt.tex != TexKind::T2DArray && tt.tex != TexKind::T3D && (!cube || depth)) {
+        if (tt.tex != TexKind::T2D && tt.tex != TexKind::T2DArray && tt.tex != TexKind::T3D && !line && (!cube || depth)) {
             fail(l, "write() on this texture type is not supported");
         }
         // Fragment / vertex functions may write textures too (Vulkan: fragmentStoresAndAtomics /
@@ -4589,9 +4606,12 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
             i_call(std::string(arrayed ? "air.write_texture_2d_array." : "air.write_texture_2d.") + "u.v4i32", a_void(), av);
             return {~0u, t_void()};
         }
-        // (tex, uint2 / uint3, [layer,] color, uint lod, i32 access) -- access 1: write
+        // (tex, uint / uint2 / uint3, [layer,] color, uint lod, i32 access) -- access 1: write
         av.insert(av.end(), {color.v, lodv, c_i32(1)});
-        const char* fn = tt.tex == TexKind::T3D ? "air.write_texture_3d." : places > 1 ? "air.write_texture_2d_array." : "air.write_texture_2d.";
+        const char* fn = tt.tex == TexKind::T3D ? "air.write_texture_3d."
+                         : line                 ? (arrayed ? "air.write_texture_1d_array." : "air.write_texture_1d.")
+                         : places > 1           ? "air.write_texture_2d_array."
+                                                : "air.write_texture_2d.";
         i_call(fn + elem_sfx, a_void(), av);
         return {~0u, t_void()};
     }
@@ -4608,8 +4628,9 @@ RVal Compiler::texture_call(const LV& tex, const std::string& method, const Expr
         method == "get_num_mip_levels") {
         if (lod != Lod::Implicit || component != nullptr || has_offset) fail(l, method + "() takes no options");
         const bool t3d = tt.tex == TexKind::T3D;
-        if (!t3d && !flat && !cube) fail(l, method + "() on this texture type is not supported");
+        if (!t3d && !flat && !cube && !line) fail(l, method + "() on this texture type is not supported");
         if (method == "get_depth" && !t3d) fail(l, "get_depth() of a texture that is not 3D");
+        if (method == "get_height" && line) fail(l, "get_height() of a 1D texture");
         if (method == "get_array_size" && !arrayed) fail(l, "get_array_size() of a texture that is not an array");
         const bool takes_lod = method == "get_width" || method == "get_height" || method == "get_depth";
         if (plain.size() > (takes_lod ? 1u : 0u)) fail(l, method + "() takes " + (takes_lod ? "at most a lod" : "no arguments"));
@@ -6416,6 +6437,11 @@ void Compiler::compile(const FunctionDecl& f, ShaderStage stage) {
         Sym sym;
         SrcLoc loc;
         std::vector<size_t> param_idx;  // into pp
+        struct Nested {  // a member of [[stage_in]] that is a struct: the parameter of each of its fields
+            size_t member;
+            std::vector<size_t> fields;
+        };
+        std::vector<Nested> nested;
         bool spill = false;             // a plain value: copied into a variable (it may be assigned)
         bool absent = false;            // [[function_constant(c)]] with c false: a variable holding 0, no parameter
     };
@@ -6550,8 +6576,35 @@ void Compiler::compile(const FunctionDecl& f, ShaderStage stage) {
                     // `patch_control_point<T> cp;` -- one opaque parameter; T's [[attribute(n)]] members are the
                     // control-point fields, read per control point at Location n (air_lower_interface.cpp).
                     if (ty(mtid).k != MType::PatchCP) {
-                        fail(mb.loc, "stage_in member '" + mb.name + "' of a post-tessellation vertex function: only "
-                                     "patch_control_point<T> is supported (no per-patch attributes)");
+                        // The patch's own attributes: members with [[attribute(n)]], or a struct of such (Feral's games:
+                        // `PatchInput patch;`). One value of each for the whole patch.
+                        const auto take = [&](const std::string& name, const std::vector<Attr>& attrs, int type, SrcLoc at) {
+                            int loc = -1;
+                            for (const Attr& a : attrs) {
+                                if (a.name == "attribute" && a.args.size() == 1) loc = const_int(*a.args[0], "attribute index");
+                            }
+                            if (loc < 0 || !is_num(type)) {
+                                fail(at, "patch field '" + name + "' needs [[attribute(n)]] and a scalar / vector type");
+                            }
+                            PendingParam pq;
+                            pq.air = air_t(type);
+                            pq.meta.semantic = "air.patch_input";
+                            pq.meta.location_idx = static_cast<uint32_t>(loc);
+                            pq.meta.type_name = type_str(type);
+                            pp.push_back(pq);
+                            return pp.size() - 1;
+                        };
+                        if (ty(mtid).k != MType::Struct) {
+                            ps.param_idx.push_back(take(mb.name, mb.attrs, mtid, mb.loc));
+                            continue;
+                        }
+                        ParamSym::Nested whole{i, {}};
+                        for (const auto& pm : structs_[static_cast<size_t>(ty(mtid).sid)].members) {
+                            whole.fields.push_back(pm.gap() ? SIZE_MAX : take(pm.decl->name, pm.decl->attrs, pm.type, pm.decl->loc));
+                        }
+                        ps.nested.push_back(std::move(whole));
+                        ps.param_idx.push_back(SIZE_MAX);
+                        continue;
                     }
                     if (!m_.patch_cp_inputs.empty()) fail(mb.loc, "two patch_control_point members");
                     const int cpt = ty(mtid).elem;
@@ -6747,6 +6800,13 @@ void Compiler::compile(const FunctionDecl& f, ShaderStage stage) {
         if (s.k == Sym::StageIn) {
             for (size_t i : ps.param_idx) {
                 s.members.push_back(i != SIZE_MAX ? param_vals[i] : c_null(air_t(structs_[static_cast<size_t>(ty(s.t).sid)].members[s.members.size()].type)));
+            }
+            for (const auto& [member, fields] : ps.nested) {
+                uint32_t& agg = s.members[member];
+                const uint32_t at = air_t(structs_[static_cast<size_t>(ty(s.t).sid)].members[member].type);
+                for (size_t i = 0; i < fields.size(); ++i) {
+                    if (fields[i] != SIZE_MAX) agg = i_insertval(agg, param_vals[fields[i]], static_cast<uint32_t>(i), at);
+                }
             }
             s.v = static_cast<uint32_t>(&ps - psyms.data());  // StageIn id
             if (m_.patch_type == 0 && stmt_may_write(*f.body, ps.name)) {  // a by-value parameter: a variable of its own

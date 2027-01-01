@@ -391,6 +391,9 @@ int main(int argc, char** argv) {
                 char stem[160];
                 std::snprintf(stem, sizeof(stem), "%04zu_%s_%s_%s", idx++, fn.name.c_str(), stage_tag(fn.stage),
                               hash.c_str());
+                for (char& c : stem) {  // "namespace::name" is no file name on Windows
+                    if (c == ':' || c == '/' || c == '\\') c = '_';
+                }
                 std::vector<const MetallibFunction*> linked;
                 if (rt_link && fn.stage == ShaderStage::Compute && fn.name.rfind("rgs_", 0) == 0) {
                     // Visible functions: every variant, so each meets every kernel whose payload it fits (a kernel

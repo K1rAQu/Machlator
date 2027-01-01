@@ -437,6 +437,34 @@ void AirLowering::lower_ret(const AirInst& inst) {
     block_terminated = true;
 }
 
+// MLR_MENDS_BEGIN
+// The attributes of the whole patch ("air.patch_input"): per-patch inputs, which the control stage fills (metal_tess.cpp).
+void AirLowering::declare_patch_inputs() {
+    for (const auto& pm : mod.param_meta) {
+        if (pm.semantic != "air.patch_input" || pm.unused) continue;
+        if (pm.location_idx >= 32) {
+            MLR_LOGW("AIR2SPV", "%s: patch attribute(%u) beyond 31: reads as 0", fn.name.c_str(), pm.location_idx);
+            continue;
+        }
+        VertexInputVar vin;
+        for (const auto& pv : mod.values) {
+            if (pv.kind != AirValue::Param || pv.param_idx != pm.arg_idx || pv.type_id >= mod.types.size()) continue;
+            const AirType& t = mod.types[pv.type_id];
+            const uint32_t et = t.kind == AirType::Vector && !t.elems.empty() ? t.elems[0] : pv.type_id;
+            vin.is_int = et < mod.types.size() && (mod.types[et].kind == AirType::Int || mod.types[et].kind == AirType::Bool);
+            break;
+        }
+        vin.is_signed = vin.is_int && !pm.type_name.empty() && pm.type_name[0] != 'u' && pm.type_name[0] != 'b';
+        vin.type = vin.is_int ? spv.type_vector(vin.is_signed ? t_i32 : t_u32, 4) : t_v4f32;
+        vin.var = spv.add_variable(spv.type_pointer(kSpvStorageInput, vin.type), kSpvStorageInput);
+        spv.add_decorate(vin.var, kSpvDecLocation, {pm.location_idx});
+        spv.add_decorate(vin.var, 15 /* Patch */);
+        iface_vars.push_back(vin.var);
+        vertex_inputs[pm.arg_idx] = vin;
+    }
+}
+
+// MLR_MENDS_END
 // Input / output variables of the vertex or fragment stage.
 void AirLowering::declare_stage_interface() {
     iface_vars = {var_pc, var_textures, var_samplers};
@@ -477,6 +505,9 @@ void AirLowering::declare_stage_interface() {
                 iface_vars.push_back(vin.var);
                 tess_cp_inputs.push_back(vin);
             }
+            // MLR_MENDS_BEGIN
+            declare_patch_inputs();
+            // MLR_MENDS_END
             in_tess_coord = spv.add_variable(spv.type_pointer(kSpvStorageInput, t_v3f32), kSpvStorageInput);
             spv.add_decorate(in_tess_coord, kSpvDecBuiltIn, {13 /* TessCoord */});
             iface_vars.push_back(in_tess_coord);
@@ -1856,6 +1887,18 @@ void AirLowering::bind_parameters() {
             v.spv_id = load_id(in_sample_id);
         } else if ((pm.semantic == "air.patch_id" || pm.semantic == "air.primitive_id") && in_patch_id != 0) {
             v.spv_id = load_id(in_patch_id);
+        // MLR_MENDS_BEGIN
+        } else if (pm.semantic == "air.patch_input" && vertex_inputs.count(v.param_idx)) {
+            const VertexInputVar& vin = vertex_inputs[v.param_idx];
+            uint32_t raw = spv.alloc_id();
+            spv.emit_op(61 /* OpLoad */, {vin.type, raw, vin.var});
+            v.spv_id = shape_stage_input(raw, vin, v.type_id);
+            if (v.spv_id == 0) {
+                MLR_LOGW("AIR2SPV", "%s: patch attribute(%u) type '%s' not handled: reads as 0", fn.name.c_str(), pm.location_idx,
+                         pm.type_name.c_str());
+                v.spv_id = spv.const_null(spv_t);
+            }
+        // MLR_MENDS_END
         } else if (pm.semantic == "air.patch_control_point_input" && tess_eval) {
             // Opaque: only MTL_CONTROL_POINT_FN reads it (call_patch_control_point).
             v.spv_id = spv.const_null(spv_t);

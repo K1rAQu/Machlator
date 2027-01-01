@@ -369,6 +369,7 @@ struct MlrMTLRenderPassDescriptor : objc::ObjcObject {
     // primitive). 0 / 1 = one layer.
     uint64_t rt_array_length = 0;
     uint64_t raster_samples = 0;  // defaultRasterSampleCount: of a pass without attachments
+    objc::ObjcObject* samples = nullptr;  // sampleBufferAttachments (counters::Attachments), made when asked for
 };
 
 using darwin::placement::CompileCores;  // where a compile thread runs (darwin/thread_placement_logic.hpp)

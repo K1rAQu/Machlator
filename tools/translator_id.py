@@ -39,8 +39,8 @@ from pathlib import Path
 
 METAL = Path(__file__).resolve().parents[1] / "runtime" / "graphics" / "metal"
 # Parts of the runtime without its name. Nothing they make is stored: how large draws are cut, and vertex functions rewritten
-# for merged draws, anew in every run.
-RUNTIME_ONLY = ("indexed_draw_split.hpp", "spirv_draw_merge.cpp", "spirv_draw_merge.hpp")
+# for merged draws, or so that they read a small picture at the place of the screen, anew in every run.
+RUNTIME_ONLY = ("indexed_draw_split.hpp", "spirv_draw_merge.cpp", "spirv_draw_merge.hpp", "spirv_screen_reads.hpp")
 
 
 def split_marked(text: bytes, name: str, what: str) -> tuple[bytes, bytes]:

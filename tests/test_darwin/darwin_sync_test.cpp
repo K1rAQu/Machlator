@@ -23,6 +23,7 @@
 // No program for Intel here: what darwin_threads.cpp asks of runtime/x86/guest.cpp, answered for an arm64 one.
 namespace machlator::x86 {
 std::atomic<Guest> g_guest{Guest::kArm64};
+void use_stack(std::uintptr_t, std::size_t) {}
 namespace detail {
 const void* guest_callable(const void* fn, const char*) { return fn; }
 }  // namespace detail

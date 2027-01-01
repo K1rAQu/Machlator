@@ -2210,6 +2210,42 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
             }
             return new_text(std::string(buf, static_cast<size_t>(n)));
         });
+        // The same under the names of before Mac OS X 10.5, which macOS had up to 10.15 and older ones for 32-bit programs to the
+        // end: no error comes back, and a handler is asked only when something is in the way, which answers no here. Hearts of
+        // Iron III takes a file it cannot remove for a disk it cannot write to and ends itself (2027-01-01).
+        AM(fm, "removeFileAtPath:handler:", +[](void* self, SEL, void* path, void*) -> bool {
+            return fw_msg<bool>(self, "removeItemAtPath:error:", path, static_cast<void**>(nullptr));
+        });
+        AM(fm, "copyPath:toPath:handler:", +[](void*, SEL, void* from, void* to, void*) -> bool { return copy_item(from, to, nullptr); });
+        AM(fm, "movePath:toPath:handler:", +[](void*, SEL, void* from, void* to, void*) -> bool { return move_item(from, to, nullptr); });
+        AM(fm, "linkPath:toPath:handler:", +[](void*, SEL, void* from, void* to, void*) -> bool { return copy_item(from, to, nullptr); });
+        AM(fm, "createDirectoryAtPath:attributes:", +[](void* self, SEL, void* path, void* attributes) -> bool {
+            return fw_msg<bool>(self, "createDirectoryAtPath:withIntermediateDirectories:attributes:error:", path, false, attributes,
+                                static_cast<void**>(nullptr));
+        });
+        AM(fm, "directoryContentsAtPath:", +[](void* self, SEL, void* path) -> void* {
+            return fw_msg(self, "contentsOfDirectoryAtPath:error:", path, static_cast<void**>(nullptr));
+        });
+        AM(fm, "fileAttributesAtPath:traverseLink:", +[](void* self, SEL, void* path, bool traverse) -> void* {
+            std::error_code ec;
+            if (const std::string at = host_of(path); traverse && std::filesystem::is_symlink(at, ec)) {
+                const std::filesystem::path file = std::filesystem::canonical(at, ec);  // nothing is known of a link that leads nowhere
+                return ec ? nullptr : file_attributes(file.string());
+            }
+            return fw_msg(self, "attributesOfItemAtPath:error:", path, static_cast<void**>(nullptr));
+        });
+        AM(fm, "changeFileAttributes:atPath:", +[](void* self, SEL, void* attributes, void* path) -> bool {
+            return fw_msg<bool>(self, "setAttributes:ofItemAtPath:error:", attributes, path, static_cast<void**>(nullptr));
+        });
+        AM(fm, "fileSystemAttributesAtPath:", +[](void* self, SEL, void* path) -> void* {
+            return fw_msg(self, "attributesOfFileSystemForPath:error:", path, static_cast<void**>(nullptr));
+        });
+        AM(fm, "createSymbolicLinkAtPath:pathContent:", +[](void* self, SEL, void* path, void* target) -> bool {
+            return fw_msg<bool>(self, "createSymbolicLinkAtPath:withDestinationPath:error:", path, target, static_cast<void**>(nullptr));
+        });
+        AM(fm, "pathContentOfSymbolicLinkAtPath:", +[](void* self, SEL, void* path) -> void* {
+            return fw_msg(self, "destinationOfSymbolicLinkAtPath:error:", path, static_cast<void**>(nullptr));
+        });
         AM(fm, "isDeletableFileAtPath:", +[](void*, SEL, void* path) -> bool {
             return ::access(parent_of(host_of(path)).c_str(), W_OK) == 0;
         });

@@ -148,10 +148,100 @@ const VertexInputState* intern_vertex_input(VertexInputState&& vi) {
     return slot.get();
 }
 
+// MTLAttributeFormat / MTLVertexFormat (the same numbers) for a shader that reads the element itself: how many components, their
+// encoding and packing, as metal_shaders.hpp kStageInSpecBase has them. components 0: a format not read so.
+struct AttributeCode {
+    uint32_t components = 0, kind = 0, packed = 0;
+};
+AttributeCode attribute_code(uint64_t format) {
+    struct Run { uint32_t first, last, n0, kind; };  // first and last format of a run, the first one's component count, encoding
+    static constexpr Run kRuns[] = {
+        {1, 3, 2, 5},    {4, 6, 2, 6},    {7, 9, 2, 3},    {10, 12, 2, 4},  // UChar / Char / normalized
+        {13, 15, 2, 9},  {16, 18, 2, 10}, {19, 21, 2, 7},  {22, 24, 2, 8},  // UShort / Short / normalized
+        {25, 27, 2, 11}, {28, 31, 1, 0},  {32, 35, 1, 2},  {36, 39, 1, 1},  // Half, Float, Int, UInt
+        {45, 45, 1, 5},  {46, 46, 1, 6},  {47, 47, 1, 3},  {48, 48, 1, 4},  // one component
+        {49, 49, 1, 9},  {50, 50, 1, 10}, {51, 51, 1, 7},  {52, 52, 1, 8},  {53, 53, 1, 11},
+    };
+    for (const Run& r : kRuns) {
+        if (format >= r.first && format <= r.last) return {r.n0 + static_cast<uint32_t>(format - r.first), r.kind, 0};
+    }
+    if (format >= 40 && format <= 42) {  // Int1010102Normalized, UInt1010102Normalized, UChar4Normalized_BGRA
+        return {4, 3, format == 41 ? 1u : format == 40 ? 2u : 3u};
+    }
+    return {};
+}
+
+// The Locations of a post-tessellation vertex function that are attributes of the whole patch: from its Metal source, or, of a
+// compiled function, those whose buffer steps per patch.
+uint32_t patch_attribute_mask(const MlrMTLVertexDescriptor* vd, const MlrMTLFunction* vs) {
+    if (!vs || vs->isa != g_cls_function || vs->tess_domain == 0) return 0;
+    uint32_t mask = 0;
+    for (const StageInAttr& a : vs->meta.stage_in_attrs) {
+        if (a.role == 2 && a.location < 32) mask |= 1u << a.location;
+    }
+    if (vs->meta.stage_in_attrs.empty() && vd && vd->isa == g_cls_vtx_desc && vd->attrs && vd->layouts) {
+        for (uint32_t loc = 0; loc < kMtlMaxVertexSlots && loc < 32; ++loc) {
+            const MlrMTLVertexAttributeDesc* a = vd->attrs->items[loc];
+            if (!a || a->format == 0 || a->buffer_index >= kMtlMaxVertexSlots) continue;
+            const MlrMTLVertexBufferLayoutDesc* l = vd->layouts->items[a->buffer_index];
+            if (l && l->step_function == 3) mask |= 1u << loc;
+        }
+    }
+    return mask & vs->vertex_input_mask;
+}
+
+// What the control stage needs of them (metal_tess.hpp). The lists are shared and live forever, as vertex input states do.
+const TessPatchAttributes* patch_attributes(const MlrMTLVertexDescriptor* vd, const MlrMTLFunction* vs, uint32_t mask) {
+    if (mask == 0) return nullptr;
+    if (vd && (vd->isa != g_cls_vtx_desc || !vd->attrs || !vd->layouts)) vd = nullptr;
+    TessPatchAttributes list;
+    std::string text;
+    for (uint32_t loc = 0; loc < 32; ++loc) {
+        if (!(mask & (1u << loc))) continue;
+        TessPatchAttribute p;
+        p.location = static_cast<uint8_t>(loc);
+        const MlrMTLVertexAttributeDesc* a = vd && loc < kMtlMaxVertexSlots ? vd->attrs->items[loc] : nullptr;
+        const AttributeCode code = a ? attribute_code(a->format) : AttributeCode{};
+        char msg[224];
+        if (code.components == 0 || a->buffer_index >= kMtlMaxVertexSlots) {
+            std::snprintf(msg, sizeof(msg), "patch attribute %u of %s: format %llu, buffer %llu: it reads zeros", loc, vs->meta.name.c_str(),
+                          static_cast<unsigned long long>(a ? a->format : 0), static_cast<unsigned long long>(a ? a->buffer_index : 0));
+            log_vertex_input_once(msg);
+        } else {
+            const MlrMTLVertexBufferLayoutDesc* const l = vd->layouts->items[a->buffer_index];
+            const uint64_t step = l ? l->step_function : 3;
+            p.buffer = static_cast<uint8_t>(a->buffer_index);
+            p.components = static_cast<uint8_t>(code.components);
+            p.kind = static_cast<uint8_t>(code.kind);
+            p.packed = static_cast<uint8_t>(code.packed);
+            p.offset = static_cast<uint32_t>(a->offset);
+            p.stride = l && l->stride != UINT64_MAX ? static_cast<uint32_t>(l->stride) : 0;
+            p.constant = step == 0;
+            if (step != 0 && step != 3) {
+                std::snprintf(msg, sizeof(msg), "patch attribute %u of %s: MTLVertexStepFunction %llu, read per patch", loc, vs->meta.name.c_str(),
+                              static_cast<unsigned long long>(step));
+                log_vertex_input_once(msg);
+            }
+        }
+        list.push_back(p);
+        char key[96];
+        std::snprintf(key, sizeof(key), "%u.%u.%u.%u.%u.%u.%u.%u,", p.location, p.buffer, p.components, p.kind, p.packed, p.constant ? 1u : 0u,
+                      p.offset, p.stride);
+        text += key;
+    }
+    static std::mutex mtx;
+    static std::unordered_map<std::string, std::unique_ptr<TessPatchAttributes>> table;
+    std::lock_guard lock(mtx);
+    auto& slot = table[text];
+    if (!slot) slot = std::make_unique<TessPatchAttributes>(std::move(list));
+    return slot.get();
+}
+
 // Vertex input state for `vs` reading [[attribute(n)]] through descriptor `vd`. nullptr when the shader reads
 // no stage-in attributes. Locations the descriptor leaves out read zeros from kZeroVertexBinding (logged).
-const VertexInputState* build_vertex_input(const MlrMTLVertexDescriptor* vd, const MlrMTLFunction* vs) {
-    if (!vs || !vs->vertex_input_mask) return nullptr;
+// `of_patch`: Locations that are not fetched for each vertex (patch_attribute_mask).
+const VertexInputState* build_vertex_input(const MlrMTLVertexDescriptor* vd, const MlrMTLFunction* vs, uint32_t of_patch = 0) {
+    if (!vs || !(vs->vertex_input_mask & ~of_patch)) return nullptr;
     if (vd && (vd->isa != g_cls_vtx_desc || !vd->attrs || !vd->layouts)) vd = nullptr;
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(g_vk->physical_device(), &props);
@@ -163,7 +253,7 @@ const VertexInputState* build_vertex_input(const MlrMTLVertexDescriptor* vd, con
     bool need_zero = false;
     for (uint32_t loc = 0; loc < 32; ++loc) {
         const uint32_t bit = 1u << loc;
-        if (!(vs->vertex_input_mask & bit)) continue;
+        if (!(vs->vertex_input_mask & ~of_patch & bit)) continue;
         const bool is_int = (vs->vertex_input_int_mask & bit) != 0;
         const bool is_sint = (vs->vertex_input_sint_mask & bit) != 0;
         const MlrMTLVertexAttributeDesc* a = (vd && loc < kMtlMaxVertexSlots) ? vd->attrs->items[loc] : nullptr;
@@ -412,7 +502,7 @@ MlrMTLFunction* known_function(const MetallibFunction& f, uint64_t key) {
     FunctionRecord r;
     if (!g_fn_index.find(key, air_hash_of(f), f.bitcode.size(), r) || r.id_size == 0 ||
         r.id_size > VK_MAX_SHADER_MODULE_IDENTIFIER_SIZE_EXT || gpu_fault_denied(f) || relaxed_precision_applies(f) ||
-        sg_fence_drop_applies(f) || !psolib_has_fn(key) || shader_audit_enabled()) {
+        sg_fence_drop_applies(f) || screen_size_reads_apply(f.name) || !psolib_has_fn(key) || shader_audit_enabled()) {
         return nullptr;
     }
     auto* fn = objc::make_object<MlrMTLFunction>(g_cls_function);
@@ -747,6 +837,7 @@ void rpdesc_dtor(objc::ObjcObject* o) {
     auto* d = static_cast<MlrMTLRenderPassDescriptor*>(o);
     if (d->visibility_buffer) objc::release_object(static_cast<objc::ObjcObject*>(d->visibility_buffer));
     d->visibility_buffer = nullptr;
+    if (d->samples) objc::release_object(std::exchange(d->samples, nullptr));
     if (d->color_attachments) {
         for (auto* a : d->color_attachments->atts) objc::release_object(a);
         objc::release_object(d->color_attachments);

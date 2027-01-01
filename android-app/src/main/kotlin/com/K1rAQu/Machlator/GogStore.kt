@@ -253,6 +253,10 @@ object GogStore {
         return StoreListing.state(c?.result, c?.wrapper.orEmpty(), c?.evidence.orEmpty(), false, failures.containsKey(g.id), MachO.intelRuns, MachO.runs32)
     }
 
+    /** Which code its program has ([StoreListing.code]). */
+    fun codeOf(g: GogSession.Game): StoreListing.Code? =
+        verified[g.id]?.let { StoreListing.code(it.result, it.wrapper, it.evidence, false) }
+
     private fun installable(g: GogSession.Game): GogSession.Installable = session.installable(g, games.mapTo(HashSet()) { it.id })
 
     /**

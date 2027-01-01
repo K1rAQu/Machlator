@@ -1,25 +1,8 @@
 // Carbon's event loop, Apple events and the last names of CoreFoundation and libSystem that programs written over the
 // system's C layer ask for (included by core_foundation_more.inl, inside its namespaces). Sleeping Dogs, 2026-12-30.
 
-// ---- the event loop of a program that turns it itself. An event of Carbon's is an NSEvent here, and sending it to the
-// dispatcher is -[NSApplication sendEvent:], where a Mac's dispatcher takes it too.
+// ---- the event loop of a program that turns it itself; its events are in carbon_events.inl
 void* the_application() { return msg(objc::lookup_class("NSApplication"), "sharedApplication"); }
-
-int32_t receive_next_event(uint64_t kinds, const void*, double timeout, uint8_t take, void** event) {
-    constexpr int32_t kTimedOut = -9875;  // eventLoopTimedOutErr
-    if (event) *event = nullptr;
-    const double wait = timeout < 0 ? 3600.0 : timeout;  // kEventDurationForever: the caller asks again
-    if (!on_main_thread() || kinds) {  // events of some kinds only: none is known by Carbon's numbers here
-        if (wait > 0) run_in_mode(kDefaultMode, wait, true);
-        return kTimedOut;
-    }
-    void* const until = wait > 0 ? msg(objc::lookup_class("NSDate"), "dateWithTimeIntervalSinceNow:", wait) : nullptr;
-    void* const next = msg(the_application(), "nextEventMatchingMask:untilDate:inMode:dequeue:", ~uint64_t{0}, until,
-                           static_cast<void*>(nullptr), take != 0);
-    if (!next) return kTimedOut;
-    if (event) *event = kept(next);
-    return 0;
-}
 
 // EventLoopTimer: seconds from now, and between two calls (0: once); kEventDurationForever is a negative number.
 double event_time(double from_now) { return cf_absolute_now() + (from_now < 0 ? 1.0e10 : from_now); }
@@ -48,16 +31,9 @@ int32_t mouse_position(uint32_t, void*, Point* out) {  // from the screen's uppe
 
 void register_event_loop(auto& reg) {
     const char* const carbon = "Carbon";
-    reg(carbon, "_ReceiveNextEvent", &receive_next_event);
     reg(carbon, "_RetainEvent", +[](void* event) -> void* { return kept(event); });
     reg(carbon, "_ReleaseEvent", +[](void* event) {
         if (event) objc::release_object(static_cast<objc::ObjcObject*>(event));
-    });
-    reg(carbon, "_GetEventTime", +[](void* event) -> double { return event ? msg<double>(event, "timestamp") : 0.0; });
-    reg(carbon, "_SendEventToEventTarget", +[](void* event, void*) -> int32_t {
-        if (!event) return -50;
-        msg<void>(the_application(), "sendEvent:", event);
-        return 0;
     });
     reg(carbon, "_GetMainEventLoop", +[]() -> void* { return g_main_rl; });
     reg(carbon, "_GetCurrentEventLoop", +[]() -> void* { return current_run_loop(); });
@@ -73,7 +49,6 @@ void register_event_loop(auto& reg) {
         compat_cf_runloop_timer_set_next(timer, event_time(from_now));
         return 0;
     });
-    reg(carbon, "_HIGetMousePosition", &mouse_position);
 }
 
 // ---- Apple events: a value with its kind. None is sent, there is no other program.
@@ -133,6 +108,12 @@ constexpr struct {
                   {"utf-16be", 1201, 0x10000100},   {"utf-16", 0, 0x0100},          {"utf-32", 0, 0x0c000100},      {"macintosh", 10000, 0},
                   {"shift_jis", 932, 0x0420},       {"gbk", 936, 0x0421},           {"euc-kr", 949, 0x0422},        {"big5", 950, 0x0423}};
 
+// The same as NSStringEncoding counts them: the old ones by small numbers, the others with the highest bit set.
+constexpr struct {
+    uint32_t cf, ns;
+} kNsEncodings[] = {{0x0600, 1}, {0x0B01, 2}, {0x0920, 3}, {0x08000100, 4}, {0x0201, 5}, {0x0420, 8}, {0x0202, 9}, {0x0100, 10},
+                    {0x0502, 11}, {0x0500, 12}, {0x0503, 13}, {0x0504, 14}, {0x0501, 15}, {0x0820, 21}, {0, 30}};
+
 void register_names(auto& reg) {
     const char* const cf = "CoreFoundation";
     const char* const cs = "CoreServices";
@@ -155,6 +136,52 @@ void register_names(auto& reg) {
             if (page && e.page == page) return e.encoding;
         }
         return kNoEncoding;
+    });
+    reg(cf, "_CFStringConvertEncodingToIANACharSetName", +[](uint32_t encoding) -> void* {
+        static std::map<uint32_t, void*> s_names;
+        static std::mutex s_mtx;
+        for (const auto& e : kEncodings) {
+            if (e.encoding != encoding) continue;
+            std::lock_guard lock(s_mtx);
+            void*& name = s_names[encoding];
+            if (!name) name = cf_make_string(e.iana);
+            return name;
+        }
+        return nullptr;
+    });
+    reg(cf, "_CFStringConvertEncodingToWindowsCodepage", +[](uint32_t encoding) -> uint32_t {
+        for (const auto& e : kEncodings) {
+            if (e.page && e.encoding == encoding) return e.page;
+        }
+        return kNoEncoding;
+    });
+    reg(cf, "_CFStringConvertEncodingToNSStringEncoding", +[](uint32_t encoding) -> uint64_t {
+        for (const auto& e : kNsEncodings) {
+            if (e.cf == encoding) return e.ns;
+        }
+        return 0x80000000u | encoding;
+    });
+    reg(cf, "_CFStringConvertNSStringEncodingToEncoding", +[](uint64_t encoding) -> uint32_t {
+        for (const auto& e : kNsEncodings) {
+            if (e.ns == encoding) return e.cf;
+        }
+        return encoding & 0x80000000u ? static_cast<uint32_t>(encoding) & 0x7fffffffu : kNoEncoding;
+    });
+    // A file at once, as programs of 2005 read and write their settings. Its properties are not said.
+    constexpr int32_t kNotThere = -12, kNotAllowed = -13;  // kCFURLResourceNotFoundError, kCFURLResourceAccessViolationError
+    reg(cf, "_CFURLCreateDataAndPropertiesFromResource", +[](void*, void* url, void** data, void** properties, void*, int32_t* error) -> bool {
+        void* const read = url ? KEPT(msg(objc::lookup_class("NSData"), "dataWithContentsOfURL:", url)) : nullptr;
+        if (data) *data = read;
+        else if (read) objc::release_object(static_cast<objc::ObjcObject*>(read));
+        if (properties) *properties = nullptr;
+        if (error) *error = read ? 0 : kNotThere;
+        return read != nullptr;
+    });
+    reg(cf, "_CFURLWriteDataAndPropertiesToResource", +[](void* url, void* data, void*, int32_t* error) -> bool {
+        objc::AutoreleasePoolScope pool;
+        const bool written = url && (!data || msg<bool>(data, "writeToURL:atomically:", url, true));
+        if (error) *error = written ? 0 : kNotAllowed;
+        return written;
     });
     reg(cf, "_CFAttributedStringCreate", +[](void*, const void* s, const void* attributes) -> void* {
         return s ? msg(msg(objc::lookup_class("NSAttributedString"), "alloc"), "initWithString:attributes:", s, attributes) : nullptr;

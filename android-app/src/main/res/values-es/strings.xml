@@ -165,7 +165,7 @@
     <string name="intel32_store_mark">32 bits, para Mac con Intel antiguos: código traducido, experimental</string>
     <string name="intel32_switch">Juegos de 32 bits (experimental)</string>
     <string name="intel32_switch_note">Muestra e inicia también juegos antiguos que solo tienen código de 32 bits para Mac con Intel. Los Mac nuevos tampoco los ejecutan. Esta función es nueva: muchos todavía no arrancarán.</string>
-    <string name="intel32_verdict">32 bits, experimental</string>
+    <string name="code_native">Nativo</string>
     <string name="list_part_intel32">32 bits, para Mac con Intel antiguos, experimental</string>
     <string name="store_program_32_bit_off">Comprobado ahora mismo: el archivo de la tienda %1$s es un programa antiguo de 32 bits (%2$s). Estos juegos están desactivados: Configuración → Juegos para Mac con Intel → Juegos de 32 bits.</string>
     <string name="switch_x86_32_log">Escribe en el registro qué funciones de macOS pide un juego de 32 bits y cuáles no obtiene. Para un juego que no arranca.</string>
@@ -200,7 +200,6 @@
     <string name="intel_task_system">Funciones del sistema</string>
     <string name="intel_task_unpacking">Descompresión de datos</string>
     <string name="intel_task_vectors">Vectores y matrices</string>
-    <string name="intel_verdict">Intel, experimental</string>
     <string name="nfru_files_are_in_components">Instalar los archivos de NFRU en Componentes</string>
     <string name="nfru_in_short">NFRU (prueba): como FSR 3.1, pero el fotograma lo compone una pequeña red neuronal de Arm en la NPU del teléfono. Necesita el escalador MetalFX en el juego, y la red y los archivos NPU en Componentes.</string>
     <string name="nfru_needs_its_files">NFRU necesita su red y los archivos NPU, instalados en el lanzador (Componentes) antes de que comience el juego</string>

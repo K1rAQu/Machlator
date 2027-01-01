@@ -9,8 +9,13 @@
 // GLSL that Apple's compiler takes and Mesa's does not. A shader's output declared with a value,
 //     out vec4 v[2] = vec4[2](vec4(0.0), vec4(0.0));
 // is refused by Mesa ("cannot initialize vertex shader output"), and the game then draws nothing with that program. The
-// value goes to the start of main() instead, which is when a global's value is given anyway. Used by gl_entry.cpp and
-// tests/test_gl_frames; no OpenGL in here.
+// value goes to the start of main() instead, which is when a global's value is given anyway.
+//     #version 410 core
+//     out vec4 vControlPoint[][3];
+// is refused too: arrays of arrays came with GLSL 4.30, and a Mac, whose OpenGL ends at 4.1, takes them all the same.
+// Tessellation shaders are full of them, one array for the patch's points and one for what each has. Mesa has an
+// extension for it, which the source then asks for.
+// Used by gl_entry.cpp and tests/test_gl_frames; no OpenGL in here.
 namespace machlator::gfx::gl {
 
 namespace shader_source_detail {
@@ -153,6 +158,46 @@ inline std::string outputs_set_in_main(std::string_view source) {
     }
     out.append(source.substr(done));
     return out;
+}
+
+// The source with the extension for arrays of arrays asked for, or an empty string where it has none (or asks by itself).
+// An element of a matrix in an array, m[1][2], looks the same and gets the line as well: it changes nothing there.
+inline std::string arrays_of_arrays_allowed(std::string_view source) {
+    using namespace shader_source_detail;
+    if (source.find(']') == std::string_view::npos || source.find("arrays_of_arrays") != std::string_view::npos) return {};
+    // #version comes first in a source, after nothing but spaces and comments; the line goes behind it.
+    size_t at = 0;
+    for (;;) {
+        at = source.find_first_not_of(" \t\r\n", at);
+        if (at == std::string_view::npos) return {};
+        if (source.compare(at, 2, "//") == 0) at = source.find('\n', at);
+        else if (source.compare(at, 2, "/*") == 0) at = source.find("*/", at + 2);
+        else break;
+        if (at == std::string_view::npos) return {};
+        at += source[at] == '*' ? 2 : 0;
+    }
+    if (source[at] != '#') return {};
+    at = source.find_first_not_of(" \t", at + 1);
+    if (at == std::string_view::npos || source.compare(at, 7, "version") != 0) return {};
+    at = source.find_first_not_of(" \t", at + 7);
+    int version = 0;
+    for (; at < source.size() && source[at] >= '0' && source[at] <= '9' && version < 1000; ++at) version = version * 10 + source[at] - '0';
+    at = source.find('\n', at);
+    if (version >= 430 || at == std::string_view::npos) return {};
+
+    // a[2][3], and vec4[3] a[2]: after a ']', perhaps a name, then a '['.
+    const std::string code = code_only(source);
+    for (size_t i = code.find(']'); i != std::string::npos; i = code.find(']', i + 1)) {
+        size_t n = code.find_first_not_of(" \t\r\n", i + 1);
+        while (n != std::string::npos && n < code.size() && is_word(code[n])) ++n;
+        if (n != std::string::npos) n = code.find_first_not_of(" \t\r\n", n);
+        if (n == std::string::npos || code[n] != '[') continue;
+        std::string out(source.substr(0, at + 1));
+        out += "#extension GL_ARB_arrays_of_arrays : enable\n";
+        out.append(source.substr(at + 1));
+        return out;
+    }
+    return {};
 }
 
 }  // namespace machlator::gfx::gl

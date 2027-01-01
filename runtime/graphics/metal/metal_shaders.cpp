@@ -34,6 +34,9 @@
 #include "constexpr_sampler.hpp"
 #include "msl_to_air.hpp"
 #include "spirv_relaxed.hpp"
+// MLR_MENDS_BEGIN
+#include "spirv_screen_reads.hpp"
+// MLR_MENDS_END
 
 namespace machlator::gfx::metal {
 namespace {
@@ -1214,7 +1217,9 @@ constexpr uint32_t kFallbackStub = 1u, kWordsElsewhere = 2u, kFromSource = 4u;  
 // MLR_MENDS_BEGIN
 // Goes up when the translator learns to take functions it refused, while the others come out as before (and its number, which
 // would empty the whole cache, stays): what is on the disk as a stub is then tried again. In the upper half of a stub's flags.
-constexpr uint32_t kRefusedForm = 1u;  // 0.6.90: texel reads of texture buffers from Metal 4's compiler, atomics of texels
+// 1: 0.6.90, texel reads of texture buffers from Metal 4's compiler, atomics of texels. 2: 0.6.93, attributes of the whole patch.
+// 3: 0.6.95, a threadgroup variable with a constant behind it. 4: 0.6.98, samplers written in a function without constexpr.
+constexpr uint32_t kRefusedForm = 4u;
 
 // MLR_MENDS_END
 struct DiskCacheHeader {
@@ -2131,6 +2136,22 @@ void note_subgroup_use(const MetallibFunction& fn, const std::vector<uint32_t>& 
 bool shader_audit_enabled();
 void report_translation_warnings(const MetallibFunction& fn, const std::vector<uint32_t>& spirv);
 
+// MLR_MENDS_BEGIN
+// The kernels a game's profile names read the small depth at the place of the screen (spirv_screen_reads.hpp). True: changed.
+static bool mend_screen_size_reads(const MetallibFunction& fn, std::vector<uint32_t>& spirv) {
+    if (fn.stage != ShaderStage::Compute || !screen_size_reads_apply(fn.name)) return false;
+    const uint32_t reads = scale_screen_size_reads(spirv, screen_size_reads().screen_word);
+    if (reads == 0) {
+        MLR_LOGW(kTag, "cs:%s (%s) was to read its picture at the place of the screen, but has another form: left as it is",
+                 shader_hash_hex(fn, 6).c_str(), fn.name.c_str());
+        return false;
+    }
+    MLR_LOGI(kTag, "cs:%s (%s): %u reads at the place of the screen, whatever the size of the picture",
+             shader_hash_hex(fn, 6).c_str(), fn.name.c_str(), reads);
+    return true;
+}
+
+// MLR_MENDS_END
 bool translate_air_to_spirv(
     const MetallibFunction& fn,
     std::vector<uint32_t>& out_spirv,
@@ -2186,6 +2207,9 @@ bool translate_air_to_spirv(
                 maybe_relax_precision(fn, out_spirv);  // P3 experiment; the cache keeps the unrelaxed module
                 info.post_processed = out_spirv.size() != words_before;  // every relaxed result adds an OpDecorate
                 if (maybe_drop_subgroup_shared_fences(fn, out_spirv)) info.post_processed = true;
+                // MLR_MENDS_BEGIN
+                if (mend_screen_size_reads(fn, out_spirv)) info.post_processed = true;
+                // MLR_MENDS_END
             }
             return true;
         }
@@ -2201,6 +2225,9 @@ bool translate_air_to_spirv(
         maybe_relax_precision(fn, out_spirv);
         info.post_processed = out_spirv.size() != words_before;
         if (maybe_drop_subgroup_shared_fences(fn, out_spirv)) info.post_processed = true;
+        // MLR_MENDS_BEGIN
+        if (mend_screen_size_reads(fn, out_spirv)) info.post_processed = true;
+        // MLR_MENDS_END
     }
     return true;
 }

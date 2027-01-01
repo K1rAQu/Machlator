@@ -1144,7 +1144,7 @@ int m32_cross(struct OcerzVM *vm, OcerzCPU *cpu, M32Export *e)
         return m32_objc_guest_throw(cpu, m32_objc_to_guest(exc));
     }
     m32_save_errno(cpu);
-    if (e->gl_ptr == M32_GL_BIND || e->gl_ptr == M32_GL_BIND_VAO)
+    if (e->gl_ptr >= M32_GL_BIND)
         m32_gl_bound(e->gl_ptr, m32_rd((uint32_t)cpu->gpr[OCERZ_RSP] + 4), m32_rd((uint32_t)cpu->gpr[OCERZ_RSP] + 8));
     static int log_gl = -1, log_nan = -1, log_stat = -1;
     if (log_gl < 0) {

@@ -635,7 +635,29 @@ static void test_property_lists(const std::string& dir) {
     CHECK(msg<bool>(cls("NSPropertyListSerialization"), "propertyList:isValidForFormat:", reg, uint64_t{200}));
     CHECK_TEXT(write_list(msg(cls("NSNull"), "null"), 100), "<error>");
     CHECK_TEXT(write_list(reg, 1), "<error>");
-    for (const std::string& bad : {std::string(), std::string("hello"), std::string("<plist><dict><key>a</key></dict></plist>"), std::string("<plist><dict><string>a</string></dict></plist>"),
+    // The text form of NeXTSTEP, which macOS reads and does not write, and a .strings file.
+    void* old = read_list("// settings\n{ Width = 1920; \"full screen\" = YES; /* more */ sizes = (1, \"2 x\", (), { a = b; }, ); "
+                          "raw = <0fBD 77>; 'one' = \"\\U00e9\\\"\\n\\101\\Ud83d\\Ude00\"; path = /usr/lib-1.0_$; }\n", 0, &format);
+    CHECK(old && format == 1 && fw::cf_kind_of(old) == fw::CfKind::kDictionary && msg<uint64_t>(old, "count") == 6);
+    if (old) {
+        const auto at = [&](const char* k) { return msg(old, "objectForKey:", str(k)); };
+        CHECK(msg<int>(at("Width"), "intValue") == 1920);
+        CHECK_TEXT(text(at("full screen")), "YES");
+        CHECK(msg<uint64_t>(at("sizes"), "count") == 4);
+        CHECK_TEXT(text(msg(at("sizes"), "objectAtIndex:", uint64_t{1})), "2 x");
+        CHECK_TEXT(text(msg(msg(at("sizes"), "lastObject"), "objectForKey:", str("a"))), "b");
+        CHECK(msg<size_t>(at("raw"), "length") == 3 && msg<const uint8_t*>(at("raw"), "bytes")[1] == 0xBD);
+        CHECK_TEXT(text(at("one")), "\xC3\xA9\"\nA\xF0\x9F\x98\x80");
+        CHECK_TEXT(text(at("path")), "/usr/lib-1.0_$");
+    }
+    void* strings = read_list("\xEF\xBB\xBF/* menu */\n\"play\" = \"Play\";\nquit;\n", 0, &format);
+    CHECK(strings && format == 1 && msg<uint64_t>(strings, "count") == 2);
+    CHECK_TEXT(text(msg(strings, "objectForKey:", str("play"))), "Play");
+    CHECK_TEXT(text(msg(strings, "objectForKey:", str("quit"))), "quit");
+    CHECK_TEXT(text(read_list("hello", 0, &format)), "hello");
+    for (const std::string& bad : {std::string(), std::string("hello there"), std::string("{ a = 1 }"), std::string("{ a = ; }"), std::string("(1 2)"), std::string("(1, 2"),
+                                   std::string("{ a = \"x; }"), std::string("{ a = <0f1>; }"), std::string("{ a = 1; } b"), std::string("a = 1; }"), std::string("\x01"),
+                                   std::string(600, '('), std::string("<plist><dict><key>a</key></dict></plist>"), std::string("<plist><dict><string>a</string></dict></plist>"),
                                    std::string("<plist><array><string>a</array></plist>"), std::string("<plist><integer>x</integer></plist>"), std::string("<plist><what/></plist>"),
                                    std::string("<plist><string>&nope;</string></plist>"), std::string("<plist><array><true/>"), xml.substr(0, xml.size() / 2), bin.substr(0, bin.size() / 2)}) {
         void* error = nullptr;

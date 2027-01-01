@@ -4506,6 +4506,12 @@ void set_ao_tile(bool on) {
     if (on) MLR_LOGI(kTag, "MACHLATOR_AO_TILE: cs:600416aa9a98 runs in 8x8 groups instead of 16x16");
 }
 
+void set_screen_size_reads(const std::vector<std::string>& functions, uint32_t screen_offset) {
+    screen_size_reads() = {functions, screen_offset / 4};
+    MLR_LOGI(kTag, "%zu kernels read their picture at the place of the screen, whatever its size (asked for by the game's profile)",
+             functions.size());
+}
+
 void set_split_pass(const SplitPass& pass) {
     const char* v = std::getenv("MACHLATOR_SPLIT_PASS");
     const bool off = v && *v == '0';

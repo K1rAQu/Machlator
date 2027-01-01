@@ -420,6 +420,35 @@ void give_back(Swapchain* sc, uint32_t idx) {
     sc->cv.notify_all();
 }
 
+// Commands for a submission that is there for its semaphores: a barrier, recorded once and submitted again and again. Turnip on a
+// phone's own kernel driver drops the wait of a submission without commands (kgsl_queue_submit: it only hands the wait on to the
+// semaphores the submission signals), so what came after it did not wait: the copy to the screen could read an image OpenGL
+// had not drawn yet and showed what was in it before, the picture of three frames ago.
+VkCommandBuffer commands_that_wait() {
+    static const VkCommandBuffer s_cmd = [] {
+        VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pi.queueFamilyIndex = g_vk->graphics_queue_family();
+        VkCommandPool pool = VK_NULL_HANDLE;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        if (vkCreateCommandPool(g_vk->device(), &pi, nullptr, &pool) != VK_SUCCESS) return cmd;
+        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        if (vkAllocateCommandBuffers(g_vk->device(), &ai, &cmd) != VK_SUCCESS) return VkCommandBuffer{VK_NULL_HANDLE};
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+        vkBeginCommandBuffer(cmd, &bi);
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0,
+                             nullptr);
+        return vkEndCommandBuffer(cmd) == VK_SUCCESS ? cmd : VkCommandBuffer{VK_NULL_HANDLE};
+    }();
+    return s_cmd;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL queue_present(VkQueue, const VkPresentInfoKHR* pi) {
     if (!pi) return VK_ERROR_INITIALIZATION_FAILED;
     VkResult all = VK_SUCCESS;
@@ -430,6 +459,9 @@ VKAPI_ATTR VkResult VKAPI_CALL queue_present(VkQueue, const VkPresentInfoKHR* pi
         si.waitSemaphoreCount = pi->waitSemaphoreCount;
         si.pWaitSemaphores = pi->pWaitSemaphores;
         si.pWaitDstStageMask = stages.data();
+        const VkCommandBuffer cmd = commands_that_wait();
+        si.commandBufferCount = cmd ? 1 : 0;
+        si.pCommandBuffers = &cmd;
         std::lock_guard qlock(g_vk->queue_mutex());
         all = vkQueueSubmit(g_vk->graphics_queue(), 1, &si, VK_NULL_HANDLE);
     }

@@ -212,6 +212,9 @@ ObjcClass* find_class_for_program(const char* name);
 ObjcClass* lookup_class(const char* name);
 // Classes of the game's images whose own instance methods include `sel` (not inherited), in name order.
 std::vector<ObjcClass*> game_classes_implementing(const char* sel);
+// A class of the program: of one of its images, or one it made itself (objc_allocateClassPair). All classes of a 32-bit Mac
+// program are of the second kind: its translator makes a class here for each of them.
+inline bool class_of_program(const ObjcClass* c) { return c && (c->from_game || c->made_by_program); }
 SEL register_selector(const char* name);
 // Whether anything loaded so far names this selector (a program's code that sends it has it in its list).
 bool selector_known(std::string_view name);

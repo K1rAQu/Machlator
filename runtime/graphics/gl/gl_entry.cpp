@@ -244,7 +244,10 @@ void init_egl() {
          load_gl(e.DeleteFramebuffers, "glDeleteFramebuffers") && load_gl(e.BindFramebuffer, "glBindFramebuffer") &&
          load_gl(e.FramebufferTexture2D, "glFramebufferTexture2D") &&
          load_gl(e.CheckFramebufferStatus, "glCheckFramebufferStatus") && load_gl(e.ReadBuffer, "glReadBuffer") &&
-         load_gl(e.BlitFramebuffer, "glBlitFramebuffer") &&
+         load_gl(e.BlitFramebuffer, "glBlitFramebuffer") && load_gl(e.GenRenderbuffers, "glGenRenderbuffers") &&
+         load_gl(e.DeleteRenderbuffers, "glDeleteRenderbuffers") && load_gl(e.BindRenderbuffer, "glBindRenderbuffer") &&
+         load_gl(e.RenderbufferStorage, "glRenderbufferStorage") &&
+         load_gl(e.FramebufferRenderbuffer, "glFramebufferRenderbuffer") &&
          load_gl(e.EGLImageTargetTexture2DOES, "glEGLImageTargetTexture2DOES") && load_gl(e.Finish, "glFinish") &&
          load_gl(e.Flush, "glFlush") && load_gl(e.GetString, "glGetString");
     e.GetStringi = reinterpret_cast<decltype(e.GetStringi)>(e.GetProcAddress("glGetStringi"));  // GL 3.0
@@ -412,7 +415,13 @@ std::string mac_source(GLsizei count, const char* const* strings, const GLint* l
         MLR_LOGI(kTag, "The game's GLSL gives outputs their values where they are declared, which only Apple's compiler "
                  "takes: they are set in main() instead (logged once)");
     }
-    return changed;
+    std::string nested = arrays_of_arrays_allowed(changed.empty() ? std::string_view(whole) : std::string_view(changed));
+    static std::atomic<bool> s_nested_told{false};
+    if (!nested.empty() && !s_nested_told.exchange(true)) {
+        MLR_LOGI(kTag, "The game's GLSL has arrays of arrays, which Apple's compiler takes without being asked: "
+                 "GL_ARB_arrays_of_arrays is enabled for such sources (logged once)");
+    }
+    return nested.empty() ? changed : nested;
 }
 
 // Also as glShaderSourceARB: its GLhandleARB is a pointer on macOS, the same register with the number in its low half.
@@ -480,7 +489,52 @@ void mac_glGetIntegerv(GLenum name, GLint* data) {
             return;
         }
     }
+    if (name == GL_DRAW_FRAMEBUFFER_BINDING || name == GL_READ_FRAMEBUFFER_BINDING) follow_framebuffer();
     if (const Egl* e = egl()) e->GetIntegerv(name, data);
+}
+
+// Framebuffer objects of a context that two threads use (follow_framebuffer). `kExt`: the function of the same name with EXT.
+template <bool kExt>
+void mac_glBindFramebuffer(GLenum target, GLuint name) {
+    static const auto host = reinterpret_cast<void (*)(GLenum, GLuint)>(gl_proc(kExt ? "glBindFramebufferEXT" : "glBindFramebuffer"));
+    if (target != GL_FRAMEBUFFER) follow_framebuffer();
+    host(target, name);
+    framebuffer_bound(target, name);
+}
+template <bool kExt>
+void mac_glDeleteFramebuffers(GLsizei n, const GLuint* names) {
+    static const auto host =
+        reinterpret_cast<void (*)(GLsizei, const GLuint*)>(gl_proc(kExt ? "glDeleteFramebuffersEXT" : "glDeleteFramebuffers"));
+    follow_framebuffer();
+    host(n, names);
+    framebuffers_deleted(n, names);
+}
+void mac_glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
+    static const auto host = reinterpret_cast<void (*)(GLint, GLint, GLsizei, GLsizei)>(gl_proc("glViewport"));
+    follow_framebuffer();
+    host(x, y, width, height);
+    viewport_set(x, y, width, height);
+}
+// The first calls of a frame, or of what is drawn into an object: they find the binding as it is to be.
+template <size_t kWhich, typename F>
+struct Following;
+template <size_t kWhich, typename R, typename... A>
+struct Following<kWhich, R(A...)> {
+    static inline R (*host)(A...) = nullptr;
+    static R call(A... a) {
+        follow_framebuffer();
+        return host(a...);
+    }
+    static void* take(void* fn) {
+        host = reinterpret_cast<R (*)(A...)>(fn);
+        return reinterpret_cast<void*>(&call);
+    }
+};
+void* binding_entry(std::string_view name, void* host) {
+    if (name == "glClear") return Following<0, void(GLbitfield)>::take(host);
+    if (name == "glCheckFramebufferStatus") return Following<1, GLenum(GLenum)>::take(host);
+    if (name == "glCheckFramebufferStatusEXT") return Following<2, GLenum(GLenum)>::take(host);
+    return host;
 }
 
 }  // namespace
@@ -691,8 +745,14 @@ void* resolve_for_arm64(const GlEntry* entry, const std::string& lib_base) {
     if (name == "glGetProgramiv") return reinterpret_cast<void*>(&mac_glGetStatus<Asked::kProgram>);
     if (name == "glGetObjectParameterivARB") return reinterpret_cast<void*>(&mac_glGetStatus<Asked::kEither>);
     if (name == "glDeleteTextures") return surface_texture_delete_entry(host);
+    if (name == "glViewport") return reinterpret_cast<void*>(&mac_glViewport);
+    if (name == "glBindFramebuffer") return reinterpret_cast<void*>(&mac_glBindFramebuffer<false>);
+    if (name == "glBindFramebufferEXT") return reinterpret_cast<void*>(&mac_glBindFramebuffer<true>);
+    if (name == "glDeleteFramebuffers") return reinterpret_cast<void*>(&mac_glDeleteFramebuffers<false>);
+    if (name == "glDeleteFramebuffersEXT") return reinterpret_cast<void*>(&mac_glDeleteFramebuffers<true>);
     host = frame_shot_entry(name, host);  // draws, clears and copies: one function more on their way
     host = answer_entry(name, host);      // and those a program waits at
+    host = binding_entry(name, host);
     if (entry->bind == GlBind::kDirect) return host;
     std::lock_guard lock(g_resolve_mtx);
     if (!g_gl_thunk_targets[entry->index]) MLR_LOGI(kTag, "%s: bound through a calling-convention thunk", entry->name);

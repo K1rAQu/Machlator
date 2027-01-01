@@ -16,7 +16,7 @@ namespace machlator::gfx::metal::msl {
 
 bool is_builtin_type_name(std::string_view n) {
     static const auto kNames = [] {
-        std::set<std::string> s{"void",        "sampler",      "texture1d",  "texture2d",     "texture3d",
+        std::set<std::string> s{"void",        "sampler",      "texture1d",  "texture2d",     "texture3d", "texture1d_array",
                                 "texturecube", "texture2d_ms", "depth2d",    "depth2d_array", "depthcube",
                                 "texture2d_array", "texturecube_array", "depthcube_array", "texture_buffer",
                                 "depth2d_ms", "texture2d_ms_array",
@@ -1381,6 +1381,23 @@ private:
         prog_.functions.push_back(std::move(f));
     }
 
+    // MLR_MENDS_BEGIN
+    // The other spellings of `constexpr sampler s(filter::linear)`: `sampler s {filter::linear}` (Feral's shaders, 0.6.98), `sampler
+    // s(filter::linear)`, `sampler s = sampler(filter::linear)`, `constexpr sampler s`. A sampler made in a function has nothing but
+    // such words, which are known here; one that stands for another sampler (`sampler s = t`) is left alone and refused later.
+    static void as_sampler_states(TypeRef& type, Declarator& d) {
+        if (d.init && d.init->kind == Expr::InitList) {
+            d.ctor_args.assign(d.init->kids.begin(), d.init->kids.end());
+        } else if (d.init && d.init->kind == Expr::Call && !d.init->kids.empty() && d.init->kids[0]->kind == Expr::Ident &&
+                   d.init->kids[0]->name == "sampler") {
+            d.ctor_args.assign(d.init->kids.begin() + 1, d.init->kids.end());
+        } else if (d.init || (!d.has_ctor && !type.is_constexpr)) {
+            return;
+        }
+        d.init = {};
+        d.has_ctor = type.is_constexpr = true;
+    }
+    // MLR_MENDS_END
     void parse_declarators(Stmt& st) {
         for (;;) {
             Declarator d;
@@ -1403,6 +1420,9 @@ private:
             } else if (is("{")) {
                 d.init = init_list();
             }
+            // MLR_MENDS_BEGIN
+            if (st.type.name == "sampler" && !st.type.is_ptr && !st.type.is_ref && d.bounds.empty()) as_sampler_states(st.type, d);
+            // MLR_MENDS_END
             st.decls.push_back(std::move(d));
             if (!accept(",")) break;
         }

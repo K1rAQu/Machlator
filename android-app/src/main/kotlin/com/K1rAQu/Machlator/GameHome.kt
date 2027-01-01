@@ -172,7 +172,7 @@ class GameHome(private val activity: Activity, private val ui: UiKit, private va
             corner(ui.glassButton(Icon.MORE, str(R.string.actions_with, game.name)) { host.menu() }, Gravity.END)
         }
         val (verdict, color) = game.verdictText()
-        val about = listOf(verdict, game.sourceName().ifEmpty { game.engine }, GameSizes.get(activity, game).let { if (it > 0) sizeText(it) else "" })
+        val about = listOf(verdict, game.code?.let { codeName(it) }.orEmpty(), game.sourceName().ifEmpty { game.engine }, GameSizes.get(activity, game).let { if (it > 0) sizeText(it) else "" })
         return LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             addView(art, LinearLayout.LayoutParams(match, height))

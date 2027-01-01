@@ -122,6 +122,11 @@ void log_window(double secs, uint64_t frames);
 namespace surface_pictures {  // metal_runtime_surface_picture.inl
 void drop(MlrMTLCommandBuffer* cb);
 }
+namespace counters {  // metal_runtime_counters.inl
+void on_commit(const MlrMTLCommandBuffer* cb, uint64_t seq);
+void dropped(const MlrMTLCommandBuffer* cb);
+void on_done(uint64_t seq, int64_t done_ns);
+}  // namespace counters
 // The objects `cb` kept alive in its own table (adopt_cb_transient) lose that reference: the GPU is done with the command
 // buffer, or it was never committed.
 void cb_release_kept(MlrMTLCommandBuffer* cb) {
@@ -180,6 +185,7 @@ void cmd_buffer_dtor(objc::ObjcObject* o) {
     if (cb->bg3) bg3fx::drop(cb);
     enqueue_order::forget(cb);
     mirrors::dropped(cb);
+    counters::dropped(cb);
     host_read_drop(cb);  // before the keeps below go: never committed, its copies for the CPU never happen
     vis_check_on_complete(cb, false);  // uncommitted: the slots were never written
     args_release_refs(cb);
@@ -1001,6 +1007,7 @@ void completion_thread_main() {
             dt.ns.store(done_ns, std::memory_order_relaxed);
             dt.seq.store(pc.seq, std::memory_order_release);
         }
+        counters::on_done(pc.seq, done_ns);
         mirrors::on_done(pc.seq);  // before anything says that the GPU is done
         std::vector<LateSignal> late_signals;
         bool wanted = false;

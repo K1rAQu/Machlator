@@ -3,6 +3,7 @@
 #include "function_index.hpp"
 #include "spirv_relaxed.hpp"
 #include "metal_tess.hpp"
+#include "metal_runtime_patch_points.hpp"
 #include "constexpr_sampler.hpp"
 #include "metal_runtime_draw_trail.hpp"
 #include "indexed_draw_split.hpp"
@@ -25,6 +26,7 @@
 #include "metal_runtime_fault_point.hpp"
 #include "metal_runtime_fetch_order.hpp"
 #include "metal_runtime_gpu_pauses.hpp"
+#include "metal_runtime_gpu_ticks.hpp"
 #include "metal_runtime_event_order.hpp"
 #include "metal_runtime_queue_ahead.hpp"
 #include "metal_runtime_fair_groups.hpp"
@@ -85,6 +87,7 @@
 #include "heap_reserve.hpp"
 #include "heat_hold.hpp"
 #include "spirv_draw_merge.hpp"
+#include "spirv_screen_reads.hpp"
 #include "split_pass.hpp"
 #include "metal_runtime_vis_join.hpp"
 #include "vis_slots.hpp"
@@ -325,6 +328,9 @@ vk::VkContext* g_vk = nullptr;
 
 // Mesh pipelines without VK_EXT_mesh_shader, as compute work in front of the pass: metal_runtime_mesh_fallback.inl
 #include "metal_runtime_mesh_fallback.inl"
+
+// The GPU's timestamps for a program that asks for counters: metal_runtime_counters.inl
+#include "metal_runtime_counters.inl"
 
 // Render passes and the render command encoder: metal_runtime_rec_render_encoder.inl
 #include "metal_runtime_rec_render_encoder.inl"
@@ -695,6 +701,7 @@ void get_perf_stats(MetalPerfStats& out) {
     out.fps_x10 = g_fps_x10.load(std::memory_order_relaxed);
     out.draws_per_sec = g_draws_per_sec.load(std::memory_order_relaxed);
     out.last_present_ns = g_last_present_ns.load(std::memory_order_relaxed);
+    out.black_since_ns = flash_probe::g_black_since.load(std::memory_order_relaxed);
     out.surface_lost = g_surface_lost.load(std::memory_order_relaxed);
     if (out.surface_lost) {
         std::lock_guard lock(g_surface_mtx);
@@ -1197,6 +1204,13 @@ void keep_honest_nan() {
 }
 void compile_shaders_ahead(bool on) { g_shaders_ahead_on.store(on, std::memory_order_relaxed); }
 void set_usual_thread_group(uint32_t x, uint32_t y, uint32_t z) { g_group_sizes.set_unsaid({x, y, z}); }
+void set_thread_groups(const std::vector<ThreadGroupOf>& kernels) {
+    std::unordered_map<std::string, GroupSize> sizes;
+    for (const ThreadGroupOf& k : kernels) sizes[k.function] = {k.x, k.y, k.z};
+    MLR_LOGI(kTag, "The program's own table tells the thread groups of %zu kernels: the large ones are built as they are made",
+             sizes.size());
+    g_group_sizes.set_named(std::move(sizes));
+}
 void set_library_stand_in(LibraryStandIn ask) { g_library_stand_in = ask; }
 
 }  // namespace machlator::gfx::metal

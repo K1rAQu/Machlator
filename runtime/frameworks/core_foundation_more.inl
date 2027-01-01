@@ -352,6 +352,13 @@ void register_containers(auto& reg) {
     reg(cf, "_CFArrayRemoveAllValues", +[](void* a) {
         if (a) msg<void>(a, "removeAllObjects");
     });
+    reg(cf, "_CFArrayCreateMutableCopy", +[](void*, long, const void* from) -> void* { return from ? msg(from, "mutableCopy") : nullptr; });
+    reg(cf, "_CFArraySetValueAtIndex", +[](void* a, long at, const void* value) {
+        const long n = a ? msg<long>(a, "count") : 0;
+        if (!a || at < 0 || at > n) return;
+        if (at == n) msg<void>(a, "addObject:", value);
+        else msg<void>(a, "replaceObjectAtIndex:withObject:", at, value);
+    });
 }
 
 void register_dates(auto& reg) {

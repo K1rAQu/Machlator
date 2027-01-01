@@ -45,6 +45,9 @@ struct MetalPerfStats {
     uint32_t fps_x10 = 0;
     uint32_t draws_per_sec = 0;
     int64_t last_present_ns = 0;       // steady_clock time of the last present (0 = none yet)
+    // MLR_MENDS_BEGIN
+    int64_t black_since_ns = 0;        // ... from when on the pictures shown are black; 0 = they are not, or nobody looks (flash_probe)
+    // MLR_MENDS_END
     bool surface_lost = false;         // app in the background: no presents expected
     bool surface_back = false;         // ... and back, the new surface waits for the game's next drawable request
     bool compiling_pipeline = false;   // some thread is inside vkCreate*Pipelines right now
@@ -479,6 +482,21 @@ struct SplitPass {
 };
 void set_split_pass(const SplitPass& pass);
 
+// MLR_MENDS_BEGIN
+// For a game's profile, before the game runs: kernels whose names begin like this run over the whole screen and read a picture
+// texel by texel that may be smaller than it, the depth after an upscale; they get the texel at the same place of the screen
+// (spirv_screen_reads.hpp). `screen_offset`: where in the kernel's constants the screen's width and height lie, two floats.
+void set_screen_size_reads(const std::vector<std::string>& functions, uint32_t screen_offset);
+
+// For a game's profile, before the game runs: the thread groups of its kernels by the function's name, from a table the program
+// brings. Its large kernels are then compiled in the background when the game makes them, not at their first dispatch.
+struct ThreadGroupOf {
+    std::string function;
+    uint32_t x = 0, y = 0, z = 0;
+};
+void set_thread_groups(const std::vector<ThreadGroupOf>& kernels);
+
+// MLR_MENDS_END
 // For a game's profile, before the game runs: what -[MTLDevice recommendedMaxWorkingSetSize] answers, instead of the 3/8 of
 // the memory the game sees (3 GiB at most) every other game gets. For a game that only picks a budget from it, and whose
 // smallest budget is for less than any Mac has.

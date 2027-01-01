@@ -1,13 +1,15 @@
 // CommonCrypto digests (libSystem's CC_MD4 / CC_MD5 / CC_SHA1 / CC_SHA224 / CC_SHA256 / CC_SHA384 / CC_SHA512, the
 // one-shot forms and Init / Update / Final). Written here from the published algorithms (RFC 1320, RFC 1321,
-// FIPS 180-4); tests: tests/test_darwin. The context is the caller's CC_*_CTX: our state is kept inside it and
-// fits the size Apple's header gives it (MD4 / MD5 92 bytes, SHA1 96, SHA256 104, SHA512 208).
+// FIPS 180-4); tests: tests/test_darwin. The context is the caller's CC_*_CTX, field by field as Apple's header has it: a
+// program may look inside. Resident Evil 2 makes the checksum of a DXBC shader that way, which is no MD5: it ends the last
+// block itself and reads the four words of the state from the context (its validChecksum refused every shader).
 //
 // First needed by Control (0.1.67 log 174258: every one of them unresolved).
 
 #include "darwin_commoncrypto.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 
 #if defined(__aarch64__)
@@ -33,12 +35,21 @@ inline void put_be32(uint8_t* p, uint32_t v) { for (int i = 0; i < 4; ++i) p[i] 
 inline void put_be64(uint8_t* p, uint64_t v) { for (int i = 0; i < 8; ++i) p[i] = uint8_t(v >> (56 - 8 * i)); }
 
 // --- MD4 / MD5 -------------------------------------------------------------------------------------------------------
-struct Md {  // 88 bytes
-    uint64_t total;
-    uint32_t h[4];
+// What the hashes here share: the bit count, in one half below the other, and the bytes taken from it.
+inline uint64_t bits_of(const uint32_t* n) { return uint64_t{n[1]} << 32 | n[0]; }
+inline void count_in(uint32_t* n, size_t bytes) {
+    const uint64_t bits = bits_of(n) + uint64_t{bytes} * 8;
+    n[0] = static_cast<uint32_t>(bits);
+    n[1] = static_cast<uint32_t>(bits >> 32);
+}
+
+struct Md {  // CC_MD4_CTX, CC_MD5_CTX
+    uint32_t h[4];   // A, B, C, D
+    uint32_t n[2];   // Nl, Nh
     uint8_t buf[64];
+    uint32_t used;   // num
 };
-static_assert(sizeof(Md) <= 92);
+static_assert(sizeof(Md) == 92 && offsetof(Md, buf) == 24);
 
 void md4_block(uint32_t* h, const uint8_t* p) {
     uint32_t x[16];
@@ -99,13 +110,14 @@ void md5_block(uint32_t* h, const uint8_t* p) {
 }
 
 void md_init(Md* s) {
-    s->total = 0;
+    s->n[0] = s->n[1] = s->used = 0;
     s->h[0] = 0x67452301; s->h[1] = 0xefcdab89; s->h[2] = 0x98badcfe; s->h[3] = 0x10325476;
 }
 template <void (*Block)(uint32_t*, const uint8_t*)>
 void md_update(Md* s, const uint8_t* p, size_t n) {
-    size_t used = s->total % 64;
-    s->total += n;
+    size_t used = bits_of(s->n) / 8 % 64;
+    count_in(s->n, n);
+    s->used = (used + n) % 64;
     if (used) {
         const size_t take = std::min(n, 64 - used);
         std::memcpy(s->buf + used, p, take);
@@ -118,9 +130,9 @@ void md_update(Md* s, const uint8_t* p, size_t n) {
 }
 template <void (*Block)(uint32_t*, const uint8_t*)>
 void md_final(Md* s, uint8_t* out) {
-    const uint64_t bits = s->total * 8;
+    const uint64_t bits = bits_of(s->n);
     static const uint8_t pad[64] = {0x80};
-    const size_t used = s->total % 64;
+    const size_t used = bits / 8 % 64;
     md_update<Block>(s, pad, used < 56 ? 56 - used : 120 - used);
     uint8_t len[8];
     for (int i = 0; i < 8; ++i) len[i] = uint8_t(bits >> (8 * i));
@@ -129,12 +141,13 @@ void md_final(Md* s, uint8_t* out) {
 }
 
 // --- SHA-1 -----------------------------------------------------------------------------------------------------------
-struct Sha1 {  // 92 bytes
-    uint64_t total;
-    uint32_t h[5];
+struct Sha1 {  // CC_SHA1_CTX
+    uint32_t h[5];   // h0 - h4
+    uint32_t n[2];   // Nl, Nh
     uint8_t buf[64];
+    uint32_t used;   // num
 };
-static_assert(sizeof(Sha1) <= 96);
+static_assert(sizeof(Sha1) == 96 && offsetof(Sha1, buf) == 28);
 
 void sha1_block(uint32_t* h, const uint8_t* p) {
     uint32_t w[80];
@@ -154,12 +167,12 @@ void sha1_block(uint32_t* h, const uint8_t* p) {
 }
 
 // --- SHA-256 / SHA-224 -----------------------------------------------------------------------------------------------
-struct Sha256 {  // 104 bytes: exactly CC_SHA256_CTX
-    uint64_t total;
-    uint32_t h[8];
+struct Sha256 {  // CC_SHA256_CTX: no field for the bytes in the buffer
+    uint32_t n[2];   // count
+    uint32_t h[8];   // hash
     uint8_t buf[64];
 };
-static_assert(sizeof(Sha256) <= 104);
+static_assert(sizeof(Sha256) == 104 && offsetof(Sha256, buf) == 40);
 
 constexpr uint32_t kSha256[64] = {
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -207,8 +220,9 @@ void sha1_blocks(uint32_t* h, const uint8_t* p, size_t blocks) {
 // One update / final for the 64-byte-block, big-endian-length hashes (SHA-1, SHA-256).
 template <typename S, void (*Blocks)(uint32_t*, const uint8_t*, size_t)>
 void be_update(S* s, const uint8_t* p, size_t n) {
-    size_t used = s->total % 64;
-    s->total += n;
+    size_t used = bits_of(s->n) / 8 % 64;
+    count_in(s->n, n);
+    if constexpr (requires { s->used; }) s->used = (used + n) % 64;
     if (used) {
         const size_t take = std::min(n, 64 - used);
         std::memcpy(s->buf + used, p, take);
@@ -225,9 +239,9 @@ void be_update(S* s, const uint8_t* p, size_t n) {
 }
 template <typename S, void (*Blocks)(uint32_t*, const uint8_t*, size_t)>
 void be_final(S* s, uint8_t* out, int words) {
-    const uint64_t bits = s->total * 8;
+    const uint64_t bits = bits_of(s->n);
     static const uint8_t pad[64] = {0x80};
-    const size_t used = s->total % 64;
+    const size_t used = bits / 8 % 64;
     be_update<S, Blocks>(s, pad, used < 56 ? 56 - used : 120 - used);
     uint8_t len[8];
     put_be64(len, bits);
@@ -236,12 +250,12 @@ void be_final(S* s, uint8_t* out, int words) {
 }
 
 // --- SHA-512 / SHA-384 -----------------------------------------------------------------------------------------------
-struct Sha512 {  // 200 bytes (CC_SHA512_CTX: 208)
-    uint64_t total;
-    uint64_t h[8];
+struct Sha512 {  // CC_SHA512_CTX
+    uint64_t n[2];   // count: bits; the upper half stays 0 here
+    uint64_t h[8];   // hash
     uint8_t buf[128];
 };
-static_assert(sizeof(Sha512) <= 208);
+static_assert(sizeof(Sha512) == 208 && offsetof(Sha512, buf) == 80);
 
 void sha512_block(uint64_t* h, const uint8_t* p) {
     static const uint64_t K[80] = {
@@ -281,8 +295,8 @@ void sha512_block(uint64_t* h, const uint8_t* p) {
 }
 
 void s512_update(Sha512* s, const uint8_t* p, size_t n) {
-    size_t used = s->total % 128;
-    s->total += n;
+    size_t used = s->n[0] / 8 % 128;
+    s->n[0] += uint64_t{n} * 8;
     if (used) {
         const size_t take = std::min(n, 128 - used);
         std::memcpy(s->buf + used, p, take);
@@ -294,9 +308,9 @@ void s512_update(Sha512* s, const uint8_t* p, size_t n) {
     std::memcpy(s->buf, p, n);
 }
 void s512_final(Sha512* s, uint8_t* out, int words) {
-    const uint64_t bits = s->total * 8;
+    const uint64_t bits = s->n[0];
     static const uint8_t pad[128] = {0x80};
-    const size_t used = s->total % 128;
+    const size_t used = bits / 8 % 128;
     s512_update(s, pad, used < 112 ? 112 - used : 240 - used);
     uint8_t len[16] = {};
     put_be64(len + 8, bits);  // a 128-bit length; inputs here stay below 2^64 bits
@@ -319,7 +333,7 @@ uint8_t* md5(const void* d, uint32_t n, uint8_t* md) { Md s; md_init(&s); md_upd
 
 int sha1_init(void* c) {
     auto* s = static_cast<Sha1*>(c);
-    s->total = 0;
+    s->n[0] = s->n[1] = s->used = 0;
     static const uint32_t iv[5] = {0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0};
     std::memcpy(s->h, iv, sizeof(iv));
     return 1;
@@ -330,14 +344,14 @@ uint8_t* sha1(const void* d, uint32_t n, uint8_t* md) { Sha1 s; sha1_init(&s); s
 
 int sha256_init(void* c) {
     auto* s = static_cast<Sha256*>(c);
-    s->total = 0;
+    s->n[0] = s->n[1] = 0;
     static const uint32_t iv[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
     std::memcpy(s->h, iv, sizeof(iv));
     return 1;
 }
 int sha224_init(void* c) {
     auto* s = static_cast<Sha256*>(c);
-    s->total = 0;
+    s->n[0] = s->n[1] = 0;
     static const uint32_t iv[8] = {0xc1059ed8, 0x367cd507, 0x3070dd17, 0xf70e5939, 0xffc00b31, 0x68581511, 0x64f98fa7, 0xbefa4fa4};
     std::memcpy(s->h, iv, sizeof(iv));
     return 1;
@@ -350,7 +364,7 @@ uint8_t* sha224(const void* d, uint32_t n, uint8_t* md) { Sha256 s; sha224_init(
 
 int sha512_init(void* c) {
     auto* s = static_cast<Sha512*>(c);
-    s->total = 0;
+    s->n[0] = s->n[1] = 0;
     static const uint64_t iv[8] = {0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
                                    0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL, 0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL};
     std::memcpy(s->h, iv, sizeof(iv));
@@ -358,7 +372,7 @@ int sha512_init(void* c) {
 }
 int sha384_init(void* c) {
     auto* s = static_cast<Sha512*>(c);
-    s->total = 0;
+    s->n[0] = s->n[1] = 0;
     static const uint64_t iv[8] = {0xcbbb9d5dc1059ed8ULL, 0x629a292a367cd507ULL, 0x9159015a3070dd17ULL, 0x152fecd8f70e5939ULL,
                                    0x67332667ffc00b31ULL, 0x8eb44a8768581511ULL, 0xdb0c2e0d64f98fa7ULL, 0x47b5481dbefa4fa4ULL};
     std::memcpy(s->h, iv, sizeof(iv));

@@ -59,6 +59,7 @@ void enqueue(MlrCAMetalDrawable* d) {
 }
 }  // namespace drawable_present_worker
 
+void offer_gpu_counters(bool on) { counters::g_on.store(on, std::memory_order_release); }
 void present_from_own_thread(bool on) { limit_at_present::g_on.store(on, std::memory_order_relaxed); }
 
 void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* vk_ctx) {
@@ -134,7 +135,9 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_device, "supportsRenderDynamicLibraries", ::machlator::x86::host_fn(&dev_ret_false));
     objc::register_method(g_cls_device, "supportsFunctionPointers", ::machlator::x86::host_fn(&dev_ret_false));
     objc::register_method(g_cls_device, "supportsPrimitiveMotionBlur", ::machlator::x86::host_fn(&dev_ret_false));
-    objc::register_method(g_cls_device, "supportsCounterSampling:", ::machlator::x86::host_fn(&dev_ret_false));
+    objc::register_method(g_cls_device, "supportsCounterSampling:", ::machlator::x86::host_fn(+[](void*, objc::SEL, uint64_t point) -> bool {
+        return point == 0 /* MTLCounterSamplingPointAtStageBoundary */ && counters::offered();
+    }));
     objc::register_method(g_cls_device, "supportsVertexAmplificationCount:", ::machlator::x86::host_fn(&dev_ret_false));
     objc::register_method(g_cls_device, "supportsTextureSampleCount:", ::machlator::x86::host_fn(&dev_supports_sample_count));
     objc::register_method(g_cls_device, "minimumLinearTextureAlignmentForPixelFormat:", ::machlator::x86::host_fn(&dev_min_align));
@@ -240,6 +243,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         };
         struct BlitEncoder : objc::ObjcObject {
             MlrMTLCommandBuffer* cmd_buf = nullptr;
+            counters::Ends* sample_ends = nullptr;
         };
         struct StencilDesc : objc::ObjcObject {
             uint64_t stencil_cmp = 7;
@@ -897,6 +901,12 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             }
             return adopt_cb_transient(cb, b);
         }
+        static void* cb_blit_encoder_desc(MlrMTLCommandBuffer* cb, objc::SEL s, counters::BlitPassDesc* d) {
+            counters::Ends* const ends = d && d->samples ? counters::encoder_begins(cb, d->samples) : nullptr;
+            auto* const b = static_cast<BlitEncoder*>(cb_blit_encoder(cb, s));
+            if (ends) b->sample_ends = ends;
+            return b;
+        }
         static void* dev_new_depth_stencil(MlrMTLDevice* dev, objc::SEL, DepthStencilDesc* dsd) {
             auto* s = static_cast<DepthStencilState*>(objc::alloc_object(cls_ds_state(), sizeof(DepthStencilState)));
             new (&s->label) std::string(dsd ? dsd->label : "");
@@ -922,28 +932,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             for (uint32_t loc = 0; loc < kStageInLocations; ++loc) {
                 auto* a = static_cast<StageAttrDesc*>(d->attributes->items[loc]);
                 if (!a || a->format == 0) continue;
-                // (first format of a run, its component count, encoding): metal_shaders.hpp kStageInSpecBase.
-                struct Run { uint32_t first, last, n0, kind; };
-                static constexpr Run kRuns[] = {
-                    {1, 3, 2, 5},    {4, 6, 2, 6},    {7, 9, 2, 3},    {10, 12, 2, 4},  // UChar / Char / normalized
-                    {13, 15, 2, 9},  {16, 18, 2, 10}, {19, 21, 2, 7},  {22, 24, 2, 8},  // UShort / Short / normalized
-                    {25, 27, 2, 11}, {28, 31, 1, 0},  {32, 35, 1, 2},  {36, 39, 1, 1},  // Half, Float, Int, UInt
-                    {45, 45, 1, 5},  {46, 46, 1, 6},  {47, 47, 1, 3},  {48, 48, 1, 4},  // one component
-                    {49, 49, 1, 9},  {50, 50, 1, 10}, {51, 51, 1, 7},  {52, 52, 1, 8},  {53, 53, 1, 11},
-                };
-                uint32_t n = 0, kind = 0;
-                for (const Run& r : kRuns) {
-                    if (a->format >= r.first && a->format <= r.last) {
-                        n = r.n0 + static_cast<uint32_t>(a->format - r.first);
-                        kind = r.kind;
-                    }
-                }
-                uint32_t packed = 0;  // kStageInPackedShift
-                if (a->format >= 40 && a->format <= 42) {  // Int1010102Normalized, UInt1010102Normalized, UChar4Normalized_BGRA
-                    n = 4;
-                    kind = 3;
-                    packed = a->format == 41 ? 1 : a->format == 40 ? 2 : 3;
-                }
+                const auto [n, kind, packed] = attribute_code(a->format);
                 if (n == 0) {
                     MLR_LOGW(kTag, "compute stage-in attribute %u of %s: MTLAttributeFormat %llu not translated (reads "
                              "0,0,0,1)", loc, fn_name_or(fn, "?"), static_cast<unsigned long long>(a->format));
@@ -1752,6 +1741,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         uint32_t index = 0;
         uint32_t data_type = 0;
         bool patch_cp = false;  // a control-point field of a post-tessellation vertex function (stageInputAttributes)
+        bool patch = false;     // ... or an attribute of the whole patch
         void* ns_name = nullptr;  // owned NSString from air.arg_name (nullptr -> fallback "attribute<n>")
     };
     static objc::ObjcClass* cls_vattr = objc::register_class("MlrMTLVertexAttribute", nsobj, sizeof(VertexAttribute));
@@ -1770,15 +1760,15 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(cls_vattr, "attributeIndex", ::machlator::x86::host_fn(+[](VertexAttribute* a, objc::SEL) -> uint64_t { return a ? a->index : 0; }));
     objc::register_method(cls_vattr, "attributeType", ::machlator::x86::host_fn(+[](VertexAttribute* a, objc::SEL) -> uint64_t { return a ? a->data_type : 0; }));
     objc::register_method(cls_vattr, "isActive", ::machlator::x86::host_fn(+[](VertexAttribute*, objc::SEL) -> bool { return true; }));
-    objc::register_method(cls_vattr, "isPatchData", ::machlator::x86::host_fn(+[](VertexAttribute*, objc::SEL) -> bool { return false; }));
+    objc::register_method(cls_vattr, "isPatchData", ::machlator::x86::host_fn(+[](VertexAttribute* a, objc::SEL) -> bool { return a && a->patch; }));
     objc::register_method(cls_vattr, "isPatchControlPointData", ::machlator::x86::host_fn(+[](VertexAttribute* a, objc::SEL) -> bool { return a && a->patch_cp; }));
     // -stageInputAttributes of a post-tessellation vertex function: its control-point fields in the struct's order,
     // each with its own MTLDataType and isPatchControlPointData. Unity (UnityPlayer 6000.3.19 + 0x11f2740) builds the
     // pipeline's vertex descriptor from this list alone: format from the type, offset = the running offset aligned to
     // the type's size rounded up to a power of two, step function per patch control point -- the layout of the
     // struct its hull kernel writes. The types come from the MSL source (MetallibFunction::stage_in_attrs); a function
-    // from a compiled metallib has only its Location mask and reports Float4 / Int4 / UInt4 (logged). Per-patch
-    // fields (isPatchData) are not listed: the MSL compiler takes no post-tessellation function that has them.
+    // from a compiled metallib has only its Location mask and reports Float4 / Int4 / UInt4 (logged). The attributes of
+    // the whole patch (isPatchData) come after them.
     // A plain vertex function answers as vertexAttributes does; the other stages answer nil.
     // Both lists are made once and kept by the function (MlrMTLFunction::keep_list); the array owns its attributes.
     objc::register_method(g_cls_function, "stageInputAttributes", ::machlator::x86::host_fn(+[](MlrMTLFunction* f, objc::SEL) -> void* {
@@ -1788,18 +1778,19 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         if (!arr_cls) return nullptr;
         void* arr = objc::mlr_objc_msgSend(arr_cls, objc::register_selector("new"));
         if (!arr) return nullptr;
-        auto add = [&](uint32_t loc, uint32_t type, bool cp) {
+        auto add = [&](uint32_t loc, uint32_t type, bool cp, bool patch = false) {
             auto* a = static_cast<VertexAttribute*>(objc::alloc_object(cls_vattr, sizeof(VertexAttribute)));
             a->index = loc;
             a->data_type = type;
             a->patch_cp = cp;
+            a->patch = patch;
             objc::mlr_objc_msgSend(arr, objc::register_selector("addObject:"), a);
             objc::release_object(a);
         };
         const bool tess = f->tess_domain != 0;
         const bool typed = tess && !f->meta.stage_in_attrs.empty();
         if (typed) {
-            for (const StageInAttr& s : f->meta.stage_in_attrs) add(s.location, s.data_type, s.role == 1);
+            for (const StageInAttr& s : f->meta.stage_in_attrs) add(s.location, s.data_type, s.role == 1, s.role == 2);
         } else {
             for (uint32_t loc = 0; loc < 32; ++loc) {
                 const uint32_t bit = 1u << loc;
@@ -2065,6 +2056,9 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_rp_desc, "rasterizationRateMap", ::machlator::x86::host_fn(+[](MlrMTLRenderPassDescriptor*, objc::SEL) -> void* { return nullptr; }));
     objc::register_method(g_cls_rp_desc, "setDefaultRasterSampleCount:",::machlator::x86::host_fn(+[](MlrMTLRenderPassDescriptor* d, objc::SEL, uint64_t n) { if (d) d->raster_samples = n; }));
     objc::register_method(g_cls_rp_desc, "defaultRasterSampleCount", ::machlator::x86::host_fn(+[](MlrMTLRenderPassDescriptor* d, objc::SEL) -> uint64_t { return d ? d->raster_samples : 0; }));
+    objc::register_method(g_cls_rp_desc, "sampleBufferAttachments", ::machlator::x86::host_fn(+[](MlrMTLRenderPassDescriptor* d, objc::SEL) -> void* {
+        return d ? counters::attachments_of(d->samples) : nullptr;
+    }));
     objc::register_method(g_cls_rp_desc, "setRenderTargetArrayLength:", ::machlator::x86::host_fn(+[](MlrMTLRenderPassDescriptor* d, objc::SEL, uint64_t n) { if (d) d->rt_array_length = n; }));
     objc::register_method(g_cls_rp_desc, "renderTargetArrayLength", ::machlator::x86::host_fn(+[](MlrMTLRenderPassDescriptor* d, objc::SEL) -> uint64_t { return d ? d->rt_array_length : 0; }));
 
@@ -2547,7 +2541,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             return adopt_cb_transient(cb, pe);
         }));
     objc::register_method(g_cls_cmd_buf, "blitCommandEncoder", ::machlator::x86::host_fn(&ExtraMetalTypes::cb_blit_encoder));
-    objc::register_method(g_cls_cmd_buf, "blitCommandEncoderWithDescriptor:", ::machlator::x86::host_fn(&ExtraMetalTypes::cb_blit_encoder));
+    objc::register_method(g_cls_cmd_buf, "blitCommandEncoderWithDescriptor:", ::machlator::x86::host_fn(&ExtraMetalTypes::cb_blit_encoder_desc));
     objc::register_method(g_cls_cmd_buf, "computeCommandEncoder", ::machlator::x86::host_fn(&cb_compute_encoder));
     objc::register_method(g_cls_cmd_buf, "computeCommandEncoderWithDescriptor:", ::machlator::x86::host_fn(&cb_compute_encoder_desc));
     objc::register_method(g_cls_cmd_buf, "computeCommandEncoderWithDispatchType:", ::machlator::x86::host_fn(&cb_compute_encoder_type));
@@ -3787,8 +3781,16 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             // The encoder's last run of texture uploads ends here: the image is back in its home layout before any
             // other encoder of the command buffer can use it. (Deferred buffer copies stay deferred, as before.)
             if (!be || !be->cmd_buf) return;
-            RecGuard rg(be->cmd_buf);
-            upload_run_close_locked(be->cmd_buf);
+            {
+                RecGuard rg(be->cmd_buf);
+                upload_run_close_locked(be->cmd_buf);
+            }
+            if (be->sample_ends) counters::encoder_ends(be->cmd_buf, be->sample_ends);
+        }));
+    objc::register_method(ExtraMetalTypes::cls_blit_enc(), "resolveCounters:inRange:destinationBuffer:destinationOffset:",
+        ::machlator::x86::host_fn(+[](ExtraMetalTypes::BlitEncoder* be, objc::SEL, counters::SampleBuffer* from, NSRange range,
+                                      MlrMTLBuffer* to, uint64_t at) {
+            if (be) counters::resolve(be->cmd_buf, from, range, to, at);
         }));
 
     g_cls_render_enc = objc::register_class("MlrMTLRenderCommandEncoder", nsobj, sizeof(MlrEncoderObject));
@@ -4637,7 +4639,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         resolver.register_host_library_symbol("Metal", name, ::machlator::x86::host_fn(ptr));
     };
     reg_mtl("_MTLCreateSystemDefaultDevice", +[]() -> void* {
-        void* dev = mtl_create_system_default_device();
+        void* dev = no_metal_for_program() ? nullptr : mtl_create_system_default_device();
         MLR_LOGI(kTag, "MTLCreateSystemDefaultDevice() -> %p", dev);
         return dev;
     });
@@ -4667,7 +4669,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     // treats NULL as "no Metal" (+0xd3fc5c), whatever MTLCopyAllDevices says.
     resolver.register_host_library_symbol("CoreGraphics", "_CGDirectDisplayCopyCurrentMetalDevice",
         ::machlator::x86::host_fn(+[](uint32_t display) -> void* {
-            void* dev = mtl_create_system_default_device();
+            void* dev = no_metal_for_program() ? nullptr : mtl_create_system_default_device();
             MLR_LOGI(kTag, "CGDirectDisplayCopyCurrentMetalDevice(display %u) -> %p", display, dev);
             return dev;
         }));
@@ -4714,7 +4716,15 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         }));
         objc::register_method(s_cpd, "dispatchType", ::machlator::x86::host_fn(+[](ComputePassDesc* d, objc::SEL) -> uint64_t { return d ? d->dispatch_type : 0; }));
         objc::register_method(s_cpd, "setDispatchType:", ::machlator::x86::host_fn(+[](ComputePassDesc* d, objc::SEL, uint64_t v) { if (d) d->dispatch_type = v; }));
-        objc::register_method(s_cpd, "sampleBufferAttachments", ::machlator::x86::host_fn(+[](ComputePassDesc*, objc::SEL) -> void* { return nullptr; }));
+        objc::register_method(s_cpd, "sampleBufferAttachments", ::machlator::x86::host_fn(+[](ComputePassDesc* d, objc::SEL) -> void* {
+            void* const made = d ? counters::attachments_of(d->samples) : nullptr;
+            if (made) {
+                objc::set_object_dtor(d, +[](objc::ObjcObject* o) {
+                    if (auto* const held = static_cast<ComputePassDesc*>(o)->samples) objc::release_object(held);
+                });
+            }
+            return made;
+        }));
         reg_mtl("_OBJC_CLASS_$_MTLCommandBufferDescriptor", s_cbd);
         reg_mtl("_OBJC_CLASS_$_MTLComputePassDescriptor", s_cpd);
     }

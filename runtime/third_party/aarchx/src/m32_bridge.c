@@ -182,6 +182,34 @@ M32Export *m32_export_by_id(uint32_t id)
     return id < M32_ID_LIMIT ? g_exports[id] : NULL;
 }
 
+/* Machlator: what the program and its libraries name and nobody has, or has in a form that cannot be called from 32 bits, in
+ * lines of the log: a game's next stop is among them. */
+void m32_log_missing(void)
+{
+    static const char *const what[] = { "nobody has (a call answers 0, a variable reads as 0)", "cannot be called from 32 bits" };
+    for (int list = 0; list < 2; list++) {
+        char line[900];
+        size_t n = 0;
+        unsigned count = 0;
+        ocerz_lock(&g_lock);
+        for (uint32_t id = M32_ID_FIRST; id <= g_next; id++) {
+            const M32Export *e = id < g_next ? g_exports[id] : NULL;
+            int named = e && (list ? e->kind == M32_EX_BAD && !e->data : e->kind == M32_EX_UNRESOLVED);
+            if (n && (id == g_next || (named && n + strlen(e->name) + 2 > sizeof line))) {
+                fprintf(stderr, "ocerz: m32: %s:%s\n", what[list], line);
+                n = 0;
+            }
+            if (!named || strlen(e->name) + 2 > sizeof line)
+                continue;
+            n += (size_t)snprintf(line + n, sizeof line - n, " %s", e->name);
+            count++;
+        }
+        ocerz_unlock(&g_lock);
+        if (count)
+            fprintf(stderr, "ocerz: m32: %u symbols in all that %s\n", count, what[list]);
+    }
+}
+
 /* A function pointer to an export (dlsym's, a GL extension's) is its trap, and a call through it jumped into the trap
  * window, which sent the call back to the run loop: out of translated code and in again, every call.  DarkPlaces
  * calls all of OpenGL that way, a quarter of a million calls a second.  The JIT translates a trap as the import stub

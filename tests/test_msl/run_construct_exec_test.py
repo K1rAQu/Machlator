@@ -53,7 +53,7 @@ def cases(rnd):
     for g in range(GROUPS):
         for i in range(THREADS):
             j = i ^ 5
-            want += [w[j] + g * 65536, j + j * 2 * 256 + g * 65536, w[THREADS - 1 - j] ^ g, j * 3]
+            want += [w[j] + g * 65536, j + j * 2 * 256 + g * 65536, w[THREADS - 1 - j] ^ g, j * 3 + (g + 7) * 1024]
     out["group"] = (w, want, [THREADS * 2 * 4, THREADS], None)
 
     halves = [float(rnd.choice((-2, -1, 0, 1, 2, 3))) for _ in range(512)]

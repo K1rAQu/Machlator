@@ -12,6 +12,14 @@ int CGLFlushDrawable(CGLContextObj);
 int CGLLockContext(CGLContextObj);
 int CGLUnlockContext(CGLContextObj);
 int CGLSetFullScreen(CGLContextObj);
+int CGLQueryRendererInfo(unsigned, void**, int*);
+int CGLDescribeRenderer(void*, int, int, int*);
+int CGLDestroyRendererInfo(void*);
+int CGLSetParameter(CGLContextObj, int, const int*);
+int CGLGetParameter(CGLContextObj, int, int*);
+int CGLEnable(CGLContextObj, int);
+int CGLDisable(CGLContextObj, int);
+int CGLIsEnabled(CGLContextObj, int, int*);
 void glGenBuffers(int, uint32_t*);
 void glBindBuffer(uint32_t, uint32_t);
 void glBufferData(uint32_t, long, const void*, uint32_t);
@@ -40,6 +48,7 @@ int sched_yield(void);
 typedef struct { long sig; char rest[56]; } Mutex;
 int pthread_mutex_lock(Mutex*);
 int pthread_mutex_unlock(Mutex*);
+int pthread_mutex_trylock(Mutex*);
 unsigned long long clock_gettime_nsec_np(int);
 
 enum { kArray = 0x8892, kArrayBinding = 0x8894, kWriteOnly = 0x88B9 };
@@ -139,6 +148,31 @@ static void frames_of_another_thread(void)
     CGLSetCurrentContext(NULL);
     check(CGLSetCurrentContext(g_context) == 0 && glCheckFramebufferStatus(0x8D40) == 0x8CD5 && painted(0, 1), "and takes it again");
 }
+// A number of pixels of the program's own for framebuffer 0, which the system shows over the whole view.
+static void surface_size(void)
+{
+    enum { kSize = 304, kOn = 305 };
+    const int want[2] = {1024, 768}, other[2] = {1280, 720}, none[2] = {0, 0};
+    int before[2] = {-1, -1}, now[2] = {-1, -1}, told[2] = {0, 0}, on = -1;
+    glGetIntegerv(0xBE72, before);  // the bench's own question
+    if (before[0] < 0) return;
+    check(before[0] >= 320 && CGLIsEnabled(g_context, kOn, &on) == 0 && on == 0, "framebuffer 0 has the view's size");
+    check(CGLSetParameter(g_context, kSize, want) == 0, "a size of its own is set");
+    glGetIntegerv(0xBE72, now);
+    check(now[0] == before[0] && now[1] == before[1], "which does not count yet");
+    check(CGLEnable(g_context, kOn) == 0 && CGLIsEnabled(g_context, kOn, &on) == 0 && on == 1, "it is enabled");
+    glGetIntegerv(0xBE72, now);
+    check(now[0] == 1024 && now[1] == 768 && CGLGetParameter(g_context, kSize, told) == 0 && told[0] == 1024 && told[1] == 768, "and framebuffer 0 has it");
+    check(CGLGetCurrentContext() == g_context && bound() == (int)g_buffer, "in the same context");
+    CGLFlushDrawable(g_context);
+    CGLSetParameter(g_context, kSize, other);
+    CGLFlushDrawable(g_context);
+    glGetIntegerv(0xBE72, now);
+    check(now[0] == 1280 && now[1] == 720 && CGLSetParameter(g_context, kSize, none) != 0, "another size follows, none is no size");
+    CGLDisable(g_context, kOn);
+    glGetIntegerv(0xBE72, now);
+    check(now[0] == before[0] && now[1] == before[1] && CGLIsEnabled(g_context, kOn, &on) == 0 && on == 0, "without it the view's size is back");
+}
 static void* third_thread(void* p)
 {
     check(CGLSetCurrentContext(g_context) == 0 && bound() == (int)g_buffer, "a context the first thread has left is the real one");
@@ -200,9 +234,10 @@ static void turns_without_a_flush(void)
 }
 // A thread that has had many turns in a row stays with the context (EGL is not asked each time), and whoever wants it gets it
 // as soon as that thread does anything that may take long.
-enum { kSleeps, kWaits, kMutex, kYields, kLock, kTurnsOn, kOther, kShows, kEnds, kBusy, kWays };
-static const char* const kWayNames[kWays] = {"sleeps", "waits for a semaphore", "waits for a mutex", "yields", "wants the lock",
-    "goes on with its turns", "takes another context", "shows a frame", "ends", "works for long"};
+enum { kSleeps, kWaits, kMutex, kYields, kPolls, kTries, kAsks, kLock, kTurnsOn, kOther, kShows, kHasShown, kEnds, kBusy, kWays };
+static const char* const kWayNames[kWays] = {"sleeps", "waits for a semaphore", "waits for a mutex", "yields",
+    "looks again and again under a lock", "tries a lock again and again", "asks a semaphore again and again", "wants the lock",
+    "goes on with its turns", "takes another context", "shows a frame", "has just shown a frame", "ends", "works for long"};
 static Mutex g_mutex = {0x32AAABA7, {0}};
 static volatile int g_ready_to_ask, g_go, g_has_lock, g_done, g_found;
 static volatile unsigned long long g_took;
@@ -240,11 +275,26 @@ static void* leaves_it_and(void* p)
     const int way = (int)(long)p;
     take_turns(NULL);
     check(CGLGetCurrentContext() == NULL, "after its turn a thread has no context");
+    if (way == kHasShown) CGLFlushDrawable(g_context);  // the other one comes only now, and this one makes no further call
     g_go = 1;
+    if (way == kHasShown) {
+        while (!g_done) {}
+    }
     if (way == kSleeps) usleep(300000);
     if (way == kWaits) dispatch_semaphore_wait(g_over, ~0ull);
     if (way == kMutex) pthread_mutex_lock(&g_mutex), pthread_mutex_unlock(&g_mutex);
     if (way == kYields) while (!g_done) sched_yield();
+    if (way == kPolls) {
+        for (int done = 0; !done;) {
+            pthread_mutex_lock(&g_mutex);
+            done = g_done;
+            pthread_mutex_unlock(&g_mutex);
+        }
+    }
+    if (way == kTries) {
+        while (!g_done) if (pthread_mutex_trylock(&g_mutex) == 0) pthread_mutex_unlock(&g_mutex);
+    }
+    if (way == kAsks) while (dispatch_semaphore_wait(g_over, 0) != 0) {}
     if (way == kLock) {
         while (!g_has_lock) {}
         CGLLockContext(g_context);
@@ -370,8 +420,22 @@ static void pictures_in_turns(void)
     check(g_wrong == 0, what);
 }
 
+// What the card has, by the properties of Mac OS X 10.6 (bytes) and by those of later ones (megabytes).
+static void renderer(void)
+{
+    void* info = NULL;
+    int count = 0, bytes = 0, textures = 0, megabytes = 0, programs = 0, depth = 0;
+    check(CGLQueryRendererInfo(1, &info, &count) == 0 && info && count == 1, "one renderer");
+    CGLDescribeRenderer(info, 0, 120, &bytes), CGLDescribeRenderer(info, 0, 121, &textures), CGLDescribeRenderer(info, 0, 131, &megabytes);
+    CGLDescribeRenderer(info, 0, 123, &programs), CGLDescribeRenderer(info, 0, 105, &depth);
+    check(bytes >= 128 << 20 && textures >= 128 << 20 && megabytes >= 1024, "with memory");
+    check(programs == 1 && (depth & 0x0800), "that runs shaders and has depth of 24 bits");
+    CGLDestroyRendererInfo(info);
+}
+
 int main(void)
 {
+    renderer();
     const int want[] = {99 /* profile */, 0x3200, 8 /* color */, 24, 12 /* depth */, 24, 5 /* double buffer */, 0};
     CGLPixelFormatObj format = NULL;
     int count = 0;
@@ -405,6 +469,8 @@ int main(void)
     check(id == (int)g_buffer, "one found by name works");
     turns();
     frames_of_another_thread();
+    glBindBuffer(kArray, g_buffer);
+    surface_size();
     pictures_in_turns();
 
     CGLSetCurrentContext(NULL);

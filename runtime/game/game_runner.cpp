@@ -71,10 +71,12 @@
 #include "../darwin/signal_registers.hpp"
 #include "../darwin/thread_placement.hpp"
 #include "../darwin/thread_policy.hpp"
+#include "../darwin/working_folder.hpp"
 #include "../frameworks/darwin_compat_shims.hpp"
 #include "../frameworks/discord_stub.hpp"
 #include "../frameworks/frameworks_core.hpp"
 #include "../frameworks/frameworks_ext.hpp"
+#include "../frameworks/hid_pad_layout.hpp"
 #include "../frameworks/host_net.hpp"
 #include "../frameworks/steam_cloud.hpp"
 #include "../graphics/gl/gl_api.hpp"
@@ -680,6 +682,28 @@ void write_fault_report(int sig, void* info_raw, void* uctx_raw, const char* fol
             std::snprintf(line, sizeof(line), "  %s0x%x (%s)\n", i ? "program " : "EIP: ", eip[i], where);
             emit_crash_line(line);
         }
+        if (calls > 0) {
+            char text[420], line[448];
+            uint64_t at = 0;
+            if (x86::program_initializer32(text, sizeof(text))) {
+                std::snprintf(line, sizeof(line), "  the program is not started yet: %s\n", text);
+                emit_crash_line(line);
+            }
+            if (x86::program_instruction(&at)) {
+                x86::program_name32(static_cast<uint32_t>(at), text, sizeof(text));
+                std::snprintf(line, sizeof(line), "  at the instruction 0x%x (%s)\n", static_cast<uint32_t>(at), text);
+                emit_crash_line(line);
+                if (x86::program_code(at, 32, 48, text, sizeof(text))) {
+                    std::snprintf(line, sizeof(line), "  code %s\n", text);
+                    emit_crash_line(line);
+                }
+            }
+            for (int i = 0; i < calls && i < 4; ++i) {
+                if (!x86::program_code(eip[i], 48, 16, text, sizeof(text))) continue;
+                std::snprintf(line, sizeof(line), "  code %s\n", text);
+                emit_crash_line(line);
+            }
+        }
     }
     if (uint64_t rip = 0, gpr[16]; uc && sig != SIGALRM && x86::program_state(uc, &rip, gpr)) {
         // The Intel program's own registers and the functions it is in (rbp's chain).
@@ -913,6 +937,8 @@ struct ThreadSample {
     uintptr_t frames[kMaxSampleFrames]{};
     int count32 = 0;  // of a 32-bit program's own functions (x86::program_calls32)
     uint32_t frames32[kMaxSampleFrames]{};
+    int count64 = 0;  // of a 64-bit Intel program's (rbp's chain); the frames above are those of its translation
+    uintptr_t frames64[kMaxSampleFrames]{};
 };
 ThreadSample g_sample;
 int g_probe_pipe[2] = {-1, -1};
@@ -950,18 +976,34 @@ void sample_handler(int, siginfo_t*, void* uctx_raw) {
         g_sample.count = n;
         uint32_t gpr[8];
         g_sample.count32 = x86::program_calls32(uctx_raw, gpr, g_sample.frames32, kMaxSampleFrames);
+        n = 0;
+        if (uint64_t rip = 0, regs[16]; x86::program_place(uctx_raw, &rip, regs) != 0) {
+            g_sample.frames64[n++] = static_cast<uintptr_t>(rip);
+            for (uintptr_t at = static_cast<uintptr_t>(regs[5]); n < kMaxSampleFrames && at != 0 && (at & 7) == 0;) {
+                uintptr_t rec[2];
+                if (!probe_read16(at, rec) || rec[1] < 0x1000) break;
+                g_sample.frames64[n++] = rec[1];
+                if (rec[0] <= at) break;
+                at = rec[0];
+            }
+        }
+        g_sample.count64 = n;
 #else
         (void)uctx_raw;
-        g_sample.count = g_sample.count32 = 0;
+        g_sample.count = g_sample.count32 = g_sample.count64 = 0;
 #endif
         g_sample.state.store(kSampleDone, std::memory_order_release);
     }
     errno = saved_errno;
 }
 
-// Where the sampled thread is in a 32-bit program, " | program: game+0x1234 < ..."; "" for any other program.
-std::string sample_text32(int most) {
+std::string short_addr(uintptr_t addr, bool* is_guest, bool* is_runtime);
+// Where the sampled thread is in an Intel program, " | program: game+0x1234 < ..."; "" for any other program.
+std::string sample_text_program(int most) {
     std::string out;
+    for (int i = 0; i < std::min(g_sample.count64, most); ++i) {
+        out += (i ? " < " : " | program: ") + short_addr(g_sample.frames64[i], nullptr, nullptr);
+    }
     for (int i = 0; i < std::min(g_sample.count32, most); ++i) {
         char where[256];
         x86::program_name32(g_sample.frames32[i], where, sizeof(where));
@@ -1092,7 +1134,7 @@ public:
             if (i) line += i == 1 ? " | " : " < ";
             line += short_addr(g_sample.frames[i], nullptr, nullptr);
         }
-        if (captured) line += sample_text32(12);
+        if (captured) line += sample_text_program(12);
         char times[200] = "";
         if (t.ok && before_.ok) {
             std::snprintf(times, sizeof(times), " of %lld ms: %lld its code, %lld the kernel, %lld no core free, %llu page faults (%llu from storage)",
@@ -1157,8 +1199,8 @@ void dump_all_thread_stacks(double stall_s, uint64_t frame, bool compiling) {
             if (i) line += i == 1 ? " | " : " < ";
             line += short_addr(g_sample.frames[i], &guest, &runtime);
         }
-        guest |= g_sample.count32 > 0;
-        line += sample_text32(kMaxSampleFrames);
+        guest |= g_sample.count32 > 0 || g_sample.count64 > 0;
+        line += sample_text_program(kMaxSampleFrames);
         if (guest || runtime) {
             ++shown;
             MLR_LOGW(kTag, "  [tid %d '%s'] %s", static_cast<int>(tid), name.c_str(), line.c_str());
@@ -1169,6 +1211,47 @@ void dump_all_thread_stacks(double stall_s, uint64_t frame, bool compiling) {
     MLR_LOGW(kTag, "Frame stall: %u threads with game/runtime frames shown, %u silent; other threads: %s", shown,
              silent, others.c_str());
 }
+
+// Performance diagnostics: a picture that stays black while frames come. Tomb Raider's world was drawn for five minutes behind
+// a fade the game never took back (0.6.97, log 134808), and nothing said what its threads waited for. Also on request, for any
+// other standstill: a file "machlator_threads" in the folder of the logs (deleted when it is taken).
+class BlackPictureWatch {
+public:
+    void look(const gfx::metal::MetalPerfStats& ps, int64_t now) {
+        const std::string asked = std::string(g_crash_dump_dir) + "/machlator_threads";
+        if (g_crash_dump_dir[0] && access(asked.c_str(), F_OK) == 0 && std::remove(asked.c_str()) == 0) {
+            MLR_LOGW(kTag, "Threads asked for by the file machlator_threads, frame %llu:", static_cast<unsigned long long>(ps.total_frames));
+            tell(ps);
+        }
+        if (left_ == 0 || ps.black_since_ns == 0 || ps.surface_lost || now - ps.black_since_ns < kBlackNs || now < next_) return;
+        --left_;
+        next_ = now + 3 * kBlackNs;
+        MLR_LOGW(kTag, "Black picture for %.0f s while frames come (%u draws a second, frame %llu) -- what the threads are doing:",
+                 static_cast<double>(now - ps.black_since_ns) * 1e-9, ps.draws_per_sec, static_cast<unsigned long long>(ps.total_frames));
+        tell(ps);
+        if (left_ == kTimes - 1) gfx::metal::request_frame_probe("black", g_crash_dump_dir);
+    }
+
+private:
+    static constexpr int64_t kBlackNs = 20'000'000'000;
+    static constexpr int kTimes = 2;
+    // Every thread once, and the busy ones a few times more: a thread that works is somewhere else each time.
+    void tell(const gfx::metal::MetalPerfStats& ps) {
+        dump_all_thread_stacks(0.0, ps.total_frames, ps.compiling_pipeline);
+        const auto main_thread = static_cast<pid_t>(darwin::placement::main_tid());
+        for (int i = 0; i < 12 && main_thread != 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(23));
+            if (!capture_thread(main_thread, 60)) continue;
+            std::string line;
+            for (int k = 0; g_sample.count64 == 0 && g_sample.count32 == 0 && k < std::min(g_sample.count, 14); ++k) {
+                line += (k ? " < " : " | ") + short_addr(g_sample.frames[k], nullptr, nullptr);
+            }
+            MLR_LOGW(kTag, "  main thread, look %d%s%s", i + 1, line.c_str(), sample_text_program(16).c_str());
+        }
+    }
+    int left_ = kTimes;
+    int64_t next_ = 0;
+};
 
 // Performance diagnostics: the shorter pauses of the first minutes as well. Path of Exile 2's intro stands still twice for
 // 1.2 s (0.5.69, log 185125): below kStallNs, so the log showed the files it opened and not what its threads did.
@@ -1217,7 +1300,8 @@ private:
 
 void stall_sampler_main(bool short_pauses) {
     std::optional<PauseWatch> pauses;
-    if (short_pauses) pauses.emplace();
+    std::optional<BlackPictureWatch> black;
+    if (short_pauses) pauses.emplace(), black.emplace();
     int dumps = 0;
     bool in_stall = false;
     MainThreadWatch main_thread;
@@ -1268,6 +1352,7 @@ void stall_sampler_main(bool short_pauses) {
             no_frame_dumps = 0;
         }
         if (pauses && pauses->active()) pauses->look(ps, now);
+        if (black) black->look(ps, now);
         if (window_from == 0) {
             window_from = now;
             window_frames = ps.total_frames;
@@ -1729,7 +1814,7 @@ int exec_prepare(const std::string& asked, std::vector<std::string> argv, std::v
         return darwin::kDarwinENOTSUP;
     }
     char cwd[4096];
-    const std::string path = normalize_program_path(asked, getcwd(cwd, sizeof(cwd)) ? cwd : "");
+    const std::string path = normalize_program_path(asked, darwin::working_folder(cwd, sizeof(cwd)) ? cwd : "");
     vfs::ensure_file(path);  // a network game: the file may not be on the phone yet
     const ProgramKind kind = probe_program(path);
     if (!runs_here(kind)) {
@@ -1759,7 +1844,7 @@ int exec_prepare(const std::string& asked, std::vector<std::string> argv, std::v
 // What exec_prepare asks, without a word in the log.
 bool exec_possible(const std::string& asked) {
     char cwd[4096];
-    const std::string path = normalize_program_path(asked, getcwd(cwd, sizeof(cwd)) ? cwd : "");
+    const std::string path = normalize_program_path(asked, darwin::working_folder(cwd, sizeof(cwd)) ? cwd : "");
     vfs::ensure_file(path);
     return g_exec.tid == gettid() && g_exec.count < kMaxExecs && runs_here(probe_program(path));
 }
@@ -1801,7 +1886,7 @@ std::string bundle_main_program(const std::string& app) {
 
 int spawn_prepare(const std::string& host, const std::vector<std::string>& argv) {
     char cwd[4096];
-    const std::string here = getcwd(cwd, sizeof(cwd)) ? cwd : "";
+    const std::string here = darwin::working_folder(cwd, sizeof(cwd)) ? cwd : "";
     std::string target;
     std::vector<std::string> args;
     if (host == "open") {
@@ -2086,6 +2171,9 @@ GamePaths prepare_process(const RunnerConfig& cfg, GameProfile* profile) {
             setenv(k.c_str(), v.c_str(), 1);
             MLR_LOGI(kTag, "The player's variable: %s=%s", k.c_str(), v.c_str());
         }
+        // SDL 3's table turns the sticks' Y round for the pad's name and numbers (hid_pad_layout.hpp). A variable of the game's
+        // launch script or of the player stays.
+        setenv("SDL_GAMECONTROLLERCONFIG", frameworks::hid_pad::kSdlMapping, 0);
         if (const char* v = std::getenv("MACHLATOR_HEAP_GUARD"); v && std::strcmp(v, "1") == 0) start_heap_check();
         if (cfg.perf_diagnostics && !core::heap_census::start()) MLR_LOGW(kTag, "Heap census: no memory for it, off");
         // The shader audit also names the static initializers the translator could not work out (air_decode.cpp).
@@ -3391,6 +3479,7 @@ int run_game(const RunnerConfig& cfg) {
         exec.argv = first.argv;
         enter_exec_program(exec, cfg, profile, paths, resolver, dyld, engine);
         gfx::metal::share_game_memory(first.gpu_in_game_memory);
+        gfx::metal::offer_gpu_counters(first.gpu_counters);
         if (first.metal4) gfx::metal::offer_metal4(resolver);
         if (first.metal4_scaler) gfx::metal::offer_metal4_scaler();
         if (first.metal4_temporal) gfx::metal::offer_metal4_temporal_scaler();

@@ -60,16 +60,121 @@ long time(long*);
 struct tm* gmtime(const long*);
 size_t strftime(char*, size_t, const char*, const struct tm*);
 int nanosleep(const struct timespec*, struct timespec*);
+void pthread_exit(void*);
+int i386_set_ldt(int, const void*, int);
+int i386_get_ldt(int, void*, int);
+extern int errno_of_before __asm__("_errno");
 uint64_t mach_absolute_time(void);
 int setjmp(int*);
 void longjmp(int*, int);
 void* mmap(void*, size_t, int, int, int, off_t);
 int munmap(void*, size_t);
+int KLGetCurrentKeyboardLayout(void**);
+int KLGetKeyboardLayoutProperty(void*, uint32_t, const void**);
+int KLGetKeyboardLayoutCount(long*);
+long GetScriptManagerVariable(short);
+long GetScriptVariable(short, short);
+int UCKeyTranslate(const void*, unsigned short, unsigned short, uint32_t, uint32_t, uint32_t, uint32_t*, unsigned long, unsigned long*,
+                   unsigned short*);
+
+// The keyboard as programs of before Mac OS X 10.5 look at it, Unity's among them.
+static void keyboard(void)
+{
+    void* layout = (void*)0xdda00182;  // nobody writes an unknown function's answer
+    const void *data = layout, *kind = layout, *name = layout, *old = layout;
+    long count = 0;
+    check(GetScriptVariable((short)GetScriptManagerVariable(22), 32) == 0 && KLGetKeyboardLayoutCount(&count) == 0 && count == 1, "the U.S. layout alone");
+    check(KLGetCurrentKeyboardLayout(&layout) == 0 && layout && layout != (void*)0xdda00182, "the keyboard's layout");
+    check(KLGetKeyboardLayoutProperty(layout, 1, &data) == 0 && data && *(const unsigned short*)data != 0, "its 'uchr' data");
+    check(KLGetKeyboardLayoutProperty(layout, 7, &kind) == 0 && kind == (void*)2 && KLGetKeyboardLayoutProperty(layout, 5, &name) == 0 && name,
+          "its kind and name");
+    check(KLGetKeyboardLayoutProperty(layout, 0, &old) != 0 && old == NULL, "no 'KCHR' data, and that is said");
+    uint32_t dead = 0;
+    unsigned long n = 0;
+    unsigned short c[4] = {0};
+    check(data && UCKeyTranslate(data, 13, 0, 0, 40, 1, &dead, 4, &n, c) == 0 && n == 1 && c[0] == 'w', "the key W from that data");
+}
 
 static int less(const void* a, const void* b)
 {
     const int x = *(const int*)a, y = *(const int*)b;
     return x < y ? -1 : x > y;
+}
+
+// pthread_cleanup_push and _pop are macros that write into pthread_self() itself
+struct cleanup { void (*routine)(void*); void* arg; struct cleanup* next; };
+#define CLEANUPS (((struct cleanup**)pthread_self())[1])
+static char g_order[8];
+static void tidies(void* p) { g_order[strlen(g_order)] = (char)(long)p; }
+static void* leaves_early(void* p)
+{
+    struct cleanup first = {tidies, (void*)'a', CLEANUPS};
+    CLEANUPS = &first;
+    struct cleanup second = {tidies, (void*)'b', CLEANUPS};
+    CLEANUPS = &second;
+    struct cleanup third = {tidies, (void*)'c', CLEANUPS};
+    CLEANUPS = &third;
+    CLEANUPS = third.next;  // popped
+    if (p) pthread_exit(p);
+    CLEANUPS = first.next;
+    return first.next;  // of a new thread: nothing
+}
+static void ends(void)
+{
+    pthread_t t;
+    void* value = NULL;
+    for (int i = 0; i < 3; i++) {
+        g_order[0] = g_order[1] = g_order[2] = 0;
+        check(pthread_create(&t, NULL, leaves_early, (void*)0x1234) == 0 && pthread_join(t, &value) == 0 && value == (void*)0x1234 && !strcmp(g_order, "ba"),
+              "pthread_exit does what pthread_cleanup_push noted, the last one first");
+        value = &t;
+        g_order[0] = 0;
+        check(pthread_create(&t, NULL, leaves_early, NULL) == 0 && pthread_join(t, &value) == 0 && !value && !g_order[0], "an end without it does not");
+    }
+}
+
+// A segment for each thread, as games made with eON have for what Windows keeps at %fs.
+static unsigned segment_at(const void* p, unsigned size)
+{
+    const unsigned at = (unsigned)p;
+    const unsigned d[2] = {(size - 1) | at << 16, (at >> 16 & 0xff) | 0xf2 << 8 | 0x4 << 20 | (at & 0xff000000u)};
+    return (unsigned)i386_set_ldt(-1, d, 1);
+}
+static int from_segment(unsigned at)
+{
+    int v;
+    __asm__ volatile("movl %%fs:(%1), %0" : "=r"(v) : "r"(at));
+    return v;
+}
+static void* with_segment(void* p)
+{
+    int own[4] = {0, (int)p, 0, 0};
+    const unsigned n = segment_at(own, sizeof own);
+    if ((int)n < 0) return NULL;
+    __asm__ volatile("movw %w0, %%fs" : : "r"(n << 3 | 7));
+    int good = 1;
+    for (int i = 0; i < 2000; i++) {
+        good &= from_segment(4) == (int)p + i;
+        __asm__ volatile("incl %fs:4");
+    }
+    unsigned back[2] = {0};
+    good &= own[1] == (int)p + 2000 && i386_get_ldt((int)n, back, 1) > (int)n && back[0] >> 16 == ((unsigned)own & 0xffff);
+    __asm__ volatile("movw %w0, %%fs" : : "r"(0));
+    return good && i386_set_ldt((int)n, NULL, 1) == (int)n ? p : NULL;
+}
+static void segments(void)
+{
+    pthread_t t[3];
+    int good = 1;
+    for (int i = 0; i < 3; i++) good &= pthread_create(&t[i], NULL, with_segment, (void*)(1000 * (i + 1))) == 0;
+    for (int i = 0; i < 3; i++) {
+        void* v = NULL;
+        good &= pthread_join(t[i], &v) == 0 && v == (void*)(1000 * (i + 1));
+    }
+    check(good, "a segment of its own for each thread, read through %fs");
+    check(i386_set_ldt(20000, NULL, 1) == -1 && errno == 22, "none past the table's end");
+    errno_of_before = 5;
+    check(errno_of_before == 5 && errno == 22, "errno as a variable is another one");
 }
 
 static int format(char* to, size_t n, const char* f, ...)
@@ -210,8 +315,42 @@ static int looked_at(void* sleeps)
     if (!sleeps && !getenv("OCERZ_INTERP_LO")) good = good && state[10] - (unsigned)&turns < 0x100;
     const unsigned esp = state[7];
     good = good && thread_get_state(port, 7, state, &more) == 0 && state[0] == 1 && state[1] == 16 && state[9] == esp;
+    more = 6;
+    good = good && thread_get_state(port, 9, state, &more) == 0 && state[0] == 3 && state[1] == 3 && !state[2];
     if (!good) printf("esp %#x of a stack up to %#x, turns %d then %d\n", esp, top, before, g_turns);
     good &= thread_resume(port) == 0;
+    g_stop = 1;
+    pthread_join(t, 0);
+    return good;
+}
+// The lists of Mach calls, which the program reads and gives back; often enough that one of them would begin a page, were they
+// handles: Mono's collector asks for the threads twice each time.
+int task_threads(unsigned, unsigned**, unsigned*);
+unsigned mach_thread_self(void);
+unsigned mach_host_self(void);
+int host_processor_info(unsigned, int, unsigned*, int**, unsigned*);
+static int lists(void)
+{
+    pthread_t t;
+    int good = 1;
+    g_turns = g_stop = 0;
+    pthread_create(&t, 0, turns, &t);
+    while (!g_turns) usleep(100);
+    const unsigned me = mach_thread_self(), other = pthread_mach_thread_np(t);
+    for (int i = 0; i < 3000 && good; i++) {
+        unsigned *list = 0, n = 0, seen = 0;
+        good = task_threads(mach_task_self_, &list, &n) == 0 && n == 2;
+        for (unsigned k = 0; good && k < n; k++) seen |= list[k] == me ? 1 : list[k] == other ? 2 : 4;
+        good = good && seen == 3 && vm_deallocate(mach_task_self_, (unsigned)list, n * 4) == 0;
+        if (!good) printf("time %d: %u threads at %p, seen %u; this is %u, the other %u\n", i, n, (void*)list, seen, me, other);
+    }
+    unsigned processors = 0, words = 0;
+    int* load = 0;
+    good = good && host_processor_info(mach_host_self(), 2, &processors, &load, &words) == 0 && processors && words == processors * 4;
+    unsigned ticks = 0;
+    for (unsigned k = 0; good && k < words; k++) ticks += load[k] != 0;
+    if (good && ticks < processors) printf("%u processors, %u words, %u of them not 0\n", processors, words, ticks);
+    good = good && ticks >= processors && vm_deallocate(mach_task_self_, (unsigned)load, words * 4) == 0;
     g_stop = 1;
     pthread_join(t, 0);
     return good;
@@ -373,6 +512,7 @@ int main(int argc, char** argv, char** envp)
     check(looked_at((void*)0), "a thread at work, stopped and looked at");
     check(looked_at((void*)1), "a sleeping one");
     check(stopped_often(), "one stopped 300 times");
+    check(lists(), "the lists of its threads and of the processors' load, asked for 3000 times and given back");
     tzset();
     void* const any = (void*)-2;  // RTLD_DEFAULT
     check(dlsym(any, "tzset") && dlsym(any, "CFRunLoopRun") && dlsym(any, "NSURLSessionTaskPriorityLow") && !dlsym(any, "NoSuchName"),
@@ -411,5 +551,8 @@ int main(int argc, char** argv, char** envp)
         good = ((int (*)(void))code)() == i * 1111;
     }
     check(good && munmap(code, 4096) == 0, "code made and changed by the program");
+    keyboard();
+    ends();
+    segments();
     return done();
 }

@@ -89,10 +89,10 @@ uint32_t m32_trap_slot(uint64_t trap);   /* src/m32_bridge.c: a guest word holdi
 
 /* vertex and element arrays in buffer objects (src/m32_gl.c): with a buffer bound, a gl*Pointer's or a glDraw*Elements'
  * pointer is an offset into it and crosses as it is */
-enum { M32_GL_NONE, M32_GL_ARRAY, M32_GL_ELEMENT, M32_GL_BIND, M32_GL_BIND_VAO };
+enum { M32_GL_NONE, M32_GL_ARRAY, M32_GL_ELEMENT, M32_GL_BIND, M32_GL_BIND_VAO, M32_GL_POP, M32_GL_DELETE_VAO, M32_GL_COPY };
 int m32_gl_ptr_kind(const char *name);
 uint64_t m32_gl_ptr(int kind, uint32_t guest_ptr);
-void m32_gl_bound(int kind, uint32_t target, uint32_t buffer);   /* after glBindBuffer(target, buffer), glBindVertexArray */
+void m32_gl_bound(int kind, uint32_t target, uint32_t buffer);   /* after a call of a kind from M32_GL_BIND on, with its first two arguments */
 
 static inline void *m32_h(uint32_t g) { return (void *)(uintptr_t)(ocerz_guest_base + g); }
 static inline uint32_t m32_rd(uint32_t g) { uint32_t v; memcpy(&v, m32_h(g), 4); return v; }
@@ -178,6 +178,7 @@ void m32_refresh_data(void);   /* re-read host pointer variables that changed (N
 uint32_t m32_export(const char *lib, const char *name);     /* trap address for an import */
 void m32_refill_data(const char *name);   /* the guest's copy of a host variable, copied again */
 M32Export *m32_export_by_id(uint32_t id);
+void m32_log_missing(void);   /* Machlator */
 M32Special m32_special(const char *symbol);                 /* NULL when none */
 void m32_log_once(const char *what, const char *name);
 extern int m32_log_imports;

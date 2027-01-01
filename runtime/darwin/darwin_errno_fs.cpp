@@ -42,6 +42,7 @@
 #include "../core/logger.hpp"
 #include "../core/memory_fault_hook.hpp"
 #include "cold_memory.hpp"
+#include "working_folder.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "../vfs/net_vfs.hpp"
 
@@ -203,7 +204,7 @@ InBundle bundle_lookup(const std::string& asked, std::string* real, bool* unlist
     std::string absolute;
     if (asked[0] != '/') {  // Civilization VI names its files from its working folder ("../../../DLC/...")
         char cwd[4096];
-        if (!::getcwd(cwd, sizeof(cwd))) return InBundle::Unknown;
+        if (!working_folder(cwd, sizeof(cwd))) return InBundle::Unknown;
         absolute.assign(cwd).append("/").append(asked);
     }
     const std::string& path = absolute.empty() ? asked : absolute;
@@ -831,6 +832,47 @@ void log_case_resolved_once(const std::string& dir, const std::string& asked, co
              "and the game relies on that)", asked.c_str(), found.c_str(), dir.c_str());
 }
 
+// The names of the folders in which files were looked for and not found, in lower case, each as long as the folder's time of
+// change stays what it was. SQLite asks for "<file>-journal" and "<file>-wal" before every read: 40 000 times in Tomb Raider's
+// first quarter of a minute, and each time the whole folder was read for a name in another letter case.
+// A folder changed less than a second ago is not kept: its time could be the same after the next change.
+struct NamesOfFolder {
+    ino_t ino = 0;
+    timespec changed{};
+    std::unordered_set<std::string> names;
+};
+bool no_such_name_in_any_case(const std::string& path) {
+    const size_t cut = path.rfind('/');
+    if (cut == std::string::npos || cut == 0 || cut + 1 == path.size()) return false;
+    const std::string dir = path.substr(0, cut), name = lower_ascii(std::string_view(path).substr(cut + 1));
+    if (name == "." || name == ".." || ::strlen(path.c_str()) != path.size()) return false;
+    struct stat st {};
+    if (::stat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+    static std::mutex s_mutex;
+    static auto* const s_folders = new std::unordered_map<std::string, NamesOfFolder>();
+    std::lock_guard lock(s_mutex);
+    const auto it = s_folders->find(dir);
+    if (it != s_folders->end() && it->second.ino == st.st_ino && it->second.changed.tv_sec == st.st_mtim.tv_sec &&
+        it->second.changed.tv_nsec == st.st_mtim.tv_nsec) {
+        return it->second.names.count(name) == 0;
+    }
+    timespec now{};
+    ::clock_gettime(CLOCK_REALTIME, &now);
+    if (now.tv_sec - st.st_mtim.tv_sec < 2) return false;
+    DIR* d = ::opendir(dir.c_str());
+    if (!d) return false;
+    NamesOfFolder f{st.st_ino, st.st_mtim, {}};
+    errno = 0;
+    while (const dirent* e = ::readdir(d)) f.names.insert(lower_ascii(e->d_name));
+    const bool whole = errno == 0;
+    ::closedir(d);
+    if (!whole || f.names.size() > 4096) return false;
+    if (s_folders->size() >= 64) s_folders->clear();
+    const bool there = f.names.count(name) != 0;
+    (*s_folders)[dir] = std::move(f);
+    return !there;
+}
+
 // macOS volumes are case-insensitive by default and the game relies on it: it opens archive/mac/... while the install
 // copied from a PC or a GOG download has archive/Mac. Android shared storage is case-insensitive on most phones but not
 // on all (friend's Xiaomi, Android 16, log machlator_20261202_213057: archive/Mac with all 61 files present, yet
@@ -845,6 +887,7 @@ std::string resolve_ci_path(const std::string& path, size_t known = 0) {
     if (path.empty() || ::access(path.c_str(), F_OK) == 0) {
         return path;
     }
+    if (no_such_name_in_any_case(path)) return path;
     std::string out;
     out.reserve(path.size());
     if (known != 0) {

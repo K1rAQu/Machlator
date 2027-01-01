@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "../core/logger.hpp"
+#include "../core/own_memory.hpp"
 #include "../darwin/thread_placement_logic.hpp"
 #include "../loader/dyld_compat.hpp"
 #include "../loader/symbol_resolver.hpp"
@@ -46,12 +47,12 @@ constexpr const char* kTag = "MLR_X86";
 // What is used of libocerz.so. A test program has it linked in.
 #define MLR_X86_LIBRARY(X)                                                                                            \
     X(ocerz_mlr_start) X(ocerz_mem_set_guest) X(ocerz_host_add) X(ocerz_host_add_va) X(ocerz_host_find)               \
-    X(ocerz_guest_callable) X(ocerz_callable_guest) X(ocerz_guest_call) X(ocerz_guest_start) X(ocerz_guest_stack)     \
+    X(ocerz_guest_callable) X(ocerz_callable_guest) X(ocerz_guest_call) X(ocerz_guest_start) X(ocerz_guest_stack) X(ocerz_guest_use_stack) \
     X(ocerz_method_cache_flush) X(ocerz_vm_fault) X(ocerz_guest_state) X(ocerz_guest_not_now) X(ocerz_guest_page) X(ocerz_guest_resume)      \
     X(ocerz_this_cpu) X(ocerz_notation_of_types) X(ocerz_jit_arena) X(ocerz_guest_frame) X(ocerz_guest_leave)         \
     X(ocerz_guest_in_signal) X(ocerz_guest_alt_stack) X(ocerz_guest_to_alt_stack) X(ocerz_guest_reset) X(ocerz_registers_read) X(ocerz_registers_write)                    \
     X(ocerz_guest_land) X(ocerz_vm_call_sentinel) X(ocerz_host_setjmp) X(ocerz_host_longjmp) X(ocerz_host_nothing)    \
-    X(ocerz_m32_main) X(ocerz_m32_calls) X(ocerz_m32_name) X(ocerz_host_code) X(ocerz_host_fenv) X(ocerz_mlr_store) X(ocerz_mlr_image) X(ocerz_mlr_store_flush) X(ocerz_mlr_store_report) X(ocerz_guest_run) \
+    X(ocerz_m32_main) X(ocerz_m32_address) X(ocerz_m32_object) X(ocerz_m32_calls) X(ocerz_m32_name) X(ocerz_guest_instruction) X(ocerz_guest_memory) X(ocerz_m32_initializer) X(ocerz_host_code) X(ocerz_host_fenv) X(ocerz_mlr_store) X(ocerz_mlr_image) X(ocerz_mlr_store_flush) X(ocerz_mlr_store_report) X(ocerz_guest_run) \
     X(ocerz_host_msgsend) X(ocerz_host_msgsend_stret) X(ocerz_host_msgsend_fpret) X(ocerz_host_msgsend_super2)        \
     X(ocerz_host_msgsend_super2_stret) X(ocerz_host_msgsend_super) X(ocerz_host_msgsend_super_stret)                  \
     X(ocerz_host_msgsend_fixup) X(ocerz_host_msgsend_stret_fixup) X(ocerz_host_msgsend_super2_fixup)
@@ -566,7 +567,8 @@ bool begin(Guest guest)
     if (small) {
         prepare_guest32({g_lib.ocerz_m32_main, g_lib.ocerz_host_find, g_lib.ocerz_host_code,
                          MLR_X86_VARIABLE(ocerz_m32_symbol), MLR_X86_VARIABLE(ocerz_m32_describe),
-                         MLR_X86_VARIABLE(ocerz_m32_method), MLR_X86_VARIABLE(ocerz_m32_object_kind)});
+                         MLR_X86_VARIABLE(ocerz_m32_method), MLR_X86_VARIABLE(ocerz_m32_object_kind),
+                         g_lib.ocerz_m32_address, g_lib.ocerz_m32_object});
         FrameLibrary frames{};
         g_lib.ocerz_jit_arena(&frames.lo, &frames.hi, &frames.frame);
         start_exceptions32(frames, MLR_X86_VARIABLE(ocerz_unwind_host));
@@ -767,6 +769,21 @@ void program_name32(uint32_t at, char* out, size_t n)
     if (intel() && !active()) g_lib.ocerz_m32_name(at, out, n);
     else if (n) *out = 0;
 }
+bool program_instruction(uint64_t* at) { return intel() && g_lib.ocerz_guest_instruction(at) != 0; }
+bool program_initializer32(char* out, size_t n) { return intel() && !active() && g_lib.ocerz_m32_initializer(out, n) != 0; }
+bool program_code(uint64_t at, unsigned before, unsigned after, char* out, size_t n)
+{
+    if (!intel() || at < before || n == 0) return false;
+    uint8_t code[256];
+    const size_t want = std::min<size_t>(before + after, sizeof(code));
+    const size_t got = core::read_own_memory(code, g_lib.ocerz_guest_memory(at - before), want);
+    if (got == 0) return false;
+    int used = std::snprintf(out, n, "0x%llx:", static_cast<unsigned long long>(at - before));
+    for (size_t i = 0; i < got && used > 0 && static_cast<size_t>(used) + 5 < n; ++i) {
+        used += std::snprintf(out + used, n - static_cast<size_t>(used), i == before ? " >%02x" : i % 4 ? "%02x" : " %02x", code[i]);
+    }
+    return true;
+}
 void translated_code(uintptr_t* lo, uintptr_t* hi)
 {
     uint64_t from = 0, to = 0;
@@ -801,6 +818,11 @@ bool program_stack(unsigned long pthread, uintptr_t* lo, uintptr_t* hi)
     *lo = l;
     *hi = h;
     return true;
+}
+
+void use_stack(uintptr_t lo, size_t size)
+{
+    if (active()) g_lib.ocerz_guest_use_stack(lo, lo + size);
 }
 
 // One fork at a time (fork_in_place).

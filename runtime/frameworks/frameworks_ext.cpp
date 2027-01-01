@@ -893,7 +893,6 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
         std::string s(reinterpret_cast<const char*>(p), static_cast<size_t>(n));
         return make_cf_const(strdup(s.c_str()));
     });
-    reg_cf("_CFURLCreateDataAndPropertiesFromResource", +[](void*, void*, void**, void**, void*, int32_t*) -> bool { return false; });
     reg_cf("_CFStreamCreateBoundPair", +[](void*, void** r, void** w, long) { if (r) *r = nullptr; if (w) *w = nullptr; });
     reg_cf("_kCFTypeArrayCallBacks", &g_dummy_callbacks);
     reg_cf("_kCFTypeDictionaryKeyCallBacks", &g_dummy_callbacks);

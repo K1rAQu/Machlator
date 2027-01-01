@@ -27,7 +27,7 @@ TRANSLATOR = [METAL / f"{n}.cpp" for n in (
     "air_decode", "air_layout", "air_const_hoist", "air_rt_link", "air_lower", "air_lower_interface",
     "air_lower_memory", "air_lower_cfg", "air_lower_ops", "air_lower_textures", "air_lower_matrix", "air_lower_mesh",
     "air_lower_builtins",
-    "air_cfg_struct", "metal_shaders", "spirv_relaxed", "constexpr_sampler")] + [
+    "air_cfg_struct", "metal_shaders", "metal_tess", "spirv_relaxed", "constexpr_sampler")] + [
     ROOT / "tests" / "test_shaders" / "air_warn_stub.cpp"]  # metal_shaders.cpp's warning collector (core/logger.cpp)
 COMPILER = [METAL / f"{n}.cpp" for n in ("msl_preprocess", "msl_lexer", "msl_parser", "msl_to_air")]
 HEADERS = list(METAL.glob("*.hpp")) + list(METAL.glob("msl_*.inl"))

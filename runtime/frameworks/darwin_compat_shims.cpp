@@ -32,6 +32,7 @@
 #include <sys/syscall.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -41,6 +42,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -89,6 +91,7 @@
 #include "uniform_types.hpp"
 #include "vsync_pacer.hpp"
 #include "../darwin/thread_placement.hpp"
+#include "../darwin/working_folder.hpp"
 #include "av_media.hpp"
 #include "av_objects.hpp"
 #include "../vfs/net_vfs.hpp"
@@ -2072,6 +2075,13 @@ void compat_cf_runloop_remove_source(void* rl_raw, void* src_raw, void* mode_obj
     if (s->ctx[8]) reinterpret_cast<void (*)(void*, void*, void*)>(s->ctx[8])(s->info(), rl, mode_obj);
     objc::release_object(s);
 }
+uint8_t compat_cf_runloop_contains_source(void* rl_raw, void* src_raw, void* mode_obj) {
+    RunLoopObj* rl = as_run_loop(rl_raw);
+    if (!rl || !src_raw) return 0;
+    const std::string mode = mode_obj ? cf_string_utf8(mode_obj) : kDefaultMode;
+    std::lock_guard lock(rl->mtx);
+    return std::any_of(rl->sources.begin(), rl->sources.end(), [&](const auto& e) { return e.first == src_raw && e.second == mode; });
+}
 // CFRunLoopSourceInvalidate: out of every loop and mode it is in, and it never fires again.
 void compat_cf_runloop_source_invalidate(void* src_raw) {
     if (!src_raw) return;
@@ -2733,6 +2743,16 @@ void* info_dictionary() {
 void* info_value(void* key) { return key ? msg(info_dictionary(), "objectForKey:", key) : nullptr; }
 void* nsbundle_object_for_info_key(objc::ObjcObject*, objc::SEL, void* key) { return info_value(key); }
 void* nsbundle_info_dictionary(objc::ObjcObject*, objc::SEL) { return info_dictionary(); }
+// Where a bundle's files of the program's language are, below Contents/Resources: what is not beside the others is there.
+const std::vector<std::string>& language_folders() {
+    static const std::vector<std::string> s_folders = [] {
+        std::vector<std::string> v{"en.lproj/", "English.lproj/", "Base.lproj/"};
+        const std::string own = cf_info_string(info_dictionary(), "CFBundleDevelopmentRegion") + ".lproj/";
+        if (own.size() > 7 && std::find(v.begin(), v.end(), own) == v.end()) v.push_back(own);
+        return v;
+    }();
+    return s_folders;
+}
 void* resource_path_for(void* name, void* type, void* subdir) {
     std::string file = name ? cf_string_utf8(name) : "";
     std::string ext = type ? cf_string_utf8(type) : "";
@@ -2755,8 +2775,12 @@ void* resource_path_for(void* name, void* type, void* subdir) {
         file += ext;
     }
     const std::string path = dir + "/" + file;
-    if (::access(path.c_str(), F_OK) != 0) return nullptr;
-    return cf_make_string(path);
+    if (::access(path.c_str(), F_OK) == 0) return cf_make_string(path);
+    for (const std::string& folder : language_folders()) {
+        const std::string there = bundle_dir() + "/Contents/Resources/" + folder + (subdir ? cf_string_utf8(subdir) + "/" : "") + file;
+        if (::access(there.c_str(), F_OK) == 0) return cf_make_string(there);
+    }
+    return nullptr;
 }
 void* nsbundle_path_for_resource(objc::ObjcObject*, objc::SEL, void* name, void* type) {
     return cf_given_to_pool(resource_path_for(name, type, nullptr));
@@ -4579,6 +4603,8 @@ namespace {
 #include "old_mac_api.inl"
 }
 #include "core_foundation_more.inl"
+#include "carbon_events.inl"
+#include "carbon_windows.inl"
 
 // =====================================================================================================================
 void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::DyldRuntime& dyld) {
@@ -4591,6 +4617,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     // ("Couldn't find a valid ICU package").
     dyld.add_host_provided_dylib("libicucore.dylib");
     dyld.add_host_provided_dylib("libicucore.A.dylib");
+    dyld.add_host_provided_dylib("AspyrGameGuide");  // carbon_windows.inl
     darwin::set_dlsym_fallback(&darwin::icu_host_dlsym);
     g_resolver = &resolver;
     g_main_pthread = pthread_self();
@@ -4669,6 +4696,10 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg("Foundation", "_NSURLSessionTaskPriorityLow", &s_task_priority[0]);
     reg("Foundation", "_NSURLSessionTaskPriorityDefault", &s_task_priority[1]);
     reg("Foundation", "_NSURLSessionTaskPriorityHigh", &s_task_priority[2]);
+    for (const char* s : {"_NSFileSize", "_NSFileType", "_NSFileReferenceCount", "_NSFileSystemFileNumber", "_NSFileExtensionHidden",
+                          "_NSFileOwnerAccountID", "_NSFileGroupOwnerAccountID"}) {
+        reg_str_named("Foundation", s);
+    }
     reg_str("Foundation", "_NSFilePosixPermissions", "NSFilePosixPermissions");
     reg_str("Foundation", "_NSFileModificationDate", "NSFileModificationDate");
     reg_str("Foundation", "_NSFileCreationDate", "NSFileCreationDate");
@@ -5163,6 +5194,18 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
                 v = static_cast<int32_t>(selector == 0x72616d6d ? bytes >> 20 : std::min<uint64_t>(bytes, 0x7fffffff));
                 break;
             }
+            case 0x7174696d: v = 0x07768000; break;  // 'qtim' QuickTime 7.7.6, the last one (carbon_windows.inl: it opens no file)
+            case 0x73797361:                         // 'sysa': 10 = Intel, which is all a program asking here knows besides PowerPC
+                v = 10;
+                break;
+            case 0x6d636c6b: {  // 'mclk' the processor's speed in MHz, as sysctl says it
+                int64_t hz = 0;
+                size_t size = sizeof(hz);
+                static const auto s_sysctl = reinterpret_cast<int (*)(const char*, void*, size_t*, void*, size_t)>(g_resolver->find_any("_sysctlbyname"));
+                if (!s_sysctl || s_sysctl("hw.cpufrequency", &hz, &size, nullptr, 0) != 0 || hz <= 0) hz = 2'800'000'000;
+                v = static_cast<int32_t>(hz / 1'000'000);
+                break;
+            }
             default: {
                 const char sel[5] = {static_cast<char>(selector >> 24), static_cast<char>(selector >> 16),
                                      static_cast<char>(selector >> 8), static_cast<char>(selector), 0};
@@ -5332,6 +5375,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     // cannot be made (NULL, which the callers check), and the calls on one do nothing.
     reg_str_named("CoreGraphics", "_kCGColorSpaceGenericGrayGamma2_2");
     reg_str_named("CoreGraphics", "_kCGColorSpaceSRGB");
+    reg_str_named("CoreGraphics", "_kCGColorSpaceGenericRGB");
     reg_str_named("ImageIO", "_kCGImageDestinationLossyCompressionQuality");
     reg("CoreGraphics", "_CGEventSourceKeyState", +[](int32_t, uint16_t key) -> uint8_t { return key_held(key) ? 1 : 0; });
     reg("CoreGraphics", "_CGBitmapContextCreate", +[](void*, size_t w, size_t h, size_t, size_t, void*, uint32_t) -> void* {
@@ -6105,6 +6149,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(cf, "_CFRunLoopGetMain", &compat_cf_runloop_get_main);
     reg(cf, "_CFRunLoopSourceCreate", &compat_cf_runloop_source_create);
     reg(cf, "_CFRunLoopAddSource", &compat_cf_runloop_add_source);
+    reg(cf, "_CFRunLoopContainsSource", &compat_cf_runloop_contains_source);
     reg(cf, "_CFRunLoopRemoveSource", &compat_cf_runloop_remove_source);
     reg(cf, "_CFRunLoopSourceSignal", &compat_cf_runloop_source_signal);
     reg(cf, "_CFRunLoopSourceInvalidate", &compat_cf_runloop_source_invalidate);
@@ -6212,6 +6257,10 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(cf, "_CFBundleIsExecutableLoaded", &cf_bundle_is_executable_loaded);
     reg(cf, "_CFURLCopyFileSystemPath", &compat_cf_url_copy_file_system_path);
     reg(cf, "_CFLocaleCopyCurrent", &compat_cf_locale_copy_current);
+    reg(cf, "_CFLocaleGetSystem", +[]() -> void* {  // the caller holds no reference
+        static void* const s_system = compat_cf_locale_copy_current();
+        return s_system;
+    });
     reg(cf, "_CFLocaleGetValue", &compat_cf_locale_get_value);
     reg(cf, "_CFUUIDCreate", &compat_cf_uuid_create);
     reg(cf, "_CFUUIDCreateFromUUIDBytes", &cf_uuid_create_from_bytes);
@@ -6325,7 +6374,9 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(geo, "_CGImageGetWidth", +[](void*) -> size_t { return 0; });
     reg(geo, "_CGImageGetHeight", +[](void*) -> size_t { return 0; });
     reg(geo, "_CGImageRetain", +[](void* image) -> void* { return image; });
-    reg(geo, "_CGDisplayModeGetIODisplayModeID", +[](void*) -> int32_t { return 1; });
+    reg(geo, "_CGDisplayModeGetIODisplayModeID", +[](void* mode) -> int32_t {  // the mode is its number (frameworks_core.cpp)
+        return mode ? static_cast<int32_t>(reinterpret_cast<uintptr_t>(mode)) : 0;
+    });
     // Input access: the program has it (kIOHIDAccessTypeGranted).
     reg("IOKit", "_IOHIDCheckAccess", +[](uint32_t) -> uint32_t { return 0; });
     reg("IOKit", "_IOHIDRequestAccess", +[](uint32_t) -> bool { return true; });
@@ -7151,6 +7202,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     register_core_haptics(resolver);
 
     cf_more::register_all(resolver);
+    carbon::register_all(resolver);
     MLR_LOGI(kTag, "Darwin compatibility shims registered: libSystem / Mach / malloc zones, CFRunLoop + NSThread (main thread tid "
              "%d), CoreVideo display link, IOKit, Carbon, CoreMedia, Security, Steam API (%s)",
              static_cast<int>(gettid()), g_steam_drm_free ? "offline, DRM-free" : "offline");

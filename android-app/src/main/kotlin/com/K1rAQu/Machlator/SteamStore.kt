@@ -556,6 +556,14 @@ object SteamStore {
         return StoreListing.state(c?.result, c?.wrapper.orEmpty(), c?.evidence.orEmpty(), declaredArm(g), failures.containsKey(g.appId), MachO.intelRuns, MachO.runs32)
     }
 
+    /** Which code its program has ([StoreListing.code]). */
+    fun codeOf(g: SteamSession.Game): StoreListing.Code? {
+        if (!g.hasMac) return null
+        if (mustBeAdded(g)) return StoreListing.Code.NATIVE
+        val c = checkedOf(g)
+        return StoreListing.code(c?.result, c?.wrapper.orEmpty(), c?.evidence.orEmpty(), declaredArm(g))
+    }
+
     /** The online services the game carries libraries of ([StoreListing.notes]); "" when none or not looked at. */
     fun notesOf(g: SteamSession.Game): String = checkedOf(g)?.notes.orEmpty()
 

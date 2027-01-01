@@ -326,6 +326,7 @@ extern "C" int darwin_pthread_mutex_destroy(DarwinPthreadMutex* m) {
 extern "C" int darwin_pthread_mutex_lock(DarwinPthreadMutex* m) {
     pthread_mutex_t* const host = ensure_mutex(m);
     if (machlator::darwin::keeps_something()) {
+        machlator::darwin::let_go_if_wanted();
         if (const int r = pthread_mutex_trylock(host); r != EBUSY) return to_darwin(r);
         machlator::darwin::let_go();
     }
@@ -333,6 +334,7 @@ extern "C" int darwin_pthread_mutex_lock(DarwinPthreadMutex* m) {
 }
 
 extern "C" int darwin_pthread_mutex_trylock(DarwinPthreadMutex* m) {
+    machlator::darwin::let_go_if_wanted();
     return to_darwin(pthread_mutex_trylock(ensure_mutex(m)));
 }
 
@@ -489,10 +491,12 @@ extern "C" int darwin_pthread_rwlock_unlock(DarwinPthreadRwlock* rw) {
 
 // try-locks: 0 when taken, EBUSY (16 on both systems) when not.
 extern "C" int darwin_pthread_rwlock_tryrdlock(DarwinPthreadRwlock* rw) {
+    machlator::darwin::let_go_if_wanted();
     return to_darwin(pthread_rwlock_tryrdlock(ensure_rwlock(rw)));
 }
 
 extern "C" int darwin_pthread_rwlock_trywrlock(DarwinPthreadRwlock* rw) {
+    machlator::darwin::let_go_if_wanted();
     return to_darwin(pthread_rwlock_trywrlock(ensure_rwlock(rw)));
 }
 
@@ -585,6 +589,12 @@ extern "C" int darwin_pthread_attr_getstacksize(const DarwinPthreadAttr* attr, s
 extern "C" int darwin_pthread_attr_getstack(const DarwinPthreadAttr* attr, void** base, size_t* sz) {
     if (!attr || !base || !sz) return kDarwinEINVAL;
     return linux_errno_to_darwin(pthread_attr_getstack(native_attr(attr), base, sz));
+}
+
+// Memory of the program's own for the thread's stack, its lowest address first (pthread_create_host says how it is used).
+extern "C" int darwin_pthread_attr_setstack(DarwinPthreadAttr* attr, void* base, size_t sz) {
+    if (!attr || !base || (reinterpret_cast<uintptr_t>(base) & 0xfff) != 0 || sz < kDarwinStackMin) return kDarwinEINVAL;
+    return linux_errno_to_darwin(pthread_attr_setstack(native_attr(attr), base, sz & ~size_t{15}));
 }
 
 extern "C" int darwin_pthread_attr_getdetachstate(const DarwinPthreadAttr* attr, int* state) {
@@ -1465,6 +1475,20 @@ extern "C" int darwin_pthread_create(
     return 0;
 }
 
+// A thread of an Intel program that runs on memory the program has brought for it.
+struct OwnStackStart {
+    void* (*fn)(void*);
+    void* arg;
+    uintptr_t lo;
+    size_t size;
+};
+void* start_on_own_stack(void* p) {
+    const OwnStackStart s = *static_cast<OwnStackStart*>(p);
+    delete static_cast<OwnStackStart*>(p);
+    x86::use_stack(s.lo, s.size);
+    return s.fn(s.arg);
+}
+
 // Bionic's pthread_create with Darwin's attributes; `shown_start` is the game's start routine, for the log.
 int pthread_create_host(
     pthread_t* thread,
@@ -1484,7 +1508,28 @@ int pthread_create_host(
     const size_t kMinGuestStack = size_t{x86::active() ? 2u : 1u} << 20;
     pthread_attr_t raised_attr;
     size_t asked_stack = 0;
-    if (nattr && pthread_attr_getstacksize(nattr, &asked_stack) == 0 && asked_stack < kMinGuestStack) {
+    void* own_stack = nullptr;
+    size_t own_size = 0;
+    if (nattr && pthread_attr_getstack(nattr, &own_stack, &own_size) == 0 && reinterpret_cast<intptr_t>(own_stack) > 0 &&
+        (x86::active() || own_size < kMinGuestStack)) {  // glibc: a negative one for none
+        // The program has brought the stack. Its own code alone is on it when that is an Intel processor's, and this thread has
+        // another one for ours (OwnStackStart). An arm64 program shares one with us: what it has brought is used when there is
+        // room for both, else the thread gets one from the system, as if it had named the size alone.
+        int detached = PTHREAD_CREATE_JOINABLE;
+        size_t guard = 0;
+        pthread_attr_getdetachstate(nattr, &detached);
+        pthread_attr_getguardsize(nattr, &guard);
+        pthread_attr_init(&raised_attr);
+        pthread_attr_setdetachstate(&raised_attr, detached);
+        if (guard) pthread_attr_setguardsize(&raised_attr, guard);
+        pthread_attr_setstacksize(&raised_attr, kMinGuestStack);
+        nattr = &raised_attr;
+        static std::atomic<uint32_t> s_logged{0};
+        if (s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+            MLR_LOGI("MLR_THR", "pthread_create(start=%p): the game has brought a stack of %zu KiB at %p%s", shown_start, own_size >> 10, own_stack,
+                     x86::active() ? "" : ", too small for the runtime's part: the thread has another one");
+        }
+    } else if (nattr && pthread_attr_getstacksize(nattr, &asked_stack) == 0 && asked_stack < kMinGuestStack) {
         raised_attr = *nattr;  // a copy, never destroyed: it owns nothing the original does not
         if (pthread_attr_setstacksize(&raised_attr, kMinGuestStack) == 0) {
             nattr = &raised_attr;
@@ -1494,6 +1539,12 @@ int pthread_create_host(
                          shown_start, asked_stack >> 10, kMinGuestStack >> 10);
             }
         }
+    }
+    OwnStackStart* on_own = nullptr;
+    if (reinterpret_cast<intptr_t>(own_stack) > 0 && x86::active()) {
+        on_own = new OwnStackStart{start_routine, arg, reinterpret_cast<uintptr_t>(own_stack), own_size};
+        start_routine = &start_on_own_stack;
+        arg = on_own;
     }
     // A QoS class set on the attributes (pthread_attr_set_qos_class_np) is applied by the new thread itself before its
     // start routine runs, as Darwin's libpthread does in _pthread_start.
@@ -1518,6 +1569,7 @@ int pthread_create_host(
     } else {
         rc = pthread_create(thread, nattr, start_routine, arg);
     }
+    if (rc != 0) delete on_own;
     // The creator's FPCR: Linux gives the new thread a copy of it (rounding mode, flush-to-zero, default NaN), as Darwin
     // does; a guest thread that set FZ / DN / a rounding mode shows here (2026-12-07, Palworld physics check).
     uint64_t fpcr = 0;

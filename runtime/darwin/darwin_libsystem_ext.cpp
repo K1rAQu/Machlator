@@ -68,6 +68,7 @@
 #include "thread_policy.hpp"
 #include "../vfs/net_vfs.hpp"
 #include "no_stop.hpp"
+#include "working_folder.hpp"
 
 #include <dlfcn.h>
 
@@ -646,6 +647,7 @@ int sem_trywait_impl(void* s) {
         set_err(kDarwinEINVAL);
         return -1;
     }
+    let_go_if_wanted();
     if (sem_try_take(n)) return 0;
     set_err(kDarwinEAGAIN);
     return -1;
@@ -965,7 +967,12 @@ int mach_thread_suspend(uint32_t port) {
     }
     if (syscall(SYS_tgkill, getpid(), tid, g_suspend_signal) != 0) {
         --s->suspend_count;
-        return kKernInvalidArgument;  // the thread is gone
+        // Mono's collector ends the game over it: it holds a thread for alive that it was not told the end of.
+        static std::atomic<uint32_t> s_gone{0};
+        if (s_gone.fetch_add(1, std::memory_order_relaxed) < 4) {
+            MLR_LOGW(kTag, "thread_suspend(%d): that thread has ended (KERN_INVALID_ARGUMENT, first 4 logged)", tid);
+        }
+        return kKernInvalidArgument;
     }
     if (!wait_parked(s, 1, 5000)) {
         MLR_LOGW(kTag, "thread_suspend(%d): the thread did not stop within 5 s (signal %d blocked?)", tid,
@@ -1112,11 +1119,22 @@ static_assert(sizeof(RecursiveLock) == 8, "os_unfair_recursive_lock is 8 bytes")
 }  // namespace
 
 namespace {
-// x86_THREAD_STATE64 (4), x86_THREAD_STATE (7: {flavor, count} in front), x86_FLOAT_STATE64 (5), x86_EXCEPTION_STATE64 (6)
+// x86_THREAD_STATE64 (4), x86_THREAD_STATE (7: {flavor, count} in front), x86_FLOAT_STATE64 (5), x86_EXCEPTION_STATE64 (6) and
+// x86_EXCEPTION_STATE (9, with the same front), which a crash reporter asks of every thread: no exception is being handled.
 constexpr int kX86ThreadState64 = 4, kX86FloatState64 = 5, kX86ExceptionState64 = 6, kX86ThreadState = 7;
-constexpr uint32_t kX86State64Count = 42, kX86Float64Count = 131, kX86Exception64Count = 4;
-bool intel_flavor(int flavor) { return flavor >= kX86ThreadState64 && flavor <= kX86ThreadState; }
+constexpr int kX86ExceptionState32 = 3, kX86ExceptionState = 9;
+constexpr uint32_t kX86State64Count = 42, kX86Float64Count = 131, kX86Exception64Count = 4, kX86Exception32Count = 3;
+bool intel_flavor(int flavor) { return (flavor >= kX86ThreadState64 && flavor <= kX86ThreadState) || flavor == kX86ExceptionState; }
+int fill_intel_exception_state(bool wide, uint32_t* state, uint32_t* count) {
+    if (*count < kX86Exception64Count + 2) return kKernInvalidArgument;
+    std::memset(state, 0, (kX86Exception64Count + 2) * 4);
+    state[0] = wide ? kX86ExceptionState64 : kX86ExceptionState32;
+    state[1] = wide ? kX86Exception64Count : kX86Exception32Count;
+    *count = kX86Exception64Count + 2;
+    return kKernSuccess;
+}
 int fill_intel_state(const ThreadSlot& s, int flavor, uint32_t* state, uint32_t* count) {
+    if (flavor == kX86ExceptionState) return fill_intel_exception_state(true, state, count);
     const uint32_t need = flavor == kX86ThreadState64 ? kX86State64Count : flavor == kX86ThreadState ? kX86State64Count + 2
                           : flavor == kX86FloatState64 ? kX86Float64Count : kX86Exception64Count;
     if (*count < need) return kKernInvalidArgument;
@@ -1142,6 +1160,7 @@ int fill_intel_state(const ThreadSlot& s, int flavor, uint32_t* state, uint32_t*
 constexpr int kX86ThreadState32 = 1;
 constexpr uint32_t kX86State32Count = 16;
 int fill_intel32_state(const ThreadSlot& s, int flavor, uint32_t* state, uint32_t* count) {
+    if (flavor == kX86ExceptionState) return fill_intel_exception_state(false, state, count);
     const bool headed = flavor == kX86ThreadState;
     const uint32_t need = headed ? kX86State64Count + 2 : kX86State32Count;
     if (*count < need) return kKernInvalidArgument;
@@ -1201,7 +1220,7 @@ int mach_thread_get_state(uint32_t port, int flavor, uint32_t* state, uint32_t* 
     if (!state || !count) return kKernInvalidArgument;
     const auto tid = static_cast<int32_t>(port);
     if (x86::active()  ? !intel_flavor(flavor)
-        : x86::intel() ? flavor != kX86ThreadState32 && flavor != kX86ThreadState
+        : x86::intel() ? flavor != kX86ThreadState32 && flavor != kX86ThreadState && flavor != kX86ExceptionState
                       : flavor != kArmThreadState64 && flavor != kArmThreadState && flavor != kArmNeonState64 &&
                             flavor != kArmExceptionState64) {
         MLR_LOGW(kTag, "thread_get_state(flavor %d) from %s: not a flavor of this processor (KERN_INVALID_ARGUMENT)", flavor,
@@ -3212,7 +3231,7 @@ bool keep_waiting_program(int pid, const std::string& path, const std::vector<st
     char cwd[4096];
     w.path = path;
     w.cwd = fork_in_place::in_child() && fork_in_place::state().cwd[0] ? fork_in_place::state().cwd
-            : ::getcwd(cwd, sizeof(cwd))                               ? cwd
+            : darwin::working_folder(cwd, sizeof(cwd))                 ? cwd
                                                                        : "";
     w.argv = argv;
     w.env = string_list(envp);

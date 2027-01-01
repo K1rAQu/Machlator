@@ -50,6 +50,7 @@ struct LoadedImage {
     std::vector<MappedSegment> mapped_segments;
     std::vector<BindSite> weak_bind_sites;  // until rebind_weak_imports
     std::vector<BindSite> flat_bind_sites;  // until rebind_flat_imports
+    std::vector<uintptr_t> marked_pointers;  // moved ones with bit 63 set, until share_type_names
     TlsTemplate tls_template{};
     ImageMemoryStats memory{};
     // The part of __text that is read from the file when it is first used (lazy_code.hpp); empty = all of it was copied.

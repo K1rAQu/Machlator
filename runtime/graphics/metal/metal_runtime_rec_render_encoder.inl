@@ -1895,7 +1895,10 @@ MlrMTLRenderCommandEncoder* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrM
     return enc;
 }
 void* cb_render_encoder(MlrMTLCommandBuffer* cb, objc::SEL, MlrMTLRenderPassDescriptor* rpd) {
-    return adopt_cb_transient(cb, cb_render_encoder_impl(cb, rpd, false)->obj);
+    counters::Ends* const ends = rpd && rpd->samples ? counters::encoder_begins(cb, rpd->samples) : nullptr;
+    MlrMTLRenderCommandEncoder* const enc = cb_render_encoder_impl(cb, rpd, false);
+    enc->sample_ends = ends;
+    return adopt_cb_transient(cb, enc->obj);
 }
 
 // Resolves the pipeline of `pso` for the encoder's pass (and, with g_static_depth_clamp, its depth clip mode) and binds

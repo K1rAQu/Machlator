@@ -67,8 +67,8 @@ std::unordered_map<std::string, uint32_t> g_ref_numbers;
 
 std::string tidy(std::string path) {
     if (!path.empty() && path[0] != '/') {
-        std::error_code ec;
-        path = std::filesystem::current_path(ec).string() + '/' + path;
+        char here[4096];
+        path = std::string(darwin::working_folder(here, sizeof(here)) ? here : "") + '/' + path;
     }
     while (path.size() > 1 && path.back() == '/') path.pop_back();
     return path;
@@ -142,10 +142,17 @@ int32_t destination(const std::string& from, const uint8_t* folder, const void* 
     return 0;
 }
 
+constexpr const char* kFrameworks = "/System/Library/Frameworks";
 int32_t make_ref(const char* text, uint8_t* ref, uint8_t* folder) {
     if (!text || !*text || !ref) return kParam;
     const std::string path = tidy(text);
     DarwinStat st{};
+    // The system's frameworks are in the runtime, not on the disk.
+    if (folder_of(path) == kFrameworks && path.ends_with(".framework")) {
+        if (folder) *folder = 1;
+        write_ref(path, ref);
+        return 0;
+    }
     if (darwin_stat(path.c_str(), &st) != 0) {
         const int32_t why = last_error();
         DarwinStat above{};
@@ -561,7 +568,7 @@ int32_t whether_alias(const uint8_t* ref, uint8_t* alias, uint8_t* folder) {
 int32_t find_folder(int16_t domain, uint32_t type, uint8_t, uint8_t* ref) {
     if (!ref) return kParam;
     if (type == 0x6672616d && domain != -32763) {  // 'fram', and not the user's own
-        write_ref("/System/Library/Frameworks", ref);
+        write_ref(kFrameworks, ref);
         return 0;
     }
     const std::string path = folder_type_path(type);
@@ -575,6 +582,41 @@ int32_t find_folder(int16_t domain, uint32_t type, uint8_t, uint8_t* ref) {
     std::filesystem::create_directories(path, ec);
     write_ref(tidy(path), ref);
     return 0;
+}
+
+// Before there were references a folder was a disk and a number, and a file that and a name. The number is that of the folder's
+// path. Unity 4 and everything else with the code of Apple's examples finds OpenGL.framework so, to look OpenGL's functions up
+// in it (Caveman World, 2027-01-01): FindFolder for the frameworks, PBMakeFSRefSync for the one in there.
+constexpr int32_t kTopFolder = 2, kFirstFolder = 0x100;
+int32_t find_numbered_folder(int16_t domain, uint32_t type, uint8_t create, int16_t* disk, int32_t* number) {
+    uint8_t ref[kRefSize];
+    if (const int32_t why = find_folder(domain, type, create, ref)) return why;
+    uint32_t at = 0;
+    std::memcpy(&at, ref + 4, 4);
+    if (disk) *disk = kVolume;
+    if (number) *number = kFirstFolder + static_cast<int32_t>(at);
+    return 0;
+}
+// `name`, its length first: one in the folder, ":folder:name" from there on, or "disk:folder:name".
+int32_t make_ref_in(int32_t number, const uint8_t* name, uint8_t* ref) {
+    std::string path, rest = name ? std::string(reinterpret_cast<const char*>(name + 1), name[0]) : std::string();
+    const size_t colon = rest.find(':');
+    if (number == kTopFolder || number == 0 || (colon != std::string::npos && colon > 0)) {
+        path = "/";
+        if (colon != std::string::npos && colon > 0) rest.erase(0, colon);
+    } else {
+        std::lock_guard lock(g_ref_mtx);
+        if (number >= kFirstFolder && static_cast<size_t>(number - kFirstFolder) < g_ref_paths.size()) path = g_ref_paths[number - kFirstFolder];
+    }
+    if (path.empty()) return kNoFolder;
+    for (size_t at = 0; at < rest.size();) {
+        const size_t end = std::min(rest.find(':', at), rest.size());
+        if (end > at) {
+            if (const int32_t why = inside(path, rest.substr(at, end - at), path)) return why;
+        }
+        at = end + 1;
+    }
+    return make_ref(path.c_str(), ref, nullptr);
 }
 
 void register_all(loader::SymbolResolver& resolver) {
@@ -595,6 +637,8 @@ void register_all(loader::SymbolResolver& resolver) {
         return make_ref(path.c_str(), ref, nullptr);
     });
     reg("_FSFindFolder", &find_folder);
+    reg("_FindFolder", &find_numbered_folder);
+    reg("_MLRMakeFSRef", &make_ref_in);  // PBMakeFSRefSync, which 32-bit programs alone have (m32_cf.c)
     reg("_FSCompareFSRefs", &same_file);
     reg("_FSIsAliasFile", &whether_alias);
     reg("_FSResolveAliasFile", [](uint8_t* ref, uint8_t, uint8_t* folder, uint8_t* alias) -> int32_t { return whether_alias(ref, alias, folder); });

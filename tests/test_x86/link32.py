@@ -24,6 +24,7 @@ LIBRARIES = [  # a symbol's library is told from its name; the first is for ever
     ("/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation", ("_NS", ".objc_class_name_NS")),
     ("/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", ("_CF", "_kCF", "___CF")),
     ("/System/Library/Frameworks/OpenGL.framework/Versions/A/OpenGL", ("_gl", "_CGL")),
+    ("/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit", ("_IO",)),
 ]
 CXX = ("__Z", "___cxa_", "___gxx_", "___dynamic_cast")
 CXX_LIBRARIES = {"gnu": [("/usr/lib/libstdc++.6.dylib", CXX), ("/usr/lib/libgcc_s.1.dylib", ("__Unwind_",))],

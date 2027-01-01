@@ -157,6 +157,40 @@ static void frames(int n) {
     for (void* t : live) release(t);
 }
 
+// The same call as a compiler for macOS 13 and later makes it: no marker, objc_claimAutoreleasedReturnValue right behind the
+// method. `fn` returns `arg` by a tail call of objc_autoreleaseReturnValue.
+#if defined(__x86_64__) || defined(__aarch64__)
+#define HAS_CLAIM 1
+[[gnu::naked, gnu::noinline]] static void* hands_over(void*, void*) {  // (the object, objc_autoreleaseReturnValue)
+#if defined(__x86_64__)
+    asm("jmp *%rsi");
+#else
+    asm("br x1");
+#endif
+}
+[[gnu::noinline]] static void* call_and_claim(void* arg, void* (*claim)(void*)) {
+#if defined(__x86_64__)
+    void* r = arg;
+    register void* c asm("rbx") = reinterpret_cast<void*>(claim);
+    register void* f asm("r12") = reinterpret_cast<void*>(&hands_over);
+    void* si = reinterpret_cast<void*>(autorelease_rv);
+    asm volatile("mov %%rsp, %%r13\n\tsub $128, %%rsp\n\tand $-16, %%rsp\n\tcall *%[f]\n\tmov %%rax, %%rdi\n\tcall *%[c]\n\tmov %%r13, %%rsp"
+                 : "+D"(r), "+S"(si) : [f] "r"(f), [c] "r"(c)
+                 : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "r13", "memory", "cc");
+    return arg;
+#else
+    register void* x0 asm("x0") = arg;
+    register void* x1 asm("x1") = reinterpret_cast<void*>(autorelease_rv);
+    register void* c asm("x19") = reinterpret_cast<void*>(claim);
+    register void* f asm("x20") = reinterpret_cast<void*>(&hands_over);
+    asm volatile("blr %[f]\n\tblr %[c]" : "+r"(x0), "+r"(x1) : [f] "r"(f), [c] "r"(c)
+                 : "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x30",
+                   "memory", "cc");
+    return arg;
+#endif
+}
+#endif
+
 int main(int argc, char** argv) {
     const bool arc = argc < 2 || std::strcmp(argv[1], "off") != 0;
     machlator::set_min_log_level(machlator::LogLevel::Warn);
@@ -227,6 +261,40 @@ int main(int argc, char** argv) {
         release(held);
         check(g_heaps == heaps, "and gone with its last reference");
     }
+
+#if defined(HAS_CLAIM)
+    {
+        const auto claim = sym<void* (*)(void*)>("_objc_claimAutoreleasedReturnValue");
+        const auto unsafe_claim = sym<void* (*)(void*)>("_objc_unsafeClaimAutoreleasedReturnValue");
+        // On a thread without a pool: what the caller claims is the caller's, and goes with its last reference.
+        std::thread([&] {
+            for (int i = 0; i < 1000; ++i) release(call_and_claim(new_heap(), claim));
+            check(g_heaps == heaps, "claimed without the marker: nothing is left in a pool that never closes");
+            for (int i = 0; i < 10; ++i) call_and_claim(new_heap(), unsafe_claim);
+            check(g_heaps == heaps, "and nothing of what the caller keeps nothing of");
+            void* const marked = call_and_claim(new_heap(), retain_rv);
+            release(marked);
+            check(g_heaps == heaps, "the older call in the same place");
+            // Not claimed: the pool's, and that of the pool open now, not of one opened later.
+            void* const outer = objc::autorelease_pool_push();
+            autorelease_rv(new_heap());
+            void* const inner = objc::autorelease_pool_push();
+            objc::autorelease_pool_pop(inner);
+            check(g_heaps == heaps + 1, "it outlives a pool opened after it");
+            objc::autorelease_pool_pop(outer);
+            check(g_heaps == heaps, "and goes with its own");
+            // Claimed from another place: a reference more, and the pool has the other one.
+            void* const p = objc::autorelease_pool_push();
+            void* const o = new_heap();
+            autorelease_rv(o);
+            claim(o);
+            objc::autorelease_pool_pop(p);
+            check(g_heaps == heaps + 1, "a claim from elsewhere takes a reference of its own");
+            release(o);
+            check(g_heaps == heaps, "which is the last one");
+        }).join();
+    }
+#endif
 
     std::vector<std::thread> ts;
     for (int t = 0; t < 8; ++t) ts.emplace_back([] { frames(kFrames); });

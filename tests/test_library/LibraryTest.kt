@@ -388,6 +388,44 @@ private fun program32Of(f: java.io.File, size: Int, thread: Boolean, fill: (Int)
     f.writeBytes(b.array())
 }
 
+/**
+ * An Intel program of ordinary bytes whose first initializer, [into] the code, begins with [first]; [names] is the protection
+ * of its __LINKEDIT.
+ */
+private fun programWithInitializer(f: java.io.File, wide: Boolean, names: Int, into: Int, first: ByteArray) {
+    val size = 2 shl 20
+    val b = java.nio.ByteBuffer.allocate(4096 + size + 4096).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+    fun name(s: String) = s.toByteArray().copyOf(16)
+    fun segment(s: String, at: Long, from: Int, bytes: Int, prot: Int, sections: Int) {
+        b.putInt(if (wide) 0x19 else 1).putInt(if (wide) 72 + 80 * sections else 56 + 68 * sections).put(name(s))
+        for (v in listOf(at, bytes.toLong(), from.toLong(), bytes.toLong())) if (wide) b.putLong(v) else b.putInt(v.toInt())
+        b.putInt(7).putInt(prot).putInt(sections).putInt(0)
+    }
+    fun section(s: String, of: String, at: Long, from: Int, bytes: Int) {
+        b.put(name(s)).put(name(of))
+        if (wide) b.putLong(at).putLong(bytes.toLong()) else b.putInt(at.toInt()).putInt(bytes)
+        b.putInt(from)
+        repeat(if (wide) 7 else 6) { b.putInt(0) }
+    }
+    val base = if (wide) 0x100000000L else 0x1000L
+    val head = if (wide) 32 else 28
+    b.position(head)
+    segment("__TEXT", base, 0, 4096 + size, 5, 1)
+    section("__text", "__TEXT", base + 4096, 4096, size)
+    segment("__DATA", base + 4096 + size, 4096 + size, 64, 3, 1)
+    section("__mod_init_func", "__DATA", base + 4096 + size, 4096 + size, if (wide) 8 else 4)
+    segment("__LINKEDIT", base + 8192 + size, 4096 + size + 64, 64, names, 0)
+    b.putInt(0x80000028.toInt()).putInt(24).putLong(4096).putLong(0)
+    val commands = b.position() - head
+    b.putInt(0, if (wide) 0xFEEDFACF.toInt() else 0xFEEDFACE.toInt()).putInt(4, if (wide) MachO.CPU_X86_64 else MachO.CPU_I386)
+    b.putInt(8, 3).putInt(12, 2).putInt(16, 4).putInt(20, commands)
+    for (i in 0 until size) b.put(4096 + i, (i % 97).toByte())
+    b.put(4096, 0x6A).put(4097, 0)
+    for ((i, v) in first.withIndex()) b.put(4096 + into + i, v)
+    if (wide) b.putLong(4096 + size, base + 4096 + into) else b.putInt(4096 + size, (base + 4096 + into).toInt())
+    f.writeBytes(b.array())
+}
+
 private fun testEncryptedProgram(tmp: java.io.File) {
     println("-- a program whose code is encrypted")
     tmp.mkdirs()
@@ -409,6 +447,17 @@ private fun testEncryptedProgram(tmp: java.io.File) {
         check("32 bits, $by: ordinary code is not", !MachO.isEncrypted(f))
         program32Of(f, 3 shl 20, thread) { if (it < 70000) (it % 97).toByte() else random.nextInt(256).toByte() }
         check("32 bits, $by: one that opens itself is not", !MachO.isEncrypted(f))
+    }
+    val hidden = byteArrayOf(0x3C, 0x11, 0x72, 0x05)
+    val plain = byteArrayOf(0x55, 0x89.toByte(), 0xE5.toByte(), 0x53)
+    for (wide in listOf(false, true)) {
+        val bits = if (wide) "64 bits" else "32 bits"
+        programWithInitializer(f, wide, 5, 0x1230, hidden)
+        check("$bits: names that run as code, and a first function that is none: closed", MachO.isEncrypted(f))
+        programWithInitializer(f, wide, 5, 0x1230, plain)
+        check("$bits: the same with a function there is open", !MachO.isEncrypted(f))
+        programWithInitializer(f, wide, 1, 0x1230, hidden)
+        check("$bits: names that do not run say nothing of the code", !MachO.isEncrypted(f))
     }
     MachO.intel32 = false
     MachO.intelRuns = false

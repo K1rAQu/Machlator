@@ -18,6 +18,7 @@
 #include <thread>
 
 #include "../core/logger.hpp"
+#include "../core/own_memory.hpp"
 #include "../game/game_runner.hpp"  // report_fault: the runtime's crash report for a guest-handled fatal signal
 #include "../loader/lazy_code.hpp"
 #include "../x86/guest.hpp"
@@ -402,6 +403,16 @@ bool intel_handles_fault(int lsig, uint64_t addr, int code, uint32_t err, x86::R
                  static_cast<unsigned long long>(r.gpr[2]), static_cast<unsigned long long>(r.gpr[3]),
                  static_cast<unsigned long long>(r.gpr[4]), static_cast<unsigned long long>(r.gpr[5]),
                  static_cast<unsigned long long>(r.gpr[6]), static_cast<unsigned long long>(r.gpr[7]));
+        // The program's code there and in the functions above it, so that the log alone says what it was doing.
+        char text[700];
+        if (x86::program_code(at - 200, 200, 0, text, sizeof(text))) MLR_LOGI(kTag, "  code %s", text);
+        if (x86::program_code(at, 200, 48, text, sizeof(text))) MLR_LOGI(kTag, "  code %s", text);
+        for (uint64_t frame[2] = {}, bp = r.gpr[5], depth = 0; x86::active() && depth < 6 && bp != 0 && (bp & 7) == 0; ++depth) {
+            if (core::read_own_memory(frame, reinterpret_cast<const void*>(bp), sizeof(frame)) != sizeof(frame)) break;
+            if (x86::program_code(frame[1], 96, 16, text, sizeof(text))) MLR_LOGI(kTag, "  called from %s", text);
+            if (frame[0] <= bp) break;
+            bp = frame[0];
+        }
     }
     if (!(act.sa_flags & 0x0040 /* SA_SIGINFO */)) {
         x86::callable(reinterpret_cast<void (*)(int)>(act.handler))(dsig);

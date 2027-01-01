@@ -79,4 +79,21 @@ TEST_F(App, WhatIsMissing) {
     EXPECT_NE(p.why.find("re2.exe"), std::string::npos);
 }
 
+TEST_F(App, TheGroupsOfItsKernels) {
+    const fs::path index = fs::path(contents) / "Resources/Shaders/index.txt";
+    EXPECT_TRUE(re2::kernel_groups(index.generic_string()).empty());  // no such file
+    std::ofstream(index, std::ios::binary) << "md_aa 6 0 1 64 1 1 21 0 1\n"  // a kernel
+                                              "md_bb 5 0 0 0 0 0 3\n"        // a pixel shader
+                                              "md_cc 6 0 0 8 32 1 25\r\n"
+                                              "md_dd 6 0 0 0 1 1 2\n"        // no size
+                                              "md_ee 6 0 0 1024 2 1 2\n"     // more than Metal allows
+                                              "md_ff 6 0\n\n";
+    const auto k = re2::kernel_groups(index.generic_string());
+    ASSERT_EQ(k.size(), 2u);
+    EXPECT_EQ(k[0].function, "md_aa::main0");
+    EXPECT_EQ(k[0].x * 10000 + k[0].y * 100 + k[0].z, 640101u);
+    EXPECT_EQ(k[1].function, "md_cc::main0");
+    EXPECT_EQ(k[1].x * 10000 + k[1].y * 100 + k[1].z, 83201u);
+}
+
 }  // namespace

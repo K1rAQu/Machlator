@@ -42,6 +42,7 @@
 #include <utility>
 #include <vector>
 
+#include "../core/controller_use.hpp"
 #include "../core/logger.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "darwin_compat_shims.hpp"
@@ -71,7 +72,7 @@ constexpr uint32_t kScaleCalibrated = 0, kScalePhysical = 1;
 // (030000005e0400008e02000000000000: a:b0..dpright:b14, a0..a5 with +Y down).
 // Version 0x0114 only exists as a Linux xpad entry (POV hat), leaving GLFW's
 // glfwJoystickIsGamepad() / glfwGetGamepadState() returning false on macOS, while
-// 0x0110 has inverted Y axes (a1~/a4~).
+// 0x0110 has inverted Y axes (a1~/a4~). SDL 3 has them inverted for 0x0114 as well: hid_pad::kSdlMapping.
 constexpr uint32_t kVendorId = 0x045E, kProductId = 0x028E, kVersion = 0x0114, kVersionJava = 0;
 constexpr const char* kProductName = "Xbox 360 Wired Controller";
 constexpr const char* kManufacturer = "Microsoft";
@@ -855,6 +856,12 @@ void unschedule_all(Scheduled& s) {
 void kick_manager_locked(ManagerObj* m) {
     if (g_attached && !m->announced && manager_matches(m)) signal_sched(m->sched);
 }
+// What a game reads is known from the names its files import (core/controller_use.hpp). The files of 32-bit programs come in
+// another way, where nobody looks: the launcher took all of them for games without a controller and made it a mouse
+// (Borderlands: The Pre-Sequel). Those are known by what they ask for.
+void note_pads_wanted_locked(const ManagerObj* m) {
+    if (x86::intel() && !x86::active() && manager_wants_pads(m)) note_controller_use();
+}
 void manager_set_matching(void* mp, void* dict) {
     ManagerObj* m = as_manager(mp);
     if (!m) return;
@@ -866,6 +873,7 @@ void manager_set_matching(void* mp, void* dict) {
         retain(dict);
         m->criteria.push_back(dict);
     }
+    note_pads_wanted_locked(m);
     kick_manager_locked(m);
 }
 void manager_set_matching_multiple(void* mp, void* array) {
@@ -883,6 +891,7 @@ void manager_set_matching_multiple(void* mp, void* array) {
     }
     MLR_LOGI(kTag, "IOHIDManager %p: %ld matching dictionaries, game pads %s", m, n,
              manager_wants_pads(m) ? "among them" : "not among them");
+    note_pads_wanted_locked(m);
     kick_manager_locked(m);
 }
 void manager_register_matching(void* mp, DeviceCallback cb, void* ctx) {
@@ -947,7 +956,7 @@ void sdl_pad_from_start_locked(ManagerObj* m) {
 // before GameController, and Gear Up, for one, gives its players their devices while it starts. A Mac with a controller has
 // it there from the beginning, and so does the phone when the player has one or the one on the screen.
 void intel_pad_from_start_locked(ManagerObj* m) {
-    if (!x86::active() || m->sdl || !m->open || g_attached || !g_pad_present.load(std::memory_order_acquire)) return;
+    if (!x86::intel() || m->sdl || !m->open || g_attached || !g_pad_present.load(std::memory_order_acquire)) return;
     if (g_pad_from_start.load(std::memory_order_acquire) || objc::selector_known("supportsHIDDevice:")) return;
     if (read_elsewhere_locked() || !manager_wants_pads(m)) return;
     attach_from_start_locked(m);

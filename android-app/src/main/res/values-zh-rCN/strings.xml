@@ -166,7 +166,7 @@
     <string name="intel32_store_mark">32 位，适用于旧的 Intel Mac：代码经翻译运行，实验性</string>
     <string name="intel32_switch">32 位游戏（实验性）</string>
     <string name="intel32_switch_note">同时显示并启动只含 Intel Mac 32 位代码的旧游戏。新的 Mac 也无法运行它们。此支持刚刚加入：许多游戏暂时还无法启动。</string>
-    <string name="intel32_verdict">32 位，实验性</string>
+    <string name="code_native">原生</string>
     <string name="list_part_intel32">32 位，适用于旧的 Intel Mac，实验性</string>
     <string name="store_program_32_bit_off">刚刚检查过：商店中的文件 %1$s 是旧的 32 位程序（%2$s）。此类游戏已关闭：设置 → Intel Mac 游戏 → 32 位游戏。</string>
     <string name="switch_x86_32_log">将 32 位游戏请求的 macOS 函数以及未能获得的函数写入日志。用于无法启动的游戏。</string>
@@ -201,7 +201,6 @@
     <string name="intel_task_system">系统函数</string>
     <string name="intel_task_unpacking">数据解压</string>
     <string name="intel_task_vectors">向量与矩阵</string>
-    <string name="intel_verdict">Intel，实验性</string>
     <string name="nfru_files_are_in_components">请在“设置 → 驱动与组件”中安装 NFRU 文件</string>
     <string name="nfru_in_short">NFRU（测试）：与 FSR 3.1 类似，但由 Arm 的小型神经网络在手机的 NPU 上合成画面。需要游戏使用 MetalFX 超分辨率，并在“设置 → 驱动与组件”中安装该网络和 NPU 文件。</string>
     <string name="nfru_needs_its_files">NFRU 需要先在启动器的“设置 → 驱动与组件”中安装其网络和 NPU 文件，然后才能启动游戏</string>

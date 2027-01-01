@@ -92,6 +92,8 @@ void set_app_focused(bool focused);
 // on the main run loop, followed by NSApplicationDidChangeScreenParametersNotification and windowDidResize: /
 // windowDidChangeScreen: on the key window. Whether the game then resizes its drawable is up to the game.
 void request_display_resize(uint32_t width, uint32_t height);
+// The program has asked for this size for the window of `view`, or for the one it gave a size last (any thread).
+bool window_was_asked_at(void* view, uint32_t width, uint32_t height);
 
 // Virtual gamepad (Android on-screen controller -> GameController.framework emulation).
 // The game sees one connected GCController with an extendedGamepad profile.
@@ -188,6 +190,8 @@ void set_open_url_sink(OpenUrlSink sink);
 // window is on screen. Called on the game's main thread; nullptr (the default) = such windows are not shown.
 using UiFormSink = void (*)(const char* json);
 void set_ui_form_sink(UiFormSink sink);
+// From now on the NSView has this size instead of the screen's (carbon_windows.inl).
+void ui_place_view(void* view, double width, double height);
 // Whether such windows are shown (a sink is set).
 bool ui_forms_shown();
 // What the player did in the form: kind 1 click, 2 text typed, 3 text entered (Return), 4 an item chosen (number = its

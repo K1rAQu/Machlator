@@ -469,7 +469,10 @@ void enc_draw_patches_impl(MlrMTLRenderCommandEncoder* enc, uint64_t ncp, uint64
     };
     if (!pso || !pso->tess) return drop("the pipeline state has no post-tessellation vertex function");
     if (patch_idx_buf) return drop("patch index buffer not translated");
-    if (ncp != pso->tess_cfg.cps) return drop("control-point count differs from the function's patch size");
+    const PatchPoints points = patch_points(pso->tess_cfg, ncp, cp_idx_buf != nullptr);
+    if (!points.ok) return drop("control-point count differs from the function's patch size");
+    ncp = points.points;
+    if (!points.indexed) cp_idx_buf = nullptr;
     if (cp_idx_buf && (cp_idx_buf->vk_buf.buffer == VK_NULL_HANDLE || pso->tess_cp_index_type == 0)) {
         return drop("control-point index buffer without a buffer or an index type");
     }
@@ -477,7 +480,9 @@ void enc_draw_patches_impl(MlrMTLRenderCommandEncoder* enc, uint64_t ncp, uint64
     const VkPipeline pipe = draw_pipeline(enc, {.kind = DrawCall::kPatches});
     if (pipe == VK_NULL_HANDLE && enc->pso_pending) return;  // still being built
     if (pipe == VK_NULL_HANDLE) return drop("no tessellation pipeline");
-    if (enc->vs_args.grid_size[2] != static_cast<uint32_t>(start)) {
+    // Attributes of the patch: the control stage takes their buffers from the table, where the first eight slots may be old
+    // ones (stage_args_slot_in_table).
+    if (enc->vs_args.grid_size[2] != static_cast<uint32_t>(start) || pso->tess_cfg.patch) {
         enc->vs_args.grid_size[2] = static_cast<uint32_t>(start);
         enc->vs_args_dirty = true;
     }
@@ -1360,6 +1365,7 @@ void enc_end_encoding(MlrMTLRenderCommandEncoder* enc, objc::SEL) {
         }
         enc->in_render_pass = false;
     }
+    if (enc && enc->sample_ends) counters::encoder_ends(enc->cmd_buf, enc->sample_ends);
 }
 
 // MACHLATOR_SERIAL_COMPUTE=1: every compute encoder is a serial one, as up to 0.5.3, and ends with a barrier of its own, as up
@@ -1374,8 +1380,9 @@ bool concurrent_compute() {
     }();
     return s_on;
 }
-void* make_compute_encoder(MlrMTLCommandBuffer* cb, uint64_t dispatch_type) {
+void* make_compute_encoder(MlrMTLCommandBuffer* cb, uint64_t dispatch_type, counters::Ends* sample_ends = nullptr) {
     MlrMTLComputeCommandEncoder* const enc = new_compute_encoder(cb);
+    enc->sample_ends = sample_ends;
     enc->concurrent = dispatch_type == 1 && concurrent_compute();
     enc->barrier_due = true;  // the state is a block of zeros
     hot_add(dispatch_type == 1 ? kHotComputeEncConcurrent : kHotComputeEncSerial);
@@ -1389,7 +1396,7 @@ void* make_compute_encoder(MlrMTLCommandBuffer* cb, uint64_t dispatch_type) {
 void* cb_compute_encoder(MlrMTLCommandBuffer* cb, objc::SEL) { return make_compute_encoder(cb, 0); }
 void* cb_compute_encoder_type(MlrMTLCommandBuffer* cb, objc::SEL, uint64_t type) { return make_compute_encoder(cb, type); }
 void* cb_compute_encoder_desc(MlrMTLCommandBuffer* cb, objc::SEL, ComputePassDesc* d) {
-    return make_compute_encoder(cb, d ? d->dispatch_type : 0);
+    return make_compute_encoder(cb, d ? d->dispatch_type : 0, d && d->samples ? counters::encoder_begins(cb, d->samples) : nullptr);
 }
 void cenc_set_pso(MlrMTLComputeCommandEncoder* enc, objc::SEL, MlrMTLComputePipelineState* pso) {
     if (!enc || !enc->cmd_buf || !pso) return;
@@ -2181,6 +2188,10 @@ void cenc_dispatch_threads(MlrMTLComputeCommandEncoder* enc, objc::SEL, MTLSize 
 }
 void cenc_end_encoding(MlrMTLComputeCommandEncoder* enc, objc::SEL) {
     if (!enc || !enc->cmd_buf) return;
+    struct Ends {  // after all below
+        MlrMTLComputeCommandEncoder* enc;
+        ~Ends() { if (enc->sample_ends) counters::encoder_ends(enc->cmd_buf, enc->sample_ends); }
+    } const sample_ends{enc};
     const bg3fx::ComputeEnd bg3_end{enc};
     ui_audit::on_compute_end(enc);  // interface audit (returns at once outside its frames)
     if (enc->probe_ndisp == 0) {  // only this command buffer: recording mode

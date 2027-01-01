@@ -165,7 +165,7 @@
     <string name="intel32_store_mark">32-битная, для старых Mac на Intel: код переводится, экспериментально</string>
     <string name="intel32_switch">32-битные игры (экспериментально)</string>
     <string name="intel32_switch_note">Показывает и запускает также старые игры, в которых есть только 32-битный код для Mac на Intel. Новые компьютеры Mac их тоже не запускают. Эта поддержка новая: многие пока не запустятся.</string>
-    <string name="intel32_verdict">32 бита, экспериментально</string>
+    <string name="code_native">Native</string>
     <string name="list_part_intel32">32-битные, для старых Mac на Intel, экспериментально</string>
     <string name="store_program_32_bit_off">Проверено только что: файл %1$s в магазине — старая 32-битная программа (%2$s). Такие игры выключены: Настройки → Игры для Mac на Intel → 32-битные игры.</string>
     <string name="switch_x86_32_log">Пишет в журнал, какие функции macOS запрашивает 32-битная игра и чего она не получает. Для игры, которая не запускается.</string>
@@ -200,7 +200,6 @@
     <string name="intel_task_system">Системные функции</string>
     <string name="intel_task_unpacking">Распаковка данных</string>
     <string name="intel_task_vectors">Векторы и матрицы</string>
-    <string name="intel_verdict">Intel, экспериментально</string>
     <string name="nfru_files_are_in_components">Установить файлы NFRU в «Компонентах»</string>
     <string name="nfru_in_short">NFRU (тест): как FSR 3.1, но кадр собирает небольшая нейросеть Arm на NPU телефона. Нужны MetalFX в игре, а в «Компонентах» — сама сеть и файлы для NPU.</string>
     <string name="nfru_needs_its_files">Для NFRU нужны сеть и файлы для NPU, установленные в лаунчере («Компоненты») до запуска игры</string>

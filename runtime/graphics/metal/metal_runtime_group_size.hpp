@@ -10,6 +10,9 @@
 // though not how they lie. That follows from what the kernel does: one that writes a picture works in tiles, one that only
 // writes buffers in a row. And the game itself tells it as it goes on: GroupSizes counts what it dispatched.
 //
+// A program translated from Direct3D may bring a table of its shaders with the size each kernel's HLSL gave it: its profile
+// hands that over (GroupSizes::set_named).
+//
 // No Vulkan here: tests/test_metal_logic/group_size_test.cpp runs it on a PC.
 #pragma once
 
@@ -19,6 +22,8 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "air_module.hpp"
@@ -84,6 +89,22 @@ public:
     }
     bool has_unsaid() const { return has_unsaid_.load(std::memory_order_relaxed); }
 
+    // The sizes a program's own table tells, by the function's name. Before the game runs.
+    void set_named(std::unordered_map<std::string, GroupSize> sizes) {
+        std::lock_guard lock(mtx_);
+        named_ = std::move(sizes);
+        has_named_.store(!named_.empty(), std::memory_order_relaxed);
+    }
+    // No size: not in the table. Of the kernels in it only the large ones are built ahead, all of them: the size is sure, and
+    // the others are compiled in less than a frame.
+    GroupSize named(const std::string& function, size_t spirv_words) const {
+        if (!has_named_.load(std::memory_order_relaxed) || spirv_words < kLargeKernel) return {};
+        std::lock_guard lock(mtx_);
+        const auto it = named_.find(function);
+        return it == named_.end() ? GroupSize{} : it->second;
+    }
+    static constexpr size_t kLargeKernel = 3000;  // words of SPIR-V; 9058 took 33 ms on an Adreno 825
+
     // The size most dispatches of such kernels had in this run, before any the usual one.
     GroupSize likely(GroupClass c) const {
         std::lock_guard lock(mtx_);
@@ -139,6 +160,8 @@ private:
     std::map<GroupClass, std::vector<Seen>> seen_;
     GroupSize unsaid_;
     std::atomic<bool> has_unsaid_{false};
+    std::unordered_map<std::string, GroupSize> named_;
+    std::atomic<bool> has_named_{false};
     std::atomic<uint32_t> answers_{0}, told_{0};
     std::atomic<uint64_t> built_{0}, used_{0};
 };

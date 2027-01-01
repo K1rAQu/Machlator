@@ -20,9 +20,10 @@ pipeline cache.
 It is not a macOS emulator and not a virtual machine, and a game with an arm64 or universal Mac build never goes through
 an emulator. Anything a game asks for that is not implemented is written to the log by name.
 
-**Games built only for Intel Macs are an experiment**, on by default: their x86_64 code is translated while they run, by a
-changed version of [AArchX](https://github.com/mont127/AArchX), and they use the same runtime as the arm64 games. Few
-have been tried, some will not start, and most run slowly for now. 32-bit games will not start at all. The switch is in
+**Games built only for Intel Macs are an experiment**, on by default: their code, of 64 or 32 bits, is translated while they
+run, by a changed version of [AArchX](https://github.com/mont127/AArchX), and they use the same runtime as the arm64 games.
+Few have been tried, some will not start, and most run slowly for now. The library and the stores mark each game with the
+code it has: Native (arm64), x64 or x86 (32-bit, which new Macs do not run either). The switches are in
 **Settings → Games for Intel Macs**.
 
 > **You need your own copy of each game, in its macOS version.** Machlator contains no game files and never will.
@@ -88,7 +89,7 @@ Other arm64 Mac games may or may not start: there is no general compatibility ye
   launcher reads the bundle, icon, engine and store by itself.
 - **Stores (experimental).** Sign in to **Steam**, **Epic Games** or **GOG** and download the Mac builds of games your
   account owns. The list shows the games whose files hold an arm64 build, and those for Intel Macs with a mark; a switch
-  in the Steam settings shows every Mac game, with the reason beside those that will not run (32-bit only, Wine).
+  in the Steam settings shows every Mac game, with the reason beside those that will not run (Wine, PowerPC).
 - **Games on a USB SSD or a memory card (experimental).** Download store games to an external drive, or add a game that
   is already on it. FAT, exFAT and NTFS drives are recognised, as far as the phone itself can mount them. If the drive
   is unplugged during a download, plug it back in and continue.
@@ -137,7 +138,7 @@ Other arm64 Mac games may or may not start: there is no general compatibility ye
 
 **Games** (yours)
 
-- The **macOS** version of the game, with an arm64 (Apple silicon) or universal binary. 64-bit Intel-only games are an
+- The **macOS** version of the game, with an arm64 (Apple silicon) or universal binary. Intel-only games are an
   experiment.
 - Either a Mac disk image (`.dmg`), the installed game folder (the folder with the `.app`) copied to the phone, or a
   download from a store where your account owns the game.

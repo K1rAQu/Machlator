@@ -110,7 +110,7 @@ bool exists(const std::string& path) { return ::access(path.c_str(), F_OK) == 0;
 // inside the executable).
 bool is_unity_bundle(const std::string& contents) {
     return exists(contents + "/Frameworks/UnityPlayer.dylib") || exists(contents + "/Resources/Data/globalgamemanagers") ||
-           exists(contents + "/Resources/Data/mainData");
+           exists(contents + "/Resources/Data/mainData") || exists(contents + "/Data/mainData");  // the last one: up to Unity 4
 }
 
 void add_player_log(game::LaunchArgs& la) {

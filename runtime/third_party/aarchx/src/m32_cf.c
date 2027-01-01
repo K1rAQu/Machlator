@@ -396,7 +396,7 @@ static int sp_NewPtrClear(struct OcerzVM *vm, OcerzCPU *cpu) { MRET(m32_calloc(1
 static int sp_DisposePtr(struct OcerzVM *vm, OcerzCPU *cpu) { m32_free(m32_arg(cpu, 0)); MRET(0); }
 static uint32_t new_handle(uint32_t size)
 {
-    uint32_t h = m32_malloc(8), p = m32_malloc(size);
+    uint32_t h = m32_malloc(8), p = m32_malloc(size ? size : 1);
     if (!h || !p) {
         m32_free(h);
         m32_free(p);
@@ -422,6 +422,37 @@ static int sp_TempDisposeHandle(struct OcerzVM *vm, OcerzCPU *cpu)
         m32_free(h);
     }
     os_err(m32_arg(cpu, 1), 0);
+    MRET(0);
+}
+/* Machlator: the same without an error's place */
+static int sp_NewHandle(struct OcerzVM *vm, OcerzCPU *cpu) { MRET(new_handle(m32_arg(cpu, 0))); }
+static int sp_NewHandleClear(struct OcerzVM *vm, OcerzCPU *cpu)
+{
+    const uint32_t size = m32_arg(cpu, 0), h = new_handle(size);
+    if (h)
+        memset(m32_h(m32_rd(h)), 0, size);
+    MRET(h);
+}
+static int sp_DisposeHandle(struct OcerzVM *vm, OcerzCPU *cpu)
+{
+    const uint32_t h = m32_arg(cpu, 0);
+    if (h) {
+        m32_free(m32_rd(h));
+        m32_free(h);
+    }
+    MRET(0);
+}
+static int sp_GetHandleSize(struct OcerzVM *vm, OcerzCPU *cpu) { const uint32_t h = m32_arg(cpu, 0); MRET(h ? m32_rd(h + 4) : 0); }
+static int sp_SetHandleSize(struct OcerzVM *vm, OcerzCPU *cpu)
+{
+    const uint32_t h = m32_arg(cpu, 0), size = m32_arg(cpu, 1), p = h ? m32_malloc(size ? size : 1) : 0;
+    if (p) {
+        const uint32_t had = m32_rd(h + 4);
+        memcpy(m32_h(p), m32_h(m32_rd(h)), had < size ? had : size);
+        m32_free(m32_rd(h));
+        m32_wr(h, p);
+        m32_wr(h + 4, size);
+    }
     MRET(0);
 }
 static int sp_MaxBlock(struct OcerzVM *vm, OcerzCPU *cpu) { MRET(256u << 20); }
@@ -505,6 +536,81 @@ static int sp_CFDataGetBytePtr(struct OcerzVM *vm, OcerzCPU *cpu)
     void *d = m32_host(m32_arg(cpu, 0));
     MRET(d && ptr && len ? m32_bytes_to_guest(ptr(d), len(d)) : 0);
 }
+/* Machlator: the keyboard layout calls of before Mac OS X 10.5 (Keyboards.h), which Carbon has for 32-bit programs alone and
+ * the host therefore not.  Unity 3 and 4 ask for the layout's data with them as they start; the 0 of a call nobody supplies
+ * is noErr, and Dead Bits read its keyboard at an address nobody had written.  The layout is the host's input source of the
+ * calls that came after, and like its data never let go of. */
+static void *carbon(const char *sym)
+{
+    return ocerz_bridge_host_symbol("/System/Library/Frameworks/Carbon.framework/Versions/A/Carbon", sym);
+}
+static void *kl_source(void)
+{
+    static void *source;
+    void *(*copy)(void) = carbon("TISCopyCurrentKeyboardLayoutInputSource");
+    if (!source && copy)
+        source = copy();
+    return source;
+}
+static void *kl_property(const char *key)
+{
+    void *(*get)(void *, void *) = carbon("TISGetInputSourceProperty");
+    void **k = carbon(key);
+    return get && k && kl_source() ? get(kl_source(), *k) : NULL;
+}
+/* KLGetCurrentKeyboardLayout(out), KLGetKeyboardLayoutAtIndex(index, out) */
+static int kl_layout(OcerzCPU *cpu, uint32_t out, int there)
+{
+    uint32_t g = there ? m32_handle(kl_source()) : 0;
+    if (out)
+        m32_wr(out, g);
+    MRET(out && g ? 0 : (uint32_t)-50);   /* paramErr */
+}
+static int sp_KLGetCurrentKeyboardLayout(struct OcerzVM *vm, OcerzCPU *cpu) { return kl_layout(cpu, m32_arg(cpu, 0), 1); }
+static int sp_KLGetKeyboardLayoutAtIndex(struct OcerzVM *vm, OcerzCPU *cpu) { return kl_layout(cpu, m32_arg(cpu, 1), m32_arg(cpu, 0) == 0); }
+static int sp_KLSetCurrentKeyboardLayout(struct OcerzVM *vm, OcerzCPU *cpu) { MRET(0); }
+static int sp_KLGetKeyboardLayoutCount(struct OcerzVM *vm, OcerzCPU *cpu)
+{
+    if (m32_arg(cpu, 0))
+        m32_wr(m32_arg(cpu, 0), 1);
+    MRET(m32_arg(cpu, 0) ? 0 : (uint32_t)-50);
+}
+/* KLGetKeyboardLayoutProperty(layout, tag, const void **value) */
+static int sp_KLGetKeyboardLayoutProperty(struct OcerzVM *vm, OcerzCPU *cpu)
+{
+    const uint8_t *(*ptr)(const void *) = cf("CFDataGetBytePtr");
+    long (*len)(const void *) = cf("CFDataGetLength");
+    uint32_t tag = m32_arg(cpu, 1), out = m32_arg(cpu, 2), v = 0;
+    int known = 1;
+    void *d;
+    switch (tag) {
+    case 1:   /* kKLuchrData */
+        d = kl_property("kTISPropertyUnicodeKeyLayoutData");
+        v = d && ptr && len ? m32_bytes_to_guest(ptr(d), len(d)) : 0;
+        known = v != 0;
+        break;
+    case 2:   /* kKLIdentifier: the U.S. layout's is 0 */
+    case 6:   /* kKLGroupIdentifier: smRoman */
+        break;
+    case 4:   /* kKLLocalizedName */
+    case 5:   /* kKLName */
+        v = m32_handle(kl_property("kTISPropertyLocalizedName"));
+        known = v != 0;
+        break;
+    case 7:   /* kKLKind: kKLuchrKind, there is no 'KCHR' data */
+        v = 2;
+        break;
+    default:   /* kKLKCHRData, kKLIcon, kKLLanguageCode */
+        known = 0;
+    }
+    if (out)
+        m32_wr(out, v);
+    MRET(known && out ? 0 : (uint32_t)-50);
+}
+/* GetScriptManagerVariable(selector), GetScriptVariable(script, selector): which script the keyboard writes (smKeyScript) and
+ * which layout that has (smScriptKeys).  Roman and the U.S. layout are both 0, and so is a cache of 'KCHR' data there is not. */
+static int sp_GetScriptVariable(struct OcerzVM *vm, OcerzCPU *cpu) { MRET(0); }
+
 static int sp_IOHIDValueGetBytePtr(struct OcerzVM *vm, OcerzCPU *cpu)
 {
     static const uint8_t *(*ptr)(const void *);
@@ -783,17 +889,89 @@ static int sp_FSSetCatalogInfo(struct OcerzVM *vm, OcerzCPU *cpu)
     return OCERZ_STEP_OK;
 }
 
+/* Machlator: PBMakeFSRefSync(FSRefParam *), a call of 32-bit programs alone: newRef becomes the file ioNamePtr (its length first)
+ * in the folder ioDirID of FindFolder.  The block is packed to two bytes: ioResult is at 16, ioNamePtr at 18, ioDirID at 48 and
+ * newRef at 60. */
+static int sp_PBMakeFSRefSync(struct OcerzVM *vm, OcerzCPU *cpu);
+/* Machlator: the display as QuickDraw has it, which a program of 32 bits looks into: GDHandle -> GDevice, packed to two bytes, with
+ * the screen's rectangle at 34 (top, left, bottom, right) and a handle of its pixels' description at 22.  There is the one. */
+static void gd_word(uint32_t at, int v) { *(int16_t *)m32_h(at) = (int16_t)v; }
+static uint32_t gd_main(void)
+{
+    static uint32_t handle;
+    uint32_t (*id)(void) = cs("CGMainDisplayID");
+    size_t (*wide)(uint32_t) = cs("CGDisplayPixelsWide"), (*high)(uint32_t) = cs("CGDisplayPixelsHigh");
+    uint32_t block = handle ? handle : m32_static_alloc(128, 16), device = block + 8, pixels = block + 72;
+    int w = id && wide ? (int)wide(id()) : 0, h = id && high ? (int)high(id()) : 0;
+    if (!block)
+        return 0;
+    m32_wr(block, device);
+    m32_wr(block + 4, pixels);
+    gd_word(device + 4, 2);            /* gdType: direct colour */
+    gd_word(device + 20, 0xa801);      /* gdFlags: colour, the main screen, a screen, active */
+    m32_wr(device + 22, block + 4);
+    gd_word(device + 38, h);
+    gd_word(device + 40, w);
+    m32_wr(device + 42, 128);          /* gdMode */
+    gd_word(pixels + 4, (int)(0x8000u | ((unsigned)w * 4u & 0x3fffu)));
+    gd_word(pixels + 10, h);
+    gd_word(pixels + 12, w);
+    m32_wr(pixels + 22, 72u << 16);    /* hRes, vRes */
+    m32_wr(pixels + 26, 72u << 16);
+    gd_word(pixels + 30, 16);          /* RGBDirect */
+    gd_word(pixels + 32, 32);          /* pixelSize */
+    gd_word(pixels + 34, 3);
+    gd_word(pixels + 36, 8);
+    m32_wr(pixels + 38, 32);           /* k32ARGBPixelFormat */
+    return handle = block;
+}
+static int sp_main_device(struct OcerzVM *vm, OcerzCPU *cpu) { MRET(gd_main()); }
+static int sp_no_device(struct OcerzVM *vm, OcerzCPU *cpu) { MRET(0); }
+/* TestDeviceAttribute(device, attribute) */
+static int sp_TestDeviceAttribute(struct OcerzVM *vm, OcerzCPU *cpu)
+{
+    uint32_t bit = m32_arg(cpu, 1) & 0xffff;
+    MRET(m32_arg(cpu, 0) && bit < 16 ? 0xa801u >> bit & 1 : 0);
+}
+/* DMGetGDeviceByDisplayID(display, GDHandle *device, failToMain) */
+static int sp_DMGetGDeviceByDisplayID(struct OcerzVM *vm, OcerzCPU *cpu)
+{
+    if (m32_arg(cpu, 1))
+        m32_wr(m32_arg(cpu, 1), gd_main());
+    MRET(m32_arg(cpu, 1) ? 0 : (uint32_t)-50);
+}
+
+static int sp_PBMakeFSRefSync(struct OcerzVM *vm, OcerzCPU *cpu)
+{
+    int32_t (*make)(int32_t, const void *, void *) = cs("MLRMakeFSRef");
+    uint32_t pb = m32_arg(cpu, 0), name = pb ? m32_rd(pb + 18) : 0, ref = pb ? m32_rd(pb + 60) : 0;
+    int32_t r = make && ref ? make((int32_t)m32_rd(pb + 48), name ? m32_h(name) : NULL, m32_h(ref)) : -50;
+    if (pb)
+        *(int16_t *)m32_h(pb + 16) = (int16_t)r;
+    m32_ret(cpu, (uint32_t)r, 0, 0);
+    return OCERZ_STEP_OK;
+}
+
 const M32SpecialEntry m32_cf_specials[] = {
     { "_NewPtr", sp_NewPtr }, { "_NewPtrClear", sp_NewPtrClear }, { "_DisposePtr", sp_DisposePtr },
+    { "_NewHandle", sp_NewHandle }, { "_NewHandleClear", sp_NewHandleClear }, { "_DisposeHandle", sp_DisposeHandle },
+    { "_GetHandleSize", sp_GetHandleSize }, { "_SetHandleSize", sp_SetHandleSize },
     { "_TempNewHandle", sp_TempNewHandle }, { "_TempHLock", sp_TempHLock }, { "_TempHUnlock", sp_TempHLock },
     { "_TempDisposeHandle", sp_TempDisposeHandle }, { "_MaxBlock", sp_MaxBlock }, { "_MemError", sp_MemError },
     { "_GetSharedLibrary", sp_GetSharedLibrary }, { "_FindSymbol", sp_FindSymbol },
     { "_ActiveNonFloatingWindow", sp_ActiveNonFloatingWindow }, { "_UCKeyTranslate", sp_UCKeyTranslate },
     { "_CFDataGetBytePtr", sp_CFDataGetBytePtr }, { "_CFDataGetMutableBytePtr", sp_CFDataGetBytePtr },
     { "_IOHIDValueGetBytePtr", sp_IOHIDValueGetBytePtr },
+    { "_KLGetCurrentKeyboardLayout", sp_KLGetCurrentKeyboardLayout }, { "_KLSetCurrentKeyboardLayout", sp_KLSetCurrentKeyboardLayout },
+    { "_KLGetKeyboardLayoutCount", sp_KLGetKeyboardLayoutCount }, { "_KLGetKeyboardLayoutAtIndex", sp_KLGetKeyboardLayoutAtIndex },
+    { "_KLGetKeyboardLayoutProperty", sp_KLGetKeyboardLayoutProperty },
+    { "_GetScriptManagerVariable", sp_GetScriptVariable }, { "_GetScriptVariable", sp_GetScriptVariable },
     { "_FSGetCatalogInfo", sp_FSGetCatalogInfo }, { "_FSSetCatalogInfo", sp_FSSetCatalogInfo },
     { "_FSGetCatalogInfoBulk", sp_FSGetCatalogInfoBulk }, { "_PBReadForkAsync", sp_PBReadForkAsync },
-    { "_PBWriteForkAsync", sp_PBWriteForkAsync },
+    { "_PBWriteForkAsync", sp_PBWriteForkAsync }, { "_PBMakeFSRefSync", sp_PBMakeFSRefSync },
+    { "_GetMainDevice", sp_main_device }, { "_GetDeviceList", sp_main_device }, { "_GetGDevice", sp_main_device },
+    { "_DMGetFirstScreenDevice", sp_main_device }, { "_GetNextDevice", sp_no_device }, { "_DMGetNextScreenDevice", sp_no_device },
+    { "_TestDeviceAttribute", sp_TestDeviceAttribute }, { "_DMGetGDeviceByDisplayID", sp_DMGetGDeviceByDisplayID },
     { "_CFStringCreateWithFormat", sp_CFStringCreateWithFormat },
     { "_CFStringCreateWithFormatAndArguments", sp_CFStringCreateWithFormatAndArguments },
     { "_CFUUIDGetConstantUUIDWithBytes", sp_CFUUIDGetConstantUUIDWithBytes },

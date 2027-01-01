@@ -404,6 +404,18 @@ static int sp_setname(struct OcerzVM *vm, OcerzCPU *cpu)
 }
 
 /* ---- threads ---- */
+/* Machlator: pthread_self()'s second word is the list of what pthread_cleanup_push noted down, which the program's own code
+ * reads and writes (macros of pthread.h: {function, argument, next}). A handle's cell has the cell's number there, and a
+ * handle is used again for a later thread. */
+static __thread uint32_t t_self;
+static uint32_t self_handle(void)
+{
+    if (!t_self) {
+        t_self = m32_handle(pthread_self());
+        m32_wr(t_self + 4, 0);
+    }
+    return t_self;
+}
 /* stack: the top of the guest stack the thread starts on (0: the attached cpu's own); own, own_size: a mapping m32 made
  * for it, given back when the thread function returns (ponytail: not when the thread ends in pthread_exit) */
 typedef struct Start { struct OcerzVM *vm; uint32_t fn, arg, stack, own, own_size; } Start;
@@ -415,6 +427,7 @@ static void *thread_main(void *p)
     OcerzCPU *cpu = m32_thread_attach(s.vm);
     if (!cpu)
         return NULL;
+    self_handle();
     if (s.stack)
         cpu->gpr[OCERZ_RSP] = s.stack;
     /* A game's threads are interactive work.  At the default QoS macOS sometimes parks Batman's render thread on the
@@ -493,11 +506,19 @@ static int sp_pthread_join(struct OcerzVM *vm, OcerzCPU *cpu)
         m32_wr(out, (uint32_t)(uintptr_t)v);
     RETI(r);
 }
-static int sp_pthread_self(struct OcerzVM *vm, OcerzCPU *cpu) { RETI((int)m32_handle(pthread_self())); }
+static int sp_pthread_self(struct OcerzVM *vm, OcerzCPU *cpu) { RETI((int)self_handle()); }
 static int sp_pthread_exit(struct OcerzVM *vm, OcerzCPU *cpu)
 {
+    /* Machlator: first what it asked for with pthread_cleanup_push, the last one first. Mono's collector takes a thread out of
+     * its list there; it found one that was long gone and ended the game (Hunger Dungeon: "thread_suspend failed"). */
+    const uint32_t value = m32_arg(cpu, 0), self = self_handle();
+    for (uint32_t h; (h = m32_rd(self + 4)) != 0;) {
+        const uint32_t arg = m32_rd(h + 4);
+        m32_wr(self + 4, m32_rd(h + 8));
+        m32_call(vm, m32_rd(h), &arg, 1, NULL, NULL);
+    }
     /* end the guest function this thread was started with: its m32_call returns the value */
-    cpu->gpr[OCERZ_RAX] = m32_arg(cpu, 0);
+    cpu->gpr[OCERZ_RAX] = value;
     cpu->rip = M32_TRAP(M32_ID_SENTINEL);
     return OCERZ_STEP_OK;
 }

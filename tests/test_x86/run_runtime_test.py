@@ -131,6 +131,18 @@ def build_programs(out: pathlib.Path, names) -> list[tuple[str, pathlib.Path]]:
                 if r.returncode:
                     sys.exit(f"{src.name}, link: {r.stderr[:4000]}")
             made.append((f"{src.stem} ({tag})", exe))
+            if "#ifndef LIBRARY" in src.read_text(encoding="utf-8"):  # two libraries out of the same source, for its arguments
+                for n in (1, 2):
+                    lib = folder / f"{src.stem}_{tag}_{n}.dylib"
+                    if lib.exists() and lib.stat().st_mtime > src.stat().st_mtime:
+                        continue
+                    for r in (run([NDK / "clang++.exe", "-x", "c++", f"--target={arch}-apple-macos{version}", "-std=c++20", *MAC, "-fPIC",
+                                   "-DLIBRARY", "-c", src, "-o", obj]),
+                              run([ld, "-dylib", "-arch", arch, "-platform_version", "macos", version, version, "-undefined", "dynamic_lookup",
+                                   *(["-no_fixup_chains"] if tag == "old" else ["-fixup_chains"]), "-install_name", f"@rpath/{lib.name}",
+                                   "-o", lib, obj])):
+                        if r.returncode:
+                            sys.exit(f"{src.name}, as a library: {r.stderr[:4000]}")
             if tag == "old":
                 oldest = folder / f"{src.stem}_10.5"
                 if not oldest.exists() or oldest.stat().st_mtime < max(exe.stat().st_mtime, (HERE / "old_format.py").stat().st_mtime):
@@ -171,14 +183,25 @@ def main() -> int:
         return 0
     programs = [p for p in programs if p[0] != "gnu_cxx (arm)"]  # that library is for Intel programs only
     extra = [wsl(cxx_library(args.out))] if any(p[0].startswith("gnu_cxx") for p in programs) else []
+
+    def arguments(name):
+        if name.startswith("gnu_cxx"):
+            return extra
+        if name.startswith("libraries"):
+            tag = name.split("(")[1].rstrip(")").replace("10.5", "old")
+            return [wsl(args.out / "programs" / f"libraries_{tag}_{n}.dylib") for n in (1, 2)]
+        return []
+
     bad = 0
     with cf.ThreadPoolExecutor(4) as pool:
-        results = list(pool.map(lambda p: start(exe, wsl(p[1]), extra if p[0].startswith("gnu_cxx") else [], env="BENCH_LIBRARIES=" + wsl(
+        results = list(pool.map(lambda p: start(exe, wsl(p[1]), arguments(p[0]), env="BENCH_LIBRARIES=" + wsl(
             ROOT / "android-app" / "src" / "main" / "assets" / "x86")), programs))
     for (name, _), r in zip(programs, results):
         lines = r.stdout.splitlines()
         freed = [x for x in r.stderr.splitlines() if "Used after its last release" in x or "[freed " in x]
         lines += [f"FAIL a freed object was used: {x[:300]}" for x in freed[:12]]
+        if name.startswith("own_new") and "called without a signature" in r.stderr:
+            lines.append("FAIL the program's operator new is called by a refused jump")
         ok = r.returncode == 0 and "all passed" in lines and not any(x.startswith("FAIL") for x in lines)
         print(f"{'passed' if ok else 'FAILED'}  {name}: {sum(x.startswith('ok') for x in lines)} checks, exit {r.returncode}")
         if not ok:

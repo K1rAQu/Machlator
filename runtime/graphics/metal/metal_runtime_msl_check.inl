@@ -86,6 +86,15 @@ CheckedSource check_source(const std::string& source, const msl::MslOptions& opt
             }
             r.stage_in_attrs[i].push_back(a);
         }
+        // ... and the attributes of the whole patch.
+        for (const auto& pm : mod.param_meta) {
+            if (pm.semantic != "air.patch_input") continue;
+            StageInAttr a;
+            a.location = static_cast<uint8_t>(std::min<uint32_t>(pm.location_idx, 255));
+            a.data_type = mtl_data_type_of_msl(pm.type_name);
+            a.role = 2;
+            r.stage_in_attrs[i].push_back(a);
+        }
         if (r.ok) {
             msl::make_msl_function(source, opts, entries[i], r.functions[i]);
             msl::keep_checked_function(r.functions[i], std::move(mod), std::move(constants_read));

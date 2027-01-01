@@ -47,6 +47,7 @@ __asm__(".text\n"
 #undef UE4_FW_VA_STUB
 
 extern "C" int darwin_stat(const char*, machlator::darwin::DarwinStat*);
+extern "C" int darwin_lstat(const char*, machlator::darwin::DarwinStat*);
 extern "C" int darwin_mkdir(const char*, mode_t);
 extern "C" int darwin_unlink(const char*);
 extern "C" int darwin_rmdir(const char*);
@@ -671,9 +672,10 @@ bool make_dirs(const std::string& path, bool intermediates) {
     return darwin_mkdir(path.c_str(), 0755) == 0 || (darwin_stat(path.c_str(), &st) == 0);
 }
 
+// A link is removed itself, as on a Mac: what it leads to stays, and one that leads nowhere goes too.
 bool remove_tree(const std::string& path) {
     darwin::DarwinStat st{};
-    if (darwin_stat(path.c_str(), &st) != 0) return false;
+    if (darwin_lstat(path.c_str(), &st) != 0) return false;
     if ((st.st_mode & 0170000) != 0040000) return darwin_unlink(path.c_str()) == 0;
     if (void* d = darwin_opendir(path.c_str())) {
         while (darwin::DarwinDirent* e = darwin_readdir(d)) {
@@ -2380,7 +2382,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
     });
     M(fm, "currentDirectoryPath", +[](void*, SEL) -> void* {
         char b[4096];
-        return made_string(::getcwd(b, sizeof(b)) ? b : "/");
+        return made_string(darwin::working_folder(b, sizeof(b)) ? b : "/");
     });
     M(fm, "changeCurrentDirectoryPath:", +[](void*, SEL, void* p) -> bool {
         const std::string target = darwin::remap_darwin_path(host_path(p).c_str());
@@ -5041,6 +5043,94 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             if (!self || !other) return false;
             return std::fabs(self->abs_time - other->abs_time) < 1e-6;
         });
+
+        // A date as text, "2001-03-24 10:45:32 +0600", and NSCalendarDate, a date that knows its year, month and day: how programs
+        // from before Mac OS X 10.6 tell the time. Hearts of Iron III counts Windows' time from "1601-01-01 00:00:00 +0000" and
+        // got 0 for every time it asked (2027-01-01).
+        struct CalendarDateObj : NSDateObj {
+            int64_t from_gmt;  // its time zone, in seconds
+        };
+        static bool (*const read_date)(void*, CalendarDateObj&) = +[](void* text, CalendarDateObj& to) -> bool {
+            const std::string s = cf_string_utf8(text);
+            std::tm tm{};
+            char sign = 0;
+            int zone = 0;
+            if (std::sscanf(s.c_str(), "%d-%d-%d %d:%d:%d %c%4d", &tm.tm_year, &tm.tm_mon, &tm.tm_mday, &tm.tm_hour, &tm.tm_min, &tm.tm_sec,
+                            &sign, &zone) != 8 || (sign != '+' && sign != '-')) {
+                return false;
+            }
+            tm.tm_year -= 1900;
+            tm.tm_mon -= 1;
+            to.from_gmt = (zone / 100 * 3600 + zone % 100 * 60) * (sign == '-' ? -1 : 1);
+            to.abs_time = static_cast<double>(::timegm(&tm)) - static_cast<double>(to.from_gmt) - kReferenceDateUnix;
+            return true;
+        };
+        static std::tm (*const own_zone)(double) = +[](double abs_time) -> std::tm {
+            const auto at = static_cast<std::time_t>(std::floor(abs_time + kReferenceDateUnix));
+            std::tm tm{};
+            localtime_r(&at, &tm);
+            return tm;
+        };
+        ObjcClass* const calendar_date = cls_or_new("NSCalendarDate", dt, sizeof(CalendarDateObj));
+        calendar_date->instance_size = std::max<size_t>(calendar_date->instance_size, sizeof(CalendarDateObj));
+        static auto new_calendar_date = [](ObjcClass* c, double abs_time, int64_t from_gmt) -> void* {
+            auto* d = static_cast<CalendarDateObj*>(objc::alloc_object(c, sizeof(CalendarDateObj)));
+            d->abs_time = abs_time;
+            d->from_gmt = from_gmt;
+            return objc::autorelease_owed(d);
+        };
+        CM(dt, "dateWithString:", +[](ObjcClass* c, SEL, void* text) -> void* {
+            CalendarDateObj read{};
+            return read_date(text, read) ? new_date(c, read.abs_time) : nullptr;
+        });
+        M(dt, "initWithString:", +[](NSDateObj* self, SEL, void* text) -> void* {
+            CalendarDateObj read{};
+            if (!self) return nullptr;
+            if (!read_date(text, read)) return objc::release_object(self), nullptr;
+            self->abs_time = read.abs_time;
+            return self;
+        });
+        M(dt, "dateWithCalendarFormat:timeZone:", +[](NSDateObj* self, SEL, void*, void* zone) -> void* {
+            if (!self) return nullptr;
+            static ObjcClass* const s_class = objc::lookup_class("NSCalendarDate");
+            return new_calendar_date(s_class, self->abs_time,
+                                     zone ? fw_msg<int64_t>(zone, "secondsFromGMTForDate:", self) : int64_t{own_zone(self->abs_time).tm_gmtoff});
+        });
+        CM(calendar_date, "calendarDate", +[](ObjcClass* c, SEL) -> void* {
+            const double now = reference_date_now();
+            return new_calendar_date(c, now, own_zone(now).tm_gmtoff);
+        });
+        CM(calendar_date, "date", +[](ObjcClass* c, SEL) -> void* { return fw_msg(c, "calendarDate"); });
+        M(calendar_date, "init", +[](CalendarDateObj* self, SEL) -> void* {
+            if (!self) return nullptr;
+            self->abs_time = reference_date_now();
+            self->from_gmt = own_zone(self->abs_time).tm_gmtoff;
+            return self;
+        });
+        CM(calendar_date, "dateWithString:", +[](ObjcClass* c, SEL, void* text) -> void* {
+            CalendarDateObj read{};
+            return read_date(text, read) ? new_calendar_date(c, read.abs_time, read.from_gmt) : nullptr;
+        });
+        M(calendar_date, "initWithString:", +[](CalendarDateObj* self, SEL, void* text) -> void* {
+            if (!self) return nullptr;
+            if (!read_date(text, *self)) return objc::release_object(self), nullptr;
+            return self;
+        });
+        static std::tm (*const parts)(const CalendarDateObj*) = +[](const CalendarDateObj* d) -> std::tm {
+            std::tm tm{};
+            if (!d) return tm;
+            const auto at = static_cast<std::time_t>(std::floor(d->abs_time + kReferenceDateUnix)) + d->from_gmt;
+            gmtime_r(&at, &tm);
+            return tm;
+        };
+        M(calendar_date, "yearOfCommonEra", +[](CalendarDateObj* d, SEL) -> int64_t { return d ? parts(d).tm_year + 1900 : 0; });
+        M(calendar_date, "monthOfYear", +[](CalendarDateObj* d, SEL) -> int64_t { return d ? parts(d).tm_mon + 1 : 0; });
+        M(calendar_date, "dayOfMonth", +[](CalendarDateObj* d, SEL) -> int64_t { return parts(d).tm_mday; });
+        M(calendar_date, "dayOfWeek", +[](CalendarDateObj* d, SEL) -> int64_t { return parts(d).tm_wday; });  // Sunday is 0
+        M(calendar_date, "dayOfYear", +[](CalendarDateObj* d, SEL) -> int64_t { return d ? parts(d).tm_yday + 1 : 0; });
+        M(calendar_date, "hourOfDay", +[](CalendarDateObj* d, SEL) -> int64_t { return parts(d).tm_hour; });
+        M(calendar_date, "minuteOfHour", +[](CalendarDateObj* d, SEL) -> int64_t { return parts(d).tm_min; });
+        M(calendar_date, "secondOfMinute", +[](CalendarDateObj* d, SEL) -> int64_t { return parts(d).tm_sec; });
     }
     if (ObjcClass* opq = objc::lookup_class("NSOperationQueue")) {
         static std::mutex s_opq_mtx;

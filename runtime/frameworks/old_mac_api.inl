@@ -97,6 +97,98 @@ int32_t mp_event_wait(void* id, uint32_t* flags, int32_t timeout) {  // takes th
     return 0;
 }
 
+// Queues of three words, and tasks: threads that say their end in a queue.
+struct MpQueue {
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::deque<std::array<void*, 3>> waiting;
+};
+int32_t mp_queue_create(MpQueue** out) {
+    if (!out) return kParamErr;
+    *out = new MpQueue();
+    return 0;
+}
+int32_t mp_queue_delete(MpQueue* q) {
+    if (!q) return kInvalidId;
+    delete q;
+    return 0;
+}
+int32_t mp_queue_notify(MpQueue* q, void* a, void* b, void* c) {
+    if (!q) return kInvalidId;
+    {
+        std::lock_guard lock(q->mtx);
+        q->waiting.push_back({a, b, c});
+    }
+    q->cv.notify_one();
+    return 0;
+}
+int32_t mp_queue_wait(MpQueue* q, void** a, void** b, void** c, int32_t timeout) {
+    if (!q) return kInvalidId;
+    std::unique_lock lock(q->mtx);
+    const auto ready = [q] { return !q->waiting.empty(); };
+    if (timeout == kForever) q->cv.wait(lock, ready);
+    else if (!q->cv.wait_for(lock, mp_time(timeout), ready)) return kTimeout;
+    const auto words = q->waiting.front();
+    q->waiting.pop_front();
+    lock.unlock();
+    if (a) *a = words[0];
+    if (b) *b = words[1];
+    if (c) *c = words[2];
+    return 0;
+}
+// A task's end is a number that its queue hands out as a pointer. Those of a 32-bit program are made of its words on the way in
+// and back again on the way out, so there the number is one from the start (guest32.cpp has the signature).
+void* mp_status(void* raw) {
+    if (::machlator::x86::intel() && !::machlator::x86::active()) return raw;
+    return reinterpret_cast<void*>(static_cast<intptr_t>(static_cast<int32_t>(reinterpret_cast<uintptr_t>(raw))));
+}
+struct MpTask {
+    void* (*entry)(void*);
+    void* parameter;
+    MpQueue* queue;
+    void *first, *second;
+};
+thread_local MpTask* t_task = nullptr;
+void mp_task_over(void* status) {
+    MpTask* const t = std::exchange(t_task, nullptr);
+    if (!t) return;
+    if (t->queue) mp_queue_notify(t->queue, t->first, t->second, mp_status(status));
+    delete t;
+}
+int32_t mp_task_create(void* (*entry)(void*), void* parameter, uint64_t stack, MpQueue* queue, void* first, void* second, uint32_t, void** out) {
+    if (!entry) return kParamErr;
+    auto* const t = new MpTask{entry, parameter, queue, first, second};
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&a, (std::clamp<uint64_t>(stack, 2u << 20, 64u << 20) + 0xffff) & ~uint64_t{0xffff});
+    pthread_t thread{};
+    const int r = pthread_create(&thread, &a, [](void* p) -> void* {
+        t_task = static_cast<MpTask*>(p);
+        mp_task_over(::machlator::x86::callable(t_task->entry)(t_task->parameter));
+        return nullptr;
+    }, t);
+    pthread_attr_destroy(&a);
+    if (r != 0) {
+        delete t;
+        return kNoResources;
+    }
+    if (out) *out = reinterpret_cast<void*>(thread);  // as MPCurrentTaskID has it
+    return 0;
+}
+
+// ---- Carbon's atomic functions: they answer what was there before (as an int: a Mac's arm64 program takes a short result for extended)
+template <typename T>
+void register_atomics(const auto& reg, const char* lib, const std::string& tail) {
+    const auto name = [&](const char* n) { return n + tail; };
+    reg(lib, name("_AddAtomic").c_str(), [](int32_t v, T* at) -> int32_t { return __atomic_fetch_add(at, static_cast<T>(v), __ATOMIC_SEQ_CST); });
+    reg(lib, name("_IncrementAtomic").c_str(), [](T* at) -> int32_t { return __atomic_fetch_add(at, static_cast<T>(1), __ATOMIC_SEQ_CST); });
+    reg(lib, name("_DecrementAtomic").c_str(), [](T* at) -> int32_t { return __atomic_fetch_sub(at, static_cast<T>(1), __ATOMIC_SEQ_CST); });
+    reg(lib, name("_BitAndAtomic").c_str(), [](uint32_t v, T* at) -> int32_t { return __atomic_fetch_and(at, static_cast<T>(v), __ATOMIC_SEQ_CST); });
+    reg(lib, name("_BitOrAtomic").c_str(), [](uint32_t v, T* at) -> int32_t { return __atomic_fetch_or(at, static_cast<T>(v), __ATOMIC_SEQ_CST); });
+    reg(lib, name("_BitXorAtomic").c_str(), [](uint32_t v, T* at) -> int32_t { return __atomic_fetch_xor(at, static_cast<T>(v), __ATOMIC_SEQ_CST); });
+}
+
 // ---- the display's mode as a dictionary (up to 10.6; CGDisplayMode after that)
 DisplayModeValues display_mode_values(loader::SymbolResolver& resolver) {
     static const DisplayModeValues s_values = [&] {
@@ -169,10 +261,13 @@ int no_system_v() {
 }
 
 // Windows and views the old programs make subclasses of: with the class above them, they answer as any window or view.
-// Intel programs only: an arm64 game's own unknown classes stay what they were (a class that answers nothing).
+// Intel programs only, those of 32 bits too: an arm64 game's own unknown classes stay what they were (a class that answers nothing).
 void register_classes(loader::SymbolResolver& resolver) {
-    if (!x86::active()) return;
     using objc::lookup_class;
+    // Carbon's name for it, which Unity 4 hands to AGL to draw in; without one the picture was shown nowhere (99 Levels To Hell)
+    objc::register_method(lookup_class("NSWindow"), "windowRef", ::machlator::x86::host_fn(+[](void* self, objc::SEL) -> void* { return self; }));
+    objc::register_method(lookup_class("NSWindow"), "useOptimizedDrawing:", ::machlator::x86::host_fn(+[](void*, objc::SEL, int8_t) {}));
+    if (!x86::intel()) return;
     const auto made = [&](const char* name, const char* above) {
         if (lookup_class(name)) return;
         auto* const c = objc::register_class(name, lookup_class(above));
@@ -209,11 +304,83 @@ void register_all(loader::SymbolResolver& resolver) {
     reg(cs, "_MPDeleteEvent", &mp_delete);
     reg(cs, "_MPSetEvent", &mp_event_set);
     reg(cs, "_MPWaitForEvent", &mp_event_wait);
+    reg(cs, "_MPCreateQueue", &mp_queue_create);
+    reg(cs, "_MPDeleteQueue", &mp_queue_delete);
+    reg(cs, "_MPNotifyQueue", &mp_queue_notify);
+    reg(cs, "_MPWaitOnQueue", &mp_queue_wait);
+    reg(cs, "_MPSetQueueReserve", [](MpQueue* q, uint64_t) -> int32_t { return q ? 0 : kInvalidId; });
+    reg(cs, "_MPCreateTask", &mp_task_create);
+    reg(cs, "_MPSetTaskWeight", [](void*, uint32_t) -> int32_t { return 0; });
+    reg(cs, "_MPExit", [](void* status) {
+        mp_task_over(status);
+        pthread_exit(nullptr);
+    });
+    register_atomics<int8_t>(reg, cs, "8");
+    register_atomics<int16_t>(reg, cs, "16");
+    register_atomics<int32_t>(reg, cs, "");
+    reg(cs, "_CompareAndSwap", [](uint32_t old, uint32_t now, uint32_t* at) -> uint8_t {
+        return __atomic_compare_exchange_n(at, &old, now, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    });
+    // the bits are counted from the highest one of the first byte
+    reg(cs, "_TestAndSet", [](uint32_t bit, uint8_t* at) -> uint8_t {
+        const auto mask = static_cast<uint8_t>(0x80u >> (bit & 7));
+        return (__atomic_fetch_or(at + (bit >> 3), mask, __ATOMIC_SEQ_CST) & mask) != 0;
+    });
+    reg(cs, "_TestAndClear", [](uint32_t bit, uint8_t* at) -> uint8_t {
+        const auto mask = static_cast<uint8_t>(0x80u >> (bit & 7));
+        return (__atomic_fetch_and(at + (bit >> 3), static_cast<uint8_t>(~mask), __ATOMIC_SEQ_CST) & mask) != 0;
+    });
     reg(cs, "_MPProcessors", []() -> uint64_t { return static_cast<uint64_t>(std::max(1L, sysconf(_SC_NPROCESSORS_CONF))); });
     reg(cs, "_MPProcessorsScheduled", []() -> uint64_t { return static_cast<uint64_t>(std::max(1L, sysconf(_SC_NPROCESSORS_CONF))); });
     reg(cs, "_MPYield", []() { sched_yield(); });
+    // values of a thread's own
+    reg(cs, "_MPAllocateTaskStorageIndex", [](uint64_t* index) -> int32_t {
+        pthread_key_t key{};
+        if (!index) return kParamErr;
+        if (pthread_key_create(&key, nullptr) != 0) return kNoResources;
+        *index = static_cast<uint32_t>(key);
+        return 0;
+    });
+    reg(cs, "_MPDeallocateTaskStorageIndex", [](uint64_t index) -> int32_t {
+        return pthread_key_delete(static_cast<pthread_key_t>(index)) == 0 ? 0 : kInvalidId;
+    });
+    reg(cs, "_MPSetTaskStorageValue", [](uint64_t index, void* value) -> int32_t {
+        return pthread_setspecific(static_cast<pthread_key_t>(index), value) == 0 ? 0 : kInvalidId;
+    });
+    reg(cs, "_MPGetTaskStorageValue", [](uint64_t index) -> void* { return pthread_getspecific(static_cast<pthread_key_t>(index)); });
+    reg(cs, "_MPCurrentTaskID", []() -> void* { return reinterpret_cast<void*>(pthread_self()); });
     // an AbsoluteTime is mach_absolute_time's, which counts nanoseconds here
     for (const char* name : {"_AbsoluteToNanoseconds", "_NanosecondsToAbsolute"}) reg(cs, name, [](uint64_t t) -> uint64_t { return t; });
+    reg(cs, "_AddAbsoluteToAbsolute", [](uint64_t a, uint64_t b) -> uint64_t { return a + b; });
+    reg(cs, "_SubAbsoluteFromAbsolute", [](uint64_t less, uint64_t from) -> uint64_t { return from > less ? from - less : 0; });
+    // numbers with sixteen bits behind the point, strings that begin with their length
+    reg(cs, "_FixMul", [](int32_t a, int32_t b) -> int32_t { return static_cast<int32_t>((int64_t{a} * b + 0x8000) >> 16); });
+    reg(cs, "_FixDiv", [](int32_t a, int32_t b) -> int32_t { return b ? static_cast<int32_t>(int64_t{a} * 65536 / b) : a < 0 ? INT32_MIN : INT32_MAX; });
+    reg(cs, "_Long2Fix", [](int32_t a) -> int32_t { return static_cast<int32_t>(static_cast<uint32_t>(a) << 16); });
+    reg(cs, "_Fix2Long", [](int32_t a) -> int32_t { return static_cast<int32_t>((int64_t{a} + 0x8000) >> 16); });
+    reg(cs, "_CopyPascalStringToC", [](const uint8_t* from, char* to) {
+        if (!from || !to) return;
+        const size_t n = from[0];
+        std::memmove(to, from + 1, n);
+        to[n] = 0;
+    });
+    reg(cs, "_CopyCStringToPascal", [](const char* from, uint8_t* to) {
+        if (!from || !to) return;
+        const size_t n = std::min<size_t>(std::strlen(from), 255);
+        std::memmove(to + 1, from, n);
+        to[0] = static_cast<uint8_t>(n);
+    });
+    // The Resource Manager: no file has resources here. 0 would be "no error", and the program would go on with what it got.
+    reg(cs, "_ResError", []() -> int32_t { return -193; });  // resFNotFound
+    reg(cs, "_FSOpenResFile", [](const void*, int8_t) -> int32_t { return -1; });
+    reg(cs, "_HomeResFile", [](void*) -> int32_t { return -1; });
+    reg(cs, "_FSOpenResourceFile", [](const void*, uint64_t, const void*, int8_t, int16_t* ref) -> int32_t {
+        if (ref) *ref = -1;
+        return -193;
+    });
+    reg(cs, "_FSGetForkCBInfo", [](int16_t, int16_t, void*, int16_t*, void*, void*, void*) -> int32_t { return -43; });  // fnfErr
+    reg(cs, "_FSpMakeFSRef", [](const void*, void*) -> int32_t { return -43; });
+    reg("ApplicationServices", "_ATSFontGetFileSpecification", [](uint32_t, void*) -> int32_t { return kParamErr; });
 
     reg(cs, "_CSCopyMachineName", []() -> void* { return cf_make_string("Mac"); });
     // an AbsoluteTime is a number of nanoseconds here (mach_timebase_info 1/1)
@@ -242,29 +409,57 @@ void register_all(loader::SymbolResolver& resolver) {
     reg("ApplicationServices", "_SetFrontProcess", [](const uint32_t*) -> int32_t { return 0; });
     reg("ApplicationServices", "_TransformProcessType", [](const uint32_t*, uint32_t) -> int32_t { return 0; });
     reg("ApplicationServices", "_CGSetLocalEventsSuppressionInterval", [](double) -> int32_t { return 0; });
-    reg(carbon, "_RunCurrentEventLoop", [](double) -> int32_t { return -9875; });  // eventLoopTimedOutErr
     reg("libobjc.A.dylib", "_objc_collectingEnabled", []() -> int8_t { return 0; });
     reg(cs, "_UTTypeConformsTo", [](const void* type, const void* to) -> uint8_t {
         if (!type || !to) return 0;
         return types::conforms(cf_string_utf8(type), cf_string_utf8(to));
     });
-    // Carbon's events: nothing sends them, a handler is taken and never called
-    static uint64_t s_target[4];
-    reg(carbon, "_GetApplicationEventTarget", []() -> void* { return s_target; });
-    reg(carbon, "_GetEventDispatcherTarget", []() -> void* { return s_target; });
-    reg(carbon, "_InstallEventHandler", [](void*, void*, uint64_t, const void*, void*, void** out) -> int32_t {
-        UE4_ONCE("InstallEventHandler", "Carbon's events are not sent here: the handler is not called");
-        if (out) *out = s_target + 1;
+    // Carbon's events and windows are in carbon_events.inl and carbon_windows.inl
+    reg(carbon, "_SetSystemUIMode", [](uint32_t, uint32_t) -> int32_t { return 0; });
+    reg(carbon, "_SetPortWindowPort", [](void*) {});
+    for (const char* name : {"_HideMenuBar", "_ShowMenuBar", "_DrawMenuBar"}) {
+        reg(carbon, name, [](void*) {});
+    }
+    reg(carbon, "_IsMenuBarVisible", [](void*) -> uint8_t { return 0; });
+    reg(carbon, "_GetMBarHeight", []() -> int16_t { return 0; });
+    reg(carbon, "_GetCaretTime", []() -> uint32_t { return 32; });  // sixtieths of a second
+    // text services: a document for them is made and never used
+    reg(carbon, "_NewTSMDocument", [](int16_t, const uint32_t*, void** out, int64_t) -> int32_t {
+        static uint64_t s_document = 0;
+        if (out) *out = &s_document;
         return 0;
     });
-    reg(carbon, "_RemoveEventHandler", [](void*) -> int32_t { return 0; });
-    reg(carbon, "_GetCurrentEvent", []() -> void* { return nullptr; });
-    reg(carbon, "_GetEventClass", [](void*) -> uint32_t { return 0; });
-    reg(carbon, "_GetEventKind", [](void*) -> uint32_t { return 0; });
-    reg(carbon, "_GetEventParameter", [](void*, uint32_t, uint32_t, uint32_t*, uint64_t, uint64_t*, void*) -> int32_t {
-        return -9870;  // eventParameterNotFoundErr
+    for (const char* name : {"_ActivateTSMDocument", "_DeactivateTSMDocument", "_DeleteTSMDocument", "_FixTSMDocument"}) {
+        reg(carbon, name, [](void*) -> int32_t { return 0; });
+    }
+    reg(carbon, "_UseInputWindow", [](void*, uint8_t) -> int32_t { return 0; });
+    // the display as a graphics device, for aglChoosePixelFormat: there is the one
+    static uint64_t s_device[16] = {};
+    static uint64_t* s_device_handle = s_device;
+    reg("ApplicationServices", "_GetMainDevice", []() -> void* { return &s_device_handle; });
+    // QuickDraw's current port: kept for the program that puts it back, nothing is drawn into one
+    static std::atomic<void*> s_port{nullptr};
+    for (const char* name : {"_SetPort", "_MacSetPort"}) reg("ApplicationServices", name, [](void* port) { s_port = port; });
+    reg("ApplicationServices", "_GetPort", [](void** port) {
+        if (port) *port = s_port;
     });
-    reg(carbon, "_SetSystemUIMode", [](uint32_t, uint32_t) -> int32_t { return 0; });
+    reg("ApplicationServices", "_SetGWorld", [](void* port, void*) { s_port = port; });
+    reg("ApplicationServices", "_GetGWorld", [](void** port, void** device) {
+        if (port) *port = s_port;
+        if (device) *device = &s_device_handle;
+    });
+    reg("ApplicationServices", "_DMGetFirstScreenDevice", [](uint8_t) -> void* { return &s_device_handle; });
+    reg("ApplicationServices", "_DMGetNextScreenDevice", [](void*, uint8_t) -> void* { return nullptr; });
+    reg("ApplicationServices", "_DMGetGDeviceByDisplayID", [](uint32_t, void** device, uint8_t) -> int16_t {
+        if (!device) return kParamErr;
+        *device = &s_device_handle;
+        return 0;
+    });
+    reg("ApplicationServices", "_DMGetDisplayIDByGDevice", [](void*, uint32_t* display, uint8_t) -> int16_t {
+        if (!display) return kParamErr;
+        *display = 1;
+        return 0;
+    });
     reg("ApplicationServices", "_ExitToShell", []() {
         MLR_LOGI(kTag, "ExitToShell: the program ends itself");
         darwin::guest_exit(0);  // the program's own end; std::exit would take the phone's libraries down under their threads
@@ -315,11 +510,12 @@ void register_all(loader::SymbolResolver& resolver) {
         static void* const s_all = msg(msg(objc::lookup_class("NSArray"), "arrayWithObject:", display_mode(*s_resolver)), "retain");
         return s_all;
     });
-    reg(cg, "_CGDisplayBestModeForParameters", [](uint32_t, uint64_t width, uint64_t height, uint64_t depth, uint32_t* exact) -> void* {
+    // The depth comes before the size in both.
+    reg(cg, "_CGDisplayBestModeForParameters", [](uint32_t, uint64_t depth, uint64_t width, uint64_t height, uint32_t* exact) -> void* {
         if (exact) *exact = display_mode_exact(display_mode_values(*s_resolver), width, height, depth, 0.0, false) ? 1 : 0;
         return display_mode(*s_resolver);
     });
-    reg(cg, "_CGDisplayBestModeForParametersAndRefreshRate", [](uint32_t, uint64_t width, uint64_t height, uint64_t depth, double rate, uint32_t* exact) -> void* {
+    reg(cg, "_CGDisplayBestModeForParametersAndRefreshRate", [](uint32_t, uint64_t depth, uint64_t width, uint64_t height, double rate, uint32_t* exact) -> void* {
         if (exact) *exact = display_mode_exact(display_mode_values(*s_resolver), width, height, depth, rate, true) ? 1 : 0;
         return display_mode(*s_resolver);
     });
@@ -348,6 +544,18 @@ void register_all(loader::SymbolResolver& resolver) {
     }
 
     reg(cf, "_CFShow", [](const void* o) { MLR_LOGI(kTag, "CFShow: %s", o ? cf_string_utf8(msg(o, "description")).c_str() : "(null)"); });
+    reg(cf, "_CFBundleUnloadExecutable", [](void*) {});
+    // the audio graph's first calls, which ask for a node's class data as well: there is none
+    reg("AudioToolbox", "_AUGraphNewNode", [](void* graph, const void* what, uint32_t, const void*, int32_t* node) -> int32_t {
+        const auto add = reinterpret_cast<int32_t (*)(void*, const void*, int32_t*)>(s_resolver->find_any("_AUGraphAddNode"));
+        return add ? add(graph, what, node) : kParamErr;
+    });
+    reg("AudioToolbox", "_AUGraphGetNodeInfo", [](void* graph, int32_t node, void* what, uint32_t* size, void** data, void** unit) -> int32_t {
+        const auto ask = reinterpret_cast<int32_t (*)(void*, int32_t, void*, void**)>(s_resolver->find_any("_AUGraphNodeInfo"));
+        if (size) *size = 0;
+        if (data) *data = nullptr;
+        return ask ? ask(graph, node, what, unit) : kParamErr;
+    });
     reg(cf, "_CFBundleGetAllBundles", []() -> void* {
         static void* const s_all = msg(msg(objc::lookup_class("NSArray"), "arrayWithObject:", main_bundle()), "retain");
         return s_all;

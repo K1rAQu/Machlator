@@ -13,6 +13,7 @@
 #include "long_double_math.hpp"
 #include "sd_reads.hpp"
 #include "thread_policy.hpp"
+#include "working_folder.hpp"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -298,6 +299,7 @@ int darwin_pthread_attr_setscope(DarwinPthreadAttr*, int);
 int darwin_pthread_attr_setschedpolicy(DarwinPthreadAttr*, int);
 int darwin_pthread_attr_getschedpolicy(const DarwinPthreadAttr*, int*);
 int darwin_pthread_attr_getstack(const DarwinPthreadAttr*, void**, size_t*);
+int darwin_pthread_attr_setstack(DarwinPthreadAttr*, void*, size_t);
 int darwin_pthread_attr_setschedparam(DarwinPthreadAttr*, const sched_param*);
 int darwin_pthread_attr_getschedparam(const DarwinPthreadAttr*, sched_param*);
 int darwin_pthread_create(pthread_t*, const DarwinPthreadAttr*, void* (*)(void*), void*);
@@ -2016,7 +2018,7 @@ void register_darwin_symbols(
     reg("_statvfs", &darwin_statvfs);
     reg("_strerror", &darwin_strerror);
     reg("_strerror_r", &darwin_strerror_r);
-    reg("_getcwd", errno_synced<&getcwd, Fails::kNull>);
+    reg("_getcwd", errno_synced<&working_folder, Fails::kNull>);
     // Logged: Unreal sets its working directory to its Binaries/Mac folder and then opens "../../../<Project>/..."
     // relative to it (Frostpunk 2 log 195939: the relative Paks folder was not found).
     reg("_chdir", +[](const char* path) -> int {
@@ -2029,10 +2031,12 @@ void register_darwin_symbols(
         }
         const int rc = errno_synced<&chdir, Fails::kMinusOne>(path);
         const int e = errno;
+        static std::atomic<uint32_t> s_calls{0};  // some programs change the folder around every file they open
+        if (const uint32_t n = s_calls.fetch_add(1, std::memory_order_relaxed) + 1; n > 32 && (n & (n - 1)) != 0) return rc;
         char cwd[512];
         // The caller as a game vm address (0 = outside the main executable): Frostpunk 2 changed to "/" (0.1.75).
         MLR_LOGI("MLR_FS", "chdir('%s') -> %d (errno=%d), cwd now '%s', called from game vm 0x%llx (%p)",
-                 path ? path : "<null>", rc, rc ? e : 0, ::getcwd(cwd, sizeof(cwd)) ? cwd : "?",
+                 path ? path : "<null>", rc, rc ? e : 0, working_folder(cwd, sizeof(cwd)) ? cwd : "?",
                  static_cast<unsigned long long>(objc::game_vm_address(__builtin_return_address(0))),
                  __builtin_return_address(0));
         errno = e;
@@ -2680,6 +2684,7 @@ void register_darwin_symbols(
     reg("_setstate", +[](char* state) -> char* { return ::setstate(state); });
     reg("_srand", &std::srand);
     reg("_srandomdev", +[]() { uint32_t s = arc4random(); srandom(s); });
+    reg("_sranddev", +[]() { srand(arc4random()); });
     reg("_putchar", &std::putchar);
     // BSD index / rindex (strings.h) = strchr / strrchr. Bionic exports neither, and the name was found elsewhere:
     // Valve's libsteam_api.dylib finds the client's folder with rindex(path, '/'), got NULL and refused its own path
@@ -2873,6 +2878,7 @@ void register_darwin_symbols(
     reg("_pthread_attr_setschedpolicy", &darwin_pthread_attr_setschedpolicy);
     reg("_pthread_attr_getschedpolicy", &darwin_pthread_attr_getschedpolicy);
     reg("_pthread_attr_getstack", &darwin_pthread_attr_getstack);
+    reg("_pthread_attr_setstack", &darwin_pthread_attr_setstack);
     reg("_pthread_attr_setschedparam", &darwin_pthread_attr_setschedparam);
     reg("_pthread_attr_getschedparam", &darwin_pthread_attr_getschedparam);
     reg("_pthread_setschedparam", &darwin_pthread_setschedparam);

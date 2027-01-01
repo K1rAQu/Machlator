@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <tuple>
 #include <mutex>
 #include <set>
 #include <string>
@@ -39,14 +40,16 @@ struct HostContext {
     int flushes = 0;     // asked for or by leaving it: glGetIntegerv(0xBE70), the bench's own
     std::map<GLenum, GLuint> bound;  // buffers by target
     std::map<GLenum, GLint> state;
+    GLuint draw = 0, read = 0;  // framebuffer objects: the names are all contexts', as in Mesa, the binding is not
 };
-struct Surface { HostContext* in = nullptr; };
+struct Surface { HostContext* in = nullptr; EGLint w = 0, h = 0; };
 std::unordered_map<GLuint, std::vector<uint8_t>> g_buffers;
 std::unordered_map<GLuint, std::string> g_shaders;
 std::unordered_map<GLuint, std::string> g_dumped;    // shader -> the file its last text went to
 std::unordered_map<GLuint, std::string> g_programs;  // program -> what was attached and bound, a line each
 std::unordered_map<GLuint, std::map<std::string, GLint>> g_names;  // program -> uniforms and attributes asked for
 thread_local HostContext* t_context = nullptr;
+thread_local const Surface* t_surface = nullptr;
 thread_local EGLint t_error = 0x3000;
 
 void look_at(const void* data, size_t bytes)
@@ -98,8 +101,14 @@ EGLBoolean egl_destroy(EGLDisplay, EGLContext c)
     if (static_cast<HostContext*>(c)->current) std::fprintf(stderr, "[BENCH_GL] a current context is destroyed\n");
     return delete static_cast<HostContext*>(c), 1;
 }
-EGLSurface egl_pbuffer(EGLDisplay, EGLConfig, const EGLint*) { return new Surface; }
+EGLSurface egl_pbuffer(EGLDisplay, EGLConfig, const EGLint* attrs)
+{
+    auto* s = new Surface;
+    for (; attrs && *attrs != EGL_NONE; attrs += 2) (attrs[0] == EGL_WIDTH ? s->w : attrs[0] == EGL_HEIGHT ? s->h : *std::make_unique<EGLint>()) = attrs[1];
+    return s;
+}
 // One thread for a context, one context for a surface, as Mesa has it (_eglCheckMakeCurrent).
+int g_asked = 0;         // questions about bindings and buffers so far: glGetIntegerv(0xBE74), the bench's own
 int g_made_current = 0;  // calls so far: glGetIntegerv(0xBE71), the bench's own
 EGLBoolean egl_make_current(EGLDisplay, EGLSurface s, EGLSurface, EGLContext want)
 {
@@ -114,6 +123,7 @@ EGLBoolean egl_make_current(EGLDisplay, EGLSurface s, EGLSurface, EGLContext wan
     t_context = c;
     if (c) c->current = true, c->owner = pthread_self();
     if (surface) surface->in = c;
+    t_surface = surface;
     return 1;
 }
 EGLImage egl_no_image(EGLDisplay, EGLContext, EGLenum, void*, const intptr_t*) { return nullptr; }
@@ -161,12 +171,62 @@ void gl_integer(GLenum what, GLint* v)
 {
     if (!inside("glGetIntegerv")) return;
     v[0] = number(what);
+    if (what == 0xBE74) v[0] = g_asked;
+    else ++g_asked;
     if (what == 0x0D3A) v[1] = 16384;
     if (what == 0x0BA2 || what == 0x0C10) v[0] = v[1] = 0, v[2] = 1920, v[3] = 1080;  // viewport, scissor
     if (what == 0x8894) v[0] = static_cast<GLint>(t_context->bound[0x8892]);
     if (what == 0xBE70) v[0] = t_context->flushes;
     if (what == 0xBE71) v[0] = g_made_current;
+    if (what == 0xBE72) v[0] = t_surface ? t_surface->w : 0, v[1] = t_surface ? t_surface->h : 0;  // framebuffer 0, the bench's own
+    if (what == 0x8F36 || what == 0x8F37) v[0] = static_cast<GLint>(t_context->bound[what]);  // the buffers of copies; 0x88ED is not answered
     if (what == 0x8895) v[0] = static_cast<GLint>(t_context->bound[0x8893]);
+    if (what == GL_DRAW_FRAMEBUFFER_BINDING || what == 0xBE73) v[0] = static_cast<GLint>(t_context->draw);  // 0xBE73, the bench's own: nobody looks first
+    if (what == GL_READ_FRAMEBUFFER_BINDING) v[0] = static_cast<GLint>(t_context->read);
+}
+void gl_bind_framebuffer(GLenum target, GLuint id)
+{
+    if (!inside("glBindFramebuffer")) return;
+    if (target != GL_READ_FRAMEBUFFER) t_context->draw = id;
+    if (target != GL_DRAW_FRAMEBUFFER) t_context->read = id;
+}
+void gl_delete_framebuffers(GLsizei n, const GLuint* ids)
+{
+    if (!inside("glDeleteFramebuffers")) return;
+    for (GLsizei i = 0; i < n; ++i) {
+        if (ids[i] == t_context->draw) t_context->draw = 0;
+        if (ids[i] == t_context->read) t_context->read = 0;
+    }
+}
+// The matrices of the first OpenGL, the two that GLU's calls are made for: 0x1700 the model's, 0x1701 the projection.
+thread_local double t_matrix[2][16];
+thread_local int t_mode = 0;
+void gl_matrix_mode(GLenum mode) { t_mode = mode == 0x1701; }
+void gl_identity()
+{
+    for (int i = 0; i < 16; ++i) t_matrix[t_mode][i] = i % 5 == 0;
+}
+void gl_multiply(const double* by)
+{
+    double was[16];
+    std::memcpy(was, t_matrix[t_mode], sizeof(was));
+    for (int c = 0; c < 4; ++c) {
+        for (int r = 0; r < 4; ++r) {
+            double sum = 0;
+            for (int k = 0; k < 4; ++k) sum += was[k * 4 + r] * by[c * 4 + k];
+            t_matrix[t_mode][c * 4 + r] = sum;
+        }
+    }
+}
+void gl_ortho(double l, double r, double b, double t, double n, double f)
+{
+    const double m[16] = {2 / (r - l), 0, 0, 0, 0, 2 / (t - b), 0, 0, 0, 0, -2 / (f - n), 0, -(r + l) / (r - l), -(t + b) / (t - b), -(f + n) / (f - n), 1};
+    gl_multiply(m);
+}
+void gl_double(GLenum what, double* v)
+{
+    if (what == 0x0BA6 || what == 0x0BA7) std::memcpy(v, t_matrix[what - 0x0BA6], sizeof(t_matrix[0]));
+    else *v = number(what);
 }
 void gl_integer_i(GLenum what, GLuint, GLint* v) { *v = number(what); }
 void gl_integer64(GLenum what, int64_t* v) { *v = number(what); }
@@ -280,6 +340,7 @@ void gl_data(GLenum target, intptr_t size, const void* data, GLenum)
     if (!b) return;
     b->resize(static_cast<size_t>(size));
     if (data) std::memcpy(b->data(), data, b->size()), look_at(data, b->size());
+    else std::memset(b->data(), 0xCD, b->size());  // undefined contents: seen in the program = read from the driver for nothing
 }
 void gl_sub_data(GLenum target, intptr_t at, intptr_t size, const void* data)
 {
@@ -297,14 +358,35 @@ void* gl_map(GLenum target, GLenum)
     auto* b = bound(target);
     return b ? b->data() : nullptr;
 }
-void* gl_map_range(GLenum target, intptr_t at, intptr_t size, GLbitfield)
+void* gl_map_range(GLenum target, intptr_t at, intptr_t size, GLbitfield how)
 {
     auto* b = bound(target);
-    return b && static_cast<size_t>(at + size) <= b->size() ? b->data() + at : nullptr;
+    if (!b || static_cast<size_t>(at + size) > b->size()) return nullptr;
+    if (how & 8) std::memset(b->data(), 0xCD, b->size());  // given up by the program: whatever was there is gone
+    else if (how & 4) std::memset(b->data() + at, 0xCD, static_cast<size_t>(size));
+    return b->data() + at;
+}
+std::vector<std::pair<GLuint, GLuint>> g_pushed;
+void gl_push_client(GLbitfield)
+{
+    if (t_context) g_pushed.emplace_back(t_context->bound[0x8892], t_context->bound[0x8893]);
+}
+void gl_pop_client()
+{
+    if (!t_context || g_pushed.empty()) return;
+    std::tie(t_context->bound[0x8892], t_context->bound[0x8893]) = g_pushed.back();
+    g_pushed.pop_back();
+}
+void gl_copy_sub_data(GLenum from, GLenum to, intptr_t at, intptr_t into, intptr_t size)
+{
+    auto *a = bound(from), *b = bound(to);
+    if (a && b && static_cast<size_t>(at + size) <= a->size() && static_cast<size_t>(into + size) <= b->size())
+        std::memcpy(b->data() + into, a->data() + at, static_cast<size_t>(size));
 }
 GLboolean gl_true(...) { return 1; }
 void gl_buffer_parameter(GLenum target, GLenum what, GLint* v)
 {
+    ++g_asked;
     auto* b = bound(target);
     *v = what == 0x8764 && b ? static_cast<GLint>(b->size()) : 0;
 }
@@ -337,8 +419,15 @@ size_t texel(GLenum format, GLenum type)
     return parts * (type == 0x1406 || type == 0x1405 || type == 0x1404 ? 4 : type == 0x1403 || type == 0x1402 || type == 0x140B ? 2 : 1);
 }
 bool unpacks() { return t_context && t_context->bound[0x88EC]; }  // from a buffer: the pointer is an offset
-void gl_image(GLenum, GLint, GLint, GLsizei w, GLsizei h, GLint, GLenum format, GLenum type, const void* data)
+thread_local GLint t_image[3] = {};  // the last one's width and height, and whether the driver was told to make the smaller ones
+thread_local bool t_makes_smaller = false;
+void gl_texture_parameter(GLenum, GLenum what, GLint v)
 {
+    if (what == 0x8191) t_makes_smaller = v != 0;
+}
+void gl_image(GLenum, GLint level, GLint, GLsizei w, GLsizei h, GLint, GLenum format, GLenum type, const void* data)
+{
+    if (level == 0) t_image[0] = w, t_image[1] = h, t_image[2] = t_makes_smaller;
     if (inside("glTexImage2D") && !unpacks()) look_at(data, static_cast<size_t>(w) * static_cast<size_t>(h) * texel(format, type));
 }
 void gl_sub_image(GLenum, GLint, GLint, GLint, GLsizei w, GLsizei h, GLenum format, GLenum type, const void* data)
@@ -353,7 +442,11 @@ void gl_packed_sub_image(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, 
 {
     if (inside("glCompressedTexSubImage2D") && !unpacks()) look_at(data, static_cast<size_t>(bytes));
 }
-void gl_level(GLenum, GLint, GLenum, GLint* v) { *v = 0; }
+void gl_level(GLenum, GLint level, GLenum what, GLint* v)
+{
+    const GLint side = what == 0x1000 ? t_image[0] : what == 0x1001 ? t_image[1] : 0;
+    *v = level == 0 || t_image[2] ? side >> level : 0;
+}
 void gl_formats(GLenum, GLenum, GLenum what, GLsizei n, GLint* v) { for (GLsizei i = 0; i < n; ++i) v[i] = what == 0x9380 ? 1 : 4; }
 // Everything else: nothing, and 0 for an answer. Each name has its own: the translator knows a function by its address.
 void* gl_nothing()
@@ -384,6 +477,8 @@ void* gl_function(const char* name)
 {
     if (host_gl::desk()) return host_gl::function(name);
     static const std::unordered_map<std::string, void*> kKnown = {
+        {"glMatrixMode", fn(gl_matrix_mode)}, {"glLoadIdentity", fn(gl_identity)}, {"glMultMatrixd", fn(gl_multiply)}, {"glOrtho", fn(gl_ortho)},
+        {"glGetDoublev", fn(gl_double)}, {"glTexParameteri", fn(gl_texture_parameter)},
         {"glGetString", fn(gl_string)}, {"glGetStringi", fn(gl_string_i)}, {"glGetIntegerv", fn(gl_integer)}, {"glGetIntegeri_v", fn(gl_integer_i)},
         {"glGetInteger64v", fn(gl_integer64)}, {"glGetBooleanv", fn(gl_boolean)}, {"glGetFloatv", fn(gl_float)}, {"glCreateShader", fn(gl_create)},
         {"glCreateProgram", fn(gl_create_program)}, {"glCreateShaderObjectARB", fn(gl_create)}, {"glCreateProgramObjectARB", fn(gl_create_program)},
@@ -395,13 +490,16 @@ void* gl_function(const char* name)
         {"glGetUniformLocationARB", fn(gl_place)}, {"glGetAttribLocationARB", fn(gl_place)}, {"glBindBuffer", fn(gl_bind_buffer)}, {"glBindBufferARB", fn(gl_bind_buffer)},
         {"glBindBufferBase", fn(gl_bind_base)}, {"glBindBufferRange", fn(gl_bind_base)}, {"glBufferData", fn(gl_data)}, {"glBufferDataARB", fn(gl_data)},
         {"glBufferSubData", fn(gl_sub_data)}, {"glBufferSubDataARB", fn(gl_sub_data)}, {"glMapBuffer", fn(gl_map)}, {"glMapBufferARB", fn(gl_map)},
-        {"glMapBufferRange", fn(gl_map_range)}, {"glUnmapBuffer", fn(gl_true)}, {"glUnmapBufferARB", fn(gl_true)}, {"glGetBufferParameteriv", fn(gl_buffer_parameter)},
+        {"glMapBufferRange", fn(gl_map_range)}, {"glPushClientAttrib", fn(gl_push_client)}, {"glPopClientAttrib", fn(gl_pop_client)},
+        {"glCopyBufferSubData", fn(gl_copy_sub_data)}, {"glUnmapBuffer", fn(gl_true)}, {"glUnmapBufferARB", fn(gl_true)}, {"glGetBufferParameteriv", fn(gl_buffer_parameter)},
         {"glCheckFramebufferStatus", fn(gl_complete)}, {"glCheckFramebufferStatusEXT", fn(gl_complete)}, {"glFlush", fn(gl_flush)}, {"glFinish", fn(gl_flush)},
         {"glFenceSync", fn(gl_sync)}, {"glClientWaitSync", fn(gl_signaled)}, {"glGetSynciv", fn(gl_sync_value)}, {"glGetQueryObjectuiv", fn(gl_query_value)},
         {"glGetQueryObjectiv", fn(gl_query_value)}, {"glGetQueryObjectui64v", fn(gl_query_value64)}, {"glGetQueryObjecti64v", fn(gl_query_value64)},
         {"glTexImage2D", fn(gl_image)}, {"glTexSubImage2D", fn(gl_sub_image)}, {"glCompressedTexImage2D", fn(gl_packed_image)}, {"glTestFenceAPPLE", fn(gl_true)},
         {"glCompressedTexSubImage2D", fn(gl_packed_sub_image)}, {"glGetTexLevelParameteriv", fn(gl_level)}, {"glGetInternalformativ", fn(gl_formats)},
-        {"glGenLists", fn(gl_make_lists)}, {"glNamedStringARB", fn(gl_named)}};
+        {"glGenLists", fn(gl_make_lists)}, {"glNamedStringARB", fn(gl_named)}, {"glBindFramebuffer", fn(gl_bind_framebuffer)},
+        {"glBindFramebufferEXT", fn(gl_bind_framebuffer)}, {"glDeleteFramebuffers", fn(gl_delete_framebuffers)},
+        {"glDeleteFramebuffersEXT", fn(gl_delete_framebuffers)}};
     const std::string n = name;
     if (auto it = kKnown.find(n); it != kKnown.end()) return it->second;
     if (n.rfind("glGen", 0) == 0 && n.rfind("glGenerate", 0) != 0) return fn(gl_make);

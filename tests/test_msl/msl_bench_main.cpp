@@ -4,6 +4,8 @@
 // and <out_dir>/<stem>.<entry>.spv for every module produced. run_msl_bench.py builds it and runs spirv-val.
 //   --link <vertex.spv> <fragment.spv> <out.spv>: the vertex module as a pipeline with that fragment module has it
 // (varying_link.hpp).
+//   --tess <post-tessellation vertex.spv> <vertex out.spv> <control out.spv> [<attribute>...]: the two stages a pipeline puts in
+// front of that function (metal_tess.hpp); an attribute of the patch is location.buffer.components.kind.packed.constant.offset.stride.
 
 #include <algorithm>
 #include <cstdarg>
@@ -17,6 +19,7 @@
 #include <vector>
 
 #include "core/logger.hpp"
+#include "graphics/metal/metal_tess.hpp"
 #include "graphics/metal/msl_to_air.hpp"
 #include "graphics/metal/shader_facts.hpp"
 
@@ -72,8 +75,42 @@ static int link(char** argv) {
     return 0;
 }
 
+static int tess(int argc, char** argv) {
+    const ShaderFacts f = read_shader_facts(read_words(argv[2]), ShaderStage::Vertex, true);
+    TessPatchAttributes patch;
+    for (int i = 5; i < argc; ++i) {
+        unsigned v[8]{};
+        if (std::sscanf(argv[i], "%u.%u.%u.%u.%u.%u.%u.%u", v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7) != 8) return 2;
+        TessPatchAttribute a;
+        a.location = static_cast<uint8_t>(v[0]);
+        a.buffer = static_cast<uint8_t>(v[1]);
+        a.components = static_cast<uint8_t>(v[2]);
+        a.kind = static_cast<uint8_t>(v[3]);
+        a.packed = static_cast<uint8_t>(v[4]);
+        a.constant = v[5] != 0;
+        a.offset = v[6];
+        a.stride = v[7];
+        patch.push_back(a);
+    }
+    TessPipelineConfig cfg;
+    cfg.domain = f.tess_domain;
+    cfg.cps = f.tess_cps;
+    cfg.input_mask = f.vertex_input_mask;
+    cfg.int_mask = f.vertex_input_int_mask;
+    cfg.sint_mask = f.vertex_input_sint_mask;
+    if (!patch.empty()) cfg.patch = &patch;
+    const auto write = [](const char* path, const std::vector<uint32_t>& spv) {
+        std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(spv.data()), static_cast<std::streamsize>(spv.size() * 4));
+    };
+    write(argv[3], build_tess_vertex_spirv(cfg));
+    write(argv[4], build_tess_control_spirv(cfg));
+    std::printf("domain %u cps %u inputs %x int %x sint %x\n", cfg.domain, cfg.cps, cfg.input_mask, cfg.int_mask, cfg.sint_mask);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc == 5 && std::string(argv[1]) == "--link") return link(argv);
+    if (argc >= 5 && std::string(argv[1]) == "--tess") return tess(argc, argv);
     if (argc < 3) {
         std::fprintf(stderr, "usage: %s <src_dir> <out_dir> [name_filter]\n", argv[0]);
         return 2;

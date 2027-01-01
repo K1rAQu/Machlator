@@ -16,7 +16,10 @@
  * transform feedback, glCopyBufferSubData) does not go through m32, so only array and element array buffers are
  * mirrored and a buffer bound elsewhere is copied in at every map.
  *
- * ponytail: 256 shadows, a linear scan under one lock behind a one-slot hint.
+ * Machlator: a range (glMapBufferRange) lies at its own place in a copy of the whole buffer and is mirrored like the
+ * rest: the driver's memory is uncached on a phone, reading it back is what costs.  Borderlands maps 500 ranges a frame.
+ * The copies are found by buffer, eight to a set; the one not used for longest goes.  (Up to 0.6.97 the first slot not
+ * mapped was taken over, an empty one or not: with two buffers in turns neither copy was ever there again.)
  */
 #include "ocerz/m32_host.h"   /* Machlator: the runtime's C library in place of macOS's */
 
@@ -30,10 +33,18 @@ typedef struct Shadow {
     void *group;
     uint32_t buffer, guest, cap;   /* the guest copy and its capacity */
     uint8_t *host;                 /* while mapped: the driver's pointer to the mapped range */
-    uint32_t size, flushed;        /* the mapped range's size; whether the guest flushed any part of it */
-    uint32_t bufsize, mirror;      /* the buffer's size (0: not known); whether the copy is the buffer's mirror */
+    uint32_t at, size;             /* the mapped range in the guest copy */
+    uint32_t bufsize;              /* the buffer's size (0: not known) */
+    uint32_t used;                 /* g_clock when it was last mapped */
+    uint8_t flushed, write;        /* whether the guest flushed any part of the range; whether it may write there */
+    uint8_t mirror, undefined;     /* the copy is the buffer's mirror; the buffer holds nothing yet, so any copy would be */
 } Shadow;
-static Shadow g_shadows[256];
+#define SHADOW_SETS 128            /* a power of two: set_of */
+#define SHADOW_WAYS 8
+#define COPIES_MOST (64u << 20)    /* of the guest's window, for all copies that are not mapped */
+#define WHOLE_MOST (4u << 20)      /* a larger buffer's range gets a copy of its own size, which mirrors nothing */
+static Shadow g_shadows[SHADOW_SETS * SHADOW_WAYS];
+static uint32_t g_clock, g_copies; /* g_copies: bytes of all guest copies */
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;   /* Machlator: ocerz_lock */
 
 static struct {
@@ -78,10 +89,13 @@ static void gl_init(void)
  * benchmark demo faulted in gleRunVertexSubmitImmediate whenever a surface drew from its buffers.  Each context's two
  * bindings are kept as the guest binds them (asking GL would wait on its multithreaded engine); with a vertex array
  * object bound, the element binding is the object's and GL is asked.  Deleting a bound buffer unbinds it.
+ * Machlator: what glPopClientAttrib brings back, and what a context has that this thread turns to (it may be a new one
+ * where an old one was), is asked once, when it is needed.
  */
 static uint32_t bound(unsigned target);
 
-typedef struct Binds { void *ctx; uint32_t array, element, vao; } Binds;
+enum { ASK_ARRAY = 1, ASK_ELEMENT = 2, ASK_VAO = 4, ASK_ALL = 7 };
+typedef struct Binds { void *ctx; uint32_t array, element, vao, ask; } Binds;   /* ask: which of them are not known */
 static Binds g_binds[64];
 static pthread_mutex_t g_bind_lock = PTHREAD_MUTEX_INITIALIZER;   /* Machlator: ocerz_lock */
 static __thread Binds *t_binds;
@@ -100,9 +114,11 @@ static Binds *binds(void)
     for (int i = 0; i < 64 && !b; i++)
         if (!g_binds[i].ctx) {
             b = &g_binds[i];
-            *b = (Binds){ ctx, 0, 0, 0 };
+            *b = (Binds){ ctx, 0, 0, 0, 0 };
         }
     ocerz_unlock(&g_bind_lock);
+    if (b && ctx)
+        b->ask = ASK_ALL;
     t_binds = b;
     return b;
 }
@@ -128,27 +144,64 @@ int m32_gl_ptr_kind(const char *name)
         return M32_GL_BIND;
     if (!strcmp(name, "_glBindVertexArray") || !strcmp(name, "_glBindVertexArrayAPPLE"))
         return M32_GL_BIND_VAO;
+    if (!strcmp(name, "_glPopClientAttrib"))
+        return M32_GL_POP;
+    if (!strcmp(name, "_glDeleteVertexArrays") || !strcmp(name, "_glDeleteVertexArraysAPPLE"))
+        return M32_GL_DELETE_VAO;
+    if (!strcmp(name, "_glCopyBufferSubData"))
+        return M32_GL_COPY;
     return M32_GL_NONE;
 }
 
 uint64_t m32_gl_ptr(int kind, uint32_t g)
 {
-    Binds *b = binds();
-    uint32_t buffer = !b ? 0 : kind == M32_GL_ARRAY ? b->array : b->vao ? bound(0x8893) : b->element;
-    return buffer ? g : (uint64_t)(uintptr_t)m32_host(g);
+    gl_init();
+    return bound(kind == M32_GL_ARRAY ? 0x8892 : 0x8893) ? g : (uint64_t)(uintptr_t)m32_host(g);
 }
 
+static uint32_t ask(unsigned query)
+{
+    int v = 0;
+    if (gl.getiv)
+        gl.getiv(query, &v);
+    return (uint32_t)v;
+}
+static uint32_t vertex_array(Binds *b)
+{
+    if (b->ask & ASK_VAO) {
+        b->vao = ask(0x85B5);   /* GL_VERTEX_ARRAY_BINDING */
+        b->ask &= ~ASK_VAO;
+    }
+    return b->vao;
+}
+
+static void forget(uint32_t buffer);
+
+/* after a call that binds (kind): glBindBuffer(a: target, b: buffer), glBindVertexArray(a), glCopyBufferSubData(a, b: the
+ * target written to), or one that changes bindings in a way not seen here */
 void m32_gl_bound(int kind, uint32_t target, uint32_t buffer)
 {
     Binds *b = binds();
+    if (kind == M32_GL_COPY) {
+        forget(bound(buffer));
+        return;
+    }
     if (!b)
         return;
-    if (kind == M32_GL_BIND_VAO)
+    if (kind == M32_GL_POP) {
+        b->ask = ASK_ALL;
+    } else if (kind == M32_GL_DELETE_VAO) {
+        b->ask |= ASK_VAO;
+    } else if (kind == M32_GL_BIND_VAO) {
         b->vao = target;   /* glBindVertexArray(array): one argument */
-    else if (target == 0x8892)
+        b->ask &= ~ASK_VAO;
+    } else if (target == 0x8892) {
         b->array = buffer;
-    else if (target == 0x8893 && !b->vao)
+        b->ask &= ~ASK_ARRAY;
+    } else if (target == 0x8893 && !vertex_array(b)) {
         b->element = buffer;
+        b->ask &= ~ASK_ELEMENT;
+    }
 }
 
 static void unbind_deleted(uint32_t buffer)
@@ -168,6 +221,13 @@ static void *share_group(void)
     return g ? g : ctx;
 }
 
+/* what the copy of the buffer mapped at target goes by: its name, or the target where GL does not say which one it is */
+static uint32_t name_at(unsigned target)
+{
+    uint32_t buffer = bound(target);
+    return buffer ? buffer : 0x80000000u | target;
+}
+
 /* only these are mirrored: the guest's own calls are the only writers m32 sees */
 static int mirrored(unsigned target) { return target == 0x8892 || target == 0x8893; }   /* GL_[ELEMENT_]ARRAY_BUFFER */
 
@@ -175,6 +235,17 @@ static int mirrored(unsigned target) { return target == 0x8892 || target == 0x88
 static uint32_t bound(unsigned target)
 {
     unsigned q;
+    Binds *b = target == 0x8892 || target == 0x8893 ? binds() : NULL;
+    if (b && target == 0x8892) {
+        if (b->ask & ASK_ARRAY)
+            b->array = ask(0x8894), b->ask &= ~ASK_ARRAY;
+        return b->array;
+    }
+    if (b && !vertex_array(b)) {
+        if (b->ask & ASK_ELEMENT)
+            b->element = ask(0x8895), b->ask &= ~ASK_ELEMENT;
+        return b->element;
+    }
     switch (target) {
     case 0x8892: q = 0x8894; break;   /* GL_ARRAY_BUFFER */
     case 0x8893: q = 0x8895; break;   /* GL_ELEMENT_ARRAY_BUFFER */
@@ -184,106 +255,163 @@ static uint32_t bound(unsigned target)
     case 0x8C8E: q = 0x8C8F; break;   /* GL_TRANSFORM_FEEDBACK_BUFFER */
     default: q = target; break;       /* GL_COPY_READ/WRITE_BUFFER and the rest bind under their own name */
     }
-    int b = 0;
-    if (gl.getiv)
-        gl.getiv(q, &b);
-    return (uint32_t)b;
+    return ask(q);
 }
 
-/* the slot last made or found, tried before the scan: a (group, buffer) has at most one slot, and the buffer just
- * mapped is the one flushed and unmapped next (and usually mapped again) */
-static int g_hint;
+/* the copy's slot, mapped or not; with g_lock held */
+static Shadow *set_of(uint32_t buffer) { return &g_shadows[((buffer * 2654435761u) >> 25) % SHADOW_SETS * SHADOW_WAYS]; }
 
-static int is(const Shadow *s, void *group, uint32_t buffer) { return s->group == group && s->buffer == buffer; }
-
-/* whether s is the shadow of (group, buffer) with a guest copy (live) or a mapping (!live) */
-static int has(const Shadow *s, void *group, uint32_t buffer, int live)
+static Shadow *find(void *group, uint32_t buffer)
 {
-    return is(s, group, buffer) && (live ? s->guest != 0 : s->host != NULL);
-}
-
-static Shadow *lookup(void *group, uint32_t buffer, int live)
-{
-    Shadow *h = &g_shadows[__atomic_load_n(&g_hint, __ATOMIC_RELAXED)];
-    if (has(h, group, buffer, live))
-        return h;
-    for (int i = 0; i < 256; i++)
-        if (has(&g_shadows[i], group, buffer, live)) {
-            __atomic_store_n(&g_hint, i, __ATOMIC_RELAXED);
-            return &g_shadows[i];
-        }
+    Shadow *set = set_of(buffer);
+    for (int i = 0; buffer && i < SHADOW_WAYS; i++)
+        if (set[i].buffer == buffer && set[i].group == group)
+            return &set[i];
     return NULL;
 }
 
-/* the shadow of (group, buffer), or NULL; with g_lock held */
-static Shadow *find(void *group, uint32_t buffer) { return lookup(group, buffer, 1); }
-
-/* the shadow of (group, buffer), made or grown to size (a grown one mirrors nothing yet); NULL when there is no room */
-static Shadow *shadow_for(void *group, uint32_t buffer, uint32_t size)
+static void give_back(Shadow *s)
 {
-    Shadow *s = NULL, *spare = NULL;
-    ocerz_lock(&g_lock);
-    Shadow *h = &g_shadows[__atomic_load_n(&g_hint, __ATOMIC_RELAXED)];
-    if (is(h, group, buffer))
-        s = h;
-    for (int i = 0; i < 256 && !s; i++) {
-        if (is(&g_shadows[i], group, buffer))
-            s = &g_shadows[i];
-        else if (!spare && !g_shadows[i].host)
-            spare = &g_shadows[i];   /* empty, or an unmapped one to recycle */
-    }
-    if (!s && spare) {
-        m32_free(spare->guest);
-        *spare = (Shadow){ group, buffer, 0, 0, NULL, 0, 0, 0, 0 };
-        s = spare;
-    }
-    if (s && s->cap < size) {
-        m32_free(s->guest);
-        s->guest = m32_malloc(size);
-        s->cap = s->guest ? size : 0;
-        s->mirror = 0;
-    }
-    if (s)
-        __atomic_store_n(&g_hint, (int)(s - g_shadows), __ATOMIC_RELAXED);
-    ocerz_unlock(&g_lock);
-    return s && s->guest ? s : NULL;
+    m32_free(s->guest);
+    g_copies -= s->cap;
+    s->guest = s->cap = 0;
+    s->mirror = 0;
 }
 
-static Shadow *mapped(unsigned target) { return lookup(share_group(), bound(target), 0); }
+/* the copies not used for longest go until there is room for size more bytes */
+static void make_room(uint32_t size, uint32_t most, const Shadow *keep)
+{
+    while (g_copies && g_copies + (uint64_t)size > most) {
+        Shadow *old = NULL;
+        for (int i = 0; i < SHADOW_SETS * SHADOW_WAYS; i++) {
+            Shadow *s = &g_shadows[i];
+            if (s->cap && !s->host && s != keep && (!old || g_clock - s->used > g_clock - old->used))
+                old = s;
+        }
+        if (!old)
+            return;
+        give_back(old);
+    }
+}
+
+/* the place of (group, buffer), taken if it has none yet, without memory for a copy; NULL when all of its set are mapped.
+ * With g_lock held */
+static Shadow *place_for(void *group, uint32_t buffer)
+{
+    Shadow *s = find(group, buffer);
+    if (!s && buffer) {
+        Shadow *set = set_of(buffer);
+        for (int i = 0; i < SHADOW_WAYS; i++) {   /* an empty one, or the one not used for longest */
+            Shadow *o = &set[i];
+            if (!o->host && (!s || (s->buffer && (!o->buffer || g_clock - o->used > g_clock - s->used))))
+                s = o;
+        }
+        if (s) {
+            give_back(s);
+            *s = (Shadow){ 0 };
+            s->group = group;
+            s->buffer = buffer;
+        }
+    }
+    if (s)
+        s->used = ++g_clock;
+    return s;
+}
+
+/* the shadow of (group, buffer), made or grown to size (a grown one mirrors nothing yet); NULL when there is no room.
+ * With g_lock held */
+static Shadow *shadow_for(void *group, uint32_t buffer, uint32_t size)
+{
+    Shadow *s = place_for(group, buffer);
+    if (!s)
+        return NULL;
+    if (s->cap < size) {
+        give_back(s);
+        size = (size + 255) & ~255u;
+        make_room(size, COPIES_MOST, s);
+        s->guest = m32_malloc(size);
+        if (!s->guest) {
+            make_room(size, 0, s);
+            s->guest = m32_malloc(size);
+        }
+        s->cap = s->guest ? size : 0;
+        g_copies += s->cap;
+    }
+    return s->guest ? s : NULL;
+}
+
+static Shadow *mapped(unsigned target)
+{
+    void *group = share_group();
+    uint32_t buffer = name_at(target);
+    ocerz_lock(&g_lock);
+    Shadow *s = find(group, buffer);
+    if (s && !s->host)
+        s = NULL;
+    ocerz_unlock(&g_lock);
+    return s;
+}
+
+/* something m32 does not see the bytes of wrote the buffer */
+static void forget(uint32_t buffer)
+{
+    void *group = share_group();
+    ocerz_lock(&g_lock);
+    Shadow *s = find(group, buffer);
+    if (s)
+        s->mirror = s->undefined = 0, s->bufsize = 0;
+    ocerz_unlock(&g_lock);
+}
+/* GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER: any buffer may be bound there to be filled */
+static int for_copies(unsigned target) { return target == 0x8F36 || target == 0x8F37; }
 
 #define RET(v) do { m32_ret(cpu, (uint32_t)(v), 0, 0); return OCERZ_STEP_OK; } while (0)
 
-/* whole: the mapping is the whole buffer, of size bytes, and the shadow may be (or become) its mirror */
-static int map_common(OcerzCPU *cpu, unsigned target, uint32_t buffer, void *group, uint8_t *host, uint32_t size,
-                      int whole)
+enum { MAP_READ = 1, MAP_WRITE = 2, MAP_NEW_RANGE = 4, MAP_NEW_BUFFER = 8 };   /* glMapBufferRange's access */
+
+/* host: the driver's pointer to len bytes at `at` of a buffer of size bytes (0: not known).  whole: the shadow is a copy
+ * of the whole buffer and may be (or become) its mirror, otherwise it holds the range alone */
+static int map_common(OcerzCPU *cpu, unsigned target, uint32_t buffer, void *group, uint8_t *host, uint32_t at,
+                      uint32_t len, uint32_t size, int whole, unsigned access)
 {
     if (!host)
         RET(0);
-    Shadow *s = shadow_for(group, buffer, size ? size : 1);
+    /* the guest gave up what was there and does not want to read: there is nothing to copy in */
+    const int unread = !(access & MAP_READ) && (access & (MAP_NEW_RANGE | MAP_NEW_BUFFER));
+    int copy = 0;
+    ocerz_lock(&g_lock);
+    Shadow *s = shadow_for(group, buffer, whole ? size : len ? len : 1);
+    if (s) {
+        if (!whole)
+            s->mirror = 0;
+        else if (s->undefined || (unread && (access & MAP_NEW_BUFFER)))
+            s->mirror = 1;
+        copy = !s->mirror && !unread;
+        if (whole && !at && len == size)
+            s->mirror = 1;
+        s->undefined = 0;
+        s->bufsize = size;
+        s->host = host;
+        s->at = whole ? at : 0;
+        s->size = len;
+        s->flushed = 0;
+        s->write = (access & MAP_WRITE) != 0;
+    }
+    ocerz_unlock(&g_lock);
     if (!s) {
-        fprintf(stderr, "ocerz: m32: glMapBuffer: no guest shadow for %u bytes\n", (unsigned)size);
+        fprintf(stderr, "ocerz: m32: glMapBuffer: no guest shadow for %u bytes\n", (unsigned)len);
         gl.unmap(target);
         RET(0);
     }
-    int keep = whole && mirrored(target);
-    if (!(keep && s->mirror))
-        memcpy(m32_h(s->guest), host, size);
-    if (whole)
-        s->bufsize = size;
-    s->mirror = keep;
-    s->host = host;
-    s->size = size;
-    s->flushed = 0;
-    RET(s->guest);
+    if (copy)
+        memcpy(m32_h(s->guest + s->at), host, len);
+    RET(s->guest + s->at);
 }
 
-/* glMapBuffer(target, access) */
-static int sp_glMapBuffer(struct OcerzVM *vm, OcerzCPU *cpu)
+/* the size of the buffer bound to target: GL is asked once (it waits for every queued command to run first) */
+static uint32_t buffer_size(unsigned target, void *group, uint32_t buffer)
 {
-    gl_init();
-    unsigned target = m32_arg(cpu, 0);
-    uint32_t buffer = bound(target), size = 0;
-    void *group = share_group();
+    uint32_t size = 0;
     ocerz_lock(&g_lock);
     Shadow *s = mirrored(target) ? find(group, buffer) : NULL;
     if (s)
@@ -292,18 +420,33 @@ static int sp_glMapBuffer(struct OcerzVM *vm, OcerzCPU *cpu)
     if (!size) {
         int q = 0;
         gl.buffer_iv(target, 0x8764, &q);   /* GL_BUFFER_SIZE */
-        size = (uint32_t)q;
+        size = q > 0 ? (uint32_t)q : 0;
     }
-    return map_common(cpu, target, buffer, group, gl.map(target, m32_arg(cpu, 1)), size, 1);
+    return size;
 }
-/* glMapBufferRange(target, offset, length, access): the shadow holds just the range, and mirrors nothing */
+
+/* glMapBuffer(target, access) */
+static int sp_glMapBuffer(struct OcerzVM *vm, OcerzCPU *cpu)
+{
+    gl_init();
+    unsigned target = m32_arg(cpu, 0), access = m32_arg(cpu, 1);
+    uint32_t buffer = name_at(target);
+    void *group = share_group();
+    uint32_t size = buffer_size(target, group, buffer);
+    return map_common(cpu, target, buffer, group, gl.map(target, access), 0, size, size, size && mirrored(target),
+                      access == 0x88B8 ? MAP_READ : MAP_READ | MAP_WRITE);   /* GL_READ_ONLY: nothing to copy out */
+}
+/* glMapBufferRange(target, offset, length, access) */
 static int sp_glMapBufferRange(struct OcerzVM *vm, OcerzCPU *cpu)
 {
     gl_init();
-    unsigned target = m32_arg(cpu, 0);
-    uint32_t len = m32_arg(cpu, 2);
-    return map_common(cpu, target, bound(target), share_group(),
-                      gl.map_range(target, (int32_t)m32_arg(cpu, 1), len, m32_arg(cpu, 3)), len, 0);
+    unsigned target = m32_arg(cpu, 0), access = m32_arg(cpu, 3);
+    uint32_t at = m32_arg(cpu, 1), len = m32_arg(cpu, 2), buffer = name_at(target);
+    void *group = share_group();
+    uint32_t size = mirrored(target) ? buffer_size(target, group, buffer) : 0;
+    int whole = size && size <= WHOLE_MOST && at <= size && len <= size - at;
+    return map_common(cpu, target, buffer, group, gl.map_range(target, (int32_t)at, len, access), at, len, size, whole,
+                      access);
 }
 
 /* glBufferData(target, size, data, usage): the buffer's new size; without data its contents are undefined, which any
@@ -320,17 +463,20 @@ static int sp_glBufferData(struct OcerzVM *vm, OcerzCPU *cpu)
         void *group = share_group();
         uint32_t buffer = bound(target);
         ocerz_lock(&g_lock);
-        Shadow *s = find(group, buffer);
+        /* one made without contents is filled through mappings: known from now on, its parts need no copy in */
+        Shadow *s = !data && size > 0 && buffer ? place_for(group, buffer) : find(group, buffer);
         if (s) {
+            int room = size > 0 && s->cap >= (uint32_t)size;
+            s->host = NULL;   /* a mapped buffer is unmapped by it */
             s->bufsize = size > 0 ? (uint32_t)size : 0;
-            if (!data)
-                s->mirror = 1;   /* undefined contents: whatever the shadow holds will do */
-            else if (s->cap >= (uint32_t)size && size > 0)
-                memcpy(m32_h(s->guest), m32_host(data), (size_t)size), s->mirror = 1;
-            else
-                s->mirror = 0;
+            s->undefined = !data && !room;
+            s->mirror = room;   /* undefined contents: whatever the shadow holds will do */
+            if (data && room)
+                memcpy(m32_h(s->guest), m32_host(data), (size_t)size);
         }
         ocerz_unlock(&g_lock);
+    } else if (for_copies(target)) {
+        forget(bound(target));
     }
     RET(0);
 }
@@ -348,6 +494,8 @@ static int sp_glBufferSubData(struct OcerzVM *vm, OcerzCPU *cpu)
         uint32_t buffer = bound(target);
         ocerz_lock(&g_lock);
         Shadow *s = find(group, buffer);
+        if (s)
+            s->undefined = 0;
         if (s && s->mirror) {
             if (data && off >= 0 && size >= 0 && (uint64_t)off + (uint64_t)size <= s->cap)
                 memcpy(m32_h(s->guest + (uint32_t)off), m32_host(data), (size_t)size);
@@ -355,6 +503,8 @@ static int sp_glBufferSubData(struct OcerzVM *vm, OcerzCPU *cpu)
                 s->mirror = 0;
         }
         ocerz_unlock(&g_lock);
+    } else if (for_copies(target)) {
+        forget(bound(target));
     }
     RET(0);
 }
@@ -370,7 +520,7 @@ static int sp_glDeleteBuffers(struct OcerzVM *vm, OcerzCPU *cpu)
     for (int32_t i = 0; names && i < n; i++) {
         Shadow *s = find(group, m32_rd(names + 4 * (uint32_t)i));
         if (s) {
-            m32_free(s->guest);
+            give_back(s);
             *s = (Shadow){ 0 };
         }
     }
@@ -389,7 +539,7 @@ static int flush_common(OcerzCPU *cpu, void (*flush)(unsigned, intptr_t, intptr_
     uint32_t off = m32_arg(cpu, 1), len = m32_arg(cpu, 2);
     Shadow *s = mapped(target);
     if (s && off <= s->size && len <= s->size - off) {
-        memcpy(s->host + off, m32_h(s->guest + off), len);
+        memcpy(s->host + off, m32_h(s->guest + s->at + off), len);
         s->flushed = 1;
     }
     if (flush)
@@ -405,8 +555,8 @@ static int sp_glUnmapBuffer(struct OcerzVM *vm, OcerzCPU *cpu)
     unsigned target = m32_arg(cpu, 0);
     Shadow *s = mapped(target);
     if (s) {
-        if (!s->flushed)
-            memcpy(s->host, m32_h(s->guest), s->size);
+        if (!s->flushed && s->write)
+            memcpy(s->host, m32_h(s->guest + s->at), s->size);
         s->host = NULL;
     }
     RET(gl.unmap(target));

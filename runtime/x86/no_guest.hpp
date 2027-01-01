@@ -44,8 +44,12 @@ inline bool program_state(void*, std::uint64_t*, std::uint64_t[16]) { return fal
 inline int program_place(void*, std::uint64_t*, std::uint64_t[16]) { return 0; }
 inline int program_calls32(void*, std::uint32_t[8], std::uint32_t*, int) { return 0; }
 inline void program_name32(std::uint32_t, char* out, std::size_t n) { if (n) *out = 0; }
+inline bool program_instruction(std::uint64_t*) { return false; }
+inline bool program_initializer32(char*, std::size_t) { return false; }
+inline bool program_code(std::uint64_t, unsigned, unsigned, char*, std::size_t) { return false; }
 inline void translated_code(std::uintptr_t* lo, std::uintptr_t* hi) { *lo = *hi = 0; }
 inline bool program_stack(unsigned long, std::uintptr_t*, std::uintptr_t*) { return false; }
+inline void use_stack(std::uintptr_t, std::size_t) {}
 inline void keep_for_parent() {}
 inline void back_to_parent() {}
 inline int run_main(std::uintptr_t, bool, int, char**, char**, char**) { std::abort(); }

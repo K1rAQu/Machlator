@@ -51,6 +51,106 @@ struct Common {
     }
 };
 
+// MLR_MENDS_BEGIN
+uint32_t patch_mask(const TessPipelineConfig& cfg) {
+    uint32_t mask = 0;
+    for (size_t i = 0; cfg.patch && i < cfg.patch->size(); ++i) mask |= 1u << ((*cfg.patch)[i].location & 31);
+    return mask;
+}
+
+// The value of one attribute of the patch in the control stage: the element's words, then its lanes as the format has them.
+struct PatchFetch {
+    Common& c;
+    uint32_t glsl = 0;
+    uint32_t args = 0;      // the vertex stage's StageArgs; for such a pipeline all its buffers are in it (enc_draw_patches_impl)
+    uint32_t null_bda = 0;
+    uint32_t patch = 0;     // patchStart + PrimitiveId, 64 bits
+
+    uint32_t u32(uint32_t v) { return c.spv.const_u32(v); }
+    uint32_t u64(uint64_t v) { return c.spv.const_u64(v); }
+    uint32_t pick(uint32_t type, uint32_t cond, uint32_t yes, uint32_t no) { return c.op(kOpSelect, type, {cond, yes, no}); }
+    uint32_t load(uint32_t type, uint32_t addr, uint32_t align) {
+        const uint32_t p = c.op(kOpConvertUToPtr, c.spv.type_pointer(kPsb, type), {addr});
+        return c.op(kOpLoad, type, {p, 0x2 /* Aligned */, align});
+    }
+    uint32_t add(uint32_t type, uint32_t a, uint32_t b) { return c.op(kOpIAdd, type, {a, b}); }
+
+    uint32_t value(const TessPatchAttribute& a, uint32_t type, uint32_t kind) {
+        if (a.components == 0) return c.spv.const_null(type);
+        const uint32_t buffer = load(c.t_u64, add(c.t_u64, args, u64((a.buffer & 31u) * 8ull)), 8);
+        uint32_t at = add(c.t_u64, buffer, u64(a.offset));
+        if (!a.constant) at = add(c.t_u64, at, c.op(kOpIMul, c.t_u64, {patch, u64(a.stride)}));
+        at = pick(c.t_u64, c.op(kOpIEqual, c.t_bool, {buffer, u64(0)}), null_bda, at);
+
+        // The words of the element. One that does not begin on a word is put together from two each; never one past it is read.
+        const uint32_t lane_bytes = a.kind <= 2 ? 4u : a.kind <= 6 ? 1u : 2u;
+        const uint32_t bytes = a.components * lane_bytes, n = (bytes + 3) / 4;
+        uint32_t w[4]{};
+        if (((a.offset | (a.constant ? 0u : a.stride)) & 3u) == 0) {
+            for (uint32_t k = 0; k < n; ++k) w[k] = load(c.t_u32, k ? add(c.t_u64, at, u64(4ull * k)) : at, 4);
+        } else {
+            const uint32_t skew = c.op(kOpUConvert, c.t_u32, {c.op(199 /* OpBitwiseAnd */, c.t_u64, {at, u64(3)})});
+            at = c.op(199 /* OpBitwiseAnd */, c.t_u64, {at, u64(~3ull)});
+            for (uint32_t k = 0; k < n; ++k) w[k] = load(c.t_u32, k ? add(c.t_u64, at, u64(4ull * k)) : at, 4);
+            const uint32_t past = c.op(172 /* OpUGreaterThan */, c.t_bool, {add(c.t_u32, skew, u32(bytes)), u32(4 * n)});
+            const uint32_t last = load(c.t_u32, pick(c.t_u64, past, add(c.t_u64, at, u64(4ull * n)), at), 4);
+            const uint32_t down = c.op(kOpIMul, c.t_u32, {skew, u32(8)});
+            const uint32_t up = c.op(199 /* OpBitwiseAnd */, c.t_u32, {c.op(kOpISub, c.t_u32, {u32(32), down}), u32(31)});
+            const uint32_t whole = c.op(kOpIEqual, c.t_bool, {skew, u32(0)});
+            for (uint32_t k = 0; k < n; ++k) {
+                const uint32_t next = k + 1 < n ? w[k + 1] : last;
+                const uint32_t joined = c.op(kOpBitwiseOr, c.t_u32, {c.op(194 /* OpShiftRightLogical */, c.t_u32, {w[k], down}),
+                                                                      c.op(kOpShiftLeft, c.t_u32, {next, up})});
+                w[k] = pick(c.t_u32, whole, w[k], joined);
+            }
+        }
+
+        const bool sign = a.kind == 2 || a.kind == 4 || a.kind == 6 || a.kind == 8 || a.kind == 10;
+        const auto field = [&](uint32_t word, uint32_t shift, uint32_t bits, bool extend) {
+            return c.op(extend ? 202 /* OpBitFieldSExtract */ : 203 /* OpBitFieldUExtract */, c.t_u32, {word, u32(shift), u32(bits)});
+        };
+        const auto as_float = [&](uint32_t v, bool extend) { return c.op(extend ? 111 /* OpConvertSToF */ : 112 /* OpConvertUToF */, c.t_f32, {v}); };
+        const auto unpack = [&](uint32_t inst, uint32_t lanes, uint32_t word, uint32_t lane) {
+            const uint32_t t = lanes == 4 ? c.t_vec4[0] : c.spv.type_vector(c.t_f32, 2);
+            return c.op(kOpCompositeExtract, c.t_f32, {c.op(kOpExtInst, t, {glsl, inst, word}), lane});
+        };
+        std::vector<uint32_t> lanes;
+        for (uint32_t k = 0; k < 4; ++k) {
+            uint32_t v = 0;
+            if (kind != 0) {  // an integer field: the bits, small ones widened by the format's sign; missing lanes 0, 0, 0, 1
+                v = k >= a.components ? u32(k == 3 ? 1 : 0)
+                    : a.kind <= 2     ? w[k]
+                    : a.kind <= 6     ? field(w[0], 8 * k, 8, sign)
+                                      : field(w[k / 2], 16 * (k % 2), 16, sign);
+            } else if (k >= a.components) {
+                v = c.spv.const_f32(k == 3 ? 1.0f : 0.0f);
+            } else if (a.packed == 1 || a.packed == 2) {
+                const bool s = a.packed == 2;
+                const float most = s ? (k == 3 ? 1.0f : 511.0f) : (k == 3 ? 3.0f : 1023.0f);
+                v = c.op(133 /* OpFMul */, c.t_f32, {as_float(field(w[0], 10 * k, k == 3 ? 2 : 10, s), s), c.spv.const_f32(1.0f / most)});
+                if (s) v = c.op(kOpExtInst, c.t_f32, {glsl, 40 /* FMax */, v, c.spv.const_f32(-1.0f)});
+            } else {
+                switch (a.kind) {
+                    case 3: v = unpack(64 /* UnpackUnorm4x8 */, 4, w[0], a.packed == 3 && k < 3 ? 2 - k : k); break;
+                    case 4: v = unpack(63 /* UnpackSnorm4x8 */, 4, w[0], k); break;
+                    case 5:
+                    case 6: v = as_float(field(w[0], 8 * k, 8, sign), sign); break;
+                    case 7: v = unpack(61 /* UnpackUnorm2x16 */, 2, w[k / 2], k % 2); break;
+                    case 8: v = unpack(60 /* UnpackSnorm2x16 */, 2, w[k / 2], k % 2); break;
+                    case 9:
+                    case 10: v = as_float(field(w[k / 2], 16 * (k % 2), 16, sign), sign); break;
+                    case 11: v = unpack(62 /* UnpackHalf2x16 */, 2, w[k / 2], k % 2); break;
+                    default: v = c.op(124 /* OpBitcast */, c.t_f32, {w[k]}); break;  // 32-bit formats keep their bits
+                }
+            }
+            lanes.push_back(v);
+        }
+        const uint32_t all = c.op(80 /* OpCompositeConstruct */, c.t_vec4[kind == 0 ? 0 : 1], lanes);
+        return kind == 2 ? c.op(124 /* OpBitcast */, type, {all}) : all;
+    }
+};
+
+// MLR_MENDS_END
 }  // namespace
 
 uint32_t tess_instance_location(const TessPipelineConfig& cfg) {
@@ -72,6 +172,9 @@ std::vector<uint32_t> build_tess_vertex_spirv(const TessPipelineConfig& cfg) {
     std::vector<uint32_t> types;
     for (uint32_t l = 0; l < 32; ++l) {
         if (!(cfg.input_mask & (1u << l))) continue;
+        // MLR_MENDS_BEGIN
+        if (patch_mask(cfg) & (1u << l)) continue;  // the control stage's
+        // MLR_MENDS_END
         const uint32_t t = c.t_vec4[c.kind(cfg, l)];
         const uint32_t in = c.var(kInput, t, l, false), out = c.var(kOutput, t, l, false);
         iface.push_back(in);
@@ -120,6 +223,9 @@ std::vector<uint32_t> build_tess_control_spirv(const TessPipelineConfig& cfg) {
     std::vector<Field> fields;
     for (uint32_t l = 0; l < 32; ++l) {
         if (!(cfg.input_mask & (1u << l))) continue;
+        // MLR_MENDS_BEGIN
+        if (patch_mask(cfg) & (1u << l)) continue;
+        // MLR_MENDS_END
         const uint32_t t = c.t_vec4[c.kind(cfg, l)];
         const uint32_t at = spv.type_array(t, c_n);
         Field f{c.var(kInput, at, l, false), c.var(kOutput, at, l, false), t};
@@ -142,6 +248,20 @@ std::vector<uint32_t> build_tess_control_spirv(const TessPipelineConfig& cfg) {
     for (uint32_t m = 0; m < 4; ++m) spv.add_member_decorate(t_pc, m, kDecOffset, {m * 8});
     const uint32_t var_pc = spv.add_variable(spv.type_pointer(kPushConstant, t_pc), kPushConstant);
     iface.insert(iface.end(), {in_inst, in_id, in_prim, out_outer, out_inner});
+    // MLR_MENDS_BEGIN
+    struct PatchOut {
+        const TessPatchAttribute* from;
+        uint32_t var, type, kind;
+    };
+    std::vector<PatchOut> patch_outs;
+    for (size_t i = 0; cfg.patch && i < cfg.patch->size(); ++i) {
+        const TessPatchAttribute& a = (*cfg.patch)[i];
+        const uint32_t k = c.kind(cfg, a.location & 31);
+        patch_outs.push_back({&a, c.var(kOutput, c.t_vec4[k], a.location & 31, false), c.t_vec4[k], k});
+        spv.add_decorate(patch_outs.back().var, kDecPatch);
+        iface.push_back(patch_outs.back().var);
+    }
+    // MLR_MENDS_END
 
     const uint32_t main_id = spv.alloc_id();
     spv.add_entry_point(1 /* TessellationControl */, main_id, "main", iface);
@@ -228,6 +348,13 @@ std::vector<uint32_t> build_tess_control_spirv(const TessPipelineConfig& cfg) {
             spv.emit_op(kOpStore,
                         {c.op(kOpAccessChain, p_out, {out_inner, spv.const_u32(i)}), shape(f[n_edges + i])});
         }
+        // MLR_MENDS_BEGIN
+        if (!patch_outs.empty()) {
+            const uint32_t patch = c.op(kOpIAdd, c.t_u32, {patch_start, c.op(kOpLoad, c.t_u32, {in_prim})});
+            PatchFetch fetch{c, glsl, args, null_bda, u64(patch)};
+            for (const PatchOut& o : patch_outs) spv.emit_op(kOpStore, {o.var, fetch.value(*o.from, o.type, o.kind)});
+        }
+        // MLR_MENDS_END
     }
     spv.emit_op(kOpBranch, {lbl_merge});
     spv.add_label_id(lbl_merge);

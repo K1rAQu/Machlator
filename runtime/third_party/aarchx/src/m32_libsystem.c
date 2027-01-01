@@ -787,11 +787,16 @@ static int sp_mmap(struct OcerzVM *vm, OcerzCPU *cpu)
     int prot = (int)m32_arg(cpu, 2), flags = (int)m32_arg(cpu, 3), fd = (int)m32_arg(cpu, 4);
     RETV(m32_mmap(want, len, prot, flags, fd, m32_arg64(cpu, 5)));
 }
+/* Machlator: never the cells of the handles. A list a call of ours made came as a handle, the program gave it back, and where the
+ * cell began a page all its neighbours went too: the next handle ended the game (Dead Bits, 2027-01-01). */
+static void give_back(uint32_t g, uint32_t len)
+{
+    if (g && !(g & 0x3fff) && (uint64_t)g + map_len(len) <= M32_HANDLE_LO)
+        ocerz_unmap(g, map_len(len));   /* ponytail: a partial 4 KB unmap keeps the host page */
+}
 static int sp_munmap(struct OcerzVM *vm, OcerzCPU *cpu)
 {
-    uint32_t g = m32_arg(cpu, 0), len = m32_arg(cpu, 1);
-    if (!(g & 0x3fff))
-        ocerz_unmap(g, map_len(len));   /* ponytail: a partial 4 KB unmap keeps the host page */
+    give_back(m32_arg(cpu, 0), m32_arg(cpu, 1));
     RETV(0);
 }
 /* Foundation's page calls hand out memory the program writes, which has to be in the window: SDL 1.2's main
@@ -806,9 +811,7 @@ static int sp_NSAllocateMemoryPages(struct OcerzVM *vm, OcerzCPU *cpu)
 }
 static int sp_NSDeallocateMemoryPages(struct OcerzVM *vm, OcerzCPU *cpu)
 {
-    uint32_t g = m32_arg(cpu, 0), n = m32_arg(cpu, 1);
-    if (g && !(g & 0x3fff))
-        ocerz_unmap(g, map_len(n));
+    give_back(m32_arg(cpu, 0), m32_arg(cpu, 1));
     m32_ret(cpu, 0, 0, 0);
     return OCERZ_STEP_OK;
 }
@@ -837,9 +840,7 @@ static int sp_vm_allocate(struct OcerzVM *vm, OcerzCPU *cpu)
 }
 static int sp_vm_deallocate(struct OcerzVM *vm, OcerzCPU *cpu)
 {
-    uint32_t g = m32_arg(cpu, 1), size = m32_arg(cpu, 2);
-    if (g && !(g & 0x3fff))
-        ocerz_unmap(g, map_len(size));
+    give_back(m32_arg(cpu, 1), m32_arg(cpu, 2));
     RETV(0);
 }
 static int sp_sbrk(struct OcerzVM *vm, OcerzCPU *cpu)
@@ -1211,6 +1212,9 @@ uint32_t m32_special_data(const char *symbol, void *host_var)
     (void)host_var;
     if (!strcmp(symbol, "__DefaultRuneLocale"))
         return rune_locale();
+    /* Machlator: errno as a variable, of before Mac OS X 10.3's threads; the start code of older programs sets it to 0 */
+    if (!strcmp(symbol, "_errno"))
+        return page_var(0);
     if (!strcmp(symbol, "_vm_page_size") || !strcmp(symbol, "_vm_kernel_page_size"))
         return page_var(m32_page_size());
     if (!strcmp(symbol, "_vm_page_mask"))
@@ -1304,6 +1308,20 @@ FAST_I(osa_inc32, __atomic_add_fetch(cell32(cpu, 0), 1, __ATOMIC_SEQ_CST))
 FAST_I(osa_dec32, __atomic_sub_fetch(cell32(cpu, 0), 1, __ATOMIC_SEQ_CST))
 FAST_I(osa_or32, __atomic_or_fetch(cell32(cpu, 1), A(0), __ATOMIC_SEQ_CST))
 FAST_I(osa_and32, __atomic_and_fetch(cell32(cpu, 1), A(0), __ATOMIC_SEQ_CST))
+/* Machlator: Carbon's, which answer the value from before.  Hearts of Iron III waited for ever for a lock it takes with
+ * CompareAndSwap, which nobody had.  The bits of TestAndSet are counted from the highest one of the first byte. */
+static uint8_t *bit_cell(OcerzCPU *cpu) { return (uint8_t *)m32_h(m32_arg(cpu, 1)) + (m32_arg(cpu, 0) >> 3); }
+#define BIT (uint8_t)(0x80u >> (A(0) & 7))
+#define CARBON(width, type)                                                                                             \
+    FAST_I(carbon_add##width, (type)__atomic_fetch_add((type *)H(1), (type)A(0), __ATOMIC_SEQ_CST))                     \
+    FAST_I(carbon_inc##width, (type)__atomic_fetch_add((type *)H(0), 1, __ATOMIC_SEQ_CST))                              \
+    FAST_I(carbon_dec##width, (type)__atomic_fetch_sub((type *)H(0), 1, __ATOMIC_SEQ_CST))                              \
+    FAST_I(carbon_and##width, (type)__atomic_fetch_and((type *)H(1), (type)A(0), __ATOMIC_SEQ_CST))                     \
+    FAST_I(carbon_or##width, (type)__atomic_fetch_or((type *)H(1), (type)A(0), __ATOMIC_SEQ_CST))                       \
+    FAST_I(carbon_xor##width, (type)__atomic_fetch_xor((type *)H(1), (type)A(0), __ATOMIC_SEQ_CST))
+CARBON(8, int8_t) CARBON(16, int16_t) CARBON(32, int32_t)
+FAST_I(carbon_bit_set, (__atomic_fetch_or(bit_cell(cpu), BIT, __ATOMIC_SEQ_CST) & BIT) != 0)
+FAST_I(carbon_bit_clear, (__atomic_fetch_and(bit_cell(cpu), (uint8_t)~BIT, __ATOMIC_SEQ_CST) & BIT) != 0)
 static int sp_osa_add64(struct OcerzVM *vm, OcerzCPU *cpu)   /* Add64(int64 amount, int64 *cell) */
 {
     m32_ret64(cpu, __atomic_add_fetch((uint64_t *)m32_h(m32_arg(cpu, 2)), m32_arg64(cpu, 0), __ATOMIC_SEQ_CST));
@@ -2106,9 +2124,8 @@ static int sp_recvmsg(struct OcerzVM *vm, OcerzCPU *cpu)
 }
 
 #endif
-#ifdef __APPLE__   /* Machlator: segments are Wine's */
-/* i386_set_ldt and i386_get_ldt on ocerz's one table (ocerz_ldt_call), which a segment register load reads: Wine
- * gives each thread an %fs selector for its TEB this way, LDT_AUTO_ALLOC (-1) choosing the index.  The 8-byte
+/* i386_set_ldt and i386_get_ldt on ocerz's one table (ocerz_ldt_call; Machlator: src/mlr_m32.c, for the games made with eON),
+ * which a segment register load reads: Wine gives each thread an %fs selector for its TEB this way, LDT_AUTO_ALLOC (-1) choosing the index.  The 8-byte
  * descriptors are read and written in the window. */
 static int ldt_common(OcerzCPU *cpu, int num)
 {
@@ -2120,7 +2137,6 @@ static int ldt_common(OcerzCPU *cpu, int num)
 static int sp_i386_set_ldt(struct OcerzVM *vm, OcerzCPU *cpu) { return ldt_common(cpu, 5); }
 static int sp_i386_get_ldt(struct OcerzVM *vm, OcerzCPU *cpu) { return ldt_common(cpu, 6); }
 
-#endif
 /* readv and writev, and the positioned preadv and pwritev: an array of i386 iovecs, as in a msghdr above (Wine's
  * client sends each request to its server with writev) */
 #define M32_MSG_IOV_MAX 1024
@@ -2158,8 +2174,14 @@ static int sp_pwritev(struct OcerzVM *vm, OcerzCPU *cpu) { return iov_call(cpu, 
 
 static const M32SpecialEntry g_specials[] = {
     { "_readv", sp_readv }, { "_writev", sp_writev }, { "_preadv", sp_preadv }, { "_pwritev", sp_pwritev },
-#ifdef __APPLE__
     { "_i386_set_ldt", sp_i386_set_ldt }, { "_i386_get_ldt", sp_i386_get_ldt },
+#define CARBON_NAMES(width, tail)                                                                                       \
+    { "_AddAtomic" tail, sp_carbon_add##width }, { "_IncrementAtomic" tail, sp_carbon_inc##width },                     \
+    { "_DecrementAtomic" tail, sp_carbon_dec##width }, { "_BitAndAtomic" tail, sp_carbon_and##width },                  \
+    { "_BitOrAtomic" tail, sp_carbon_or##width }, { "_BitXorAtomic" tail, sp_carbon_xor##width }
+    CARBON_NAMES(8, "8"), CARBON_NAMES(16, "16"), CARBON_NAMES(32, ""),
+    { "_CompareAndSwap", sp_osa_cas32 }, { "_TestAndSet", sp_carbon_bit_set }, { "_TestAndClear", sp_carbon_bit_clear },
+#ifdef __APPLE__
     { "_sendmsg", sp_sendmsg }, { "_recvmsg", sp_recvmsg },
     { "_fork", sp_fork }, { "_vfork", sp_fork },
     { "_kevent", sp_kevent }, { "_kevent64", sp_kevent64 },

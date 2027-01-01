@@ -488,6 +488,19 @@ int ocerz_guest_stack(uint64_t pthread, uint64_t *lo, uint64_t *hi)
     return found;
 }
 
+void ocerz_guest_use_stack(uint64_t lo, uint64_t hi)
+{
+    OcerzCPU *cpu = ocerz_this_cpu();
+    if (!cpu)
+        return;
+    hi &= ~15ull;
+    ocerz_lock(&g_threads_lock);
+    t_thread->lo = lo;
+    t_thread->hi = hi;
+    ocerz_unlock(&g_threads_lock);
+    cpu->gpr[OCERZ_RSP] = hi - 16;
+}
+
 /* the return addresses the JIT keeps in the registers' structure (only without the host's stack for them) */
 static void ras_clear(OcerzCPU *cpu, int (*stale)(const void *, void *), void *arg)
 {
@@ -1245,6 +1258,18 @@ void ocerz_critical_over(void)
     pthread_sigmask(SIG_SETMASK, &before, NULL);   /* here they come */
     errno = err;
 }
+
+extern __thread int ocerz_jit_exec_state;   /* src/jit.c: an instruction is made by the interpreter */
+int ocerz_guest_instruction(uint64_t *rip)
+{
+    OcerzCPU *const cpu = t_cpu;
+    if (!cpu || !t_level || !ocerz_jit_exec_state)
+        return 0;
+    *rip = cpu->cur_rip;
+    return 1;
+}
+
+const void *ocerz_guest_memory(uint64_t at) { return (const void *)(uintptr_t)(ocerz_guest_base + at); }
 
 int ocerz_guest_state(void *ctx, uint64_t *rip, uint64_t gpr[16])
 {

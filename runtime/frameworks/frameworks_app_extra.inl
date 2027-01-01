@@ -524,7 +524,7 @@ objc::ObjcClass* class_of_nib(const std::vector<std::string>& strings, std::init
     objc::ObjcClass* found = nullptr;
     for (const std::string& s : strings) {
         objc::ObjcClass* c = objc::lookup_class(s.c_str());
-        if (!c || (found && (found->from_game || !c->from_game))) continue;
+        if (!c || (found && (objc::class_of_program(found) || !objc::class_of_program(c)))) continue;
         for (objc::ObjcClass* base : bases) {
             if (c != base && class_is_kind(c, base)) found = c;
         }

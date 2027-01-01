@@ -78,6 +78,8 @@ class GameEntry(
 
     /** Of those, one that has only 32-bit code. */
     val intel32: Boolean get() = "i386" in arch && "x86_64" !in arch && "arm64" !in arch
+    /** Which code the game's program has; null for a Windows game in a wrapper. */
+    val code: StoreListing.Code? get() = StoreListing.codeOf(arch, wrapper)
     private val switchedOn: Boolean get() = if (intel32) MachO.runs32 else MachO.intelRuns
 
     /** [problem] for the player, in the interface language. */

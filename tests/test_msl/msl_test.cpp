@@ -848,6 +848,34 @@ vertex O v(uint mtl_InstanceID [[ instance_id ]], uint mtl_BaseInstance [[ base_
     EXPECT_EQ(spirv("instance", src), "");
 }
 
+// Samplers a function makes for itself, in every spelling the language has; Feral's Tomb Raider writes the braces without constexpr.
+TEST(MslCompile, SamplersMadeInAFunction) {
+    const auto with = [](const std::string& declaration) {
+        return std::string(kPrelude) + "fragment float4 f(depth2d<float> D [[texture(0)]], sampler s1 [[sampler(1)]], float4 p [[position]]) {\n" +
+               declaration + "\n#define s1 own\n  return float4(D.sample(s1, p.xy)); }\n";
+    };
+    const auto state = [&](const std::string& declaration) {
+        air::AirModule m;
+        EXPECT_EQ(compile_air(with(declaration), m), "") << declaration;
+        EXPECT_EQ(spirv("own_sampler", with(declaration)), "") << declaration;
+        for (const auto& v : m.values) {
+            if (v.kind == air::AirValue::Global && v.name.rfind("__air_sampler_state.own", 0) == 0) return m.values[v.init_id - 1].u_val;
+        }
+        ADD_FAILURE() << "no sampler state: " << declaration;
+        return uint64_t{0};
+    };
+    const uint64_t wanted = state("constexpr sampler own(filter::linear, address::clamp_to_edge);");
+    EXPECT_NE(wanted, 0u);
+    for (const char* d : {"sampler own {filter::linear, address::clamp_to_edge};", "const sampler own(filter::linear, address::clamp_to_edge);",
+                          "constexpr sampler own {filter::linear, address::clamp_to_edge};",
+                          "sampler own = sampler(filter::linear, address::clamp_to_edge);"}) {
+        EXPECT_EQ(state(d), wanted) << d;
+    }
+    EXPECT_NE(state("constexpr sampler own;"), 0u);
+    EXPECT_NE(spirv("bad", with("sampler own = s1;")), "");
+    EXPECT_NE(spirv("bad", with("sampler own {filter::cubic};")), "");
+}
+
 TEST(MslNames, VaryingLinkNames) {
     EXPECT_EQ(varying_link_name("TEXCOORD0"), "locn0");
     EXPECT_EQ(varying_link_name("TEXCOORD13"), "locn13");
@@ -1815,6 +1843,11 @@ kernel void patchKernel(
                               "fragment float4 f() { threadgroup float x[4]; return float4(0.0); }\n", m)
                   .find("threadgroup variable outside a kernel"),
               std::string::npos);
+    // `= 0` is taken, as the Mac does; a value of the thread's own is not.
+    EXPECT_EQ(compile_air(std::string(kPrelude) + "kernel void k(device uint* o [[buffer(0)]]) { threadgroup uint x = 0; o[0] = x; }\n", m), "");
+    EXPECT_NE(compile_air(std::string(kPrelude) + "kernel void k(device uint* o [[buffer(0)]]) { threadgroup uint x = o[1]; o[0] = x; }\n", m)
+                  .find("cannot be initialized"),
+              std::string::npos);
 }
 
 // [[patch(triangle, 0)]] and [[patch(quad)]]: the number of control points is not given.
@@ -1906,6 +1939,35 @@ struct VOutPostTess { float4 pos [[ position, invariant ]]; float3 N [[ user(N0)
                           m)
                   .find("outside a post-tessellation vertex function"),
               std::string::npos);
+}
+
+// Attributes of the whole patch beside the control points: one by itself, others in a struct. Each is a parameter of its own and
+// a per-patch input of the module (what they read is run_patch_exec_test.py's).
+TEST(MslTessellation, AttributesOfThePatch) {
+    const auto source = [](const std::string& fields, const std::string& use) {
+        return std::string(kPrelude) + "struct CP { float4 p [[attribute(0)]]; };\nstruct PatchInput { " + fields + " };\n"
+               "struct In { patch_control_point<CP> cp; PatchInput patch; half3 tint [[attribute(7)]]; };\n"
+               "struct Out { float4 c [[user(locn0)]]; float4 p [[position]]; };\n"
+               "static float4 use(PatchInput i) { return " + use + "; }\n"
+               "[[patch(quad, 4)]] vertex Out main0(In in [[stage_in]], float2 t [[position_in_patch]]) {\n"
+               "    Out o;\n    o.c = use(in.patch) + float4(float3(in.tint), 0.0);\n    o.p = mix(in.cp[0].p, in.cp[3].p, t.x);\n    return o;\n}\n";
+    };
+    const std::string src = source("float4 a [[attribute(1)]]; uint2 b [[attribute(2)]];", "i.a * float(i.b.y)");
+    std::vector<uint32_t> spv;
+    ASSERT_EQ(spirv("tess_patch_attributes", src, &spv), "");
+    air::AirModule m;
+    ASSERT_EQ(compile_air(src, m), "");
+    std::map<uint32_t, std::string> of_patch;
+    for (const auto& pm : m.param_meta) {
+        if (pm.semantic == "air.patch_input") of_patch[pm.location_idx] = pm.type_name;
+    }
+    EXPECT_EQ(of_patch, (std::map<uint32_t, std::string>{{1, "float4"}, {2, "uint2"}, {7, "half3"}}));
+    EXPECT_EQ(m.patch_cp_inputs.size(), 1u);
+    int patch_inputs = 0;  // OpDecorate <id> Patch
+    for (size_t i = 5; i < spv.size(); i += std::max(1u, spv[i] >> 16)) patch_inputs += (spv[i] & 0xFFFF) == 71 && spv[i + 2] == 15;
+    EXPECT_EQ(patch_inputs, 3);
+    EXPECT_NE(compile_air(source("float4 a;", "i.a"), m).find("patch field 'a' needs [[attribute(n)]]"), std::string::npos);
+    EXPECT_NE(compile_air(source("float4 a[2] [[attribute(1)]];", "i.a[0]"), m), "");
 }
 
 // The argument records of indirect draws and dispatches are types the standard library gives. A kernel that copies
@@ -3617,6 +3679,41 @@ TEST(MslArrays, WhatIsRefused) {
     EXPECT_NE(error(head, "uint a[][2] = {}; o[0] = 1;").find("array size must be positive"), std::string::npos);
 }
 
+// 1D textures and arrays of them: rows of a 2D texture. The coordinate is one number, the layer another.
+TEST(MslTextures, RowsAndArraysOfRows) {
+    const std::string src = std::string(kPrelude) + R"(
+kernel void blit(texture1d_array<float, access::write> theTexture [[ texture(1) ]], texture1d_array<uint, access::read> from [[texture(2)]],
+                 texture1d<float> line [[texture(3)]], texture1d_array<float> lines [[texture(4)]], texture1d<int, access::read_write> both [[texture(5)]],
+                 sampler s [[sampler(0)]], constant float4& color [[buffer(0)]], uint2 at [[thread_position_in_grid]]) {
+    constexpr sampler texel(coord::pixel, address::clamp_to_zero, filter::nearest);
+    theTexture.write(color, at.x, at.y);
+    theTexture.write(float4(from.read(at.x, at.y)), at.x + 1, at.y, 0);
+    float4 v = line.sample(s, 0.25) + lines.sample(s, float(at.x), at.y, level(1.0)) + line.read(at.x) + line.sample(texel, float(at.x));
+    v += float4(lines.get_width(0) + lines.get_array_size() + lines.get_num_mip_levels() + line.get_width());
+    both.write(both.read(at.x) + int4(v), at.x);
+}
+)";
+    ASSERT_EQ(spirv("rows", src), "");
+    air::AirModule m;
+    ASSERT_EQ(compile_air(src, m), "");
+    std::map<std::string, size_t> calls;  // name -> the number of its arguments
+    for (const auto& i : m.insts) {
+        if (i.callee_val_idx < m.values.size()) calls[m.values[i.callee_val_idx].name] = i.args.size();
+    }
+    EXPECT_EQ(calls["air.write_texture_1d_array.v4f32"], 6u);
+    EXPECT_EQ(calls["air.read_texture_1d_array.u.v4i32"], 5u);
+    EXPECT_EQ(calls["air.sample_texture_1d.v4f32"], 9u);
+    EXPECT_EQ(calls["air.sample_texture_1d_array.v4f32"], 10u);
+    EXPECT_EQ(calls["air.read_texture_1d.v4f32"], 4u);
+    EXPECT_EQ(calls["air.write_texture_1d.s.v4i32"], 5u);
+    const auto refused = [&](const std::string& use) {
+        return compile_air(std::string(kPrelude) + "kernel void k(texture1d<float> t [[texture(0)]], sampler s [[sampler(0)]], device float4* o [[buffer(0)]]) { o[0] = " + use + "; }\n", m);
+    };
+    EXPECT_NE(refused("t.sample(s, 0.5, 1)").find("takes no offset"), std::string::npos);
+    EXPECT_NE(refused("t.gather(s, 0.5)").find("not supported"), std::string::npos);
+    EXPECT_NE(refused("float4(t.get_height())").find("get_height"), std::string::npos);
+}
+
 TEST(MslTextures, TexelSamplersFetch) {
     const std::string head = std::string(kPrelude) + "struct I { float4 p [[ user(TEXCOORD0) ]]; uint4 q [[ user(TEXCOORD1), flat ]]; };\n";
     const std::string texel = "constexpr sampler ld(coord::pixel, address::clamp_to_zero, filter::nearest);\n";
@@ -3690,7 +3787,7 @@ kernel void k(texturecube<float, access::write> a [[texture(0)]], texturecube_ar
     EXPECT_NE(error("texturecube<float, access::write>", "t.write(float4(1.0), id.xy);").find("[face,]"), std::string::npos);
     EXPECT_NE(error("texturecube<float, access::write>", "t.write(float4(1.0), id.xy, 1u, 2u);").find("mip level"), std::string::npos);
     EXPECT_NE(error("depthcube<float>", "t.write(float4(1.0), id.xy, 1u);").find("write() on this texture type is not supported"), std::string::npos);
-    EXPECT_NE(error("texture1d<float, access::write>", "t.write(float4(1.0), id.x);"), "");
+    EXPECT_NE(error("texture1d<float, access::write>", "t.write(float4(1.0), id.xy);"), "");
 }
 
 // What they compute: exec/templates_exec.metal.

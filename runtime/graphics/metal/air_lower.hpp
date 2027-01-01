@@ -530,6 +530,9 @@ private:
     bool tess_eval{};
     std::vector<VertexInputVar> tess_cp_inputs{};  // parallel to mod.patch_cp_inputs; var = array of cps vec4
     uint32_t in_tess_coord{}, in_patch_id{};  // in_patch_id: BuiltIn PrimitiveId, also a fragment [[primitive_id]]
+    // MLR_MENDS_BEGIN
+    void declare_patch_inputs();
+    // MLR_MENDS_END
     // Lowers a vec4 stage input (float / uint / sint lanes) to the AIR type `air_t` (scalar or <n x T>, n <= 4);
     // 0 when the type is not handled.
     uint32_t shape_stage_input(uint32_t raw, const VertexInputVar& vin, uint32_t air_t);

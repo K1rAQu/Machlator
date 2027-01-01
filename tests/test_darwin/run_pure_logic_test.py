@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Checks of runtime/darwin that need neither a phone nor WSL (zig c++ on this PC):
+"""Checks of runtime/darwin that need no phone (zig c++ on this PC):
 
   icmp_dgram_test    runtime/darwin/icmp_dgram.hpp: ping replies as macOS gives them
   clock_wait_test    runtime/darwin/clock_wait.hpp: which clock reads are busy waiting and get a sleep
   shell_open_test    runtime/darwin/shell_open.hpp: sh -c "sleep 3; open <app>", a game starting itself again
   memory_pressure_test runtime/darwin/memory_pressure.hpp: when a program hears that memory runs low
   swift_ticks_test   runtime/darwin/swift_ticks.hpp: the deadlines of Swift's concurrency library, in ticks on ARM
+  far_address_test   runtime/darwin/far_address.hpp: memory at an address only a Mac's process can have (in WSL)
+  working_folder_test runtime/darwin/working_folder.hpp: the working folder while the kernel does not know its name (in WSL)
   this returned      every C++ constructor and destructor the runtime offers to games returns the object, as Apple's arm64
                      ABI wants (ThisReturning in libcxx_layout.hpp): read from the sources
 
@@ -35,6 +37,14 @@ def cpp_test(name: str) -> bool:
     subprocess.run([zig, "c++", "-std=c++20", "-O1", "-Wall", "-Wextra", str(TEST_DIR / f"{name}.cpp"), "-o", str(exe)],
                    check=True)
     return subprocess.run([str(exe)]).returncode == 0
+
+
+def linux_test(name: str) -> bool:
+    """One that maps memory as Linux does."""
+    source = (TEST_DIR / f"{name}.cpp").as_posix()
+    source = f"/mnt/{source[0].lower()}{source[2:]}"
+    return subprocess.run(["wsl", "-e", "bash", "-c",
+                           f"g++ -std=c++20 -O1 -Wall -Wextra '{source}' -o /tmp/mlr_{name} && /tmp/mlr_{name}"]).returncode == 0
 
 
 def this_returned() -> bool:
@@ -74,6 +84,8 @@ def main() -> int:
     ok = cpp_test("shell_open_test") and ok
     ok = cpp_test("memory_pressure_test") and ok
     ok = cpp_test("swift_ticks_test") and ok
+    ok = linux_test("far_address_test") and ok
+    ok = linux_test("working_folder_test") and ok
     ok = this_returned() and ok
     print("pure logic: OK" if ok else "pure logic: FAILED")
     return 0 if ok else 1

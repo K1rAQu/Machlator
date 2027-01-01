@@ -183,6 +183,8 @@ unsigned ocerz_guest_page(uint64_t at);                      /* ocerz_guest_code
 /* OCERZ_PG_EXEC | OCERZ_PG_WRITE of the page at `at`; [*lo, *hi), bounds around it, becomes the pages with the same ones */
 unsigned ocerz_guest_run(uint64_t at, uint64_t *lo, uint64_t *hi);
 int ocerz_guest_stack(uint64_t pthread, uint64_t *lo, uint64_t *hi);   /* 0: the thread has run no guest code */
+/* this thread's guest stack is [lo, hi), the program's own memory: before it runs any guest code */
+void ocerz_guest_use_stack(uint64_t lo, uint64_t hi);
 /* an Objective-C type encoding as a notation; 0 when it has something no notation says */
 int ocerz_notation_of_types(const char *types, char *to, size_t n);
 
@@ -276,6 +278,14 @@ int ocerz_guest_state(void *ctx, uint64_t *rip, uint64_t gpr[16]);
  * of the program; how many were found. And such a place in words: "file+0x1234", a function of the runtime by its name. */
 int ocerz_m32_calls(void *ctx, uint32_t gpr[8], uint32_t *eip, int max);
 void ocerz_m32_name(uint32_t at, char *out, size_t n);
+/* m32_handle and m32_host (m32_handle.c) for addresses the runtime itself writes into the program's memory or reads there */
+uint32_t ocerz_m32_address(void *host);
+void *ocerz_m32_object(uint32_t guest);
+/* For reports, and safe in a signal handler. The instruction the interpreter is at on this thread, 0 when it is not in one; where
+ * the program's memory at an address is for the host; the initializer of an i386 program that runs now, in words (1), or none (0). */
+int ocerz_guest_instruction(uint64_t *rip);
+const void *ocerz_guest_memory(uint64_t at);
+int ocerz_m32_initializer(char *out, size_t n);
 
 #ifdef __cplusplus
 }

@@ -1529,7 +1529,7 @@ private:
     void* custom_object(uint32_t i) {
         const std::string name = nib_.string_at(i, "NSClassName");
         objc::ObjcClass* c = objc::lookup_class(name.c_str());
-        if (!c || !c->from_game) return nullptr;
+        if (!objc::class_of_program(c)) return nullptr;
         void* o = fw_msg(fw_msg(c, "alloc"), "init");
         if (!o) return nullptr;
         made_[i] = o;
@@ -1569,7 +1569,7 @@ private:
         if (frame_text.empty()) frame_text = nib_.string_at(i, "NSFrameSize");
         const NSRect frame = nib_rect(frame_text);
         void* v = fw_msg(cls, "alloc");
-        if (cls->from_game && overrides(v, g_cls_nsview, "initWithCoder:") && !overrides(v, g_cls_nsview, "initWithFrame:")) {
+        if (objc::class_of_program(cls) && overrides(v, g_cls_nsview, "initWithCoder:") && !overrides(v, g_cls_nsview, "initWithFrame:")) {
             v = fw_msg(v, "initWithCoder:", static_cast<void*>(nullptr));
         } else {
             v = fw_msg(v, "initWithFrame:", frame);
@@ -1707,7 +1707,7 @@ void load_main_nib(const std::string& nib) {
     for (uint32_t i = 0; i < archive.count() && !game_view; ++i) {
         if (archive.class_name(i) != "NSCustomView" && archive.class_name(i) != "NSClassSwapper") continue;
         const objc::ObjcClass* c = objc::lookup_class(archive.string_at(i, "NSClassName").c_str());
-        game_view = c && c->from_game && class_is_kind(c, g_cls_nsview);
+        game_view = objc::class_of_program(c) && class_is_kind(c, g_cls_nsview);
     }
     if (game_view) NibBuilder(archive, g_shared_app, nib).build_main();
 }
@@ -1829,7 +1829,7 @@ std::string task_path(const TaskObj* t, const std::string& p) {
     if (full.empty()) return full;
     if (full[0] != '/') {
         char cwd[4096];
-        const std::string base = !t->directory.empty() ? file_path_of(t->directory) : (::getcwd(cwd, sizeof(cwd)) ? std::string(cwd) : std::string("/"));
+        const std::string base = !t->directory.empty() ? file_path_of(t->directory) : (darwin::working_folder(cwd, sizeof(cwd)) ? std::string(cwd) : std::string("/"));
         full = base + "/" + full;
     }
     return darwin::remap_darwin_path(full.c_str());
@@ -2021,6 +2021,12 @@ std::vector<void*> ui_take_shown_resizes() {
 void set_ui_form_sink(UiFormSink sink) {
     g_ui_form_sink.store(sink, std::memory_order_release);
     if (sink) ui_dirty();
+}
+
+void ui_place_view(void* view, double width, double height) {
+    if (!view) return;
+    ui_write(view, [](UiState& s) { s.own_frame = true; }, false);
+    fw_msg<void>(view, "setFrame:", NSRect{0.0, 0.0, width, height});
 }
 
 bool ui_forms_shown() { return g_ui_form_sink.load(std::memory_order_acquire) != nullptr; }
@@ -2485,11 +2491,21 @@ void register_controls(loader::SymbolResolver& resolver) {
     });
     // A window made small and then given its size (Divinity: Original Sin makes it 100x100): that is the size it asked for.
     // Intel programs only: the arm64 games keep what they were tested with.
-    if (x86::active()) {
+    if (x86::intel()) {
         static void* const s_old = find_imp(win, objc::register_selector("setFrame:display:"));
+        static void* const s_old_slow = find_imp(win, objc::register_selector("setFrame:display:animate:"));
+        static void* const s_old_content = find_imp(win, objc::register_selector("setContentSize:"));
         M(win, "setFrame:display:", +[](ObjcObject* w, SEL, NSRect r, bool display) {
             if (s_old) call_imp(s_old, w, "setFrame:display:", r, display);
             if (r.w > 0.0 && r.h > 0.0) s_note_rect(w, r);
+        });
+        M(win, "setFrame:display:animate:", +[](ObjcObject* w, SEL, NSRect r, bool display, bool slow) {
+            if (s_old_slow) call_imp(s_old_slow, w, "setFrame:display:animate:", r, display, slow);
+            if (r.w > 0.0 && r.h > 0.0) s_note_rect(w, r);
+        });
+        M(win, "setContentSize:", +[](ObjcObject* w, SEL, NSPoint size) {
+            if (s_old_content) call_imp(s_old_content, w, "setContentSize:", size);
+            if (size.x > 0.0 && size.y > 0.0) s_note_rect(w, NSRect{0.0, 0.0, size.x, size.y});
         });
     }
     M(win, "setContentView:", +[](ObjcObject* w, SEL, void* v) {

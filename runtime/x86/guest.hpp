@@ -179,6 +179,15 @@ inline auto callable(R (*fn)(A...)) -> R (*)(A...)
     return reinterpret_cast<R (*)(A...)>(
         const_cast<void*>(detail::guest_callable(reinterpret_cast<const void*>(fn), notation<R, A...>())));
 }
+// For a 32-bit program, data the runtime writes into its memory or reads there itself: the four bytes that stand for a host
+// address, and the address four bytes stand for. What functions take and answer is converted on the way (guest32.cpp).
+#if defined(__aarch64__)
+std::uint32_t address32(const void* host);
+void* address64(std::uint32_t guest);
+#else
+inline std::uint32_t address32(const void*) { return 0; }
+inline void* address64(std::uint32_t) { return nullptr; }
+#endif
 // what set_terminate and its like answer: a handler the program gave before, as it gave it
 template <typename R, typename... A>
 inline auto program_handler(R (*fn)(A...)) -> R (*)(A...)
@@ -261,12 +270,20 @@ int program_place(void* ucontext, std::uint64_t* rip, std::uint64_t gpr[16]);
 // addresses of the program; how many, 0 when this thread runs none of it. The other one says such an address in words.
 int program_calls32(void* ucontext, std::uint32_t gpr[8], std::uint32_t* eip, int max);
 void program_name32(std::uint32_t at, char* out, std::size_t n);
+// For reports of either width, safe in a signal handler: the instruction the interpreter was at on this thread; the initializer
+// of a 32-bit program that runs now; and the bytes of the program's code around an address ("0x1000: 554889e5 >8b00"), by which a
+// log says what the program was doing without its file.
+bool program_instruction(std::uint64_t* at);
+bool program_initializer32(char* out, std::size_t n);
+bool program_code(std::uint64_t at, unsigned before, unsigned after, char* out, std::size_t n);
 void translated_code(std::uintptr_t* lo, std::uintptr_t* hi);
 // In a signal handler that stops the thread or runs one of the program's: true when the thread holds a lock of the
 // translator, which whoever sent the signal may need. The handler returns then, and the signal comes again.
 bool not_now(int sig, const void* siginfo);
 // the program's stack of a thread
 bool program_stack(unsigned long pthread, std::uintptr_t* lo, std::uintptr_t* hi);
+// This thread's is the memory the program has brought for it (pthread_attr_setstack), before it runs any of its code.
+void use_stack(std::uintptr_t lo, std::size_t size);
 
 // For a fork whose child's part runs first in this thread (darwin/fork_in_place.hpp puts the runtime's stack back when it
 // has ended): the program's registers and the part of its stack in use are kept, and put back before the parent's part.

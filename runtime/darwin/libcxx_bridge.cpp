@@ -4,6 +4,7 @@
 
 #include <pthread.h>
 #include <unistd.h>
+#include <unwind.h>
 
 #include <algorithm>
 #include <atomic>
@@ -43,6 +44,7 @@
 #include "darwin_abi.hpp"
 #include "darwin_crt.hpp"
 #include "guest_pthread.hpp"
+#include "working_folder.hpp"
 #include "../vfs/net_vfs.hpp"
 
 #include <fcntl.h>
@@ -73,7 +75,6 @@ void __cxa_guard_release(uint64_t* guard);
 void __cxa_guard_abort(uint64_t* guard);
 void* __dynamic_cast(const void* sub, const void* src, const void* dst, ptrdiff_t src2dst_offset);
 int __gxx_personality_v0(int, int, uint64_t, void*, void*);
-void _Unwind_Resume(void*);
 }
 
 namespace machlator::x86 {
@@ -96,6 +97,8 @@ loader::SymbolResolver* g_resolver = nullptr;
 // them), so that strings the bridge grows can be freed by the game and vice versa. Resolved once, on first use: by
 // then every image is mapped and bound (only guest code calls the bridge). Until the runtime audit of 2026-11-30
 // every allocation looked the symbols up again (two std::string temporaries and the resolver's maps per call).
+// An Intel program's own are called through callable(): up to 0.6.97 each call was a refused jump into its code and came
+// back by the signal handler (Tomb Raider: more than 100 000 in the first five seconds).
 std::atomic<NewFn> g_guest_new{nullptr};
 std::atomic<DeleteFn> g_guest_delete{nullptr};
 std::mutex g_guest_alloc_mtx;  // first resolution only
@@ -107,7 +110,7 @@ NewFn guest_new_fn() {
     NewFn fn = g_guest_new.load(std::memory_order_relaxed);
     if (!fn) {
         void* p = g_resolver->resolve("<WEAK_LOOKUP>", "__Znwm", true);
-        fn = p ? reinterpret_cast<NewFn>(p) : static_cast<NewFn>(&::operator new);
+        fn = p ? ::machlator::x86::callable(reinterpret_cast<NewFn>(p)) : static_cast<NewFn>(&::operator new);
         g_guest_new.store(fn, std::memory_order_release);
     }
     return fn;
@@ -120,7 +123,7 @@ DeleteFn guest_delete_fn() {
     DeleteFn fn = g_guest_delete.load(std::memory_order_relaxed);
     if (!fn) {
         void* p = g_resolver->resolve("<WEAK_LOOKUP>", "__ZdlPv", true);
-        fn = p ? reinterpret_cast<DeleteFn>(p) : static_cast<DeleteFn>(&::operator delete);
+        fn = p ? ::machlator::x86::callable(reinterpret_cast<DeleteFn>(p)) : static_cast<DeleteFn>(&::operator delete);
         g_guest_delete.store(fn, std::memory_order_release);
     }
     return fn;
@@ -2216,7 +2219,7 @@ DarwinPath d_fs_current_path(DarwinErrorCode* ec) {
     DarwinPath out;
     out.pn.init_empty();
     char buf[4096];
-    if (::getcwd(buf, sizeof(buf))) {
+    if (working_folder(buf, sizeof(buf))) {
         out.pn.assign_bytes(buf, std::strlen(buf));
         if (ec) *ec = darwin_code({});
     } else {
@@ -2298,8 +2301,26 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
                 const auto raw = reinterpret_cast<uintptr_t>(static_cast<const char* const*>(tinfo)[1]);
                 if (const auto masked = raw & ~(uintptr_t{1} << 63)) name = reinterpret_cast<const char*>(masked);
             }
-            MLR_LOGW("MLR_CXX", "__cxa_throw(obj=%p, type %s, tinfo=%p): throw #%llu of this type", thrown, name, tinfo,
-                     static_cast<unsigned long long>(n));
+            // How far the search for a catch can go: where it stops short of the thread's start, a function has no unwind table.
+            struct Walk {
+                int frames = 0;
+                uintptr_t last = 0;
+            } walk;
+            const auto hex = [](uintptr_t v) {
+                char text[24];
+                std::snprintf(text, sizeof(text), "0x%llx", static_cast<unsigned long long>(v));
+                return std::string(text);
+            };
+            if (n == 1) {
+                _Unwind_Backtrace(+[](_Unwind_Context* c, void* p) -> _Unwind_Reason_Code {
+                    auto* const w = static_cast<Walk*>(p);
+                    w->last = _Unwind_GetIP(c);
+                    return ++w->frames < 2000 ? _URC_NO_REASON : _URC_END_OF_STACK;
+                }, &walk);
+            }
+            MLR_LOGW("MLR_CXX", "__cxa_throw(obj=%p, type %s, tinfo=%p): throw #%llu of this type%s", thrown, name, tinfo,
+                     static_cast<unsigned long long>(n),
+                     n == 1 ? (", over " + std::to_string(walk.frames) + " frames up to " + hex(walk.last)).c_str() : "");
         }
         if (const ThrowObserver obs = darwin::throw_observer(); obs && tinfo) {
             const auto raw = reinterpret_cast<uintptr_t>(static_cast<const char* const*>(tinfo)[1]);

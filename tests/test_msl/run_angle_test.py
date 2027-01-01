@@ -28,7 +28,7 @@ SOURCES = [TEST_DIR / "msl_bench_main.cpp", ROOT / "tests" / "test_shaders" / "a
         "air_decode", "air_layout", "air_const_hoist", "air_rt_link", "air_lower", "air_lower_interface",
         "air_lower_memory", "air_lower_cfg", "air_lower_ops", "air_lower_textures", "air_lower_matrix", "air_lower_mesh",
         "air_lower_builtins",
-        "air_cfg_struct", "metal_shaders", "spirv_relaxed", "constexpr_sampler")]
+        "air_cfg_struct", "metal_shaders", "metal_tess", "spirv_relaxed", "constexpr_sampler")]
 
 sys.path.insert(0, str(ROOT / "tools"))
 import toolchain  # noqa: E402

@@ -36,6 +36,8 @@ int unlock_context(void* context);
 // For darwin::set_before_sleep: a thread about to sleep hands over what it asked of an OpenGL context that other threads
 // use or may be about to use.
 void before_sleep() noexcept;
+// For darwin::set_if_wanted: the context this thread keeps after the program has left it goes to the thread that waits for it.
+void if_wanted() noexcept;
 
 // After a shader was compiled or a program linked: in a context that has shown no frame yet the driver has done it when this
 // returns. Another thread may ask for the result through a context of its own next, as games that load on several do.

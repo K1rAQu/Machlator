@@ -5,6 +5,11 @@
 // so everything above in metal_runtime.cpp and its earlier parts is visible here (docs/runtime-audit.md,
 // phase 5: split without changing the compiled code).
 
+namespace counters {  // metal_runtime_counters.inl
+struct Ends;
+void encoder_gone(Ends*& held);
+}  // namespace counters
+
 // Fixed-function state of a render encoder that Vulkan pipelines take as dynamic state (Metal defaults).
 struct EncoderRasterState {
     DepthStencilValues ds{};
@@ -376,6 +381,7 @@ struct MlrMTLRenderCommandEncoder {
         VkDeviceSize at = 0;
         uint32_t bytes = 0;
     } trail_args{};
+    counters::Ends* sample_ends = nullptr;  // the GPU's time is to be taken where the encoder ends (null: no)
 };
 
 // A compute encoder's state. Zero when the encoder is made, but for `obj` and `cmd_buf`.
@@ -415,10 +421,12 @@ struct MlrMTLComputeCommandEncoder {
     bool indirect_ready = false;
     void* m4_table = nullptr;  // Metal 4: as in MlrMTLRenderCommandEncoder
     uint64_t m4_version = 0;
+    counters::Ends* sample_ends = nullptr;  // as in MlrMTLRenderCommandEncoder
 };
 
 struct ComputePassDesc : objc::ObjcObject {
     uint64_t dispatch_type;  // MTLDispatchTypeSerial 0, Concurrent 1
+    objc::ObjcObject* samples;  // as in MlrMTLRenderPassDescriptor
 };
 
 // Baldur's Gate 3 (metal_runtime_bg3fx.inl). Only functions with a bg3_kind get there.
@@ -554,9 +562,13 @@ inline void enc_state_gone(MlrEncoderObject* o) {
     void* const s = enc_state::detach(o);
     if (!s) return;
     if (o->kind == kEncRender) {
-        render_encoder_gone(static_cast<MlrMTLRenderCommandEncoder*>(s));
+        auto* const e = static_cast<MlrMTLRenderCommandEncoder*>(s);
+        render_encoder_gone(e);
+        if (e->sample_ends) counters::encoder_gone(e->sample_ends);
         g_render_enc_states.give(s);
     } else {
+        auto* const e = static_cast<MlrMTLComputeCommandEncoder*>(s);
+        if (e->sample_ends) counters::encoder_gone(e->sample_ends);
         g_compute_enc_states.give(s);
     }
 }

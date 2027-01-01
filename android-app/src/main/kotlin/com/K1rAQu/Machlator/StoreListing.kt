@@ -96,6 +96,26 @@ object StoreListing {
         else -> State.UNCLEAR
     }
 
+    /** The code of a game's program, as the mark beside its name says it: "Native", "x64", "x86". */
+    enum class Code { NATIVE, X64, X86 }
+
+    /** From what is kept of a look at the game's files (as for [state]); null when it is not known or there is none for a Mac. */
+    fun code(result: Int?, wrapper: String, reason: String, declaredArm: Boolean): Code? = when {
+        wrapper.isNotEmpty() -> null
+        result == ARM64 || result == null && declaredArm -> Code.NATIVE
+        result != INTEL_ONLY || REASON_POWERPC in reason -> null
+        else -> if (REASON_32_BIT in reason) Code.X86 else Code.X64
+    }
+
+    /** The same of a game in the library: [arch] as [MachO.Info.describe] writes it. What runs here decides (see [MachO.Info.runs]). */
+    fun codeOf(arch: String, wrapper: String): Code? = when {
+        wrapper.isNotEmpty() -> null
+        "arm64" in arch -> Code.NATIVE
+        "x86_64" in arch -> Code.X64
+        "i386" in arch -> Code.X86
+        else -> null
+    }
+
     /** Whether the list shows the game: the long one ([all]) every Mac game, the short one all but those known not to run. */
     fun shown(state: State, all: Boolean, declaredArm: Boolean): Boolean = when (state) {
         State.ARM, State.EON, State.TRANSLATED, State.TRANSLATED_32, State.DECLARED, State.CONFLICT, State.UNREAD, State.UNCLEAR -> true

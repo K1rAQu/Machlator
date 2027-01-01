@@ -922,6 +922,13 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
         setPadding(dp(8), dp(3), dp(8), dp(4))
     }
 
+    /** Which code a game's program has, beside its name in the store and in the library. */
+    fun codeMark(code: StoreListing.Code): TextView = pill(codeName(code), when (code) {
+        StoreListing.Code.NATIVE -> Ui.OK
+        StoreListing.Code.X64 -> Ui.ACCENT
+        StoreListing.Code.X86 -> Ui.WARN
+    })
+
     /** A round button that is only an icon (back, add, delete). */
     fun iconButton(icon: Icon, color: Int = Ui.TEXT, filled: Boolean = true, onClick: () -> Unit): View =
         android.widget.ImageView(ctx).apply {

@@ -157,6 +157,16 @@ int main() {
         CHECK(!s.has_unsaid());
     }
 
+    // A program's own table: of its kernels the large ones only.
+    {
+        GroupSizes s;
+        CHECK(!s.named("a::main0", 50000));
+        s.set_named({{"a::main0", {64, 1, 1}}, {"b::main0", {8, 32, 1}}});
+        CHECK((s.named("a::main0", 50000) == GroupSize{64, 1, 1}) && (s.named("b::main0", GroupSizes::kLargeKernel) == GroupSize{8, 32, 1}));
+        CHECK(!s.named("a::main0", 2000) && !s.named("c::main0", 50000) && !s.named("", 50000));
+        CHECK(!s.has_unsaid() && !s.likely(kSaysNothing));
+    }
+
     // Several threads at once.
     {
         GroupSizes s;

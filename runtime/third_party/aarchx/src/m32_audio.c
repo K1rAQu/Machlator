@@ -21,6 +21,8 @@ typedef struct { uint32_t numer, denom; } mach_timebase_info_data_t;
 #include "ocerz/interp.h"
 #include "ocerz/m32.h"
 
+uint32_t m32_bytes_to_guest(const uint8_t *p, long n);   /* src/m32_cf.c */
+
 #define AT_LIB "/System/Library/Frameworks/AudioToolbox.framework/Versions/A/AudioToolbox"
 #define RET(v) do { m32_ret(cpu, (uint32_t)(v), 0, 0); return OCERZ_STEP_OK; } while (0)
 
@@ -104,6 +106,26 @@ static int32_t render_thunk(void *ctx, uint32_t *flags, const uint8_t *ts, uint3
 
 static void *at(const char *sym);
 
+/* Machlator: the AURenderCallbackStruct the host gets for the guest's at `data`; 0: no memory.  A graph's input takes the
+ * same structure as the property does (sp_AUGraphSetNodeInputCallback). */
+typedef struct { void *proc, *refcon; } HostCallback;
+static int host_callback(struct OcerzVM *vm, uint32_t data, int v1, HostCallback *out)
+{
+    out->proc = out->refcon = NULL;
+    if (!m32_rd(data))
+        return 1;
+    Render *r = calloc(1, sizeof *r);
+    if (!r)
+        return 0;
+    r->vm = vm;
+    r->proc = m32_rd(data);
+    r->refcon = m32_rd(data + 4);
+    r->v1 = v1;
+    out->proc = (void *)render_thunk;
+    out->refcon = r;
+    return 1;
+}
+
 /* AudioUnitSetProperty(unit, id, scope, element, data, size) */
 static int sp_AudioUnitSetProperty(struct OcerzVM *vm, OcerzCPU *cpu)
 {
@@ -123,21 +145,99 @@ static int sp_AudioUnitSetProperty(struct OcerzVM *vm, OcerzCPU *cpu)
      * kAudioUnitProperty_SetRenderCallback, whose thunk calls the guest the old way. */
     int v1 = id == 7;
     if ((id == 23 || id == 2005 || v1) && data && size == 8 && !off) {   /* SetRenderCallback, SetInputCallback */
-        struct { void *proc, *refcon; } host = { NULL, NULL };
-        if (m32_rd(data)) {
-            Render *r = calloc(1, sizeof *r);
-            if (!r)
-                RET(-108);
-            r->vm = vm;
-            r->proc = m32_rd(data);
-            r->refcon = m32_rd(data + 4);
-            r->v1 = v1;
-            host.proc = (void *)render_thunk;
-            host.refcon = r;
-        }
+        HostCallback host;
+        if (!host_callback(vm, data, v1, &host))
+            RET(-108);
         RET(f(unit, v1 ? 23 : id, scope, element, &host, sizeof host));
     }
+    if (id == 1 && data && size == 12) {   /* Machlator: MakeConnection, whose structure begins with the other unit */
+        struct { void *from; uint32_t out, in; } host = { m32_host(m32_rd(data)), m32_rd(data + 4), m32_rd(data + 8) };
+        RET(f(unit, id, scope, element, &host, sizeof host));
+    }
     RET(f(unit, id, scope, element, m32_host(data), size));
+}
+
+/* Machlator: the other calls with a callback's structure, a callback of its type or a buffer list, all from games that
+ * mix in an AUGraph (Borderlands: The Pre-Sequel crashed in the first sound: the structure's two 4-byte words were one
+ * address to the host). */
+/* AUGraphSetNodeInputCallback(graph, node, input, callback) */
+static int sp_AUGraphSetNodeInputCallback(struct OcerzVM *vm, OcerzCPU *cpu)
+{
+    int32_t (*f)(void *, int32_t, uint32_t, const HostCallback *) = at("AUGraphSetNodeInputCallback");
+    uint32_t data = m32_arg(cpu, 3);
+    HostCallback host;
+    if (!f || !data)
+        RET(!f ? -4 : -50);
+    if (!host_callback(vm, data, 0, &host))
+        RET(-108);
+    RET(f(m32_host(m32_arg(cpu, 0)), (int32_t)m32_arg(cpu, 1), m32_arg(cpu, 2), &host));
+}
+
+/* (unit or graph, proc, refcon): called before and after each buffer with what is or was rendered.  The host is given the
+ * same Render to take a callback away as it got with it; it stays for when the guest adds the callback again. */
+typedef struct Notify { struct Notify *next; void *unit; Render r; } Notify;
+static int render_notify(struct OcerzVM *vm, OcerzCPU *cpu, const char *sym, int add)
+{
+    static Notify *list;
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    int32_t (*f)(void *, void *, void *) = at(sym);
+    void *unit = m32_host(m32_arg(cpu, 0));
+    uint32_t proc = m32_arg(cpu, 1), refcon = m32_arg(cpu, 2);
+    if (!f || !proc)
+        RET(!f ? -4 : -50);
+    ocerz_lock(&lock);
+    Notify *n = list;
+    while (n && !(n->unit == unit && n->r.proc == proc && n->r.refcon == refcon))
+        n = n->next;
+    if (!n && add && (n = calloc(1, sizeof *n))) {
+        *n = (Notify){ list, unit, { .vm = vm, .proc = proc, .refcon = refcon } };
+        list = n;
+    }
+    ocerz_unlock(&lock);
+    if (!n)
+        RET(add ? -108 : 0);   /* one that was never there */
+    RET(f(unit, (void *)render_thunk, &n->r));
+}
+static int sp_AudioUnitAddRenderNotify(struct OcerzVM *vm, OcerzCPU *cpu) { return render_notify(vm, cpu, "AudioUnitAddRenderNotify", 1); }
+static int sp_AudioUnitRemoveRenderNotify(struct OcerzVM *vm, OcerzCPU *cpu) { return render_notify(vm, cpu, "AudioUnitRemoveRenderNotify", 0); }
+static int sp_AUGraphAddRenderNotify(struct OcerzVM *vm, OcerzCPU *cpu) { return render_notify(vm, cpu, "AUGraphAddRenderNotify", 1); }
+static int sp_AUGraphRemoveRenderNotify(struct OcerzVM *vm, OcerzCPU *cpu) { return render_notify(vm, cpu, "AUGraphRemoveRenderNotify", 0); }
+
+/* AudioUnitRender(unit, flags, time stamp, bus, frames, buffer list): the guest's own list, its samples where they are */
+static int sp_AudioUnitRender(struct OcerzVM *vm, OcerzCPU *cpu)
+{
+    (void)vm;
+    int32_t (*f)(void *, uint32_t *, const uint8_t *, uint32_t, uint32_t, HostBufferList *) = at("AudioUnitRender");
+    uint32_t flags = m32_arg(cpu, 1), ts = m32_arg(cpu, 2), gl = m32_arg(cpu, 5), n = gl ? m32_rd(gl) : 0;
+    if (!f || !gl || n > 64)
+        RET(!f ? -4 : -50);
+    uint64_t room[1 + 2 * 64];   /* a HostBufferList of at most 64 */
+    HostBufferList *list = (HostBufferList *)room;
+    list->n = n;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t e = gl + 4 + 12 * i;
+        list->b[i] = (HostBuffer){ m32_rd(e), m32_rd(e + 4), m32_host(m32_rd(e + 8)) };
+    }
+    uint8_t stamp[64] __attribute__((aligned(8)));
+    if (ts) {
+        static mach_timebase_info_data_t tb;
+        if (!tb.denom)
+            mach_timebase_info(&tb);
+        uint64_t host;
+        memcpy(stamp, m32_h(ts), 64);
+        memcpy(&host, stamp + 8, 8);
+        host = host * tb.denom / tb.numer;   /* as render_thunk has it, the other way */
+        memcpy(stamp + 8, &host, 8);
+    }
+    int32_t r = f(m32_host(m32_arg(cpu, 0)), flags ? (uint32_t *)m32_h(flags) : NULL, ts ? stamp : NULL, m32_arg(cpu, 3),
+                  m32_arg(cpu, 4), list);
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t e = gl + 4 + 12 * i;
+        m32_wr(e + 4, list->b[i].size);
+        if (!m32_rd(e + 8) && list->b[i].data)   /* it asked for the unit's own memory */
+            m32_wr(e + 8, m32_bytes_to_guest(list->b[i].data, list->b[i].size));
+    }
+    RET(r);
 }
 
 /* AudioQueue output (Bink's and Miles' CoreAudio drivers, MW3's movies and sound).  An AudioQueueBuffer is a
@@ -312,6 +412,19 @@ static int sp_NewMovieFromFile(struct OcerzVM *vm, OcerzCPU *cpu)   /* (Movie *,
     RET(QT_UNIMP);
 }
 
+/* Machlator: the rest of what opens a film or a picture to draw into says the same, and gives nothing back where it would be
+ * (the argument's number, or none). A film that is not there is over. */
+#define NO_MOVIE(name, out)                                                                                             \
+    static int sp_##name(struct OcerzVM *vm, OcerzCPU *cpu)                                                             \
+    {                                                                                                                   \
+        (void)vm;                                                                                                       \
+        if (out >= 0 && m32_arg(cpu, out < 0 ? 0 : out))                                                                \
+            m32_wr(m32_arg(cpu, out < 0 ? 0 : out), 0);                                                                 \
+        RET(QT_UNIMP);                                                                                                  \
+    }
+NO_MOVIE(movie_first, 0) NO_MOVIE(movie_third, 2) NO_MOVIE(movie_fourth, 3) NO_MOVIE(movie_nothing, -1)
+static int sp_IsMovieDone(struct OcerzVM *vm, OcerzCPU *cpu) { (void)vm; RET(1); }
+
 /* The Component Manager calls 32-bit programs find their audio units with (FindNextComponent for the default output,
  * then OpenAComponent): on Apple silicon the Component Manager no longer lists audio units, which are AudioComponents,
  * so SuperTuxKart's OpenAL found no output and played nothing ("Could not open the default sound device").  Its
@@ -468,12 +581,21 @@ const M32SpecialEntry m32_audio_specials[] = {
     { "_OpenComponent", sp_OpenComponent }, { "_OpenAComponent", sp_OpenAComponent },
     { "_CloseComponent", sp_CloseComponent }, { "_CallComponentVersion", sp_CallComponentVersion },
     { "_GetComponentInfo", sp_GetComponentInfo },
-    { "_AudioUnitSetProperty", sp_AudioUnitSetProperty },
+    { "_AudioUnitSetProperty", sp_AudioUnitSetProperty }, { "_AudioUnitRender", sp_AudioUnitRender },
+    { "_AUGraphSetNodeInputCallback", sp_AUGraphSetNodeInputCallback },
+    { "_AudioUnitAddRenderNotify", sp_AudioUnitAddRenderNotify }, { "_AudioUnitRemoveRenderNotify", sp_AudioUnitRemoveRenderNotify },
+    { "_AUGraphAddRenderNotify", sp_AUGraphAddRenderNotify }, { "_AUGraphRemoveRenderNotify", sp_AUGraphRemoveRenderNotify },
     { "_AudioQueueNewOutput", sp_AudioQueueNewOutput }, { "_AudioQueueAllocateBuffer", sp_AudioQueueAllocateBuffer },
     { "_AudioQueueEnqueueBuffer", sp_AudioQueueEnqueueBuffer }, { "_AudioQueueDispose", sp_AudioQueueDispose },
     { "_SndNewChannel", sp_SndNewChannel },
     { "_EnterMovies", sp_EnterMovies }, { "_GetMoviesError", sp_GetMoviesError }, { "_OpenMovieFile", sp_OpenMovieFile },
     { "_NewMovieFromFile", sp_NewMovieFromFile },
+    { "_NewMovieFromDataRef", sp_movie_first }, { "_QTNewGWorld", sp_movie_first }, { "_QTNewGWorldFromPtr", sp_movie_first },
+    { "_NewMovieFromProperties", sp_movie_nothing }, { "_MovieImportDataRef", sp_movie_nothing },
+    { "_QTNewDataReferenceFromFullPathCFString", sp_movie_fourth }, { "_QTNewDataReferenceFromCFURL", sp_movie_third },
+    { "_MovieAudioExtractionBegin", sp_movie_third }, { "_MovieAudioExtractionGetProperty", sp_movie_nothing },
+    { "_MovieAudioExtractionSetProperty", sp_movie_nothing }, { "_MovieAudioExtractionFillBuffer", sp_movie_nothing },
+    { "_IsMovieDone", sp_IsMovieDone },
     { "_SndDoCommand", sp_SndBadChannel }, { "_SndDoImmediate", sp_SndBadChannel },
     { "_SndChannelStatus", sp_SndBadChannel }, { "_SndDisposeChannel", sp_SndBadChannel },
     { NULL, NULL }

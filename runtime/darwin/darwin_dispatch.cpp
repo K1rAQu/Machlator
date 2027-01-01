@@ -914,6 +914,7 @@ extern "C" long darwin_dispatch_group_wait(void* group, uint64_t timeout) {
     auto* g = static_cast<DispatchGroup*>(group);
     if (!g) return 0;
     if (timeout != 0) let_go();
+    else let_go_if_wanted();
     const int64_t left = timeout == 0 || timeout == ~0ULL
                              ? 0 : dispatch_timeout_remaining_ns(timeout, __builtin_return_address(0));
     std::unique_lock lock(g->mtx);

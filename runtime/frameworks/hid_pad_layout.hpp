@@ -27,6 +27,16 @@ namespace machlator::frameworks::hid_pad {
 
 enum class Order : uint8_t { kDriver, kXInput };
 
+// What SDL is told of this pad (SDL_GAMECONTROLLERCONFIG, game_runner.cpp). Its own table for the Mac has the pad under this
+// GUID (bus 3, 045E:028E, version 0114). Up to SDL 2 that entry has both sticks as they are here, +Y down; SDL 3's has their Y
+// turned round (lefty:a1~, righty:a4~), as the pad of another driver, and the entries of every version of the pad lead there:
+// Resident Evil 2 walked backwards. A mapping from this variable comes before those of the library and of the game.
+// Axes in SDL's order (by usage): X, Y, Z = LT, Rx, Ry, Rz = RT. Buttons by usage.
+constexpr const char kSdlMapping[] =
+    "030000005e0400008e02000014010000,Xbox 360 Controller,a:b0,b:b1,back:b9,dpdown:b12,dpleft:b13,dpright:b14,dpup:b11,guide:b10,"
+    "leftshoulder:b4,leftstick:b6,lefttrigger:a2,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b7,righttrigger:a5,rightx:a3,"
+    "righty:a4,start:b8,x:b2,y:b3,platform:Mac OS X,";
+
 constexpr size_t kReportSize = 20;
 using Report = std::array<uint8_t, kReportSize>;
 

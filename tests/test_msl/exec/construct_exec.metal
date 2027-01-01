@@ -54,6 +54,8 @@ kernel void group(const device uint* in [[buffer(0)]], device uint* o [[buffer(1
                   threadgroup uint* b [[threadgroup(1)]], uint i [[thread_index_in_threadgroup]],
                   uint n [[threads_per_threadgroup]], uint g [[threadgroup_position_in_grid]]) {
     threadgroup uint own[128];
+    threadgroup uint first = 0;  // one thread writes it, the others must not put the 0 back
+    if (i == 0) first = g + 7u;
     a[i] = float4(in[i], g, i, 1);
     a[i + n].yw = float2(i * 2, g);
     b[n - 1 - i] = in[i] ^ g;
@@ -64,7 +66,7 @@ kernel void group(const device uint* in [[buffer(0)]], device uint* o [[buffer(1
     r[0] = uint(a[j].x) + uint(a[j].y) * 65536u;
     r[1] = uint(a[j].z) + uint(a[j + n].y) * 256u + uint(a[j + n].w) * 65536u;
     r[2] = b[j];
-    r[3] = own[j];
+    r[3] = own[j] + first * 1024u;
 }
 
 // Halves in words of threadgroup memory: at an even and at an odd half, transposed, and written back.

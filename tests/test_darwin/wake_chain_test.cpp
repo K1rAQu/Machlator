@@ -274,6 +274,49 @@ static SemStats own_semaphore(bool chain, int gap_us, int rounds, int long_every
     return d;
 }
 
+// A lock many threads take all the time for a moment each (the critical sections of a game's Windows layer): `hold` and
+// `apart` turns of an empty loop inside it and between two uses. What the lock protects stays whole, and staying awake for it
+// saves nearly all of the sleeps.
+static machlator::darwin::SyncStats short_lock(bool stay, int threads, int rounds, int hold, int apart, int hold_us = 0) {
+    machlator::darwin::set_wake_chain(stay);
+    alignas(64) static uint32_t word;
+    word = 0;
+    long plain = 0;
+    std::atomic<int> inside{0}, overlaps{0};
+    std::vector<std::thread> ts;
+    const machlator::darwin::SyncStats a = sync_stats();
+    const int64_t t0 = now_us();
+    for (int t = 0; t < threads; ++t) {
+        ts.emplace_back([&] {
+            for (int r = 0; r < rounds; ++r) {
+                machlator::darwin::unfair_lock_lock(&word, 0, nullptr);
+                if (inside.fetch_add(1) != 0) overlaps.fetch_add(1);
+                ++plain;
+                for (int i = 0; i < hold; ++i) asm volatile("" ::: "memory");
+                if (hold_us) std::this_thread::sleep_for(std::chrono::microseconds(hold_us));
+                inside.fetch_sub(1);
+                machlator::darwin::unfair_lock_unlock(&word);
+                for (int i = 0; i < apart; ++i) asm volatile("" ::: "memory");
+                if ((r & 255) == 0) alive();
+            }
+        });
+    }
+    for (auto& t : ts) t.join();
+    machlator::darwin::SyncStats b = sync_stats();
+    CHECK(overlaps.load() == 0);
+    CHECK(plain == static_cast<long>(threads) * rounds);
+    CHECK(word == 0);
+    b.lock_contended -= a.lock_contended;
+    b.lock_sleeps -= a.lock_sleeps;
+    b.lock_stayed -= a.lock_stayed;
+    b.lock_stay_hits -= a.lock_stay_hits;
+    std::printf("  lock %s, %d threads, held for %d + %d us: %.1f ms, %llu contended, %llu stayed (%llu got it), %llu sleeps\n",
+                stay ? "stay " : "sleep", threads, hold, hold_us, static_cast<double>(now_us() - t0) * 1e-3,
+                static_cast<unsigned long long>(b.lock_contended), static_cast<unsigned long long>(b.lock_stayed),
+                static_cast<unsigned long long>(b.lock_stay_hits), static_cast<unsigned long long>(b.lock_sleeps));
+    return b;
+}
+
 int main() {
     alive();
     std::thread([] {
@@ -314,6 +357,15 @@ int main() {
     // Waits of which nearly all are longer than standing still pays for: asleep again.
     const SemStats new_apart = own_semaphore(true, 250, 4000);
     CHECK(new_apart.long_spins * 10 < new_apart.slow_waits);
+    part("locks");
+    const auto old_lock = short_lock(false, 6, 20000, 6000, 20000);
+    const auto new_lock = short_lock(true, 6, 20000, 6000, 20000);
+    CHECK(old_lock.lock_stayed == 0);
+    CHECK(new_lock.lock_stay_hits * 10 > new_lock.lock_stayed * 8);
+    CHECK(new_lock.lock_sleeps * 4 < old_lock.lock_sleeps);
+    // Held for longer than staying pays: most waiters sleep at once again.
+    const auto long_lock = short_lock(true, 4, 600, 0, 0, 400);
+    CHECK(long_lock.lock_stayed * 3 < long_lock.lock_contended + long_lock.lock_sleeps);
     machlator::darwin::set_wake_chain(true);
     std::printf("wake_chain_test: %s\n", g_failed ? "FAILED" : "OK");
     std::fflush(stdout);

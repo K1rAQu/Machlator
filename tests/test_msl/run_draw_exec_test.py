@@ -9,6 +9,7 @@ Says so and passes without a graphics card.
     python tests/test_msl/run_draw_exec_test.py
 """
 
+import os
 import struct
 import subprocess
 import sys
@@ -30,26 +31,41 @@ def weights(x, y):
     return [1 - b - c, b, c, 1]
 
 
+def tools(work: Path):
+    """(msl_bench, draw_exec or None, a check of a module), with the modules of exec_draw in the folder `work`."""
+    bench = run_msl_bench.build()
+    r = subprocess.run([str(bench), str(HERE / "exec_draw"), str(work)], capture_output=True, text=True, errors="replace")
+    if r.returncode or "\tfail\t" in r.stdout:
+        print(r.stdout + r.stderr)
+        return bench, None, None
+    tc = toolchain.find()
+    sysroot = Path(tc.ndk_tool("llvm-as")).parents[1] / "sysroot" / "usr" / "include"
+    for name in ("vulkan", "vk_video"):  # by themselves: the rest of that folder is Android's C library
+        if (sysroot / name).is_dir():
+            (work / name).mkdir(exist_ok=True)
+            for h in (sysroot / name).glob("*.h"):
+                (work / name / h.name).write_bytes(h.read_bytes())
+    exe = work / "draw_exec.exe"
+    subprocess.run(["zig", "cc", "-target", "x86_64-windows-gnu", "-O1", "-w", "-I", str(work), str(ROOT / "tests" / "test_shaders" / "draw_exec.c"),
+                    "-o", str(exe)], check=True)
+
+    def valid(spv: Path) -> bool:
+        chk = subprocess.run([str(tc.shader_tool("spirv-val")), "--target-env", "vulkan1.3", str(spv)], capture_output=True, text=True)
+        if chk.returncode:
+            print(f"{spv.name}: invalid SPIR-V: {(chk.stderr or chk.stdout).strip()[:400]}")
+        return chk.returncode == 0
+
+    return bench, exe, valid
+
+
 def main() -> int:
     if sys.platform != "win32":
         print("runs on Windows only (draw_exec.c): not run")
         return 0
     WORK.mkdir(parents=True, exist_ok=True)
-    bench = run_msl_bench.build()
-    r = subprocess.run([str(bench), str(HERE / "exec_draw"), str(WORK)], capture_output=True, text=True, errors="replace")
-    if r.returncode or "\tfail\t" in r.stdout:
-        print(r.stdout + r.stderr)
+    bench, exe, valid = tools(WORK)
+    if exe is None:
         return 1
-    tc = toolchain.find()
-    sysroot = Path(tc.ndk_tool("llvm-as")).parents[1] / "sysroot" / "usr" / "include"
-    for name in ("vulkan", "vk_video"):  # by themselves: the rest of that folder is Android's C library
-        if (sysroot / name).is_dir():
-            (WORK / name).mkdir(exist_ok=True)
-            for h in (sysroot / name).glob("*.h"):
-                (WORK / name / h.name).write_bytes(h.read_bytes())
-    exe = WORK / "draw_exec.exe"
-    subprocess.run(["zig", "cc", "-target", "x86_64-windows-gnu", "-O1", "-w", "-I", str(WORK), str(ROOT / "tests" / "test_shaders" / "draw_exec.c"),
-                    "-o", str(exe)], check=True)
     module = lambda name: WORK / f"draw_exec.{name}@none.spv"
     cases = {
         # fragment function: (what the link does, the pixel at x, y)
@@ -67,11 +83,7 @@ def main() -> int:
         if told.endswith("added 0") and vs.read_bytes() != module("corners_v").read_bytes():
             bad += 1
             print(f"{name}: nothing to link, and the module is another")
-        for spv in (vs, module(name)):
-            chk = subprocess.run([str(tc.shader_tool("spirv-val")), "--target-env", "vulkan1.3", str(spv)], capture_output=True, text=True)
-            if chk.returncode:
-                bad += 1
-                print(f"{spv.name}: invalid SPIR-V: {(chk.stderr or chk.stdout).strip()[:400]}")
+        bad += sum(not valid(spv) for spv in (vs, module(name)))
         r = subprocess.run([str(exe), str(vs), str(module(name)), str(WORK / "out.bin")], capture_output=True, text=True, timeout=60)
         if r.returncode == 3:
             print(f"no graphics card here: not run ({r.stderr.strip()})")

@@ -13,6 +13,7 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -269,6 +270,20 @@ void* press_keys(void*) {
     }
     return nullptr;
 }
+// BENCH_PRESS=<title>: a player who presses the button of that name in each form shown; BENCH_FORM=1: what the forms are.
+void answer_form(const char* json) {
+    const std::string form = json ? json : "";
+    if (std::getenv("BENCH_FORM")) std::fprintf(stderr, "---- form %s\n", form.c_str());
+    const char* const title = std::getenv("BENCH_PRESS");
+    const size_t at = title ? form.find("\"t\":\"" + std::string(title) + "\"") : std::string::npos;
+    const size_t id = at == std::string::npos ? at : form.rfind("{\"id\":", at);
+    if (id == std::string::npos) return;
+    std::thread([button = std::atoi(form.c_str() + id + 6)] {
+        usleep(500000);
+        std::fprintf(stderr, "---- press %d\n", button);
+        frameworks::ui_form_event(button, 1, "", 0);
+    }).detach();
+}
 void* tell_stacks(void*) {
     sleep(static_cast<unsigned>(std::atoi(std::getenv("BENCH_STACKS"))));
     for (int n = 0; n < 3; ++n, sleep(5)) {
@@ -424,6 +439,7 @@ int bench(int argc, char** argv) {
         pthread_t player;
         pthread_create(&player, nullptr, &use_pad, nullptr);
     }
+    if (std::getenv("BENCH_PRESS") || std::getenv("BENCH_FORM")) frameworks::set_ui_form_sink(&answer_form);
     if (std::getenv("BENCH_KEYS")) {
         pthread_t player;
         pthread_create(&player, nullptr, &press_keys, nullptr);
@@ -529,12 +545,13 @@ int bench(int argc, char** argv) {
     resolver.register_host_symbol("_bench_thrown_type", x86::host_fn(+[]() -> const char* { return s_thrown.type; }));
     resolver.register_host_symbol("_bench_thrown_rbx", x86::host_fn(+[]() -> long { return s_thrown.rbx; }));
     resolver.register_host_symbol("_bench_heard", x86::host_fn(&bench_heard));
-    resolver.register_host_symbol("_bench_pad_present", x86::host_fn(+[] { frameworks::set_gamepad_present(true); }));
-    resolver.register_host_symbol("_bench_pad_press", x86::host_fn(+[] {
+    resolver.register_host_symbol("_bench_pad_present", x86::host_fn(+[]() -> int { frameworks::set_gamepad_present(true); return 0; }));
+    resolver.register_host_symbol("_bench_pad_press", x86::host_fn(+[]() -> int {  // void() would be a function of unknown type
         frameworks::VirtualGamepadState st;
         st.buttons = 1;
         frameworks::set_virtual_gamepad_state(st);
         frameworks::hid_gamepad_feed(st);
+        return 0;
     }));
     resolver.set_unresolved_handler(&unresolved);
     resolver.set_constant_finder(&name_constant_slot);

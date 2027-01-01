@@ -72,6 +72,7 @@ bool g_white_back_owed = false;   // ... which could not start yet (the first on
 int64_t g_white_probe_ns = 0;
 // Window statistics, logged every 10 s.
 int64_t g_win_ns = 0;
+std::atomic<int64_t> g_black_since{0};  // MetalPerfStats::black_since_ns
 uint64_t g_win_frames = 0, g_win_black = 0, g_win_white_flashes = 0, g_win_dark_flashes = 0, g_win_skipped = 0,
          g_win_never_rendered = 0;
 double g_win_min = 255.0, g_win_max = 0.0, g_win_sum = 0.0;
@@ -414,6 +415,8 @@ void process() {
         g_win_min = std::min(g_win_min, pic.mean);
         g_win_max = std::max(g_win_max, pic.mean);
         if (pic.mean < 6.0) ++g_win_black;
+        if (pic.mean >= 6.0) g_black_since.store(0, std::memory_order_relaxed);
+        else if (g_black_since.load(std::memory_order_relaxed) == 0) g_black_since.store(mono_now_ns(), std::memory_order_relaxed);
         flash_rule::Flash x;
         if (g_watch.take(pic, x)) report(x, pic.frame);
         watch_white(slot);

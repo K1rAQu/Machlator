@@ -23,6 +23,7 @@ namespace machlator::darwin {
 namespace detail {
 std::atomic<bool> g_legacy_sync{false};
 std::atomic<void (*)() noexcept> g_before_sleep{nullptr};
+std::atomic<void (*)() noexcept> g_if_wanted{nullptr};
 std::atomic<bool> g_keeps{false};  // some thread has kept something so far
 std::atomic<bool> g_wake_chain{true};
 }  // namespace detail
@@ -50,6 +51,8 @@ constexpr uint64_t kCondLockSpinNs = 3000;           //     the signaller often 
 constexpr uint64_t kLockSpinFloorNs = 200;           // os_unfair_lock: adaptive budget = min(cap, 2 * average + floor)
 constexpr uint64_t kLockSpinCapPlainNs = 1000;       // ... without OS_UNFAIR_LOCK_ADAPTIVE_SPIN
 constexpr uint64_t kLockSpinCapAdaptiveNs = 5000;    // ... with it
+constexpr uint64_t kLockInPlaceNs = 50'000;          // then in place (wait_for_write) where enough waits end within this
+constexpr uint32_t kLockTryInPlace = 16;             //     ... and one in so many elsewhere, to see whether that has changed
 
 // Waking a sleeper (FutexSemaphore::signal): how many threads may be on the way at once before a signal leaves the rest
 // to them, how many each of them wakes, and after how long one that has not arrived is not waited for.
@@ -94,6 +97,22 @@ InPlace in_place() {
 }
 
 // Returns when `word` is no longer `seen`, at `deadline` (spin clock, see InPlace) or for no reason at all.
+inline void wait_for_write(const std::atomic<uint32_t>& word, uint32_t seen, uint64_t deadline) {
+#if defined(__aarch64__)
+    uint32_t v;
+    if (in_place() == InPlace::Deadline) {
+        asm volatile("sevl\n\twfe\n\tldaxr %w0, %1\n\teor %w0, %w0, %w2\n\tcbnz %w0, 1f\n\t"
+                     "msr s0_3_c1_c0_0, %3\n1:"  // wfet %3
+                     : "=&r"(v) : "Q"(word), "r"(seen), "r"(deadline) : "memory");
+    } else {
+        asm volatile("sevl\n\twfe\n\tldaxr %w0, %1\n\teor %w0, %w0, %w2\n\tcbnz %w0, 1f\n\twfe\n1:"
+                     : "=&r"(v) : "Q"(word), "r"(seen) : "memory");
+    }
+#else
+    (void)word, (void)seen, (void)deadline;
+    cpu_relax();
+#endif
+}
 inline void wait_for_write(const std::atomic<uint64_t>& word, uint64_t seen, uint64_t deadline) {
 #if defined(__aarch64__)
     uint64_t v;
@@ -171,7 +190,7 @@ struct alignas(64) SemCounters {
 SemCounters g_sem_counters[3];
 
 struct alignas(64) LockCounters {
-    std::atomic<uint64_t> contended{0}, spin_hits{0}, sleeps{0};
+    std::atomic<uint64_t> contended{0}, spin_hits{0}, sleeps{0}, stayed{0}, stay_hits{0}, stay_ns{0};
 };
 LockCounters g_lock_counters;
 
@@ -216,6 +235,11 @@ std::atomic<uint32_t> g_sem_anomaly_logs{0};
 
 std::atomic<bool> g_mode_logged{false};
 
+// Off with the launcher's Debug switch for the old wake-ups, like the semaphores' waiting in place.
+bool locks_wait_in_place() {
+    return in_place() != InPlace::No && detail::g_wake_chain.load(std::memory_order_relaxed);
+}
+
 void log_mode(bool legacy) {
     if (legacy) {
         MLR_LOGI(kTag, "Darwin sync: LEGACY mode (Runtime A/B): dispatch_semaphore = std::mutex + condition_variable, "
@@ -224,7 +248,7 @@ void log_mode(bool legacy) {
         MLR_LOGI(kTag, "Darwin sync: futex mode: dispatch_semaphore and Mach semaphores on one futex word (wake-one "
                  "handoff, %llu ns spin before sleeping, up to %llu ns where waits are short%s, sleepers woken %s), "
                  "os_unfair_lock adaptive spin up to %llu ns "
-                 "(no flag) / %llu ns (OS_UNFAIR_LOCK_ADAPTIVE_SPIN); spin clock %llu Hz",
+                 "(no flag) / %llu ns (OS_UNFAIR_LOCK_ADAPTIVE_SPIN), then up to %llu ns in place; spin clock %llu Hz",
                  static_cast<unsigned long long>(kSemSpinNs),
                  static_cast<unsigned long long>(!detail::g_wake_chain.load(std::memory_order_relaxed) ? kSemSpinNs
                                                  : in_place() == InPlace::No                          ? kSemSpinCapNs
@@ -236,6 +260,7 @@ void log_mode(bool legacy) {
                                                                       : "by each signal (launcher Debug switch)",
                  static_cast<unsigned long long>(kLockSpinCapPlainNs),
                  static_cast<unsigned long long>(kLockSpinCapAdaptiveNs),
+                 static_cast<unsigned long long>(locks_wait_in_place() ? kLockInPlaceNs : 0),
                  static_cast<unsigned long long>(spin_hz()));
     }
 }
@@ -502,6 +527,7 @@ uint32_t FutexSemaphore::signal_all() noexcept {
 }
 
 bool FutexSemaphore::try_wait() noexcept {
+    let_go_if_wanted();
     uint64_t s = state_.load(std::memory_order_relaxed);
     while (count_of(s) > 0) {
         if (state_.compare_exchange_weak(s, s - kCountOne, std::memory_order_acquire, std::memory_order_relaxed)) {
@@ -906,11 +932,59 @@ bool FutexSemaphore::idle() const noexcept {
 // woken sleeper always re-marks the word 2 when it retries, so the next unlock wakes the next sleeper.
 // The budget per lock (hashed address) follows glibc's adaptive mutex: budget = min(cap, 2 * average + floor), and
 // the average moves 1/8 towards the time the spin took (the whole budget when it failed).
+//
+// Waiting in place (0.6.96). A lock that several threads take thousands of times a second, for a few microseconds each, is
+// worth no sleep: the one who sleeps needs 50 - 100 us to run again, by then the lock is taken once more, and it sleeps again.
+// A game whose Windows layer has such locks (Resident Evil 2) did that 24 000 times a second: 540 waits and 690 sleeps a
+// frame, 8 ms of its main thread's frame spent asleep. So every lock keeps the account the semaphores keep (see FutexSemaphore):
+// what staying awake saved (kSleepCostNs for a wait that ended within kLockInPlaceNs) less what it cost. While that is in the
+// black its waiters stay for kLockInPlaceNs, the core standing still, before they sleep, and again after a wake-up that came
+// too late. Only waits that were stayed out can tell, so where staying does not pay one wait in kLockTryInPlace still does.
 // ---------------------------------------------------------------------------------------------------------------------
 namespace {
 
 constexpr size_t kLockSlots = 256;
-std::atomic<uint32_t> g_lock_avg_ns[kLockSlots];
+struct alignas(16) LockAccount {
+    std::atomic<uint32_t> avg_ns{0};
+    std::atomic<int32_t> gain_ns{0};  // of staying in place: a moving average (1/16)
+    std::atomic<uint32_t> asked{0};
+};
+LockAccount g_lock_accounts[kLockSlots];
+
+bool lock_stay_pays(LockAccount& acc) {
+    if (!locks_wait_in_place()) return false;
+    if (acc.gain_ns.load(std::memory_order_relaxed) >= 0) return true;
+    return acc.asked.fetch_add(1, std::memory_order_relaxed) % kLockTryInPlace == 0;
+}
+
+// Waits in place until the lock is free and takes it, as `mark` (1, or 2 by a thread that has slept: others may still
+// sleep). false: not free within kLockInPlaceNs.
+bool take_lock_in_place(std::atomic<uint32_t>* a, uint32_t mark, LockAccount& acc) {
+    const uint64_t t0 = spin_clock();
+    const uint64_t deadline = t0 + ns_to_ticks(kLockInPlaceNs);
+    bool got = false;
+    uint64_t now = t0;
+    for (;;) {
+        uint32_t v = a->load(std::memory_order_relaxed);
+        if (v == 0) {
+            if ((got = a->compare_exchange_weak(v, mark, std::memory_order_acquire, std::memory_order_relaxed))) break;
+            continue;
+        }
+        now = spin_clock();
+        if (now >= deadline) break;
+        wait_for_write(*a, v, deadline);
+    }
+    if (got) now = spin_clock();
+    const uint64_t ns = ticks_to_ns(now - t0);
+    const int64_t won = (got && ns < kLockInPlaceNs ? kSleepCostNs : 0) -
+                        static_cast<int64_t>(std::min(ns, kLockInPlaceNs)) * kInPlacePercent / 100;
+    const int64_t gain = acc.gain_ns.load(std::memory_order_relaxed);
+    acc.gain_ns.store(static_cast<int32_t>(gain + (won - gain) / 16), std::memory_order_relaxed);
+    bump(g_lock_counters.stayed);
+    bump(g_lock_counters.stay_ns, ns);
+    if (got) bump(g_lock_counters.stay_hits);
+    return got;
+}
 
 size_t lock_slot(const void* p) {
     return static_cast<size_t>(((reinterpret_cast<uintptr_t>(p) >> 2) * 0x9E3779B97F4A7C15ULL) >> 56);
@@ -972,12 +1046,16 @@ void unfair_lock_lock(uint32_t* word, uint32_t flags, const void* caller) noexce
         errno = saved;
         return;
     }
+    let_go_if_wanted();
     auto* a = reinterpret_cast<std::atomic<uint32_t>*>(word);
     uint32_t expected = 0;
     if (a->compare_exchange_strong(expected, 1, std::memory_order_acquire, std::memory_order_relaxed)) return;
 
     bump(g_lock_counters.contended);
-    std::atomic<uint32_t>& avg_slot = g_lock_avg_ns[lock_slot(word)];
+    let_go();
+    WaitNote note(WaitFor::kLock);
+    LockAccount& acc = g_lock_accounts[lock_slot(word)];
+    std::atomic<uint32_t>& avg_slot = acc.avg_ns;
     const uint64_t avg = avg_slot.load(std::memory_order_relaxed);
     const uint64_t cap = (flags & kUnfairAdaptiveSpin) ? kLockSpinCapAdaptiveNs : kLockSpinCapPlainNs;
     const uint64_t budget_ns = std::min(cap, 2 * avg + kLockSpinFloorNs);
@@ -1002,16 +1080,20 @@ void unfair_lock_lock(uint32_t* word, uint32_t flags, const void* caller) noexce
         bump(g_lock_counters.spin_hits);
         return;
     }
+    if (lock_stay_pays(acc) && take_lock_in_place(a, 1, acc)) return;
     // Sleep (the pre-stage-2 loop): mark contended and sleep while the word stays 2.
     const int saved = errno;
     while (a->exchange(2, std::memory_order_acquire) != 0) {
         bump(g_lock_counters.sleeps);
         futex_wait(word, 2, nullptr);
+        // Awake again: whoever took the lock meanwhile gives it back long before another sleep would be over.
+        if (lock_stay_pays(acc) && take_lock_in_place(a, 2, acc)) break;
     }
     errno = saved;
 }
 
 bool unfair_lock_trylock(uint32_t* word) noexcept {
+    let_go_if_wanted();
     if (core::uncached::holds(word)) return core::uncached::cas(word, 0u, 1u);
     auto* a = reinterpret_cast<std::atomic<uint32_t>*>(word);
     uint32_t expected = 0;
@@ -1061,6 +1143,9 @@ SyncStats sync_stats() noexcept {
     out.lock_contended = g_lock_counters.contended.load(std::memory_order_relaxed);
     out.lock_spin_hits = g_lock_counters.spin_hits.load(std::memory_order_relaxed);
     out.lock_sleeps = g_lock_counters.sleeps.load(std::memory_order_relaxed);
+    out.lock_stayed = g_lock_counters.stayed.load(std::memory_order_relaxed);
+    out.lock_stay_hits = g_lock_counters.stay_hits.load(std::memory_order_relaxed);
+    out.lock_stay_ns = g_lock_counters.stay_ns.load(std::memory_order_relaxed);
     return out;
 }
 
@@ -1091,7 +1176,8 @@ void log_sync_stats() {
                  "sleeps, %llu timed out, %llu got a count at the timeout), %llu handoffs, %llu wake syscalls (+ %llu by "
                  "woken threads; %llu signals left it to them) | Mach "
                  "semaphore %llu blocked waits (%llu spin, %llu sleeps, %llu timed out), %llu handoffs, %llu wakes (+ "
-                 "%llu by woken threads) | os_unfair_lock %llu contended (%llu taken in the spin, %llu futex sleeps)",
+                 "%llu by woken threads) | os_unfair_lock %llu contended (%llu taken in the spin, %llu waited for in place: %llu got it, "
+                 "%.1f ms in all; %llu futex sleeps)",
                  secs, d(dn.slow_waits, dp.slow_waits), d(dn.spin_hits, dp.spin_hits), d(dn.sleeps, dp.sleeps),
                  d(dn.timeouts, dp.timeouts), d(dn.late_handoffs, dp.late_handoffs), d(dn.handoffs, dp.handoffs),
                  d(dn.wake_calls, dp.wake_calls), d(dn.chain_wakes, dp.chain_wakes), d(dn.wakes_left, dp.wakes_left),
@@ -1099,7 +1185,8 @@ void log_sync_stats() {
                  d(mn.timeouts, mp.timeouts), d(mn.handoffs, mp.handoffs), d(mn.wake_calls, mp.wake_calls),
                  d(mn.chain_wakes, mp.chain_wakes),
                  d(n.lock_contended, p.lock_contended), d(n.lock_spin_hits, p.lock_spin_hits),
-                 d(n.lock_sleeps, p.lock_sleeps));
+                 d(n.lock_stayed, p.lock_stayed), d(n.lock_stay_hits, p.lock_stay_hits),
+                 static_cast<double>(n.lock_stay_ns - p.lock_stay_ns) * 1e-6, d(n.lock_sleeps, p.lock_sleeps));
         MLR_LOGI(kTag, "Semaphore waits %.1fs by length: < 5 us %llu, < 15 us %llu, < 40 us %llu, < 100 us %llu, < 300 us "
                  "%llu, < 1 ms %llu, longer %llu | did not sleep for a short wait: %llu x, in time %llu x, %.1f ms in all%s",
                  secs,

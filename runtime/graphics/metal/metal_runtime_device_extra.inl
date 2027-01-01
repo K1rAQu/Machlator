@@ -191,6 +191,61 @@ struct Prop<Field> {
     }
 };
 
+// MTLCounterSampleBuffer and what a pass descriptor says about samples (metal_runtime_counters.inl).
+void register_counter_classes(const auto& new_class, objc::ObjcClass* nsobj) {
+    using objc::SEL;
+    using counters::Attachment;
+    using counters::Attachments;
+    using counters::SampleBuffer;
+    counters::g_cls_buffer = objc::register_class("MlrMTLCounterSampleBuffer", nsobj, sizeof(SampleBuffer));
+    objc::register_method(counters::g_cls_buffer, "sampleCount", ::machlator::x86::host_fn(+[](SampleBuffer* b, SEL) -> uint64_t { return b ? b->values.size() : 0; }));
+    objc::register_method(counters::g_cls_buffer, "device", ::machlator::x86::host_fn(+[](void*, SEL) -> void* { return g_default_device; }));
+    objc::register_method(counters::g_cls_buffer, "label", ::machlator::x86::host_fn(+[](void*, SEL) -> void* { return nullptr; }));
+    objc::register_method(counters::g_cls_buffer, "resolveCounterRange:", ::machlator::x86::host_fn(+[](SampleBuffer* b, SEL, NSRange r) -> void* {
+        if (!b || r.location > b->values.size() || r.length > b->values.size() - r.location) return nullptr;
+        std::vector<uint64_t> v(r.length);
+        for (uint64_t i = 0; i < r.length; ++i) v[i] = b->values[r.location + i].load(std::memory_order_relaxed);
+        return send(objc::lookup_class("NSData"), "dataWithBytes:length:", static_cast<const void*>(v.data()), static_cast<uint64_t>(v.size() * sizeof(uint64_t)));
+    }));
+    counters::g_cls_attachment = objc::register_class("MlrMTLPassSampleBufferAttachment", nsobj, sizeof(Attachment));
+    objc::ObjcClass* const at = counters::g_cls_attachment;
+    objc::register_method(at, "sampleBuffer", ::machlator::x86::host_fn(+[](Attachment* a, SEL) -> void* { return a ? a->buffer : nullptr; }));
+    objc::register_method(at, "setSampleBuffer:", ::machlator::x86::host_fn(+[](Attachment* a, SEL, SampleBuffer* b) { if (a) a->set(b); }));
+    static const auto index = [](objc::ObjcClass* c, const char* getter, const char* setter, auto place) {
+        objc::register_method(c, getter, ::machlator::x86::host_fn(+[](Attachment* a, SEL) -> uint64_t { return a ? a->at[decltype(place)::value] : 0; }));
+        objc::register_method(c, setter, ::machlator::x86::host_fn(+[](Attachment* a, SEL, uint64_t i) { if (a) a->at[decltype(place)::value] = i; }));
+    };
+    // One class for the three kinds of pass: a blit or compute encoder has a start and an end, a render encoder those of its
+    // vertices and of its fragments.
+    index(at, "startOfEncoderSampleIndex", "setStartOfEncoderSampleIndex:", std::integral_constant<uint32_t, counters::kStart>{});
+    index(at, "endOfEncoderSampleIndex", "setEndOfEncoderSampleIndex:", std::integral_constant<uint32_t, counters::kEnd>{});
+    index(at, "startOfVertexSampleIndex", "setStartOfVertexSampleIndex:", std::integral_constant<uint32_t, counters::kStart>{});
+    index(at, "endOfVertexSampleIndex", "setEndOfVertexSampleIndex:", std::integral_constant<uint32_t, counters::kVertexEnd>{});
+    index(at, "startOfFragmentSampleIndex", "setStartOfFragmentSampleIndex:", std::integral_constant<uint32_t, counters::kFragmentStart>{});
+    index(at, "endOfFragmentSampleIndex", "setEndOfFragmentSampleIndex:", std::integral_constant<uint32_t, counters::kEnd>{});
+    counters::g_cls_attachments = objc::register_class("MlrMTLPassSampleBufferAttachments", nsobj, sizeof(Attachments));
+    objc::register_method(counters::g_cls_attachments, "objectAtIndexedSubscript:", ::machlator::x86::host_fn(+[](Attachments* a, SEL, uint64_t i) -> void* {
+        if (!a || i >= counters::kAttachments) return nullptr;
+        if (!a->slot[i]) a->slot[i] = objc::make_object<Attachment>(counters::g_cls_attachment);
+        return a->slot[i];
+    }));
+    objc::register_method(counters::g_cls_attachments, "setObject:atIndexedSubscript:", ::machlator::x86::host_fn(+[](Attachments* a, SEL, Attachment* v, uint64_t i) {
+        if (!a || i >= counters::kAttachments || a->slot[i] == v) return;
+        if (v) objc::retain_object(v);
+        if (Attachment* const was = std::exchange(a->slot[i], v)) objc::release_object(was);
+    }));
+
+    // A blit pass descriptor carries counter sample attachments only.
+    objc::ObjcClass* const bpd = new_class("MTLBlitPassDescriptor", sizeof(counters::BlitPassDesc));
+    objc::set_object_type<counters::BlitPassDesc>(bpd);
+    objc::register_class_method(bpd, "blitPassDescriptor", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, SEL) -> void* {
+        return objc::autorelease_object(objc::make_object<counters::BlitPassDesc>(c));
+    }));
+    objc::register_method(bpd, "sampleBufferAttachments", ::machlator::x86::host_fn(+[](counters::BlitPassDesc* d, SEL) -> void* {
+        return d ? counters::attachments_of(d->samples) : nullptr;
+    }));
+}
+
 void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) {
     using objc::IMP;
     using objc::SEL;
@@ -216,20 +271,35 @@ void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) 
     Prop<&ArgumentDesc::constant_block_alignment>::add(arg, "constantBlockAlignment", "setConstantBlockAlignment:");
     objc::register_method(g_cls_device, "newArgumentEncoderWithArguments:", ::machlator::x86::host_fn(&new_encoder_with_arguments));
 
-    // Counter samples: no counter set (-counterSets nil, -supportsCounterSampling: NO), so nothing to sample. The classes
-    // exist for a game that names them; a sample buffer is refused with an error.
+    // Counter samples (metal_runtime_counters.inl): the timestamps for a program that is offered them. For all others no counter
+    // set (-counterSets nil, -supportsCounterSampling: NO), so nothing to sample: the classes exist for a game that names them, a
+    // sample buffer is refused with an error.
     objc::ObjcClass* csb = new_class("MTLCounterSampleBufferDescriptor", sizeof(CounterBufferDesc));
     Prop<&CounterBufferDesc::counter_set>::add(csb, "counterSet", "setCounterSet:");
     Prop<&CounterBufferDesc::storage_mode>::add(csb, "storageMode", "setStorageMode:");
     Prop<&CounterBufferDesc::sample_count>::add(csb, "sampleCount", "setSampleCount:");
     objc::register_method(csb, "setLabel:", ::machlator::x86::host_fn(&objc::unkept_arg_method));
-    objc::register_method(g_cls_device, "counterSets", ::machlator::x86::host_fn(+[](void*, SEL) -> void* { return nullptr; }));
+    static objc::ObjcObject* s_timestamp_set = nullptr;
+    static const auto array_of_one = [](void* o) {  // never freed
+        void* const a = send(objc::lookup_class("NSArray"), "arrayWithObjects:count:", &o, uint64_t{1});
+        if (a) objc::retain_object(static_cast<objc::ObjcObject*>(a));
+        return a;
+    };
+    objc::register_method(g_cls_device, "counterSets", ::machlator::x86::host_fn(+[](void*, SEL) -> void* {
+        if (!counters::offered()) return nullptr;
+        static void* const s_sets = array_of_one(s_timestamp_set);
+        return s_sets;
+    }));
     objc::register_method(g_cls_device, "newCounterSampleBufferWithDescriptor:error:",
-        ::machlator::x86::host_fn(+[](void*, SEL, void*, void** err) -> void* {
-            MLR_LOGW(kTag, "newCounterSampleBufferWithDescriptor: no GPU counters here (nil and an error)");
-            if (err) *err = make_ns_error("MTLCounterErrorDomain", 2, "GPU counters are not available");
+        ::machlator::x86::host_fn(+[](void*, SEL, CounterBufferDesc* d, void** err) -> void* {
+            const char* why = nullptr;
+            counters::SampleBuffer* const b = counters::new_buffer(d && d->counter_set == s_timestamp_set, d ? d->sample_count : 0, why);
+            if (b) return b;
+            MLR_LOGW(kTag, "newCounterSampleBufferWithDescriptor: nil and an error: %s", why);
+            if (err) *err = make_ns_error("MTLCounterErrorDomain", 2, why);
             return nullptr;
         }));
+    register_counter_classes(new_class, nsobj);
     // Binary archives: pipelines a program keeps in a file of its own. The runtime keeps all of them by itself, so there is
     // none to be had: an error, as for a file that does not fit this GPU, and the program makes its pipelines without one.
     objc::ObjcClass* archive = new_class("MTLBinaryArchiveDescriptor", sizeof(BinaryArchiveDesc));
@@ -282,6 +352,23 @@ void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) 
         s_counters[i] = frameworks::cf_make_string(kCounterNames[i].second);
         reg_mtl(kCounterNames[i].first, &s_counters[i]);
     }
+    // The counter set of timestamps and its one counter.
+    struct Named : objc::ObjcObject {
+        void* name = nullptr;
+    };
+    static Named *s_time = nullptr, *s_times = nullptr;
+    objc::ObjcClass* const counter = objc::register_class("MlrMTLCounter", nsobj, sizeof(Named));
+    objc::register_method(counter, "name", ::machlator::x86::host_fn(+[](Named* n, SEL) -> void* { return n ? n->name : nullptr; }));
+    objc::ObjcClass* const counter_set = objc::register_class("MlrMTLCounterSet", counter, sizeof(Named));
+    objc::register_method(counter_set, "counters", ::machlator::x86::host_fn(+[](void*, SEL) -> void* {
+        static void* const s_all = array_of_one(s_time);
+        return s_all;
+    }));
+    s_time = objc::make_object<Named>(counter);
+    s_time->name = s_counters[3];
+    s_times = objc::make_object<Named>(counter_set);
+    s_times->name = s_counters[0];
+    s_timestamp_set = s_times;
     // -[MTLDevice getDefaultSamplePositions:count:]: the standard places, the same as Vulkan's.
     objc::register_method(g_cls_device, "getDefaultSamplePositions:count:",
         ::machlator::x86::host_fn(+[](void*, SEL, float (*out)[2], uint64_t count) {
@@ -302,13 +389,6 @@ void register_classes(loader::SymbolResolver& resolver, objc::ObjcClass* nsobj) 
             if (cpu) *cpu = ns;
             if (gpu) *gpu = ns;
         }));
-
-    // A blit pass descriptor carries counter sample attachments only.
-    objc::ObjcClass* bpd = new_class("MTLBlitPassDescriptor", sizeof(objc::ObjcObject));
-    objc::register_class_method(bpd, "blitPassDescriptor", ::machlator::x86::host_fn(+[](objc::ObjcClass* c, SEL) -> void* {
-        return objc::autorelease_object(objc::alloc_object(c, sizeof(objc::ObjcObject)));
-    }));
-    objc::register_method(bpd, "sampleBufferAttachments", ::machlator::x86::host_fn(+[](void*, SEL) -> void* { return nullptr; }));
 
     // Read by -[MTLCaptureManager startCaptureWithDescriptor:error:], which answers NO.
     objc::ObjcClass* cap = new_class("MTLCaptureDescriptor", sizeof(CaptureDesc));

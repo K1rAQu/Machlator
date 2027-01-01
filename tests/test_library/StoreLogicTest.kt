@@ -288,6 +288,18 @@ fun storeListingTests() {
     check("... not a Mac's folder with a few such files", !StoreListing.forLinux(listOf("Bin/game", "Bin/libsteam_api.dylib", "linux/libsteam_api.so")) &&
         !StoreListing.forLinux(listOf("G.app/Contents/MacOS/G", "tools/x.x86_64")))
     eq("a program that cannot be judged", state(StoreListing.NOTHING, reason = "X.app/Contents/MacOS/X is not a program for the Mac"), State.UNCLEAR)
+    // The mark beside a game's name: what code its program has, whatever the switches say.
+    fun code(result: Int?, wrapper: String = "", reason: String = "", declared: Boolean = false) = StoreListing.code(result, wrapper, reason, declared)
+    eq("marks: the files", listOf(code(StoreListing.ARM64), code(StoreListing.INTEL_ONLY), code(StoreListing.INTEL_ONLY, reason = StoreListing.REASON_32_BIT),
+        code(StoreListing.INTEL_ONLY, reason = StoreListing.REASON_POWERPC), code(StoreListing.INTEL_ONLY, declared = true)),
+        listOf(StoreListing.Code.NATIVE, StoreListing.Code.X64, StoreListing.Code.X86, null, StoreListing.Code.X64))
+    eq("marks: none", listOf(code(null), code(StoreListing.NOTHING), code(StoreListing.NO_MAC), code(StoreListing.ARM64, wrapper = "Wine"), code(StoreListing.INTEL_ONLY, wrapper = "eON")),
+        listOf(null, null, null, null, null))
+    eq("marks: what the publisher says, until it is looked at", code(null, declared = true), StoreListing.Code.NATIVE)
+    eq("marks: the library", listOf("arm64", "x86_64 + arm64 (universal)", "x86_64", "i386 + x86_64 (universal)", "ppc + i386 (universal)", "i386", "ppc", "not a Mach-O executable", "")
+        .map { StoreListing.codeOf(it, "") }, listOf(StoreListing.Code.NATIVE, StoreListing.Code.NATIVE, StoreListing.Code.X64, StoreListing.Code.X64, StoreListing.Code.X86,
+        StoreListing.Code.X86, null, null, null))
+    eq("marks: a wrapper in the library", StoreListing.codeOf("arm64", "Wine"), null)
     // What is known without them.
     eq("not looked at", state(null), State.CHECKING)
     eq("not looked at, sold as Apple silicon", state(null, declared = true), State.DECLARED)

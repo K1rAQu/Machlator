@@ -13,7 +13,7 @@ struct OcerzHostFn;
 namespace machlator::x86 {
 
 // What of the library is used, by the names there: ocerz_m32_main, ocerz_host_find, ocerz_host_code, ocerz_m32_symbol,
-// ocerz_m32_describe, ocerz_m32_method, ocerz_m32_object_kind.
+// ocerz_m32_describe, ocerz_m32_method, ocerz_m32_object_kind, ocerz_m32_address, ocerz_m32_object.
 struct Library32 {
     int (*main)(const char* path, int argc, char** argv, char** envp) = nullptr;
     OcerzHostFn* (*host_find)(uint64_t fn) = nullptr;
@@ -22,6 +22,8 @@ struct Library32 {
     int (**describe)(const char* name, OcerzM32Symbol* out) = nullptr;
     int (**method)(const void* imp, const char* selector, OcerzM32Method* out) = nullptr;
     int (**object_kind)(const void* at) = nullptr;
+    uint32_t (*address)(void* host) = nullptr;
+    void* (*object)(uint32_t guest) = nullptr;
 };
 void prepare_guest32(const Library32& library);
 

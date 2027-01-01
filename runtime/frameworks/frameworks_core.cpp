@@ -57,6 +57,7 @@
 #include "../darwin/freed_memory.hpp"
 #include "../darwin/shell_open.hpp"
 #include "../darwin/thread_policy.hpp"
+#include "../darwin/working_folder.hpp"
 #include "../objc/objc_runtime.hpp"
 #include "../vfs/net_vfs.hpp"
 #include "av_media.hpp"
@@ -1379,6 +1380,10 @@ bool same_shape(uint32_t w1, uint32_t h1, uint32_t w2, uint32_t h2) {
     const double a = static_cast<double>(w1) * h2, b = static_cast<double>(w2) * h1;
     return std::abs(a - b) <= 0.015 * std::max(a, b);
 }
+
+// A game gives its window another size (-setFrame:display:, with or without an animation, -setContentSize:). The window stays the
+// screen; what the game asks for is logged (Palworld: fullscreen <-> window, 0.1.65).
+void window_size_asked(objc::ObjcObject* w, const char* how, const NSRect& r);
 
 void set_screen_size(uint32_t width, uint32_t height, const char* why) {
     const uint32_t ow = g_display.width, oh = g_display.height;
@@ -2766,7 +2771,7 @@ objc::ObjcClass* app_delegate_class(const std::vector<std::string>& files, const
         if (!seen.insert(name).second) return;
         objc::ObjcClass* cls = objc::lookup_class(name.c_str());
         if (!cls) return;
-        if (!cls->from_game) {
+        if (!objc::class_of_program(cls)) {
             if (name.rfind("NS", 0) != 0) classes_other += (classes_other.empty() ? "" : ", ") + name;
             return;
         }
@@ -2794,7 +2799,7 @@ objc::ObjcClass* app_delegate_class(const std::vector<std::string>& files, const
             std::vector<std::string> strings;
             std::string name;
             read_nib_names(f, strings, name);
-            if (objc::ObjcClass* cls = objc::lookup_class(name.c_str()); cls && cls->from_game) {
+            if (objc::ObjcClass* cls = objc::lookup_class(name.c_str()); objc::class_of_program(cls)) {
                 MLR_LOGI(kTag, "NSApplicationMain: nib '%s' connects the application's delegate to %s", what.c_str(), name.c_str());
                 return cls;
             }
@@ -3041,14 +3046,26 @@ bool cg_display_is_in_mirror_set(uint32_t) { return false; }
 uint32_t cg_display_vendor(uint32_t) { return device::gpu_vendor_id() & 0xFFFFu; }
 uint32_t cg_display_model(uint32_t) { return device::gpu_model_code(); }
 uint32_t cg_display_serial(uint32_t) { return 1; }
-void* cg_display_copy_mode(uint32_t) { return reinterpret_cast<void*>(1); }
+// A mode is its number: 1 is the screen's. 2 is the same size at 60 Hz, which a Mac with a faster screen has in its list as
+// well. Games of the time when every screen had 60 Hz may take no other; those are programs for Intel processors, and only they
+// are told of it.
+void* const kModeOfScreen = reinterpret_cast<void*>(1);
+void* const kModeOf60Hz = reinterpret_cast<void*>(2);
+constexpr double kOldRefreshRate = 60.0;
+void* cg_display_copy_mode(uint32_t) { return kModeOfScreen; }
 void* cg_display_copy_all_modes(uint32_t, void*) {
-    const void* modes[1] = {reinterpret_cast<void*>(1)};
-    return cf_array_create(nullptr, modes, 1, nullptr);
+    const void* modes[2] = {kModeOfScreen, kModeOf60Hz};
+    const bool both = x86::intel() && g_display.refresh_hz > kOldRefreshRate + 1.0;
+    static std::atomic<bool> s_logged{false};
+    if (!s_logged.exchange(true, std::memory_order_relaxed)) {
+        MLR_LOGI(kTag, "Display modes told to the game: %ux%u at %.0f Hz%s", static_cast<unsigned>(g_display.width),
+                 static_cast<unsigned>(g_display.height), static_cast<double>(g_display.refresh_hz), both ? " and at 60 Hz" : "");
+    }
+    return cf_array_create(nullptr, modes, both ? 2 : 1, nullptr);
 }
 size_t cg_mode_get_width(void*) { return g_display.width; }
 size_t cg_mode_get_height(void*) { return g_display.height; }
-double cg_mode_get_refresh(void*) { return g_display.refresh_hz; }
+double cg_mode_get_refresh(void* mode) { return mode == kModeOf60Hz ? kOldRefreshRate : g_display.refresh_hz; }
 void cg_mode_release(void*) {}
 // The GameView's ClipCursor / UnLockCursor: (0x10458ebcc) disassociate the mouse in gameplay (the mouse turns the
 // camera, the cursor stays put) and associate it in menus. The touch scheme reads this to pick its layout.
@@ -5227,6 +5244,41 @@ void note_shown_resize() {
 #endif
 }
 
+namespace {
+std::atomic<uint64_t> g_window_asked{0};  // window_size_asked's last: (width << 32) | height
+}  // namespace
+
+bool window_was_asked_at(void* view, uint32_t width, uint32_t height) {
+    if (g_window_asked.load(std::memory_order_acquire) == ((uint64_t{width} << 32) | height)) return true;
+    void* const w = view ? fw_msg(view, "window") : nullptr;
+    std::lock_guard lock(g_ui_mtx);
+    const auto it = g_ui_windows.find(w);
+    return it != g_ui_windows.end() && it->second.has_rect && std::lround(it->second.content_rect.w) == static_cast<long>(width) &&
+           std::lround(it->second.content_rect.h) == static_cast<long>(height);
+}
+
+namespace {
+void window_size_asked(objc::ObjcObject* w, const char* how, const NSRect& r) {
+    if (r.w >= 1.0 && r.h >= 1.0 && r.w < 32768.0 && r.h < 32768.0) {
+        g_window_asked.store(static_cast<uint64_t>(std::lround(r.w)) << 32 | static_cast<uint32_t>(std::lround(r.h)), std::memory_order_release);
+    }
+    static std::atomic<uint32_t> s_logs{0};
+    if (s_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
+        MLR_LOGI(kTag, "NSWindow %s window=%p (%.0f,%.0f) %.0fx%.0f asked; the frame stays the screen %ux%u", how, static_cast<void*>(w),
+                 r.x, r.y, r.w, r.h, g_display.width, g_display.height);
+    }
+    tell_sdl_window_size(w, r);
+    // Godot 3 sizes its viewport and input from windowDidResize:, and otherwise keeps the size it asked for (a 600x600 corner of
+    // the 1920x1080 frame): it is told on the next run loop tick that the window is still the screen's. Not the other engines:
+    // Unreal and Unity read -frame, and would take the news for a wish of the player's to have another resolution than the one
+    // just chosen.
+    if (w && std::strncmp(objc_class_name(w), "Godot", 5) == 0 && ui_window_frame_asked(w, r.w, r.h)) {
+        g_shown_resize_pending.store(true, std::memory_order_release);
+        wake_main_run_loop();
+    }
+}
+}  // namespace
+
 // What av_audio_nodes.cpp asks of a format; the formats are registered below.
 static bool (*g_sound_format)(const void*, SoundFormat*) = nullptr;
 static void* (*g_stereo_sound_format)() = nullptr;
@@ -5959,7 +6011,10 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     }));
     objc::register_method(g_cls_nswindow, "setContentAspectRatio:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSPoint) {}));
     objc::register_method(g_cls_nswindow, "setMinSize:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSPoint) {}));
-    objc::register_method(g_cls_nswindow, "setContentSize:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSPoint) {}));
+    // SDL before 2.0.16 sizes its window with it.
+    objc::register_method(g_cls_nswindow, "setContentSize:", ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL, NSPoint size) {
+        window_size_asked(w, "setContentSize:", NSRect{0.0, 0.0, size.x, size.y});
+    }));
     objc::register_method(g_cls_nswindow, "setFrameOrigin:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSPoint) {}));
     objc::register_method(g_cls_nswindow, "invalidateCursorRectsForView:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, void*) {}));
     // The Android surface is one fullscreen window: never zoomed or miniaturized, its frame is the screen, there are no
@@ -5970,28 +6025,15 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         objc::register_method(g_cls_nswindow, "isMiniaturized", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> bool { return false; }));
         objc::register_method(g_cls_nswindow, "setLevel:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, int64_t l) { s_level.store(l, std::memory_order_relaxed); }));
         objc::register_method(g_cls_nswindow, "level", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> int64_t { return s_level.load(std::memory_order_relaxed); }));
-        // The window stays the screen; what the game asks for is logged (Palworld: fullscreen <-> window, 0.1.65).
         objc::register_method(g_cls_nswindow, "setFrame:display:", ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL, NSRect r, bool) {
-            static std::atomic<uint32_t> s_logs{0};
-            if (s_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
-                MLR_LOGI(kTag, "NSWindow setFrame:display: window=%p (%.0f,%.0f) %.0fx%.0f asked; the frame stays the "
-                         "screen %ux%u", static_cast<void*>(w), r.x, r.y, r.w, r.h,
-                         g_display.width, g_display.height);
-            }
-            tell_sdl_window_size(w, r);
-            // Godot 3 sizes its viewport and input from windowDidResize:, and otherwise keeps the size it asked for (a
-            // 600x600 corner of the 1920x1080 frame): it is told on the next run loop tick that the window is still the
-            // screen's. Not the other engines: Unreal and Unity read -frame, and would take the news for a wish of the
-            // player's to have another resolution than the one just chosen.
-            if (w && std::strncmp(objc_class_name(w), "Godot", 5) == 0 && ui_window_frame_asked(w, r.w, r.h)) {
-                g_shown_resize_pending.store(true, std::memory_order_release);
-                wake_main_run_loop();
-            }
+            window_size_asked(w, "setFrame:display:", r);
         }));
         // Where the mouse may go: the whole screen, always (SDL 2.0.18 and later, at each change of its window).
         objc::register_method(g_cls_nswindow, "setMouseConfinementRect:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSRect) {}));
         objc::register_method(g_cls_nswindow, "mouseConfinementRect", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL) -> NSRect { return {}; }));
-        objc::register_method(g_cls_nswindow, "setFrame:display:animate:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, NSRect, bool, bool) {}));
+        objc::register_method(g_cls_nswindow, "setFrame:display:animate:", ::machlator::x86::host_fn(+[](objc::ObjcObject* w, objc::SEL, NSRect r, bool, bool) {
+            window_size_asked(w, "setFrame:display:animate:", r);
+        }));
         objc::register_method(g_cls_nswindow, "standardWindowButton:", ::machlator::x86::host_fn(+[](objc::ObjcObject*, objc::SEL, uint64_t) -> void* { return nullptr; }));
         // A window is opaque until the game says otherwise. SDL 3 takes one that answers NO for a transparent window, and
         // its GPU API does not draw into those ("The GPU API doesn't support transparent windows", FNA games).

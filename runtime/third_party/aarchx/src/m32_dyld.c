@@ -893,6 +893,13 @@ static int bundled_openal(const char *path)
     return !off && base && (!strncmp(base + 1, "libopenal", 9) || strstr(path, "/OpenAL.framework/"));
 }
 
+/* Machlator: the window Aspyr's games show before they start, WebKit in a framework of their own.  The runtime has its one
+ * function (ShowAspyrGameGuide, runtime/frameworks/carbon_windows.inl). */
+static int launcher_framework(const char *path)
+{
+    return strstr(path, "/AspyrGameGuide.framework/") != NULL;
+}
+
 /* load every guest dependency of img, recursively; returns -1 when a required one is missing */
 static int load_deps(M32Image *img)
 {
@@ -908,6 +915,8 @@ static int load_deps(M32Image *img)
             img->deps[i] = strdup(SYSTEM_OPENAL);
             path[0] = 0;
         }
+        if (path[0] && launcher_framework(path))
+            path[0] = 0;
         if (!path[0] && cxx_runtime_name(img->deps[i]) && !img->dep_weak[i]) {
             char dir[1024];
             /* Machlator: said, and gone on with. Its functions are unresolved imports then, each named in the log. */
@@ -1201,6 +1210,10 @@ int m32_fixup_all(int from)
     return bad;
 }
 
+M32Image *volatile m32_init_image;   /* Machlator: the one that runs, for a crash report */
+int m32_init_number;
+uint32_t m32_init_at;
+
 /* __mod_init_func (S_MOD_INIT_FUNC_POINTERS): 4-byte function pointers, called as fn(argc, argv, envp, apple, vars) */
 void m32_run_initializers(struct OcerzVM *vm, M32Image *img, const uint32_t args[5])
 {
@@ -1211,10 +1224,15 @@ void m32_run_initializers(struct OcerzVM *vm, M32Image *img, const uint32_t args
         uint32_t at = img->sect[i].addr + (uint32_t)img->slide;
         for (uint32_t k = 0; k + 4 <= img->sect[i].size; k += 4) {
             uint32_t fn = m32_rd(at + k);
-            if (fn)
-                m32_call(vm, fn, args, 5, NULL, NULL);
+            if (!fn)
+                continue;
+            m32_init_number = (int)(k / 4) + 1;
+            m32_init_at = fn;
+            m32_init_image = img;
+            m32_call(vm, fn, args, 5, NULL, NULL);
         }
     }
+    m32_init_image = NULL;
 }
 
 /* ---- dlopen and the dyld image APIs ---- */

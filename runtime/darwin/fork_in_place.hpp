@@ -26,7 +26,7 @@
 // child read() a byte the parent writes once it has noted the pid; Valheim's start hung there for good with the first
 // version of this (0.3.71 log 20261213_190138). A read that would block is therefore end of file (darwin_crt.cpp).
 //
-// One fork at a time; no dependencies on the runtime (tests/test_darwin/fork_in_place_test.cpp; first run on a Linux
+// One fork at a time; no dependencies on the runtime but working_folder.hpp (tests/test_darwin/fork_in_place_test.cpp; first run on a Linux
 // PC, x86-64; run_native_helpers_test.py runs it on the phone).
 
 #include <alloca.h>
@@ -34,6 +34,8 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "working_folder.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -147,7 +149,7 @@ inline void note_chdir(const char* path) {
         snprintf(dir, sizeof(dir), "%s", path);
     } else {
         char here[sizeof(s.cwd)];
-        const char* const from = s.cwd[0] ? s.cwd : getcwd(here, sizeof(here));
+        const char* const from = s.cwd[0] ? s.cwd : darwin::working_folder(here, sizeof(here));
         snprintf(dir, sizeof(dir), "%s/%s", from ? from : "", path);
     }
     memcpy(s.cwd, dir, sizeof(dir));

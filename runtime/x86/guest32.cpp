@@ -22,10 +22,10 @@
 #include <mutex>
 #include <string>
 #include <string_view>
-#include <sys/uio.h>
 #include <unistd.h>
 
 #include "../core/logger.hpp"
+#include "../core/own_memory.hpp"
 #include "../darwin/no_stop.hpp"
 #include "../loader/symbol_resolver.hpp"
 #include "../objc/objc_runtime.hpp"
@@ -77,6 +77,7 @@ const ByName kGuest[] = {
     {"_CGDisplayRestoreColorSyncSettings", "v()", "v()"},
     {"_setutxent", "v()", "v()"},
     {"_srandomdev", "v()", "v()"},
+    {"_sranddev", "v()", "v()"},
     {"_sync", "v()", "v()"},
     {"_tzset", "v()", "v()"},
     // a thread is a handle here, as pthread_self gave it
@@ -118,6 +119,10 @@ const ByName kGuest[] = {
     {"_FSAllocateFork", "i(hHHlLp)"},
     {"_FSOpenIterator", "i(puP)"},
     {"_DurationToNanoseconds", "L(i)"},
+    {"_NanosecondsToAbsolute", "L(L)"},
+    {"_AddAbsoluteToAbsolute", "L(LL)"},
+    {"_SubAbsoluteFromAbsolute", "L(LL)"},
+    {"_MPCreateTask", "i(c{p(p)}pupppuP)", "i(c{p(p)}pLpppuP)"},
     {"_FSGetForkSize", "i(hp)"},
     {"_FSGetForkPosition", "i(hp)"},
     {"_FSSetForkSize", "i(hHl)"},
@@ -130,11 +135,34 @@ const ByName kGuest[] = {
     {"_CVDisplayLinkGetNominalOutputVideoRefreshPeriod", "{lii}(p)"},
     // they take nothing and answer nothing, which is how a function of which only the address counts is declared
     {"_abort", "v()", "v()"},
+    {"_closelog", "v()", "v()"},
+    {"_endutxent", "v()", "v()"},
+    {"_ExitToShell", "v()", "v()"},
+    {"_MPYield", "v()", "v()"},
+    {"_OSMemoryBarrier", "v()", "v()"},
     {"_NSBeep", "v()", "v()"},
+    {"_NSDisableScreenUpdates", "v()", "v()"},
+    {"_NSEnableScreenUpdates", "v()", "v()"},
+    {"_CGRestorePermanentDisplayConfiguration", "v()", "v()"},
+    {"_curl_global_cleanup", "v()", "v()"},
+    {"_SteamAPI_ManualDispatch_Init", "v()", "v()"},
+    {"_SteamAPI_ReleaseCurrentThreadMemory", "v()", "v()"},
     {"_SteamAPI_RunCallbacks", "v()", "v()"},
     {"_SteamAPI_Shutdown", "v()", "v()"},
     {"_SteamGameServer_RunCallbacks", "v()", "v()"},
     {"_SteamGameServer_Shutdown", "v()", "v()"},
+    {"_RunApplicationEventLoop", "v()", "v()"},
+    {"_QuitApplicationEventLoop", "v()", "v()"},
+    {"_pthread_testcancel", "v()", "v()"},
+    // Carbon's views count in CGFloat as well, which their names do not say (floats_are_cgfloat)
+    {"_HIViewGetFrame", "i(pR{ffff})", "i(pR{dddd})"},
+    {"_HIViewGetBounds", "i(pR{ffff})", "i(pR{dddd})"},
+    {"_HIViewSetFrame", "i(pr{ffff})", "i(pr{dddd})"},
+    {"_HIViewSetBoundsOrigin", "i(pff)", "i(pdd)"},
+    {"_HITextViewCreate", "i(r{ffff}uuP)", "i(r{dddd}uuP)"},
+    {"_HIWindowCreate", "i(uppur{ffff}P)", "i(uppur{dddd}P)"},
+    {"_HIWindowGetGreatestAreaDisplay", "i(pHupR{ffff})", "i(pHupR{dddd})"},
+    {"_HIGetMousePosition", "i(upR{ff})", "i(upR{dd})"},
     // strings of ours
     {"_getenv", "s(s)"},
     {"_strerror", "s(i)"},
@@ -171,6 +199,9 @@ const ByName kGuest[] = {
     {"_CGLCreateContext", "i(ppP)"},
     {"_CGLQueryRendererInfo", "i(uPp)"},
     {"_CGLErrorString", "s(i)"},
+    {"_gluErrorString", "s(u)"},
+    {"_gluGetString", "s(u)"},
+    {"_aglErrorString", "s(u)"},
     {"_AudioComponentInstanceNew", "i(pP)"},
     {"_NewAUGraph", "i(P)"},
     {"_AUGraphNodeInfo", "i(pipP)"},
@@ -195,6 +226,7 @@ const Data kData[] = {
     {"_NSFoundationVersionNumber", "blob", 8, 8},
     {"_kCFCoreFoundationVersionNumber", "blob", 8, 8},
     {"_NSApp", "obj", 4, 8},
+    {"_kHIViewWindowContentID", "blob", 8, 8},
 };
 
 // CoreGraphics and AppKit say CGFloat, a float of 32-bit programs; CoreFoundation's doubles are times.
@@ -284,16 +316,15 @@ int describe_data(const std::string& symbol, const void* at, OcerzM32Symbol* out
         out->host_size = d.host;
         return 1;
     }
-    // Constants of the frameworks hold an object: kCFRunLoopDefaultMode, NSDefaultRunLoopMode. The tables of callbacks and
-    // everything else nobody described are named by their address only.
+    // Constants of the frameworks hold an object: kCFRunLoopDefaultMode, NSDefaultRunLoopMode, kTISPropertyUnicodeKeyLayoutData.
+    // The tables of callbacks and everything else nobody described are named by their address only.
     const std::string_view name = symbol;
-    const bool constant = name.starts_with("_kCF") || name.starts_with("_NS") || name.starts_with("_kCG") || name.starts_with("_kIO");
+    const bool constant = name.starts_with("_k") || name.starts_with("_NS") || name.starts_with("_GC") || name.starts_with("_AV");
     // One that holds a number (NSURLSessionTaskPriorityLow) may look like an address.
     const void* const held = *static_cast<const void* const*>(at);
     void* isa = nullptr;
-    const iovec to{&isa, sizeof(isa)}, from{const_cast<void*>(held), sizeof(isa)};
     out->data_kind = constant && name.find("CallBacks") == std::string_view::npos && !name.ends_with("Zero") &&
-                             ::process_vm_readv(::getpid(), &to, 1, &from, 1, 0) == static_cast<ssize_t>(sizeof(isa)) &&
+                             core::read_own_memory(&isa, held, sizeof(isa)) == sizeof(isa) &&
                              object_kind(held) != 0
                          ? "obj"
                          : "opaque";
@@ -490,6 +521,9 @@ int describe_method(const void* imp, const char* selector, OcerzM32Method* out)
                 for (size_t i = 0; i < numbers; ++i) value(host.substr(pos + i, 1), {}, false, false, k.guest, k.host);
                 extra -= numbers - 1;
                 pos += numbers - n;
+            } else if (host[pos] == 'p' && word == "format" && name.starts_with("propertylistwithdata:")) {
+                k.guest += 'V';  // the list's form comes back through it; elsewhere a "format" is an object
+                k.host += 'p';
             } else {
                 value(host.substr(pos, n), word, false, with_count, k.guest, k.host);
             }
@@ -509,6 +543,8 @@ int describe_method(const void* imp, const char* selector, OcerzM32Method* out)
 }  // namespace
 
 void prepare_guest32(const Library32& library) { g_lib32 = library; }
+std::uint32_t address32(const void* host) { return g_lib32.address ? g_lib32.address(const_cast<void*>(host)) : 0; }
+void* address64(std::uint32_t guest) { return g_lib32.object ? g_lib32.object(guest) : nullptr; }
 
 int run_program32(loader::SymbolResolver& resolver, const std::string& path, int argc, char** argv, char** envp)
 {

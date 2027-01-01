@@ -105,6 +105,7 @@ void m32_activate_soon(void)
 #endif
 int m32_active;
 void mlr_m32_common_page(void);
+void mlr_m32_describe(const M32Image *img);
 
 /* Start the program from the kernel's frame at sp: its entry state set on the main cpu, then the initializers of
  * every image, dependencies first.  Returns the exit code when an initializer ended the process, else -1. */
@@ -159,7 +160,10 @@ int m32_run(struct OcerzVM *vm, const char *path, int argc, char **argv, char **
     if (ocerz_mem_init(0, M32_WINDOW) != OCERZ_OK)
         return 70;
     /* never handed out: the trap window, the handle cells (readable: a handle's isa word) and the top */
-    ocerz_map_fixed(OCERZ_DYLDAPI_LO, OCERZ_DYLDAPI_HI - OCERZ_DYLDAPI_LO, PROT_NONE);
+    /* Machlator: the trap window is readable, and all zero: a variable nobody has is an address in it like a function nobody
+     * has, and Dead Bits ended reading one (2027-01-01).  A constant reads as nil so, as with a weak import.  Writable as well:
+     * a program that sets such a variable goes on. */
+    ocerz_map_fixed(OCERZ_DYLDAPI_LO, OCERZ_DYLDAPI_HI - OCERZ_DYLDAPI_LO, PROT_READ | PROT_WRITE);
     ocerz_map_fixed(M32_HANDLE_LO, M32_HANDLE_HI - M32_HANDLE_LO, PROT_READ | PROT_WRITE);
     ocerz_map_fixed(M32_TOP_LO, (uint32_t)(M32_WINDOW - M32_TOP_LO), PROT_NONE);
     mlr_m32_common_page();   /* Machlator: the kernel's page at 0xffff0000 (src/mlr_m32.c) */
@@ -203,6 +207,8 @@ int m32_run(struct OcerzVM *vm, const char *path, int argc, char **argv, char **
         if (!getenv("OCERZ_M32_KEEP_GOING"))
             return 71;
     }
+    m32_log_missing();   /* Machlator */
+    mlr_m32_describe(img);
     if (!img->entry_main && !img->entry_thread) {
         fprintf(stderr, "ocerz: m32: %s has no entry point\n", path);
         return 65;

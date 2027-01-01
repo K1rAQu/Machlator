@@ -21,7 +21,7 @@ int main(int argc, char** argv) {
     f = fopen(argv[4], "rb"); if (!f) return 2;
     fseek(f, 0, SEEK_END); const size_t image = (size_t)ftell(f); fseek(f, 0, SEEK_SET);
     const size_t table = (image + 65535) & ~(size_t)65535, total = table + 65536 +
-        (2u << 20);  // the null buffer: 1 MiB, and behind it the place for writes that go nowhere
+        (3u << 20);  // the null buffer, on a 1 MiB boundary as in the runtime: 1 MiB, and behind it the place for writes that go nowhere
     HMODULE lib = LoadLibraryA("vulkan-1.dll"); if (!lib) { fprintf(stderr, "no Vulkan\n"); return 3; }
     PFN_vkGetInstanceProcAddr gpa = (PFN_vkGetInstanceProcAddr)GetProcAddress(lib, "vkGetInstanceProcAddr");
     VkInstance inst = NULL; F(vkCreateInstance);
@@ -84,7 +84,7 @@ int main(int argc, char** argv) {
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     uint64_t pc[32] = {0};
     for (int i = 0; i < 8 && 6 + i < argc; ++i) pc[5 + i] = base + strtoull(argv[6 + i], NULL, 0);
-    pc[2] = base + table; pc[3] = base + table + 65536;
+    pc[2] = base + table; pc[3] = (base + table + 65536 + (1u << 20) - 1) & ~(uint64_t)((1u << 20) - 1);
     vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_ALL, 0, 256, pc);
     vkCmdDispatch(cmd, (uint32_t)atoi(argv[3]), 1, 1);
     CHECK(vkEndCommandBuffer(cmd));

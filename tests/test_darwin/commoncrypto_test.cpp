@@ -94,6 +94,47 @@ TEST(CommonCrypto, Sha384And512) {
               "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7");
 }
 
+// Programs look into the contexts, whose fields Apple's header names: after whole blocks the state is there to be read. With
+// the padding of "abc" written by hand it is the digest already, as the checksum of a DXBC shader is made.
+template <size_t CtxSize>
+std::string state_after_abc(int (*init)(void*), int (*update)(void*, const void*, uint32_t), size_t block, bool big_endian,
+                            size_t at, size_t word, size_t len) {
+    std::vector<uint8_t> data(block), ctx(CtxSize, 0xAB);
+    std::memcpy(data.data(), "abc\x80", 4);
+    data[big_endian ? block - 1 : block - 8] = 24;  // the length in bits
+    init(ctx.data());
+    update(ctx.data(), data.data(), static_cast<uint32_t>(block));
+    std::string s;
+    for (size_t i = 0; i < len; i += word) {
+        for (size_t b = 0; b < word; ++b) s += hex(&ctx[at + i + (big_endian ? word - 1 - b : b)], 1);
+    }
+    return s;
+}
+
+TEST(CommonCrypto, ContextsAreApples) {
+    EXPECT_EQ((state_after_abc<92>(cc::md4_init, cc::md4_update, 64, false, 0, 4, 16)), one(cc::md4, kAbc, 16));
+    EXPECT_EQ((state_after_abc<92>(cc::md5_init, cc::md5_update, 64, false, 0, 4, 16)), one(cc::md5, kAbc, 16));
+    EXPECT_EQ((state_after_abc<96>(cc::sha1_init, cc::sha1_update, 64, true, 0, 4, 20)), one(cc::sha1, kAbc, 20));
+    EXPECT_EQ((state_after_abc<104>(cc::sha256_init, cc::sha256_update, 64, true, 8, 4, 32)), one(cc::sha256, kAbc, 32));
+    EXPECT_EQ((state_after_abc<104>(cc::sha224_init, cc::sha256_update, 64, true, 8, 4, 28)), one(cc::sha224, kAbc, 28));
+    EXPECT_EQ((state_after_abc<208>(cc::sha512_init, cc::sha512_update, 128, true, 16, 8, 64)), one(cc::sha512, kAbc, 64));
+    // The count in bits and the bytes that wait for the rest of their block.
+    uint32_t ctx[23];
+    cc::md5_init(ctx);
+    cc::md5_update(ctx, kMillionA.data(), 70);
+    EXPECT_EQ(ctx[4], 560u);
+    EXPECT_EQ(ctx[5], 0u);
+    EXPECT_EQ(ctx[22], 6u);
+    EXPECT_EQ(ctx[6], 0x61616161u);
+    for (int i = 0; i < 8; ++i) {  // past 2^32 bits
+        std::string part(kMillionA);
+        for (int k = 0; k < 75; ++k) cc::md5_update(ctx, part.data(), 1000000);
+    }
+    const uint64_t bits = (uint64_t{600000000} + 70) * 8;
+    EXPECT_EQ(ctx[4], static_cast<uint32_t>(bits));
+    EXPECT_EQ(ctx[5], static_cast<uint32_t>(bits >> 32));
+}
+
 std::string hex_of(const uint8_t* p, size_t n) {
     static const char* const kDigits = "0123456789abcdef";
     std::string out;

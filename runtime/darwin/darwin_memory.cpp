@@ -1,5 +1,6 @@
 #include "cold_memory.hpp"
 #include "darwin_abi.hpp"
+#include "far_address.hpp"
 #include "freed_memory.hpp"
 #include "map_packer.hpp"
 
@@ -696,6 +697,15 @@ extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd
         packs_maps()) {
         p = map_packer().map(len, effective_prot, lflags);
     }
+    if (p == MAP_FAILED && (lflags & MAP_FIXED) && (lflags & MAP_ANONYMOUS) && !(flags & kDarwinMapJit) &&
+        far_address::beyond(reinterpret_cast<uintptr_t>(addr), len, far_address::end_of_space())) {
+        p = far_address::map(reinterpret_cast<uintptr_t>(addr), len, effective_prot, lflags & ~MAP_FIXED);
+        static std::atomic<uint32_t> s_told{0};
+        if (s_told.fetch_add(1, std::memory_order_relaxed) < 16) {
+            MLR_LOGW(kTag, "mmap(addr=%p, MAP_FIXED, len=0x%zx): a process of this phone ends at 0x%zx; the memory is at %p instead", addr, len,
+                     static_cast<size_t>(far_address::end_of_space()), p);
+        }
+    }
     if (p == MAP_FAILED) {
         p = anywhere ? mmap_apple_aligned(len, effective_prot, lflags)
                      : ::mmap(addr, len, effective_prot, lflags, fd, offset);
@@ -704,6 +714,17 @@ extern "C" void* darwin_mmap(void* addr, size_t len, int prot, int flags, int fd
         sync_darwin_errno_from_host();
         MLR_LOGW(kTag, "mmap FAILED(addr=%p, len=%zu [0x%zx], prot=0x%x, flags=0x%x, fd=%d, offset=%lld) errno=%d",
                  addr, len, len, prot, flags, fd, static_cast<long long>(offset), errno);
+        // A place of the program's own choice that there is not: a phone's processes often end at 512 GB, a Mac's at 128 TB (Tomb
+        // Raider asks for 4 GB at 0xf3200000000). What the program does then stands in its code behind the call.
+        if (uint64_t rip = 0, gpr[16]; intel && (lflags & MAP_FIXED) && x86::program_state(nullptr, &rip, gpr)) {
+            const int err = errno;
+            static std::atomic<int> s_told{0};
+            char text[700];
+            if (s_told.fetch_add(1, std::memory_order_relaxed) < 4 && x86::program_code(rip, 64, 190, text, sizeof(text))) {
+                MLR_LOGI(kTag, "  the program's code %s", text);
+            }
+            errno = err;
+        }
         if (const int err = errno; err == ENOMEM) {
             static std::atomic<uint32_t> s_no_memory{0};
             log_mapping_count(s_no_memory.fetch_add(1, std::memory_order_relaxed) + 1);

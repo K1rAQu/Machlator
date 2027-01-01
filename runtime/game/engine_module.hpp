@@ -104,6 +104,7 @@ struct StartProgram {
     // The program gives its own memory to the GPU and goes on writing to it there (newBufferWithBytesNoCopy): the
     // Vulkan device is made with placed memory maps, and such a buffer is no copy.
     bool gpu_in_game_memory = false;
+    bool gpu_counters = false;  // it does not start without the GPU's timestamps (gfx::metal::offer_gpu_counters)
     bool metal4 = false;  // it draws with Metal 4 only (gfx::metal::offer_metal4)
     bool metal4_scaler = false;  // with it: MetalFX's spatial scaler (gfx::metal::offer_metal4_scaler)
     bool metal4_temporal = false;  // with it: the temporal scaler (gfx::metal::offer_metal4_temporal_scaler)

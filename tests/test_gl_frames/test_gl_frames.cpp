@@ -148,6 +148,11 @@ bool make_gl(Egl& e) {
     get(e, e.ReadBuffer, "glReadBuffer");
     get(e, e.DrawBuffer, "glDrawBuffer");
     get(e, e.BlitFramebuffer, "glBlitFramebuffer");
+    get(e, e.GenRenderbuffers, "glGenRenderbuffers");
+    get(e, e.DeleteRenderbuffers, "glDeleteRenderbuffers");
+    get(e, e.BindRenderbuffer, "glBindRenderbuffer");
+    get(e, e.RenderbufferStorage, "glRenderbufferStorage");
+    get(e, e.FramebufferRenderbuffer, "glFramebufferRenderbuffer");
     get(e, e.Finish, "glFinish");
     get(e, e.GetString, "glGetString");
     get(e, e.GetStringi, "glGetStringi");
@@ -380,6 +385,80 @@ void run(const Egl& e, EGLConfig cfg, bool core, uint32_t w, uint32_t h) {
     e.DestroyContext(e.dpy, ctx);
 }
 
+// A frame of `w` x `h` pixels over the whole of a view of another size: each quarter of it where it belongs, with nothing left of
+// what the image held before.
+bool quarters_are_in(const LinearImage& l, uint32_t w, uint32_t h, bool tell) {
+    static constexpr uint8_t kWant[4][3] = {{255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {255, 255, 0}};  // the top two, the lower two
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            if (std::abs(static_cast<int>(x * 2) - static_cast<int>(w)) < 8 || std::abs(static_cast<int>(y * 2) - static_cast<int>(h)) < 8) continue;
+            const uint8_t* p = l.pixels + y * l.pitch + x * 4;
+            const uint8_t(&want)[3] = kWant[(y * 2 > h ? 2 : 0) + (x * 2 > w ? 1 : 0)];
+            if (p[0] != want[0] || p[1] != want[1] || p[2] != want[2]) {
+                if (tell) std::printf("      first wrong pixel: %u,%u = %u %u %u %u\n", x, y, p[0], p[1], p[2], p[3]);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+void check_stretch(const Egl& e, EGLConfig cfg, bool samples, uint32_t w, uint32_t h, uint32_t to_w, uint32_t to_h) {
+    std::printf("--- a frame of %ux%u%s over a view of %ux%u\n", w, h, samples ? " with 4 samples a pixel" : "", to_w, to_h);
+    const EGLint attrs[] = {EGL_CONTEXT_MAJOR_VERSION, 4, EGL_CONTEXT_MINOR_VERSION, 1, EGL_CONTEXT_OPENGL_PROFILE_MASK,
+                            EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, EGL_NONE};
+    EGLContext ctx = e.CreateContext(e.dpy, cfg, nullptr, attrs);
+    const EGLint pb[] = {EGL_WIDTH, static_cast<EGLint>(w), EGL_HEIGHT, static_cast<EGLint>(h), EGL_NONE};
+    EGLSurface surface = e.CreatePbufferSurface(e.dpy, cfg, pb);
+    if (!ctx || !e.MakeCurrent(e.dpy, surface, surface, ctx)) return check(false, "a context on a pbuffer");
+    GLint has = 0;
+    e.GetIntegerv(0x80A9 /* GL_SAMPLES */, &has);
+    check((has > 1) == samples, "framebuffer 0 has the samples it was asked for");
+    const auto gw = static_cast<GLint>(w), gh = static_cast<GLint>(h);
+    e.Enable(GL_SCISSOR_TEST);
+    const float colors[4][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {1, 1, 0}};
+    for (int i = 0; i < 4; ++i) {  // OpenGL counts its rows from the bottom
+        Scissor(i & 1 ? gw / 2 : 0, i < 2 ? gh / 2 : 0, i & 1 ? gw - gw / 2 : gw / 2, i < 2 ? gh - gh / 2 : gh / 2);
+        ClearColor(colors[i][0], colors[i][1], colors[i][2], 1);
+        Clear(GL_COLOR_BUFFER_BIT);
+    }
+    e.Disable(GL_SCISSOR_TEST);
+    const auto name = [](auto gen) {
+        GLuint n = 0;
+        return gen(1, &n), n;
+    };
+    const LinearImage shared = make_image(to_w, to_h), copy = make_image(to_w, to_h);
+    GLuint tex = name(e.GenTextures), fb = name(e.GenFramebuffers), own = name(e.GenRenderbuffers);
+    e.BindRenderbuffer(GL_RENDERBUFFER, own);  // the game's
+    e.BindTexture(GL_TEXTURE_2D, tex);
+    check(import_memory_fd(&e, shared, to_w, to_h), "the view's image");
+    e.BindFramebuffer(GL_DRAW_FRAMEBUFFER, fb);
+    e.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    Stretch s;
+    for (int i = 0; i < 2; ++i) {  // the second time with what the first one has made
+        std::memset(shared.pixels, 0x77, to_h * shared.pitch);
+        std::memset(copy.pixels, 0x77, to_h * copy.pitch);
+        e.BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        stretch_frame(&e, s, samples, w, h, fb, to_w, to_h, name);
+        e.Finish();
+        arrives_soon([&] { return quarters_are_in(shared, to_w, to_h, false); });
+        check(quarters_are_in(shared, to_w, to_h, true), "it covers the view's image, the right way up");
+        e.BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        stretch_frame(&e, s, samples, w, h, 0, to_w, to_h, name);
+        read_back_frame(&e, copy, to_w, to_h);
+        check(quarters_are_in(copy, to_w, to_h, true), "and the one the CPU reads back");
+    }
+    GLint bound = 0;
+    e.GetIntegerv(GL_RENDERBUFFER_BINDING, &bound);
+    check(bound == static_cast<GLint>(own) && (s.resolved.framebuffer != 0) == samples && s.whole.framebuffer, "the game's renderbuffer stays bound");
+    e.BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    e.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    drop_stretch(&e, s, true);
+    check(e.GlGetError() == 0, "no GL error is left for the game");
+    e.MakeCurrent(e.dpy, nullptr, nullptr, nullptr);
+    e.DestroyContext(e.dpy, ctx);
+    e.DestroySurface(e.dpy, surface);
+}
+
 // A picture of the runtime's Vulkan side in a game's rectangle texture (gl_surface_copy.hpp), shown as a game shows it: a
 // framebuffer over the texture, blitted into framebuffer 0. The pictures: one color with a corner of another.
 void paint(const LinearImage& l, uint32_t w, uint32_t h, const uint8_t (&ground)[4], const uint8_t (&corner)[4]) {
@@ -493,7 +572,21 @@ struct SourceCase {
     bool changed;   // we change it
     bool compiles;  // after that
 };
-constexpr GLenum kVs = 0x8B31, kFs = 0x8B30;
+constexpr GLenum kVs = 0x8B31, kFs = 0x8B30, kTcs = 0x8E88, kTes = 0x8E87;
+// One patch over the whole surface, its colour in the second of the three vectors each point has. The declarations are
+// the ones Middle-earth: Shadow of Mordor has for its characters.
+constexpr const char* kPatchPoints =
+    "#version 410 core\nvoid main() { gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0, 0.0, 1.0); }\n";
+constexpr const char* kPatchOut =
+    "#version 410 core\nlayout(vertices = 3) out;\nout vec4 vControlPoint[][3];\nvoid main() {\n"
+    "vControlPoint[gl_InvocationID][0] = gl_in[gl_InvocationID].gl_Position;\n"
+    "vControlPoint[gl_InvocationID][1] = vec4(0.2, 0.4, 0.8, 1.0);\nvControlPoint[gl_InvocationID][2] = vec4(0.0);\n"
+    "gl_TessLevelOuter[0] = gl_TessLevelOuter[1] = gl_TessLevelOuter[2] = 2.0;\ngl_TessLevelInner[0] = 2.0;\n}\n";
+constexpr const char* kPatchIn =
+    "#version 410 core\nlayout(triangles, equal_spacing, ccw) in;\nin vec4 vControlPoint[][3];\nout vec4 color;\nvoid main() {\n"
+    "gl_Position = gl_TessCoord.x * vControlPoint[0][0] + gl_TessCoord.y * vControlPoint[1][0] + gl_TessCoord.z * vControlPoint[2][0];\n"
+    "color = vControlPoint[0][1] + vControlPoint[1][2];\n}\n";
+constexpr const char* kPatchColor = "#version 410 core\nin vec4 color;\nout vec4 o;\nvoid main() { o = color; }\n";
 constexpr SourceCase kSources[] = {
     {"outputs with values, an array too", kVs,
      "#version 150\n#extension GL_ARB_shading_language_420pack : require\nin vec4 pos;\nvec4 p = pos;\n"
@@ -511,7 +604,85 @@ constexpr SourceCase kSources[] = {
      "void g(out vec4 r);\nvoid g(out vec4 r) { r = vec4(kOut); }\nvoid main() { g(data[0].a); gl_Position = data[0].a; }\n",
      false, true},
     {"no main()", kVs, "#version 150\nout vec4 x = vec4(1.0);\nfloat f() { return x.x; }\n", false, false},
+    // Arrays of arrays, which GLSL has from 4.30.
+    {"a patch's points with an array each, written", kTcs, kPatchOut, true, true},
+    {"  and read", kTes, kPatchIn, true, true},
+    {"#version behind comments, the other way to write one", kVs,
+     "// a[1][2]\n/* #version 430 */\n  # version 410 core\nvoid main() { vec4[2] a[3]; a[2][1] = vec4(1.0); gl_Position = a[2][1]; }\n",
+     true, true},
+    {"both changes in one source", kVs,
+     "#version 410\nout vec4 v = vec4(0.5);\nvoid main() { float a[2][2]; a[1][0] = v.x; gl_Position = vec4(a[1][0]); }\n", true, true},
+    {"no array of arrays", kVs, "#version 410\nvoid main() { float a[2]; a[1] = 1.0; /* b[1][2] */ gl_Position = vec4(a[1]); }\n",
+     false, true},
+    {"a source that asks by itself", kVs,
+     "#version 410\n#extension GL_ARB_arrays_of_arrays : require\nvoid main() { float a[2][2]; a[1][1] = 1.0; gl_Position = vec4(a[1][1]); }\n",
+     false, true},
+    {"a version that has them", kVs, "#version 430\nvoid main() { float a[2][2]; a[1][1] = 1.0; gl_Position = vec4(a[1][1]); }\n",
+     false, true},
+    {"no #version", kVs, "void main() { mat4 m[2]; m[1][0] = vec4(1.0); gl_Position = m[1][0]; }\n", false, true},
 };
+
+// What gl_entry.cpp gives Mesa; empty: the source as it is.
+std::string for_mesa(std::string_view source) {
+    const std::string set = outputs_set_in_main(source);
+    std::string nested = arrays_of_arrays_allowed(set.empty() ? source : std::string_view(set));
+    return nested.empty() ? set : nested;
+}
+
+// A patch drawn through the two shaders above: the whole surface must have the colour that comes out of the last array.
+void check_patch(const Egl& e) {
+    GLuint (*create)(GLenum), (*create_program)();
+    void (*source)(GLuint, GLsizei, const char* const*, const GLint*);
+    void (*compile)(GLuint), (*attach)(GLuint, GLuint), (*link)(GLuint), (*use)(GLuint), (*bind_vao)(GLuint);
+    void (*program_iv)(GLuint, GLenum, GLint*), (*patch)(GLenum, GLint), (*draw)(GLenum, GLint, GLsizei);
+    void (*gen_vaos)(GLsizei, GLuint*), (*viewport)(GLint, GLint, GLsizei, GLsizei);
+    get(e, create, "glCreateShader");
+    get(e, create_program, "glCreateProgram");
+    get(e, source, "glShaderSource");
+    get(e, compile, "glCompileShader");
+    get(e, attach, "glAttachShader");
+    get(e, link, "glLinkProgram");
+    get(e, use, "glUseProgram");
+    get(e, program_iv, "glGetProgramiv");
+    get(e, patch, "glPatchParameteri");
+    get(e, draw, "glDrawArrays");
+    get(e, gen_vaos, "glGenVertexArrays");
+    get(e, bind_vao, "glBindVertexArray");
+    get(e, viewport, "glViewport");
+    const auto drawn = [&](bool changed) {
+        const GLuint program = create_program();
+        for (const auto& [stage, text] : {std::pair{kVs, kPatchPoints}, std::pair{kTcs, kPatchOut}, std::pair{kTes, kPatchIn},
+                                          std::pair{kFs, kPatchColor}}) {
+            const std::string ours = changed ? for_mesa(text) : std::string();
+            const char* const s = ours.empty() ? text : ours.c_str();
+            const GLuint shader = create(stage);
+            source(shader, 1, &s, nullptr);
+            compile(shader);
+            attach(program, shader);
+        }
+        link(program);
+        GLint ok = 0;
+        program_iv(program, 0x8B82, &ok);
+        if (!ok) return false;
+        GLuint vao = 0;
+        gen_vaos(1, &vao);
+        bind_vao(vao);
+        use(program);
+        viewport(0, 0, 16, 16);
+        ClearColor(0, 0, 0, 1);
+        Clear(GL_COLOR_BUFFER_BIT);
+        patch(0x8E72, 3);
+        draw(0x000E, 0, 3);
+        uint8_t px[16 * 16 * 4] = {};
+        e.ReadPixels(0, 0, 16, 16, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        for (int i = 0; i < 16 * 16; ++i) {
+            if (px[i * 4] != 51 || px[i * 4 + 1] != 102 || px[i * 4 + 2] != 204) return false;
+        }
+        return e.GlGetError() == 0;
+    };
+    check(!drawn(false), "a tessellated body whose shaders are left as they are is not drawn");
+    check(drawn(true), "  it is with the extension asked for");
+}
 
 void check_sources(const Egl& e, EGLConfig cfg) {
     std::printf("--- GLSL only Apple's compiler takes\n");
@@ -543,13 +714,14 @@ void check_sources(const Egl& e, EGLConfig cfg) {
     };
     for (const SourceCase& c : kSources) {
         char said[400];
-        const std::string ours = outputs_set_in_main(c.text);
+        const std::string ours = for_mesa(c.text);
         check(ours.empty() != c.changed, c.what);
         if (c.changed) check(!compiles(c.stage, c.text, said), "  Mesa refuses it as it is");
         const bool ok = compiles(c.stage, ours.empty() ? c.text : ours.c_str(), said);
         check(ok == c.compiles, c.compiles ? "  it compiles" : "  it keeps Mesa's message");
         if (ok != c.compiles) std::printf("%s\n%s\n", said, ours.c_str());
     }
+    check_patch(e);
     e.MakeCurrent(e.dpy, nullptr, nullptr, nullptr);
     e.DestroyContext(e.dpy, ctx);
 }
@@ -576,6 +748,9 @@ int main() {
     std::printf("--- framebuffer 0 with 4 samples a pixel\n");
     run(e, choose_config(&e, false, 24, 8, 4), false, 1280, 720);
     run(e, choose_config(&e, true, 24, 0, 4), true, 1366, 771);
+    check_stretch(e, opaque, false, 1024, 768, 1920, 1080);
+    check_stretch(e, with_alpha, false, 2560, 1440, 1366, 771);
+    check_stretch(e, choose_config(&e, false, 24, 8, 4), true, 1024, 768, 1920, 1080);
     check_sources(e, opaque);
     const SelfTest self = run_self_test(&e);
     std::printf("--- self-test: %s\n", self.text.c_str());

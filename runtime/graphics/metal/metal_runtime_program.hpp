@@ -20,6 +20,9 @@ void keep_honest_nan();
 // frames when it hears that an earlier one was shown: a frame rate limit is held where the pictures go out and not in
 // nextDrawable, and the presented handlers run after the present (limit_at_present). Before the program starts.
 void present_from_own_thread(bool on);
+// The device has the counter set of timestamps, sampled at the start and the end of an encoder
+// (metal_runtime_counters.inl). Before the program starts.
+void offer_gpu_counters(bool on);
 // After offer_metal4: MetalFX's spatial scaler works with the program's Metal 4 command buffers, and the device makes the
 // MTL4Compiler such a scaler is asked for with. That compiler is good for nothing else, so the program must not build its
 // pipelines through one (metal_runtime_mtl4.inl). The frame interpolator goes on saying no.

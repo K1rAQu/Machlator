@@ -79,6 +79,8 @@ constexpr GLenum GL_DRAW_FRAMEBUFFER = 0x8CA9;
 constexpr GLenum GL_READ_FRAMEBUFFER_BINDING = 0x8CAA;
 constexpr GLenum GL_DRAW_FRAMEBUFFER_BINDING = 0x8CA6;
 constexpr GLenum GL_COLOR_ATTACHMENT0 = 0x8CE0;
+constexpr GLenum GL_RENDERBUFFER = 0x8D41;
+constexpr GLenum GL_RENDERBUFFER_BINDING = 0x8CA7;
 constexpr GLenum GL_FRAMEBUFFER_COMPLETE = 0x8CD5;
 constexpr GLenum GL_READ_BUFFER = 0x0C02;
 constexpr GLenum GL_BACK = 0x0405;
@@ -89,6 +91,7 @@ constexpr GLenum GL_FRAMEBUFFER_SRGB = 0x8DB9;
 constexpr GLenum GL_RASTERIZER_DISCARD = 0x8C89;
 constexpr GLbitfield GL_COLOR_BUFFER_BIT = 0x4000;
 constexpr GLenum GL_NEAREST = 0x2600;
+constexpr GLenum GL_LINEAR = 0x2601;
 constexpr GLenum GL_VENDOR = 0x1F00;
 constexpr GLenum GL_RENDERER = 0x1F01;
 constexpr GLenum GL_VERSION = 0x1F02;
@@ -169,6 +172,12 @@ struct Egl {
     void (*Flush)() = nullptr;
     const uint8_t* (*GetString)(GLenum) = nullptr;
     const uint8_t* (*GetStringi)(GLenum, GLuint) = nullptr;  // nullptr: a host GL before 3.0
+    // A frame of another size than the view's (stretch_frame).
+    void (*GenRenderbuffers)(GLsizei, GLuint*) = nullptr;
+    void (*DeleteRenderbuffers)(GLsizei, const GLuint*) = nullptr;
+    void (*BindRenderbuffer)(GLenum, GLuint) = nullptr;
+    void (*RenderbufferStorage)(GLenum, GLenum, GLsizei, GLsizei) = nullptr;
+    void (*FramebufferRenderbuffer)(GLenum, GLenum, GLenum, GLuint) = nullptr;
     // Frames without dma-bufs (gl_frames.hpp): nullptr where the host GL has none.
     GLenum (*GlGetError)() = nullptr;
     void (*TexParameteri)(GLenum, GLenum, GLint) = nullptr;
@@ -249,5 +258,15 @@ const Egl* egl();
 // The profile of the calling thread's current context.
 enum class CurrentProfile { kNone, kLegacy, kCore };
 CurrentProfile current_profile();
+
+// A program's context on two threads is two contexts here (change_current), each with a framebuffer binding of its own, while the
+// program has one: what it has bound on one thread is bound on the other too. follow_framebuffer: this thread's context takes
+// the binding, if another one has the program's last. The others: the program has bound or deleted framebuffer objects.
+void follow_framebuffer() noexcept;
+void framebuffer_bound(GLenum target, GLuint name) noexcept;
+void framebuffers_deleted(GLsizei n, const GLuint* names) noexcept;
+
+// The program has set the part of the framebuffer it draws into: how much of framebuffer 0 its frames fill (fit_to_picture).
+void viewport_set(GLint x, GLint y, GLsizei width, GLsizei height) noexcept;
 
 }  // namespace machlator::gfx::gl

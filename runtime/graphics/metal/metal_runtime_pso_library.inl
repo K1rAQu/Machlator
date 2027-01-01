@@ -939,9 +939,9 @@ VkPipeline compile_tess_pipeline(MlrMTLFunction* tes_fn, MlrMTLFunction* fs_fn, 
             static std::atomic<uint32_t> s_log{0};
             if (s_log.fetch_add(1, std::memory_order_relaxed) < 20) {
                 MLR_LOGI(kTag, "Tessellation PSO: tes=%s fs=%s domain=%s cps=%u partition=%u winding=%u step=%u "
-                         "maxFactor=%u fields=0x%x", fn_name_or(tes_fn, "none"), fn_name_or(fs_fn, "none"),
+                         "maxFactor=%u fields=0x%x patch attributes=%zu", fn_name_or(tes_fn, "none"), fn_name_or(fs_fn, "none"),
                          cfg.domain == 2 ? "quad" : "triangle", cfg.cps, cfg.partition, cfg.winding, cfg.factor_step,
-                         cfg.max_factor, cfg.input_mask);
+                         cfg.max_factor, cfg.input_mask, cfg.patch ? cfg.patch->size() : size_t{0});
             }
         }
     } else {
@@ -1604,7 +1604,8 @@ void* dev_new_render_pso(MlrMTLDevice*, objc::SEL, MlrMTLRenderPipelineDescripto
     pso->rasterization_enabled = desc->rasterization_enabled;
     pso->render_pass = compat_render_pass(sig);  // shared, owned by the compat cache
     pso->pipeline_layout = fetch ? g_fetch_pipeline_layout : g_shared_pipeline_layout;
-    pso->vertex_input = build_vertex_input(desc->vertex_desc, pso->vertex_fn);
+    const uint32_t of_patch = patch_attribute_mask(desc->vertex_desc, pso->vertex_fn);
+    pso->vertex_input = build_vertex_input(desc->vertex_desc, pso->vertex_fn, of_patch);
     if (pso->vertex_fn && pso->vertex_fn->isa == g_cls_function && pso->vertex_fn->tess_domain != 0) {
         TessPipelineConfig& c = pso->tess_cfg;
         pso->tess = true;
@@ -1617,6 +1618,7 @@ void* dev_new_render_pso(MlrMTLDevice*, objc::SEL, MlrMTLRenderPipelineDescripto
         c.input_mask = pso->vertex_fn->vertex_input_mask;
         c.int_mask = pso->vertex_fn->vertex_input_int_mask;
         c.sint_mask = pso->vertex_fn->vertex_input_sint_mask;
+        c.patch = patch_attributes(desc->vertex_desc, pso->vertex_fn, of_patch);
         pso->tess_cp_index_type = static_cast<uint32_t>(desc->tess_cp_index_type);
         if (desc->tess_factor_format != 0 || desc->tess_factor_scale || desc->tess_partition > 3) {
             MLR_LOGW(kTag, "Tessellation PSO %s: factorFormat=%llu scaleEnabled=%d partition=%llu not handled "
@@ -2161,6 +2163,11 @@ VkPipeline compute_variant(MlrMTLComputePipelineState* pso, MTLSize tg, bool* le
     return pipe;
 }
 
+bool group_fits(const GroupSize& s) {
+    const ComputeLimits& lim = compute_limits();
+    return s.x <= lim.max_size[0] && s.y <= lim.max_size[1] && s.z <= lim.max_size[2] && s.x * s.y * s.z <= lim.max_invocations;
+}
+
 // On a background thread: builds the pipeline of a kernel no earlier run has dispatched, when its shader tells the size of its
 // thread group. The first dispatch then finds it, or waits for what is left of the compile.
 void precompute_told_variant(MlrMTLComputePipelineState* pso) {
@@ -2184,8 +2191,7 @@ void precompute_told_variant(MlrMTLComputePipelineState* pso) {
     if (c == 0) return;
     pso->group_class.store(c, std::memory_order_relaxed);
     const GroupSize s = g_group_sizes.likely(c);
-    const ComputeLimits& lim = compute_limits();
-    if (!s || s.x > lim.max_size[0] || s.y > lim.max_size[1] || s.z > lim.max_size[2] || s.x * s.y * s.z > lim.max_invocations) return;
+    if (!s || !group_fits(s)) return;
     static std::atomic<uint32_t> s_log{0};
     if (s_log.fetch_add(1, std::memory_order_relaxed) < 8) {
         if (said) {
@@ -2262,8 +2268,17 @@ void* dev_new_compute_pso_ex(MlrMTLDevice* dev, MlrMTLFunction* fn, void** error
         }
         // Not for an effect the game goes on without: Path of Exile 2 makes 1200 - 1600 kernels in a run and dispatches 150. Its
         // others are built before the next start (particles::find_in_library).
-        if (sizes.empty() && !stage_in && !only_drawn() && !may_go_without(fn) && g_group_sizes.worth_asking()) {
-            bg_submit(pso, BgRank::kAhead, [pso] { precompute_told_variant(pso); });
+        if (sizes.empty() && !stage_in && !only_drawn() && !may_go_without(fn)) {
+            if (const GroupSize named = g_group_sizes.named(fn->meta.name, fn_words(fn)); named && group_fits(named)) {
+                bg_submit(pso, BgRank::kAhead, [pso, named] { compute_variant(pso, MTLSize{named.x, named.y, named.z}); });
+                static std::atomic<uint32_t> s_named{0};
+                if (const uint32_t n = s_named.fetch_add(1, std::memory_order_relaxed) + 1; n <= 4 || n % 100 == 0) {
+                    MLR_LOGI(kTag, "Compute PSO %s (%zu words): queued to be built ahead of its first dispatch for %ux%ux%u, the "
+                             "size the program's own table gives it (#%u)", fn_tag(fn), fn_words(fn), named.x, named.y, named.z, n);
+                }
+            } else if (g_group_sizes.worth_asking()) {
+                bg_submit(pso, BgRank::kAhead, [pso] { precompute_told_variant(pso); });
+            }
         }
         if (sizes.size() > 4) sizes.resize(4);
         for (const auto& tg : sizes) {

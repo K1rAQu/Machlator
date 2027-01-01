@@ -553,7 +553,7 @@ static void stops(int n_stops)
     pthread_create(&t[1], 0, code_maker, 0);
     pthread_create(&t[2], 0, code_maker, 0);
     while (!g_ready) usleep(100);
-    int stopped = 0, kept = 0, ran = 0;
+    int stopped = 0, kept = 0, ran = 0, quiet = 0;
     for (int i = 0; i < n_stops; i++) {
         uint64_t s[21];  // rax rbx rcx rdx rdi rsi rbp rsp r8 ... r15 rip rflags cs fs gs
         uint32_t n = 42;
@@ -561,6 +561,8 @@ static void stops(int n_stops)
         for (int k = 0; k < 3; k++) stopped += thread_suspend(at[k] = pthread_mach_thread_np(t[k])) == 0;
         kept += thread_get_state(at[0], 4, (uint32_t*)s, &n) == 0 && s[12] == 0x111 && s[13] == 0x222 && s[14] == 0x333 &&
                 s[15] == 0x444 && s[1] == 0x555;
+        uint32_t none[6] = {9, 9, 9, 9, 9, 9}, six = 6;  // x86_EXCEPTION_STATE: a crash reporter asks it of every thread
+        quiet += thread_get_state(at[0], 9, none, &six) == 0 && six == 6 && none[0] == 6 && none[1] == 4 && !none[2] && !none[4];
         ran += new_code(5) == 5;
         for (int k = 0; k < 3; k++) thread_resume(at[k]);
     }
@@ -572,6 +574,7 @@ static void stops(int n_stops)
     }
     check(stopped == 3 * n_stops && ran == n_stops && !bad, "new code while other threads are stopped");
     check(kept == n_stops, "the registers of a stopped thread");
+    check(quiet == n_stops, "no exception of a stopped thread");
     if (kept != n_stops) printf("%d of %d\n", kept, n_stops);
 }
 

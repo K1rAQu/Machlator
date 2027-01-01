@@ -39,7 +39,7 @@ class StoreTab(
     private val openSteamSettings: () -> Unit,
 ) {
     /** A game of an account's list. [state]: null for a game that is not one for the Mac. */
-    private class Entry(val id: String, val name: String, val state: StoreListing.State?, val declaredArm: Boolean, val wrapper: () -> String?,
+    private class Entry(val id: String, val name: String, val state: StoreListing.State?, val code: StoreListing.Code?, val declaredArm: Boolean, val wrapper: () -> String?,
                         val notes: () -> String, val pictures: () -> List<String>, val sub: () -> String,
                         val install: () -> Unit, /** What can be done with the installed game, null = nothing. */ val manage: () -> (() -> Unit)?)
 
@@ -72,7 +72,7 @@ class StoreTab(
         override fun refresh() = SteamStore.refresh(activity)
         override fun signOut() = SteamStore.signOut(activity)
         override fun games() = SteamStore.games.map { g ->
-            Entry(g.appId.toString(), g.name, SteamStore.stateOf(g), SteamStore.declaredArm(g), { SteamStore.wrapperOf(g) }, { SteamStore.notesOf(g) },
+            Entry(g.appId.toString(), g.name, SteamStore.stateOf(g), SteamStore.codeOf(g), SteamStore.declaredArm(g), { SteamStore.wrapperOf(g) }, { SteamStore.notesOf(g) },
                 { listOfNotNull(Covers.steamTall(g.appId.toString()), g.pictureUrl) },
                 {
                     val addOns = SteamStore.addOnsOf(g).size
@@ -96,7 +96,7 @@ class StoreTab(
         override fun refresh() = GogStore.refresh(activity)
         override fun signOut() { GogStore.signOut(activity); forgetPages() }
         override fun games() = GogStore.games.map { g ->
-            Entry(g.id, g.title, GogStore.stateOf(g), false, { GogStore.wrapperOf(g) }, { GogStore.notesOf(g) }, { listOfNotNull(g.pictureUrl) }, { "" },
+            Entry(g.id, g.title, GogStore.stateOf(g), GogStore.codeOf(g), false, { GogStore.wrapperOf(g) }, { GogStore.notesOf(g) }, { listOfNotNull(g.pictureUrl) }, { "" },
                 install = { askInstallGog(g, null) }, manage = { { repairGog(g) } })
         }
     }
@@ -114,7 +114,7 @@ class StoreTab(
         override fun refresh() = EpicStore.refresh(activity)
         override fun signOut() { EpicStore.signOut(activity); forgetPages() }
         override fun games() = EpicStore.games.map { g ->
-            Entry(g.appName, g.title, EpicStore.stateOf(g), false, { EpicStore.wrapperOf(g) }, { epicNotes(EpicStore.notesOf(g)) }, { g.pictureUrls }, { "" },
+            Entry(g.appName, g.title, EpicStore.stateOf(g), EpicStore.codeOf(g), false, { EpicStore.wrapperOf(g) }, { epicNotes(EpicStore.notesOf(g)) }, { g.pictureUrls }, { "" },
                 install = { askInstallEpic(g, null) }, manage = { null })
         }
     }
@@ -484,7 +484,7 @@ class StoreTab(
         val lines = picked.map { Line(it, it.state!!, StoreJob.find(s.key, it.id) != null, StoreInstalls.isInstalled(installed, s.key, it.id, folders.getValue(it.id))) }
         val now = buildString {
             append(s.key).append(all).append(hidden).append(preparing).append(s.checking && lines.isEmpty()).append(if (lines.isEmpty()) query else "")
-            for (l in lines) append('\n').append(l.game.id).append(l.game.name).append(l.state).append(l.mine).append(l.here).append(if (l.state == StoreListing.State.CHECKING) s.checking else "")
+            for (l in lines) append('\n').append(l.game.id).append(l.game.name).append(l.state).append(l.game.code).append(l.mine).append(l.here).append(if (l.state == StoreListing.State.CHECKING) s.checking else "")
         }
         if (now == rowsShown) return
         rowsShown = now
@@ -590,7 +590,14 @@ class StoreTab(
             maxLines = 2
             ellipsize = android.text.TextUtils.TruncateAt.END
         })
-        g.sub().let { if (it.isNotEmpty()) texts.addView(ui.body(it, Ui.MUTED, 12.5f).apply { setPadding(0, dp(1), 0, 0) }) }
+        val sub = g.sub()
+        if (g.code != null || sub.isNotEmpty()) texts.addView(LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(3), 0, 0)
+            g.code?.let { addView(ui.codeMark(it).apply { if (hopeless) alpha = 0.6f }, LinearLayout.LayoutParams(wrap, wrap).apply { rightMargin = dp(8) }) }
+            if (sub.isNotEmpty()) addView(ui.body(sub, Ui.MUTED, 12.5f))
+        })
         // What the title of a part says is not said under every game of it.
         val said = if (l.state == StoreListing.State.TRANSLATED || l.state == StoreListing.State.TRANSLATED_32) StoreListing.State.ARM else l.state
         for ((text, color) in marksOf(said, s.name, g.wrapper(), g.notes(), s.checking))

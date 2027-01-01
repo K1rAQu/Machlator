@@ -427,7 +427,7 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
         double rest = secs * 1000.0 / per_frame - works;
         std::string what;
         static constexpr const char* kKind[darwin::kWaitKinds] = {"semaphores", "condition variables", "sleeps by the clock", "run loop",
-                                                                  "showing the picture"};
+                                                                  "showing the picture", "system locks"};
         for (size_t k = 0; k < darwin::kWaitKinds; ++k) {
             if (!t.count[k]) continue;
             const double ms = static_cast<double>(t.ns[k]) * 1e-6 / per_frame;

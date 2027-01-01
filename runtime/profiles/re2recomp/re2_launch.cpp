@@ -1,6 +1,7 @@
 #include "re2_launch.hpp"
 
 #include <fstream>
+#include <sstream>
 
 namespace machlator::profiles::re2recomp {
 namespace {
@@ -61,6 +62,22 @@ LaunchPlan plan_launch(const std::string& contents, const std::string& home,
     if (is_file(shaders + "/game.metallib")) set("MD_STAGE_LIBRARY", shaders);
     plan.ok = true;
     return plan;
+}
+
+std::vector<KernelGroup> kernel_groups(const std::string& index_file) {
+    std::vector<KernelGroup> out;
+    std::ifstream file(index_file, std::ios::binary);
+    for (std::string line; std::getline(file, line);) {
+        std::istringstream words(line);
+        std::string name;
+        uint32_t stage = 0, flag[2] = {};
+        KernelGroup k;
+        if (!(words >> name >> stage >> flag[0] >> flag[1] >> k.x >> k.y >> k.z) || stage != 6) continue;  // 6: a compute shader
+        if (k.x == 0 || k.y == 0 || k.z == 0 || k.x > 1024 || k.y > 1024 || k.z > 1024 || k.x * k.y * k.z > 1024) continue;
+        k.function = name + "::main0";
+        out.push_back(std::move(k));
+    }
+    return out;
 }
 
 }  // namespace machlator::profiles::re2recomp

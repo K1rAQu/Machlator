@@ -317,6 +317,7 @@ void cb_number_locked(MlrMTLCommandBuffer* cb) MLR_REQUIRES(g_submit_mtx) {
     ev_order::on_commit(cb, cb->submit_seq);
     cb->submit_ns = mono_now_ns();
     mirrors::on_commit(cb, cb->submit_seq);
+    counters::on_commit(cb, cb->submit_seq);
     host_read_on_commit(cb);  // its copies for the CPU now carry this number (getBytes: waits for it)
     surface_pictures::numbered(cb);
     low_latency::note_commit(cb->submit_seq, cb->submit_ns, cb->pending_present != nullptr);

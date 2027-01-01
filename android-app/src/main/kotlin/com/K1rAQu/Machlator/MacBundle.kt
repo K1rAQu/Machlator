@@ -461,6 +461,10 @@ object MachO {
      * given to the program from outside (Metro 2033 Redux from Steam: it crashed at its first instruction). Such bytes look
      * like noise, 7.5 bits of each 8 and more; the code of 67 programs and libraries of games has 6.8 at the most. Read
      * where the program begins and in the middle, both must be so: a program that opens itself begins with plain code.
+     *
+     * The same protection hides 32-bit code so that it does not look like noise (Metro: Last Light, 2027-01-01: crashed in its
+     * first initializer). What it leaves in both is a table of names, __LINKEDIT, that may be run as code; no linker makes one,
+     * and none of 30 other programs has it. Such a program is closed if the first function macOS would call is no code.
      */
     fun isEncrypted(file: File): Boolean = try {
         RandomAccessFile(file, "r").use { f ->
@@ -475,7 +479,10 @@ object MachO {
             var entry = -1L
             var text = -1L
             var textSize = 0L
-            var toFile = 0L  // from the address of 32-bit code to its place in the file
+            var toFile = 0L  // from the address of code to its place in the file
+            var runsNames = false
+            var initializers = -1L
+            val pointer = if (le(h, 0) == MAGIC[1]) 4 else 8
             var o = 0
             while (o + 8 <= size) {
                 val len = le(c, o + 4)
@@ -483,29 +490,68 @@ object MachO {
                 when (le(c, o)) {
                     LC_MAIN -> if (len >= 24) entry = le(c, o + 8).toLong() and 0xFFFFFFFFL
                     LC_UNIXTHREAD -> if (len >= 60 && le(c, o + 8) == 1) entry = (le(c, o + 56).toLong() and 0xFFFFFFFFL) + toFile
-                    LC_SEGMENT -> if (len >= 56) for (i in 0 until le(c, o + 48)) {
+                    LC_SEGMENT -> if (len >= 56) for (i in 0 until le(c, o + 48).also { runsNames = runsNames || namesRun(c, o, 44) }) {
                         val s = o + 56 + i * 68
                         if (s + 68 > o + len) break
-                        if (String(c, s, 16, Charsets.ISO_8859_1).trimEnd('\u0000') != "__text") continue
+                        val name = String(c, s, 16, Charsets.ISO_8859_1).trimEnd('\u0000')
+                        if (name == "__mod_init_func") initializers = le(c, s + 40).toLong() and 0xFFFFFFFFL
+                        if (name != "__text") continue
                         textSize = le(c, s + 36).toLong() and 0xFFFFFFFFL
                         text = le(c, s + 40).toLong() and 0xFFFFFFFFL
                         toFile = text - (le(c, s + 32).toLong() and 0xFFFFFFFFL)
                     }
-                    LC_SEGMENT_64 -> if (len >= 72) for (i in 0 until le(c, o + 64)) {
+                    LC_SEGMENT_64 -> if (len >= 72) for (i in 0 until le(c, o + 64).also { runsNames = runsNames || namesRun(c, o, 60) }) {
                         val s = o + 72 + i * 80
                         if (s + 80 > o + len) break
-                        if (String(c, s, 16, Charsets.ISO_8859_1).trimEnd('\u0000') != "__text") continue
+                        val name = String(c, s, 16, Charsets.ISO_8859_1).trimEnd('\u0000')
+                        if (name == "__mod_init_func") initializers = le(c, s + 48).toLong() and 0xFFFFFFFFL
+                        if (name != "__text") continue
                         textSize = (le(c, s + 40).toLong() and 0xFFFFFFFFL) or (le(c, s + 44).toLong() shl 32)
                         text = le(c, s + 48).toLong() and 0xFFFFFFFFL
+                        toFile = text - ((le(c, s + 32).toLong() and 0xFFFFFFFFL) or (le(c, s + 36).toLong() shl 32))
                     }
                 }
                 o += len
             }
             if (text < 0 || textSize < (1L shl 20) || entry !in text until text + textSize) return false
+            if (runsNames && le(h, 4) != CPU_ARM64) {
+                var first = entry
+                if (initializers > 0) {
+                    val p = ByteArray(8)
+                    f.seek(at + initializers)
+                    f.readFully(p, 0, pointer)
+                    val to = (le(p, 0).toLong() and 0xFFFFFFFFL) or (le(p, 4).toLong() shl 32)
+                    if (to + toFile in text until text + textSize) first = to + toFile
+                }
+                if (!beginsAsCode(f, at + first)) return true
+            }
             noise(f, at + minOf(entry, text + textSize - NOISE_SAMPLE)) && noise(f, at + text + textSize / 2)
         }
     } catch (_: Exception) {
         false
+    }
+
+    /** Whether the segment described at [o] is __LINKEDIT and may be run; its first protection is at [prot]. */
+    private fun namesRun(c: ByteArray, o: Int, prot: Int): Boolean =
+        String(c, o + 8, 16, Charsets.ISO_8859_1).trimEnd('\u0000') == "__LINKEDIT" && (c[o + prot].toInt() and 4) != 0
+
+    /** Whether an Intel function can begin at [at]: with what a compiler puts first, a register kept or room made for variables. */
+    private fun beginsAsCode(f: RandomAccessFile, at: Long): Boolean {
+        val b = ByteArray(4)
+        f.seek(at)
+        f.readFully(b)
+        fun v(i: Int) = b[i].toInt() and 0xFF
+        return when (v(0)) {
+            0x55 -> v(1) == 0x89 || v(1) == 0x8B || v(1) == 0x48 || v(1) in 0x50..0x57 || v(1) == 0x41 || v(1) == 0x31 || v(1) == 0x83
+            0x6A -> v(1) == 0
+            in 0x50..0x57 -> v(1) in 0x50..0x57 || v(1) == 0x83 || v(1) == 0x81 || v(1) == 0x48 || v(1) == 0xE8
+            0x41 -> v(1) in 0x50..0x57
+            0x48 -> v(1) == 0x83 || v(1) == 0x81 || v(1) == 0x8D || v(1) == 0x8B || v(1) == 0x89
+            0x83, 0x81 -> v(1) == 0xEC
+            0x31 -> v(1) == 0xED || v(1) == 0xC0
+            0xE8, 0xE9 -> v(3) == 0 || v(3) == 0xFF || v(3) < 0x10
+            else -> false
+        }
     }
 
     private const val LC_SEGMENT = 1

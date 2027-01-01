@@ -19,6 +19,23 @@
 
 namespace machlator::gfx::metal {
 
+// MLR_MENDS_BEGIN
+// An attribute of the whole patch (step function PerPatch): the control stage reads it from the vertex stage's buffer, at
+// (patchStart + PrimitiveId) * stride + offset, and hands it on as a per-patch output. Vulkan's vertex input has no such step.
+// The buffers' addresses come from the StageArgs table, slots 0..7 too, which shaders take from the push constants.
+struct TessPatchAttribute {
+    uint8_t location = 0;
+    uint8_t buffer = 0;      // [[buffer]] slot of the vertex stage, 0..30
+    uint8_t components = 0;  // of the format; 0 = the vertex descriptor does not describe it: zeros
+    uint8_t kind = 0;        // the format's encoding, as metal_shaders.hpp kStageInSpecBase has it: 0..2 32-bit float / uint /
+                             // sint, 3..6 8-bit unorm / snorm / uint / sint, 7..11 16-bit unorm / snorm / uint / sint / half
+    uint8_t packed = 0;      // kStageInPackedShift: 1 unsigned 10-10-10-2, 2 signed 10-10-10-2, 3 BGRA
+    bool constant = false;   // step function Constant: every patch reads the first element
+    uint32_t offset = 0, stride = 0;
+};
+using TessPatchAttributes = std::vector<TessPatchAttribute>;
+
+// MLR_MENDS_END
 struct TessPipelineConfig {
     uint32_t domain = 1;       // 1 = triangle, 2 = quad
     uint32_t cps = 3;          // control points per patch
@@ -29,6 +46,9 @@ struct TessPipelineConfig {
     uint32_t input_mask = 0;   // control-point field Locations (MlrMTLFunction::vertex_input_mask of the TES)
     uint32_t int_mask = 0;     // ... integer fields
     uint32_t sint_mask = 0;    // ... signed integer fields
+    // MLR_MENDS_BEGIN
+    const TessPatchAttributes* patch = nullptr;  // null: none. Their Locations are in the three masks; lives as long as the process
+    // MLR_MENDS_END
 };
 
 // The factor buffer of a drawPatches: the vertex stage's StageArgs at kTessParamsOffset (its grid_size words,

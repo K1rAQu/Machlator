@@ -167,7 +167,7 @@
     <string name="intel32_store_mark">32-bit, for old Intel Macs: the code is translated, experimental</string>
     <string name="intel32_switch">32-bit games (experimental)</string>
     <string name="intel32_switch_note">Also shows and starts old games that have only 32-bit code for Intel Macs. New Macs do not run them either. This support is new: many of them will not start yet.</string>
-    <string name="intel32_verdict">32-bit, experimental</string>
+    <string name="code_native">Native</string>
     <string name="list_part_intel32">32-bit, for old Intel Macs, experimental</string>
     <string name="store_program_32_bit_off">Checked just now: the store\'s file %1$s is an old 32-bit program (%2$s). Such games are switched off: Settings → Games for Intel Macs → 32-bit games.</string>
     <string name="switch_x86_32_log">Writes into the log which functions of macOS a 32-bit game asks for and what it does not get. For a game that does not start.</string>
@@ -202,7 +202,6 @@
     <string name="intel_task_system">System functions</string>
     <string name="intel_task_unpacking">Unpacking data</string>
     <string name="intel_task_vectors">Vectors and matrices</string>
-    <string name="intel_verdict">Intel, experimental</string>
     <string name="nfru_files_are_in_components">Install the NFRU files in Components</string>
     <string name="nfru_in_short">NFRU (a test): like FSR 3.1, but Arm\'s small neural network on the phone\'s NPU puts the frame together. Needs the MetalFX upscaler in the game, and the network and the NPU files in Components.</string>
     <string name="nfru_needs_its_files">NFRU needs its network and the NPU files, installed in the launcher (Components) before the game starts</string>

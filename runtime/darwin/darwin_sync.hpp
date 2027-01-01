@@ -39,6 +39,7 @@ void set_wake_chain(bool on);
 namespace detail {
 extern std::atomic<bool> g_legacy_sync;
 extern std::atomic<void (*)() noexcept> g_before_sleep;
+extern std::atomic<void (*)() noexcept> g_if_wanted;
 extern std::atomic<bool> g_keeps;
 }  // namespace detail
 
@@ -57,12 +58,20 @@ inline bool keeps_something() noexcept { return detail::g_keeps.load(std::memory
 inline void let_go() noexcept {
     if (keeps_something()) before_sleep();
 }
+// A thread that waits by asking again and again neither sleeps nor stands in line: it takes a free lock, looks and gives it back
+// (Shadow of Mordor's RenderThread waits so for a thread that waits for its context). The calls that return at once ask this
+// first: what the thread keeps is given up if another one waits for it by now (gfx::gl::if_wanted).
+inline void set_if_wanted(void (*fn)() noexcept) { detail::g_if_wanted.store(fn, std::memory_order_release); }
+inline void let_go_if_wanted() noexcept {
+    if (!keeps_something()) return;
+    if (auto* const fn = detail::g_if_wanted.load(std::memory_order_acquire)) fn();
+}
 
 // --- What each thread waits for, for the log ("Thread waits"; performance diagnostics alone) ---------------------------
 // A frame of a program for Intel is often long while no thread of it is busy: each waits for another. The kernel says how
 // long a thread slept, these say for what, and for semaphores and condition variables which thread ended the wait.
-enum class WaitFor : uint8_t { kSemaphore, kCondition, kTime, kRunLoop, kPicture };
-inline constexpr size_t kWaitKinds = 5;
+enum class WaitFor : uint8_t { kSemaphore, kCondition, kTime, kRunLoop, kPicture, kLock };
+inline constexpr size_t kWaitKinds = 6;
 struct ThreadWaits {
     struct By {
         int tid = 0;
@@ -269,6 +278,9 @@ struct SyncStats {
     uint64_t lock_contended = 0;   // os_unfair_lock acquisitions that missed the first CAS
     uint64_t lock_spin_hits = 0;   // of those, acquired while spinning
     uint64_t lock_sleeps = 0;      // FUTEX_WAIT calls
+    uint64_t lock_stayed = 0;      // waits in place
+    uint64_t lock_stay_hits = 0;   // of them, those that got the lock
+    uint64_t lock_stay_ns = 0;     // the time they stood still
 };
 SyncStats sync_stats() noexcept;
 // One "Darwin sync" log line with what happened since the previous call (called with the "Darwin threads" line).
