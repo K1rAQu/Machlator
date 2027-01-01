@@ -201,11 +201,14 @@ int darwin_closedir(void* dir) { return ::closedir(static_cast<DIR*>(dir)); }
 // --- What the frameworks take from the darwin layer: a main queue, blocks -------------------------------------------
 static std::mutex g_queue_mtx;
 static std::deque<std::pair<void*, void (*)(void*)>> g_queue;
+static uint8_t g_other_queue[256];
+static void* g_last_queue = nullptr;  // where the last job was sent: both queues are run as one here
 extern "C" {
 uint8_t darwin_dispatch_main_q[256];
-void* darwin_dispatch_get_global_queue(long, unsigned long) { return darwin_dispatch_main_q; }
-void darwin_dispatch_async_f(void*, void* ctx, void (*fn)(void*)) {
+void* darwin_dispatch_get_global_queue(long, unsigned long) { return g_other_queue; }
+void darwin_dispatch_async_f(void* queue, void* ctx, void (*fn)(void*)) {
     std::lock_guard lock(g_queue_mtx);
+    g_last_queue = queue;
     g_queue.emplace_back(ctx, fn);
 }
 void darwin_main_run_loop_perform_f(void* ctx, void (*fn)(void*)) { darwin_dispatch_async_f(nullptr, ctx, fn); }
@@ -2306,6 +2309,170 @@ static void test_cloudkit() {
     CHECK_TEXT(text(constant("CloudKit", "_CKCurrentUserDefaultName")), "__defaultOwner__");
 }
 
+// Game Center with nobody signed in, App Attest on a device without it, and a payment without a store: each request is
+// answered, after the call, with an error, and nothing is said to have worked.
+static std::string g_game;
+static void* game_observer() {
+    static objc::ObjcClass* c = [] {
+        auto* k = objc::register_class("TestGameObserver", static_cast<objc::ObjcClass*>(cls("NSObject")), sizeof(objc::ObjcObject));
+        const auto add = [&](const char* sel, auto fn) { objc::register_method(k, sel, reinterpret_cast<objc::IMP>(fn)); };
+        add("matchmakerViewController:didFailWithError:", +[](void*, SEL, void*, void* e) { g_game += "match " + std::to_string(msg<int64_t>(e, "code")) + " "; });
+        add("gameCenterViewControllerDidFinish:", +[](void*, SEL, void*) { g_game += "closed "; });
+        add("paymentQueue:updatedTransactions:", +[](void*, SEL, void* q, void* list) {
+            void* t = msg(list, "objectAtIndex:", uint64_t{0});
+            g_game += std::to_string(msg<uint64_t>(list, "count")) + " payment, state " + std::to_string(msg<int64_t>(t, "transactionState")) + ", " +
+                      text(msg(msg(t, "payment"), "productIdentifier")) + ", " + text(msg(msg(t, "error"), "domain")) + " " +
+                      std::to_string(msg<int64_t>(msg(t, "error"), "code")) + " ";
+            msg<void>(q, "finishTransaction:", t);
+        });
+        return k;
+    }();
+    return objc::alloc_object(c, sizeof(objc::ObjcObject));
+}
+static void test_gamekit() {
+    const auto drain = [] {
+        if (!g_game.empty()) return "inside the call: " + std::exchange(g_game, std::string());
+        darwin_dispatch_drain_main_queue();
+        return std::exchange(g_game, std::string());
+    };
+    static const auto said = [](void* e) { return text(msg(e, "domain")) + " " + std::to_string(msg<int64_t>(e, "code")) + " "; };
+    static Block one{.invoke = reinterpret_cast<void*>(+[](void*, void* e) { g_game += said(e); })};
+    static Block two{.invoke = reinterpret_cast<void*>(+[](void*, void* a, void* e) { g_game += (a ? "something " : "nothing ") + said(e); })};
+    static Block four{.invoke = reinterpret_cast<void*>(+[](void*, void* a, void* b, int64_t n, void* e) {
+        g_game += (a || b || n ? "something " : "nothing ") + said(e);
+    })};
+    void* const h1 = &one;
+    void* const h2 = &two;
+    void* const h4 = &four;
+    void* const none = nullptr;
+    const auto make = [](const char* c) { return msg(msg(cls(c), "alloc"), "init"); };
+
+    void* player = msg(cls("GKLocalPlayer"), "localPlayer");
+    CHECK(!msg<bool>(player, "isAuthenticated"));
+    msg<void>(player, "loadPhotoForSize:withCompletionHandler:", int64_t{1}, h2);
+    CHECK_TEXT(drain(), "nothing GKErrorDomain 6 ");
+    static void* s_domain = nullptr;
+    static Block domain{.invoke = reinterpret_cast<void*>(+[](void*, void*, void* e) { s_domain = msg(e, "domain"); })};
+    msg<void>(player, "loadPhotoForSize:withCompletionHandler:", int64_t{1}, static_cast<void*>(&domain));
+    drain();
+    CHECK(s_domain && s_domain == constant("GameKit", "_GKErrorDomain"));  // a game may compare the pointers
+
+    void* id = str("board.one");
+    const int64_t held = objc::retain_count(static_cast<objc::ObjcObject*>(id));
+    void* score = msg(msg(cls("GKScore"), "alloc"), "initWithLeaderboardIdentifier:", id);
+    msg<void>(score, "setValue:", int64_t{-42});
+    msg<void>(score, "setContext:", uint64_t{7});
+    CHECK(msg<int64_t>(score, "value") == -42 && msg<uint64_t>(score, "context") == 7);
+    CHECK_TEXT(text(msg(score, "leaderboardIdentifier")), "board.one");
+    msg<void>(cls("GKScore"), "reportScores:withCompletionHandler:", none, h1);
+    CHECK_TEXT(drain(), "GKErrorDomain 6 ");
+    msg<void>(cls("GKScore"), "reportScores:withCompletionHandler:", none, none);
+    CHECK_TEXT(drain(), "");
+    msg<void>(score, "release");
+    CHECK(objc::retain_count(static_cast<objc::ObjcObject*>(id)) == held);
+
+    struct Range {
+        uint64_t location, length;
+    };
+    void* board = make("GKLeaderboard");
+    msg<void>(board, "setRange:", Range{3, 9});
+    const Range range = msg<Range>(board, "range");
+    CHECK(range.location == 3 && range.length == 9);
+    msg<void>(board, "loadScoresWithCompletionHandler:", h2);
+    msg<void>(board, "loadEntriesForPlayerScope:timeScope:range:completionHandler:", int64_t{0}, int64_t{2}, Range{1, 10}, h4);
+    msg<void>(cls("GKLeaderboard"), "loadLeaderboardsWithIDs:completionHandler:", none, h2);
+    msg<void>(cls("GKLeaderboard"), "submitScore:context:player:leaderboardIDs:completionHandler:", int64_t{5}, uint64_t{0}, player, none, h1);
+    CHECK_TEXT(drain(), "nothing GKErrorDomain 6 nothing GKErrorDomain 6 nothing GKErrorDomain 6 GKErrorDomain 6 ");
+    msg<void>(board, "release");
+
+    void* request = make("GKMatchRequest");
+    msg<void>(request, "setMinPlayers:", uint64_t{2});
+    msg<void>(request, "setMaxPlayers:", uint64_t{10});
+    msg<void>(request, "setPlayerAttributes:", uint32_t{0xffff0000u});
+    CHECK(msg<uint64_t>(request, "minPlayers") == 2 && msg<uint64_t>(request, "maxPlayers") == 10);
+    CHECK(msg<uint32_t>(request, "playerAttributes") == 0xffff0000u);
+    void* maker = msg(cls("GKMatchmaker"), "sharedMatchmaker");
+    CHECK(maker && maker == msg(cls("GKMatchmaker"), "sharedMatchmaker"));
+    msg<void>(maker, "findMatchForRequest:withCompletionHandler:", request, h2);
+    msg<void>(maker, "cancel");
+    CHECK_TEXT(drain(), "nothing GKErrorDomain 6 ");
+
+    // Its windows: shown in any of the three ways, the delegate hears the end of it once. One that is gone hears nothing.
+    void* d = game_observer();
+    void* window = msg(msg(cls("GKMatchmakerViewController"), "alloc"), "initWithMatchRequest:", request);
+    msg<void>(window, "setMatchmakerDelegate:", d);
+    CHECK(msg(window, "matchmakerDelegate") == d && msg(window, "matchRequest") == request);
+    void* plain = make("NSViewController");
+    msg<void>(plain, "presentViewControllerAsSheet:", window);
+    CHECK_TEXT(drain(), "match 6 ");
+    msg<void>(plain, "presentViewControllerAsSheet:", plain);
+    CHECK_TEXT(drain(), "");
+    CHECK(!msg<bool>(msg(cls("GKDialogController"), "sharedDialogController"), "presentViewController:", window));
+    CHECK_TEXT(drain(), "match 6 ");
+    void* dashboard = make("GKGameCenterViewController");
+    msg<void>(dashboard, "setGameCenterDelegate:", d);
+    msg<void>(dashboard, "viewWillAppear");
+    CHECK_TEXT(drain(), "closed ");
+    msg<void>(dashboard, "viewWillAppear");
+    msg<void>(d, "release");
+    CHECK_TEXT(drain(), "");
+    CHECK(msg(window, "matchmakerDelegate") == nullptr);
+    for (void* o : {window, dashboard, plain, request}) msg<void>(o, "release");
+
+    // The answer of DeviceCheck does not need the main thread.
+    void* attest = msg(cls("DCAppAttestService"), "sharedService");
+    CHECK(attest && !msg<bool>(attest, "isSupported") && !msg<bool>(msg(cls("DCDevice"), "currentDevice"), "isSupported"));
+    msg<void>(attest, "generateKeyWithCompletionHandler:", h2);
+    CHECK(g_last_queue == g_other_queue);
+    msg<void>(attest, "attestKey:clientDataHash:completionHandler:", id, none, h2);
+    CHECK_TEXT(drain(), "nothing com.apple.devicecheck.error 1 nothing com.apple.devicecheck.error 1 ");
+
+    void* queue = msg(cls("SKPaymentQueue"), "defaultQueue");
+    void* buyer = game_observer();
+    void* pay = make("SKMutablePayment");
+    msg<void>(pay, "setProductIdentifier:", id);
+    msg<void>(queue, "addTransactionObserver:", buyer);
+    {
+        objc::AutoreleasePoolScope inner;
+        msg<void>(queue, "addPayment:", pay);
+        CHECK_TEXT(drain(), "1 payment, state 2, board.one, SKErrorDomain 4 ");
+    }
+    CHECK(objc::retain_count(static_cast<objc::ObjcObject*>(pay)) == 1);  // the transaction is gone
+    msg<void>(queue, "removeTransactionObserver:", buyer);
+    msg<void>(queue, "addPayment:", pay);
+    CHECK_TEXT(drain(), "");
+    msg<void>(pay, "release");
+    msg<void>(buyer, "release");
+}
+
+// AVPlayerLayer keeps what it is told.
+static void test_player_layer() {
+    struct Rect {
+        double x, y, w, h;
+    };
+    void* layer = msg(msg(cls("AVPlayerLayer"), "alloc"), "init");
+    CHECK(layer && msg<bool>(layer, "isKindOfClass:", cls("CALayer")));
+    CHECK(msg(layer, "player") == nullptr && !msg<bool>(layer, "isReadyForDisplay"));
+    CHECK_TEXT(text(msg(layer, "videoGravity")), "AVLayerVideoGravityResizeAspect");
+    void* fill = constant("AVFoundation", "_AVLayerVideoGravityResize");
+    msg<void>(layer, "setVideoGravity:", fill);
+    CHECK(fill && msg(layer, "videoGravity") == fill);
+    msg<void>(layer, "setFrame:", Rect{10, 20, 640, 360});
+    msg<void>(layer, "setBounds:", Rect{0, 0, 320, 180});
+    const SEL frame = objc::register_selector("frame");  // a structure this large has another objc_msgSend on a PC
+    const Rect f = reinterpret_cast<Rect (*)(void*, SEL)>(mlr_objc_lookup_imp(layer, frame))(layer, frame);
+    CHECK(f.x == 10 && f.y == 20 && f.w == 320 && f.h == 180);
+    void* player = msg(msg(cls("NSObject"), "alloc"), "init");  // stands for a player
+    const int64_t held = objc::retain_count(static_cast<objc::ObjcObject*>(player));
+    msg<void>(layer, "setPlayer:", player);
+    msg<void>(layer, "setPlayer:", player);
+    CHECK(msg(layer, "player") == player && objc::retain_count(static_cast<objc::ObjcObject*>(player)) == held + 1);
+    msg<void>(layer, "release");
+    CHECK(objc::retain_count(static_cast<objc::ObjcObject*>(player)) == held);
+    CHECK(msg(msg(cls("AVPlayerLayer"), "playerLayerWithPlayer:", player), "player") == player);
+    CHECK(msg(cls("AVPlayerLayer"), "layer") != nullptr);
+}
+
 // Text from the phone's keyboard comes as key presses of a US keyboard.
 static void test_typed_text() {
     void* app = msg(cls("NSApplication"), "sharedApplication");
@@ -3355,6 +3522,8 @@ int main(int argc, char** argv) {
     test_dates_and_own_notifications();
     test_controller_plugin(std::string(argv[1]) + "/..");
     test_cloudkit();
+    test_gamekit();
+    test_player_layer();
     test_typed_text();
     test_lookup_of_names();
     test_view_frames();

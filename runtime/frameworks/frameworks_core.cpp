@@ -5213,6 +5213,7 @@ bool io_surface_bytes(void* surface, uint64_t plane, SurfaceBytes& out) {
     return true;
 }
 #include "frameworks_cloudkit.inl"
+#include "frameworks_gamekit.inl"
 #include "frameworks_plist.inl"
 #include "frameworks_foundation_more.inl"
 #include "frameworks_gc_live_input.inl"

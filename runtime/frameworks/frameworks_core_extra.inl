@@ -251,6 +251,8 @@ std::string ns_describe(const void* obj);
 void register_app_extras(loader::SymbolResolver& resolver);
 // frameworks_cloudkit.inl
 void register_cloudkit(loader::SymbolResolver& resolver);
+// frameworks_gamekit.inl
+void register_gamekit(loader::SymbolResolver& resolver);
 // frameworks_plist.inl
 void register_property_lists(loader::SymbolResolver& resolver);
 // frameworks_foundation_more.inl
@@ -3981,7 +3983,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         static auto gk_error = +[]() -> void* {
             auto* info = new_dict();
             info->kv["NSLocalizedDescription"] = make_nsstring("Game Center is not available on this device");
-            static void* const s_domain = make_nsstring("GKErrorDomain");
+            static void* const s_domain = framework_string_constant("GKErrorDomain");
             return error_with(s_domain, 6 /* GKErrorNotAuthenticated */, info);
         };
         struct GuestBlock {
@@ -4041,6 +4043,17 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             darwin_dispatch_async_f(darwin_dispatch_main_q, copy, +[](void* b) {
                 using Fn = void (*)(void*, void*, void*, void*, uint64_t, void*);
                 ::machlator::x86::callable(reinterpret_cast<Fn>(static_cast<GuestBlock*>(b)->invoke))(b, nullptr, nullptr, nullptr, 0, gk_error());
+                darwin_Block_release(b);
+            });
+        });
+        // The player's picture: none without Game Center (NBA 2K27 asks for it in its menus, pull request 246).
+        M(s_gk, "loadPhotoForSize:withCompletionHandler:", +[](void*, SEL, int64_t, void* blk) {
+            if (!blk) return;
+            darwin_dispatch_async_f(darwin_dispatch_main_q, darwin_Block_copy(blk), +[](void* b) {
+                using Fn = void (*)(void*, void*, void*);
+                void* const error = gk_error();
+                ::machlator::x86::callable(reinterpret_cast<Fn>(static_cast<GuestBlock*>(b)->invoke))(b, nullptr, error);
+                objc::release_object(static_cast<ObjcObject*>(error));
                 darwin_Block_release(b);
             });
         });
@@ -4489,9 +4502,48 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         });
         M(s_q, "storefront", +[](void*, SEL) -> void* { return nullptr; });
         M(s_q, "finishTransaction:", +[](void*, SEL, void*) {});
-        M(s_q, "addPayment:", +[](void*, SEL, void*) {
-            MLR_LOGW(kTag, "StoreKit: -[SKPaymentQueue addPayment:]: no App Store here, nothing can be bought; no "
-                     "transaction is made");
+        // A payment fails, as on a Mac that may not buy: the observers get one transaction that says so, on the main queue.
+        // Up to 0.6.91 nobody was told, and a game that does not ask +canMakePayments first waited for good.
+        struct SKTransactionObj : ObjcObject {
+            void* payment = nullptr;  // both retained
+            void* error = nullptr;
+            ~SKTransactionObj() {
+                give_back(payment);
+                give_back(error);
+            }
+        };
+        static ObjcClass* s_tx = cls_or_new("SKPaymentTransaction", nsobj, sizeof(SKTransactionObj));
+        objc::set_object_type<SKTransactionObj>(s_tx);
+        M(s_tx, "transactionState", +[](SKTransactionObj*, SEL) -> int64_t { return 2 /* SKPaymentTransactionStateFailed */; });
+        M(s_tx, "payment", +[](SKTransactionObj* t, SEL) -> void* { return t ? t->payment : nullptr; });
+        M(s_tx, "error", +[](SKTransactionObj* t, SEL) -> void* { return t ? t->error : nullptr; });
+        for (const char* s : {"transactionIdentifier", "transactionDate", "originalTransaction", "downloads"}) {
+            M(s_tx, s, +[](SKTransactionObj*, SEL) -> void* { return nullptr; });
+        }
+        M(s_q, "addPayment:", +[](void*, SEL, void* payment) {
+            MLR_LOGW(kTag, "StoreKit: -[SKPaymentQueue addPayment:]: no App Store here, nothing can be bought; the "
+                     "transaction fails");
+            auto* const t = objc::make_object<SKTransactionObj>(s_tx);
+            if (payment) t->payment = fw_msg(payment, "retain");
+            darwin_dispatch_async_f(darwin_dispatch_main_q, t, +[](void* p) {
+                auto* const t = static_cast<SKTransactionObj*>(p);
+                static void* const s_domain = make_nsstring("SKErrorDomain");
+                auto* info = new_dict();
+                info->kv["NSLocalizedDescription"] = make_nsstring("Payments are not allowed on this device");
+                t->error = error_with(s_domain, 4 /* SKErrorPaymentNotAllowed */, info);
+                std::vector<void*> obs;
+                {
+                    std::lock_guard l(s_q_mtx);
+                    obs = s_observers;
+                }
+                auto* const list = static_cast<CFArrayObj*>(make_owning_array(new_array()));
+                list->items.push_back(t);  // with the reference it was made with
+                void* const q = fw_msg(s_q, "defaultQueue");
+                for (void* o : obs) {
+                    if (fw_responds(o, "paymentQueue:updatedTransactions:")) fw_msg<void>(o, "paymentQueue:updatedTransactions:", q, list);
+                }
+                give_back(list);
+            });
         });
         static auto restore = +[](void* q) {
             MLR_LOGW(kTag, "StoreKit: restoreCompletedTransactions: no App Store here, the restore ends with nothing "
@@ -4525,6 +4577,10 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             if (p) give_back(std::exchange(p->product_id, id ? fw_msg(id, "retain") : nullptr));
         });
         M(s_mpay, "setQuantity:", +[](SKPaymentObj* p, SEL, int64_t q) { if (p) p->quantity = q; });
+
+        // "Rate this game": the store may show it or not, here it never does.
+        ObjcClass* review = cls_or_new("SKStoreReviewController", nsobj);
+        CM(review, "requestReview", +[](ObjcClass*, SEL) {});
     }
 
     // --- RE Village (RE Engine, 0.2.16 log 000404): selectors met at start ---------------------------------------------
@@ -5608,6 +5664,7 @@ void register_foundation_extras(loader::SymbolResolver& resolver) {
     register_foundation_extras_impl(resolver);
     register_app_extras(resolver);
     register_cloudkit(resolver);
+    register_gamekit(resolver);
     register_property_lists(resolver);
     register_foundation_more(resolver);
     register_controls(resolver);

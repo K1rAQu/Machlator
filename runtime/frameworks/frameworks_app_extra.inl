@@ -1380,6 +1380,25 @@ int64_t run_panel(void* self) {
     return end_panel();
 }
 
+// AVPlayerLayer: what a game tells it and asks back. Layers are not drawn here; a movie's pictures reach a game through
+// its AVPlayerItemVideoOutput. NBA 2K27 makes one for the movie of its start and went no further without the class (found
+// by ctrlaltrand-byte, pull request 246).
+struct PlayerLayer : objc::ObjcObject {
+    void* player = nullptr;   // both retained
+    void* gravity = nullptr;
+    NSRect frame{}, bounds{};
+    ~PlayerLayer() {
+        release_any(player);
+        release_any(gravity);
+    }
+};
+void player_layer_set_player(PlayerLayer* l, objc::SEL, void* player) {
+    if (!l) return;
+    static std::atomic<bool> s_told{false};
+    if (player && !s_told.exchange(true)) MLR_LOGI(kTag, "AVPlayerLayer: a movie plays into a layer, which is not drawn here");
+    release_any(std::exchange(l->player, retain_any(player)));
+}
+
 // =====================================================================================================================
 void register_app_extras(loader::SymbolResolver& resolver) {
     using objc::IMP;
@@ -1848,6 +1867,48 @@ void register_app_extras(loader::SymbolResolver& resolver) {
         void* c = sb && id ? new_controller(sb, cf_string_utf8(id)) : nullptr;
         return c ? objc::autorelease_object(static_cast<ObjcObject*>(c)) : nullptr;
     });
+
+    // --- AVPlayerLayer -------------------------------------------------------------------------------------------
+    ObjcClass* const plain_layer = objc::lookup_class("CALayer");
+    ObjcClass* const pl = cls_or_new("AVPlayerLayer", plain_layer ? plain_layer : nsobj, sizeof(PlayerLayer));
+    objc::set_object_type<PlayerLayer>(pl);
+    CM(pl, "layer", +[](ObjcClass* c, SEL) -> void* { return objc::autorelease_owed(objc::make_object<PlayerLayer>(c)); });
+    CM(pl, "playerLayerWithPlayer:", +[](ObjcClass* c, SEL sel, void* player) -> void* {
+        auto* const l = objc::make_object<PlayerLayer>(c);
+        player_layer_set_player(l, sel, player);
+        return objc::autorelease_owed(l);
+    });
+    M(pl, "player", +[](PlayerLayer* l, SEL) -> void* { return l ? l->player : nullptr; });
+    M(pl, "setPlayer:", &player_layer_set_player);
+    M(pl, "videoGravity", +[](PlayerLayer* l, SEL) -> void* {
+        return l && l->gravity ? l->gravity : framework_string_constant("AVLayerVideoGravityResizeAspect");
+    });
+    M(pl, "setVideoGravity:", +[](PlayerLayer* l, SEL, void* v) { if (l) release_any(std::exchange(l->gravity, retain_any(v))); });
+    M(pl, "isReadyForDisplay", +[](PlayerLayer* l, SEL) -> bool { return l && l->player && fw_msg(l->player, "currentItem"); });
+    for (const char* s : {"frame", "videoRect"}) M(pl, s, +[](PlayerLayer* l, SEL) -> NSRect { return l ? l->frame : NSRect{}; });
+    M(pl, "bounds", +[](PlayerLayer* l, SEL) -> NSRect { return l ? l->bounds : NSRect{}; });
+    M(pl, "setFrame:", +[](PlayerLayer* l, SEL, NSRect r) {
+        if (!l) return;
+        l->frame = r;
+        l->bounds.w = r.w;
+        l->bounds.h = r.h;
+    });
+    M(pl, "setBounds:", +[](PlayerLayer* l, SEL, NSRect r) {
+        if (!l) return;
+        l->bounds = r;
+        l->frame.w = r.w;
+        l->frame.h = r.h;
+    });
+    accept(pl, {"setHidden:", "setNeedsDisplayOnBoundsChange:", "setAutoresizingMask:", "setMasksToBounds:", "setOpaque:"},
+           {"setBackgroundColor:", "setPixelBufferAttributes:", "setName:", "addSublayer:"});
+    M(pl, "setContentsScale:", +[](PlayerLayer*, SEL, double) {});
+    M(pl, "setZPosition:", +[](PlayerLayer*, SEL, double) {});
+    M(pl, "setOpacity:", +[](PlayerLayer*, SEL, float) {});
+    M(pl, "removeFromSuperlayer", +[](PlayerLayer*, SEL) {});
+    M(pl, "superlayer", +[](PlayerLayer*, SEL) -> void* { return nullptr; });
+    for (const char* name : {"AVLayerVideoGravityResize", "AVLayerVideoGravityResizeAspect", "AVLayerVideoGravityResizeAspectFill"}) {
+        resolver.register_host_library_symbol("AVFoundation", std::string("_") + name, new void*(framework_string_constant(name)));
+    }
 
     // --- MTKView -------------------------------------------------------------------------------------------------
     g_cls_mtkview = cls_or_new("MTKView", g_cls_nsview);
