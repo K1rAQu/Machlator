@@ -249,6 +249,22 @@ int compat_kill(pid_t pid, int sig) {
                  caller_text(__builtin_return_address(0)).c_str());
     }
     if (pid == ::getpid() || pid == 0) {
+        // The NBA 2K27 Mac build asks SKArcadeService to repair the Arcade app at boot and then kills its own process
+        // at once (the system normally relaunches it). With no App Store here, that own SIGKILL is held for a short
+        // time after +repairArcadeApp (arcade_repair_recent), so the boot goes on. MACHLATOR_HOLD_SIGKILL=1 holds
+        // every own SIGKILL; =0 turns the hold off.
+        static const int hold_mode = [] {
+            const char* e = std::getenv("MACHLATOR_HOLD_SIGKILL");
+            if (!e || !*e) return 0;
+            return *e == '0' ? -1 : 1;
+        }();
+        if (hs == SIGKILL && hold_mode >= 0 && (hold_mode == 1 || arcade_repair_recent())) {
+            static std::atomic<uint32_t> s_logs{0};
+            if (s_logs.fetch_add(1, std::memory_order_relaxed) < 4) {
+                MLR_LOGI(kTag, "kill(self pid %d, SIGKILL) held: the game goes on", pid);
+            }
+            return 0;
+        }
         before_own_sigkill(hs);
         if (stops_itself(hs)) return 0;
     }
