@@ -261,7 +261,24 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
          */
         // A sensor this far above the next hottest of its kind is a momentary misreading (maxTempC).
         private const val TEMP_SPIKE_C = 25.0
+        /** How often a held stick moves the zoom (GameZoom.pan). */
+        private const val ZOOM_PAN_MS = 16L
         private val NOT_A_SENSOR = listOf("step", "cdev", "cooling", "lmh", "limit", "hotplug", "isolat", "trip", "throttl", "virt")
+    }
+
+    /** The magnifier over the picture (GameZoom): the surface view is scaled; touches and the mouse map back through it. */
+    private val zoom = GameZoom()
+    /** Where the right stick holds the zoom's pan while Select is held (-1..1, +y down), and when it last moved it. */
+    private var zoomPanX = 0f
+    private var zoomPanY = 0f
+    private var zoomPanAt = 0L
+    private val zoomPanner = object : Runnable {
+        override fun run() {
+            val now = SystemClock.uptimeMillis()
+            zoom.pan(zoomPanX, zoomPanY, ((now - zoomPanAt).coerceIn(0L, 100L)) / 1000f)
+            zoomPanAt = now
+            if (zoomPanX != 0f || zoomPanY != 0f) perfHandler.postDelayed(this, ZOOM_PAN_MS)
+        }
     }
 
     // The size the game renders at (runtime DisplayConfig: the NSScreen / CGDisplay size it sees).
@@ -1365,11 +1382,13 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         controlsView = ControlsView(this)
         controlsView.padOutput = padRouter
         controlsView.toGame = { x, y ->
-            // The picture is the surface view (centred, its aspect kept): the touch as a fraction of it.
+            // The picture is the surface view (centred, its aspect kept): the touch as a fraction of its unzoomed place
+            // (left / top: x / y would follow the zoom's translation), then through the zoom (GameZoom).
             val w = surfaceView.width.coerceAtLeast(1)
             val h = surfaceView.height.coerceAtLeast(1)
-            android.graphics.PointF((x - surfaceView.x) / w, (y - surfaceView.y) / h)
+            android.graphics.PointF(zoom.toPictureX((x - surfaceView.left) / w), zoom.toPictureY((y - surfaceView.top) / h))
         }
+        controlsView.onPointer = { x, y -> zoom.follow(x, y) }
         root.addView(
             controlsView,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
@@ -1385,7 +1404,10 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         gyroAim = GyroAim(this) { yaw, pitch, dt, toPad -> if (toPad) gyroStick.turn(yaw, pitch) else controlsView.gyro(yaw, pitch, dt) }
         // A connected keyboard and mouse: the mouse's arrow lies over the controls, under the panel and the editor.
         keyMouse = KeyboardMouse(this, surfaceView, gamePlays = { gameTakesInput() }, runtimeAlive = { launched && !gameReturned },
-            onUsed = { keyMouseUsed() }, onSettings = { if (settingsPanel.isShown) settingsPanel.hide() else openSettings() })
+            onUsed = { keyMouseUsed() }, onSettings = { if (settingsPanel.isShown) settingsPanel.hide() else openSettings() }, zoom = zoom)
+        zoom.onChange = { applyZoom() }
+        // A new size of the view (another aspect ratio, the screen turned): the translation is in its pixels.
+        surfaceView.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob -> if (r - l != or - ol || b - t != ob - ot) applyZoom() }
         root.onCapturedPointer = { ev -> keyMouse.onCaptured(ev) }
         root.addView(keyMouse.focusHolder, FrameLayout.LayoutParams(1, 1, Gravity.TOP or Gravity.START))
         root.addView(
@@ -1516,6 +1538,35 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val screen = maxOf(b.width(), b.height()).toDouble() / minOf(b.width(), b.height()).coerceAtLeast(1)
         gameWidth = renderWidth(mode, gameHeight, baseGameWidth, screen)
         android.util.Log.i("MLR_UI", "aspect mode $mode: window ${b.width()}x${b.height()}, the game gets ${gameWidth}x$gameHeight")
+    }
+
+    /**
+     * Puts the surface view where the zoom says: scaled about its middle and moved so the zoom's point of the picture is
+     * there. The compositor scales the surface (SurfaceView follows its view's transform), so the game draws as before.
+     * The pointers over the picture are placed again.
+     */
+    private fun applyZoom() {
+        val s = zoom.scale
+        surfaceView.pivotX = surfaceView.width / 2f
+        surfaceView.pivotY = surfaceView.height / 2f
+        surfaceView.scaleX = s
+        surfaceView.scaleY = s
+        surfaceView.translationX = zoom.translationX(surfaceView.width)
+        surfaceView.translationY = zoom.translationY(surfaceView.height)
+        if (::controlsView.isInitialized) controlsView.refreshPointer()
+        if (::keyMouse.isInitialized) keyMouse.zoomChanged()
+    }
+
+    /** The right stick while Select is held (PhysicalGamepad): the zoom moves while it is out of the middle. */
+    private fun zoomPan(x: Float, y: Float) {
+        val was = zoomPanX != 0f || zoomPanY != 0f
+        zoomPanX = x
+        zoomPanY = y
+        if (!was && (x != 0f || y != 0f)) {
+            zoomPanAt = SystemClock.uptimeMillis()
+            perfHandler.removeCallbacks(zoomPanner)  // one that has not yet seen the stick at rest
+            perfHandler.postDelayed(zoomPanner, ZOOM_PAN_MS)
+        }
     }
 
     /**
@@ -1783,7 +1834,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         openedByPad = true
         if (settingsPanel.isShown) settingsPanel.hide() else openSettings()
         openedByPad = false
-    }, out = gyroStick)
+    }, out = gyroStick, onZoom = { zoom.set(it) }, onZoomPan = { x, y -> zoomPan(x, y) })
 
     private lateinit var padNav: PadNav
     private var openedByPad = false
