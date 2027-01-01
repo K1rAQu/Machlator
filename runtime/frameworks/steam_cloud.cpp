@@ -459,6 +459,12 @@ std::vector<Mapping> mac_mappings(const Kv& ufs, uint32_t account, const fs::pat
         std::string pattern = rule.str("pattern");
         if (pattern.empty() || pattern == "*.*") pattern = "*";
         const std::string mac = (fs::path(to_root) / add / to).lexically_normal().generic_string();
+        // Every file of the install folder itself is the game, not its saves (and our logs lie there).
+        if (in_install && pattern == "*" && (from.empty() || mac == ".")) {
+            MLR_LOGW(kTag, "Steam Cloud: the game's rule %s names everything in the install folder: left out",
+                     rule.name.c_str());
+            continue;
+        }
         const std::string cloud_root = same(root, "gameinstall") ? "GameInstall" : root;
         out.push_back({"%" + cloud_root + "%" + (from.empty() ? "" : from + "/"), mac == "." ? std::string() : mac,
                        pattern, rule.str("recursive") == "1", platforms, in_install});
@@ -1222,6 +1228,22 @@ const fs::path& mapping_root(const Session& s, const Mapping* m) {
 fs::path backup_rel(const Session& s, const fs::path& file, const Mapping* m) {
     const fs::path rel = file.lexically_relative(mapping_root(s, m));
     return m && m->game_install ? fs::path("gameinstall") / rel : rel;
+}
+
+// What Steam calls "gameinstall": the folder the app was installed into, as the launcher names it (MACHLATOR_STEAM_APPS: a
+// line "app id=folder" each), else the one that holds the .app. They are not the same when the .app is in a subfolder.
+// Empty stays empty: this game's install folder takes no part.
+std::string install_folder(uint32_t appid, const std::string& game_root) {
+    const char* apps = game_root.empty() ? nullptr : std::getenv("MACHLATOR_STEAM_APPS");
+    const std::string all = apps ? apps : "";
+    for (size_t at = 0; at < all.size();) {
+        const size_t end = std::min(all.find('\n', at), all.size()), eq = all.find('=', at);
+        if (eq != std::string::npos && eq + 1 < end && std::strtoul(all.c_str() + at, nullptr, 10) == appid) {
+            return all.substr(eq + 1, end - eq - 1);
+        }
+        at = end + 1;
+    }
+    return game_root;
 }
 
 fs::path place(const Session& s, const Remote& c) {
@@ -2087,7 +2109,7 @@ void steam_cloud_before_start(const std::string& data_dir, const std::string& ga
     Session& s = session();
     s.data_dir = data_dir;
     s.home = home_env;
-    s.game_root = game_root;
+    s.game_root = install_folder(appid, game_root);
     s.appid = appid;
     s.upload = std::strcmp(mode, "sync") == 0 && !upload_off;
     sync_before(s);

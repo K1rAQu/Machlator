@@ -158,6 +158,31 @@ def game_install():
           "gameinstall/SlayTheSpire.app/Contents/Resources/preferences/STSSaveSlots" in
           [k.split("/", 1)[1] for k in p.backups()], str(p.backups()))
 
+    # The .app in a subfolder of what Steam installed: the rules count from the folder Steam installed into.
+    p = GameInstallPhone("gameinstall-sub")
+    p.run(game={"STSSaveSlots": "one"}, GAME_ROOT=str(p.game_root / "Mac"), MACHLATOR_STEAM_APPS=f"11=/else\n1={p.game_root}")
+    check("the .app in a subfolder: the rules count from Steam's folder", p.tree(p.up) == {"STSSaveSlots": "one"}, p.out)
+    p = GameInstallPhone("gameinstall-other")
+    p.run(game={"STSSaveSlots": "one"}, MACHLATOR_STEAM_APPS="11=/else")
+    check("... without its line there, from the folder that holds the .app", p.tree(p.up) == {"STSSaveSlots": "one"}, p.out)
+    # A game run from a PC: its folder on the phone is a mirror with holes.
+    p = GameInstallPhone("gameinstall-net")
+    p.put(p.up, "STSSaveSlots", "from pc")
+    p.run(game={"STSSaveSlots": "holes"}, GAME_ROOT="", MACHLATOR_STEAM_APPS=f"1={p.game_root}")
+    check("no install folder given: nothing comes or goes",
+          p.tree(p.up) == {"STSSaveSlots": "from pc"} and p.tree(p.saves) == {"STSSaveSlots": "holes"} and "ASKED" not in p.out, p.out)
+    # Everything in the install folder would be the game itself. A kind of file there may be its saves.
+    wide = r'''"ufs" { "savefiles" {
+      "0" { "root" "gameinstall" "path" "" "pattern" "*" "recursive" "1" }
+      "1" { "root" "gameinstall" "path" "" "pattern" "*.sav" } } }'''
+    p = Phone("gameinstall-wide", rules=wide)
+    p.saves, p.up = p.game_root, p.cloud / "auto/%GameInstall%"
+    p.put(p.game_root, "Game.app/Contents/MacOS/Game", "program")
+    p.put(p.game_root, "data.pck", "data")
+    p.run(game={"slot.sav": "one"})
+    up = p.tree(p.cloud / "auto")
+    check("a rule for the whole install folder is left out, one for the saves in it is not", list(up.values()) == ["one"], str(up) + p.out)
+
 
 def between_devices():
     p = Phone("pc").run(game={"a.sav": "phone 1"})

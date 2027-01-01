@@ -1,7 +1,8 @@
 // One session of a game on the phone, for run_steam_cloud_test.py: steam_cloud.cpp (built with MLR_STEAM_CLOUD_TEST)
 // against linux/tests/fake_steamclient.cpp.
 //   driver <data dir> <home> <Steam's mode before> <Steam's mode after> <what the game does> [the player's choice]
-// GAME_ROOT: the game's install folder (a rule may keep its files there, not in the home).
+// GAME_ROOT: the folder that holds the game's .app (a rule may keep its files in the install folder, not in the home);
+// MACHLATOR_STEAM_APPS names the install folder when that is another one.
 // The choice: 0 the cloud's copies, 1 the phone's, -1 none (as without a screen to ask on).
 // Environment of its own: STOP_AT=<n>: the player does not wait once file n of the upload after the game begins;
 // SECOND_CALLER=1: the upload after the game is asked for by two threads at once; HOST_LOST=1: the Steam host does not
