@@ -968,6 +968,7 @@
     <string name="it_is_not_on_the_shared">it is not on the shared storage</string>
     <string name="it_is_or_holds_a_folder">it is, or holds, a folder games are installed into: %1$s</string>
     <string name="it_is_saving_on_its_way">It is saving on its way out. This goes on by itself in a few seconds.</string>
+    <string name="it_is_uploading_its_saves">It is uploading its saves to Steam Cloud. If you do not wait, the rest goes up at its next start.</string>
     <string name="it_is_the_storage_itself">it is the storage itself</string>
     <string name="items">Items</string>
     <string name="items_2">Items</string>

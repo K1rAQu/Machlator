@@ -368,16 +368,19 @@ class UiKit(private val ctx: Context, private val touch: Boolean = false, privat
 
     /**
      * A window that only says what is being done and takes every touch until it is over: [title], a line under it and
-     * a moving bar; with [onCancel] a "Cancel" button (Back does the same). Close it with dismiss().
+     * a moving bar; with [onCancel] a "Cancel" button (Back does the same), above it one of the caller's own ([action]).
+     * Close it with dismiss().
      */
-    fun busyDialog(activity: android.app.Activity, title: String, detail: String, onCancel: (() -> Unit)? = null): android.app.Dialog {
+    fun busyDialog(activity: android.app.Activity, title: String, detail: String, action: Pair<String, () -> Unit>? = null,
+                   onCancel: (() -> Unit)? = null): android.app.Dialog {
         val box = panel()
         box.addView(header("", title))
         if (detail.isNotEmpty()) box.addView(body(detail, Ui.MUTED, 13.5f).apply { setPadding(0, 0, 0, 0) })
         box.addView(BusyBar(ctx), LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(6)).apply { topMargin = dp(16) })
+        if (action != null) box.addView(primary(action.first) { action.second() }, full(View(ctx), 16))
         val d = dialog(activity, box, cancelable = onCancel != null)
         if (onCancel != null) {
-            box.addView(ghost(str(R.string.cancel), Ui.MUTED) { d.cancel() }, full(View(ctx), 16))
+            box.addView(ghost(str(R.string.cancel), Ui.MUTED) { d.cancel() }, full(View(ctx), if (action != null) 8 else 16))
             d.setOnCancelListener { onCancel() }
         }
         return d

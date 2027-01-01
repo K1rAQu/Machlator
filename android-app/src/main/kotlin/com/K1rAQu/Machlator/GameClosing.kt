@@ -50,11 +50,30 @@ object GameClosing {
         return ProcessEnd.leaving(stat, status)
     }
 
+    // Each holds the number of the process it is about.
+    private const val UPLOADS = "game_uploads"
+    private const val REFUSED = "game_upload_refused"
+
+    private fun says(ctx: Context, name: String, pid: Int): Boolean =
+        pid != 0 && runCatching { File(ctx.filesDir, name).readText().trim().toInt() }.getOrNull() == pid
+
+    /** Called in the game's process, which has ended but for the upload of its saves to Steam Cloud. */
+    fun markUpload(ctx: Context) {
+        runCatching { File(ctx.filesDir, UPLOADS).writeText(android.os.Process.myPid().toString()) }
+    }
+
+    /** Asked in the game's process: the player wants to start something and does not wait for that upload. */
+    fun uploadRefused(ctx: Context): Boolean = says(ctx, REFUSED, android.os.Process.myPid())
+
+    /** Called as the upload begins: a refusal there is of an earlier process that had this one's number. */
+    fun forgetRefusal(ctx: Context) {
+        runCatching { File(ctx.filesDir, REFUSED).delete() }
+    }
+
     private const val CLOSED = "game_closed"
 
     /** The game of process [pid] was closed by the player from the launcher: its screen, made again by Android, ends. */
-    fun closedByPlayer(ctx: Context, pid: Int): Boolean =
-        runCatching { File(ctx.filesDir, CLOSED).readText().trim().toInt() }.getOrNull() == pid
+    fun closedByPlayer(ctx: Context, pid: Int): Boolean = says(ctx, CLOSED, pid)
 
     /** Called as a game's process begins: a record of its own number is of an earlier process that had it. */
     fun forgetClosed(ctx: Context) {
@@ -88,8 +107,8 @@ object GameClosing {
 
     /**
      * True when a game's process is alive. One that is closing is waited for under a window ("Closing the previous
-     * game") and [then] runs when it is gone; for any other the player is asked whether to close it. False: nothing
-     * runs, the caller goes on by itself.
+     * game") and [then] runs when it is gone; one that only uploads its saves may be told not to, since that takes up to
+     * half an hour; for any other the player is asked whether to close it. False: nothing runs, the caller goes on by itself.
      */
     fun holdsUp(activity: Activity, ui: UiKit, then: () -> Unit): Boolean {
         if (!GameRemoval.gameRunning(activity)) return false
@@ -101,9 +120,21 @@ object GameClosing {
         waiting = true
         val handler = Handler(Looper.getMainLooper())
         var over = false
-        val dialog = ui.busyDialog(activity, str(R.string.closing_the_previous_game),
-            str(R.string.it_is_saving_on_its_way)) { over = true; waiting = false }
-        dialog.setOnDismissListener { over = true; waiting = false }
+        var uploads = false
+        var refused = false
+        var dialog: android.app.Dialog? = null
+        fun show() {
+            dialog?.let { it.setOnDismissListener(null); runCatching { it.dismiss() } }
+            dialog = ui.busyDialog(activity, str(R.string.closing_the_previous_game),
+                str(if (uploads) R.string.it_is_uploading_its_saves else R.string.it_is_saving_on_its_way),
+                if (!uploads) null else str(R.string.do_not_wait) to {
+                    refused = true
+                    runCatching { File(activity.filesDir, REFUSED).writeText(pid(activity).toString()) }
+                }) { over = true; waiting = false }.apply {
+                setOnDismissListener { over = true; waiting = false }
+                show()
+            }
+        }
         val until = android.os.SystemClock.elapsedRealtime() + WINDOW_MS
         val poll = object : Runnable {
             override fun run() {
@@ -112,22 +143,27 @@ object GameClosing {
                 if (!GameRemoval.gameRunning(activity)) {
                     over = true
                     waiting = false
-                    runCatching { dialog.dismiss() }
+                    runCatching { dialog?.dismiss() }
                     then()
                     return
+                }
+                val uploading = !refused && says(activity, UPLOADS, pid(activity))
+                if (uploading != uploads) {
+                    uploads = uploading
+                    show()
                 }
                 // A game that uploads its saves on the way out says every few seconds that it is still at it.
                 if (android.os.SystemClock.elapsedRealtime() > until && !recent(activity) && !leaving(pid(activity))) {
                     over = true
                     waiting = false
-                    runCatching { dialog.dismiss() }
+                    runCatching { dialog?.dismiss() }
                     askToClose(activity, ui, R.string.the_game_is_still_running_return, then)
                     return
                 }
                 handler.postDelayed(this, POLL_MS)
             }
         }
-        dialog.show()
+        show()
         handler.postDelayed(poll, POLL_MS)
         return true
     }

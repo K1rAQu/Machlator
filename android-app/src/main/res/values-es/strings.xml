@@ -947,6 +947,7 @@
     <string name="it_is_not_on_the_shared">no está en el almacenamiento compartido</string>
     <string name="it_is_or_holds_a_folder">es, o contiene, una carpeta donde se instalan los juegos: %1$s</string>
     <string name="it_is_saving_on_its_way">Está guardando antes de salir. En unos segundos todo continúa por sí solo.</string>
+    <string name="it_is_uploading_its_saves">Está subiendo sus partidas a Steam Cloud. Si no esperas, el resto se subirá en su próximo inicio.</string>
     <string name="it_is_the_storage_itself">es el propio almacenamiento</string>
     <string name="items">Objetos</string>
     <string name="items_2">Objetos</string>

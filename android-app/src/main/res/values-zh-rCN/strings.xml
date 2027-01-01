@@ -960,6 +960,7 @@
     <string name="it_is_not_on_the_shared">它不在共享存储空间中</string>
     <string name="it_is_or_holds_a_folder">它本身或其中包含安装游戏所用的文件夹：%1$s</string>
     <string name="it_is_saving_on_its_way">它正在退出前保存。这一过程会在几秒内自动完成。</string>
+    <string name="it_is_uploading_its_saves">它正在将存档上传到 Steam 云。如果不等待，其余内容会在它下次启动时上传。</string>
     <string name="it_is_the_storage_itself">它就是存储空间本身</string>
     <string name="items">物品</string>
     <string name="items_2">物品</string>

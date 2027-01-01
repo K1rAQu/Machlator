@@ -978,6 +978,7 @@
     <string name="it_is_not_on_the_shared">она не в общем хранилище</string>
     <string name="it_is_or_holds_a_folder">это папка установки игр или она её содержит: %1$s</string>
     <string name="it_is_saving_on_its_way">Она сохраняется перед выходом. Через несколько секунд всё продолжится само.</string>
+    <string name="it_is_uploading_its_saves">Она выгружает сохранения в Steam Cloud. Если не ждать, остальное выгрузится при её следующем запуске.</string>
     <string name="it_is_the_storage_itself">это само хранилище</string>
     <string name="items">Вещи</string>
     <string name="items_2">Предметы</string>
