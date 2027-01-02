@@ -259,6 +259,13 @@ def instructions():
         if text.startswith("xlatb"):
             text = "movq %rsi, %rbx; andl $63, %eax; xlatb; xorl %ebx, %ebx"
         add(text, "i", 0 if "enter" in text or "loop" in text or "jrcxz" in text else ALL)
+    frame = "movq %rbp, %r11; movq %rsp, %rbp; {}; movq %rbp, %rax; subq %rsp, %rax; {}leave; movq %r11, %rbp; xorl %r11d, %r11d; testl %eax, %eax"
+    for size, level in ((0, 0), (8, 0), (0xFF8, 0), (0x1000, 0), (0x9010, 0), (0xFFF8, 0), (0, 1), (24, 1), (24, 2), (16, 5), (8, 31),
+                        (8, 32), (8, 33), (8, 0x42), (8, 0x80), (8, 0xE1)):  # the level counts modulo 32
+        add(frame.format(f"enter ${size}, ${level}", ""), "i", ALL & ~AF)
+        if level < 32:  # what is in the frame: the old %rbp, and for a level the frame's own address
+            last = -8 * level
+            add(frame.format(f"enter ${size}, ${level}", f"movq {last}(%rbp), %rax; subq %rbp, %rax; "), "i", ALL & ~AF)
     for mode, name in ((0x1F80, "near"), (0x3F80, "down"), (0x5F80, "up"), (0x7F80, "zero")):  # MXCSR's rounding
         w = f"movl ${mode}, 32(%rsi); ldmxcsr 32(%rsi); {{}}; movl $0x1f80, 32(%rsi); ldmxcsr 32(%rsi)"
         for op, k in (("cvtsd2si %xmm1, %rax", "i"), ("cvtps2dq %xmm1, %xmm0", "i"), ("roundpd $4, %xmm1, %xmm0", "d"), ("divps %xmm1, %xmm0", "s"),
@@ -328,7 +335,7 @@ def pairs():
                ("lock; cmpxchg16b (%rsi)", ZF, ALL & ~ZF), ("lock; cmpxchg8b (%rsi)", ZF, ALL & ~ZF),
                ("movq (%rsi), %rax; movq 8(%rsi), %rdx; lock; cmpxchg16b (%rsi)", ZF, ALL & ~ZF)]
     second += [(x, 0, ALL) for x in ("notl %eax", "leaq 3(%r9), %r9", "movq (%rsi), %rax", "bswapl %eax", "pushq %rcx; popq %r9", "movdqa %xmm1, %xmm3",
-                                     "cvttss2si %xmm0, %eax", "crc32l %ecx, %eax", "movl $9, %ecx; rep; stosb")]
+                                     "cvttss2si %xmm0, %eax", "crc32l %ecx, %eax", "movl $9, %ecx; rep; stosb", "enter $16, $0; leave", "enter $16, $2; leave")]
     forms = ("set{c} %r8b; movzbl %r8b, %r8d", "movl $1, %r8d; j{c} 1f; movl $2, %r8d; 1: nop", "movl $1, %r8d; movl $7, %r10d; cmov{c}l %r10d, %r8d")
     turn = 0
     for p, p_sets in first:
@@ -443,7 +450,7 @@ extern const long all_count;
 extern const unsigned char all_states[];
 int main(int argc, char** argv)
 {
-    static unsigned char state[%d] __attribute__((aligned(64)));
+    static unsigned char state[%d] __attribute__((aligned(256)));
     for (long i = argc > 1 ? atoi(argv[1]) : 0; i < all_count; i++)
         for (int n = 0; n < %d; n++) {
             for (int k = 0; k < %d; k++) state[k] = all_states[n * %d + k];
@@ -509,14 +516,19 @@ def main() -> int:
     ap.add_argument("only", nargs="?", default="")
     ap.add_argument("--interp", action="store_true")
     ap.add_argument("--guards", action="store_true")
+    ap.add_argument("--part", default="", help="n/m: every m-th instruction from the n-th on; the parts can run side by side")
     args = ap.parse_args()
     instructions()
     pairs()
     windows()
     if args.only:
         TESTS[:] = [t for t in TESTS if re.search(args.only, t[0])]
+    if args.part:
+        n, m = map(int, args.part.split("/"))
+        TESTS[:] = TESTS[n - 1::m]
     out = pathlib.Path(os.environ.get("X86_TEST_OUT", str(HERE.parents[1] / "work" / "test_x86")))
-    bench, folder = build_bench(out), out / "instructions"
+    place = "instructions" + ("_i" if args.interp else "_g" if args.guards else "") + args.part.replace("/", "of")
+    bench, folder = build_bench(out), out / place
     folder.mkdir(exist_ok=True)
     (folder / "driver.c").write_text(DRIVER, encoding="utf-8")
     objs = {}
@@ -534,7 +546,7 @@ def main() -> int:
              "-o", folder / "mac", *objs["mac"]])
     if r.returncode:
         sys.exit(r.stderr[:3000])
-    line = f"cd {wsl(folder)} && gcc -no-pie -o ~/x86_instructions " + " ".join(o.name for o in objs["pc"]) + " && ~/x86_instructions > pc.out"
+    line = f"cd {wsl(folder)} && gcc -no-pie -o ~/x86_{place} " + " ".join(o.name for o in objs["pc"]) + f" && ~/x86_{place} > pc.out && rm ~/x86_{place}"
     if subprocess.run(["wsl", "-e", "bash", "-c", line]).returncode:
         sys.exit("FAILED: the PC's own run")
     want = records((folder / "pc.out").read_bytes())
