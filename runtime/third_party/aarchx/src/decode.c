@@ -3875,6 +3875,7 @@ static void init_op_names(void)
     op_names[OCERZ_OP_RETF] = "retf";
     op_names[OCERZ_OP_MOVSEG] = "mov_sreg";
     op_names[OCERZ_OP_MOVFROMSEG] = "mov_from_sreg";
+    op_names[OCERZ_OP_ENTER] = "enter";
     op_names[OCERZ_OP_LEAVE] = "leave";
     op_names[OCERZ_OP_INT3] = "int3";
     op_names[OCERZ_OP_INT] = "int";
