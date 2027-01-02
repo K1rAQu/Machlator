@@ -526,11 +526,102 @@ def client_storage():
     check("no folder of the account: saves not synced", "no folder is known" in p.out and p.tree(p.steam) == {}, p.out)
 
 
+def mixed_storage():
+    """Auto-Cloud rules and ISteamRemoteStorage can both be in use for one app."""
+    p = Remote("mixed")
+    (p.data / "steam_cloud_rules.vdf").write_text(RULES)
+    auto = p.up / "%WinAppDataLocalLow%Team/Game"
+    p.put(auto, "slot.sav", "pc auto")
+    p.put(p.up, "slot.sav", "pc remote")
+    p.put(p.up, "%WinMyDocuments%Other/x.sav", "unmapped")
+    p.put(p.up, "half.tmp", "temp")
+    p.put(p.saves, "slot.sav", "local auto")
+    p.put(p.valve, "slot.sav", "local remote")
+    p.run(choice=0)
+    check("one choice for both stores", "ASKED 2" in p.start and p.start.count("ASKED") == 1, p.out)
+    check("the two saves go to their own folders, unmapped rules stay out of Remote Storage",
+          p.tree(p.saves) == {"slot.sav": "pc auto"} and p.tree(p.valve) == {"slot.sav": "pc remote"} and not p.calls(), p.out)
+    check("both old saves backed up", sorted(p.backups().values()) == ["local auto", "local remote"], str(p.backups()))
+    p.run(game=f"printf auto2 > '{p.saves}/slot.sav' && printf remote2 > '{p.valve}/slot.sav' && "
+               f"mkdir -p '{p.valve}/sub' && printf new > '{p.valve}/sub/new' && printf x > '{p.valve}/skip.tmp' && "
+               f"printf x > '{p.valve}/%Unknown%test'")
+    check("both changes and a new remote file upload under their own names",
+          p.tree(p.up) == {"slot.sav": "remote2", "%WinAppDataLocalLow%Team/Game/slot.sav": "auto2", "sub/new": "new",
+                           "%WinMyDocuments%Other/x.sav": "unmapped", "half.tmp": "temp"}, p.out)
+    check("the replaced cloud files are backed up independently",
+          {"pc auto", "pc remote"}.issubset(p.backups().values()), str(p.backups()))
+    p.run()
+    check("mixed sync settles", "ASKED" not in p.out and not p.calls() and "changed none" in p.end, p.out)
+    p.run(after="offline", game=f"printf offline > '{p.valve}/slot.sav'")
+    check("no upload offline", p.tree(p.up)["slot.sav"] == "remote2", p.out)
+    p.run()
+    check("offline change goes up on next launch", p.tree(p.up)["slot.sav"] == "offline" and "ASKED" not in p.out, p.out)
+
+    p.put(p.up, "slot.sav", "pc3", age=-9999)
+    p.put(p.valve, "slot.sav", "local3")
+    p.run()
+    check("no answer leaves both changed remote saves alone", "ASKED" in p.start and not p.calls() and
+          p.tree(p.up)["slot.sav"] == "pc3" and p.tree(p.valve)["slot.sav"] == "local3", p.out)
+    p.run(choice=1)
+    check("keeping local backs up the contested remote copy",
+          p.tree(p.up)["slot.sav"] == "local3" and "pc3" in p.backups().values(), p.out)
+    p.put(p.up, "slot.sav", "pc4", age=-9999)
+    p.run()
+    check("later PC progress downloads without another prompt",
+          "ASKED" not in p.out and p.tree(p.valve)["slot.sav"] == "pc4" and not p.calls(), p.out)
+
+    p = Remote("mixed_link")
+    (p.data / "steam_cloud_rules.vdf").write_text(RULES)
+    p.put(p.dir / "outside", "slot", "private")
+    (p.valve / "link").symlink_to(p.dir / "outside", target_is_directory=True)
+    p.put(p.up, "link/slot", "pc")
+    p.run(choice=0)
+    check("remote files do not follow links out of the game's folder",
+          p.tree(p.dir / "outside") == {"slot": "private"} and not p.calls(), p.out)
+
+    p = Remote("mixed_new", valve=False)
+    (p.data / "steam_cloud_rules.vdf").write_text(RULES)
+    p.put(p.steam / "Steam/userdata/1/config", "localconfig.vdf", "")
+    p.run(game=f"mkdir -p '{p.valve}' && printf first > '{p.valve}/SaveData'")
+    check("the first remote save goes up even with no previous remote folder", p.tree(p.up) == {"SaveData": "first"}, p.out)
+
+    p = Remote("mixed_no_mac")
+    (p.data / "steam_cloud_rules.vdf").write_text('"ufs" { "savefiles" { "0" { "root" "WinMyDocuments" "path" "Team" } } }')
+    p.put(p.up, "SaveData", "pc")
+    p.put(p.up, "%WinMyDocuments%Team/save.sav", "windows")
+    p.run(before="write_fail", MACHLATOR_CLOUD_SAVES="download")
+    check("even with no Mac rules, a remote save can come down via host refresh",
+          p.tree(p.valve) == {"SaveData": "pc"} and "HOST ANEW" in p.out and not p.calls(), p.out)
+
+    p = Remote("mixed_account", valve=False)
+    (p.data / "steam_cloud_rules.vdf").write_text(RULES)
+    other = p.steam / "Steam/userdata/2/1/remote"
+    p.put(other, "SaveData", "other account")
+    p.put(p.up, "SaveData", "pc")
+    p.run(choice=0, game={"slot.sav": "auto"})
+    check("without this account's folder only Auto-Cloud runs",
+          p.tree(p.steam) == {"Steam/userdata/2/1/remote/SaveData": "other account"} and
+          p.tree(p.up).get("%WinAppDataLocalLow%Team/Game/slot.sav") == "auto", p.out)
+
+    p = Remote("vampire_survivors", valve=False)
+    p.valve = p.steam / "Steam/userdata/1/1794680/remote"
+    (p.data / "steam_cloud_rules.vdf").write_text(RULES.replace('"pattern" "*"', '"pattern" "*.sav"'))
+    p.put(p.valve, "SaveData", "phone")
+    p.put(p.up, "SaveData", "pc")
+    p.run(choice=0, SteamAppId="1794680")
+    check("Vampire Survivors restores SaveData despite its legacy *.sav rules",
+          p.tree(p.valve) == {"SaveData": "pc"} and "phone" in p.backups().values() and not p.calls(), p.out)
+    p.run(SteamAppId="1794680", game=f"printf updated > '{p.valve}/SaveData' && printf x > '{p.valve}/OtherFile' && "
+                                    f"mkdir -p '{p.valve}/backup' && printf x > '{p.valve}/backup/SaveData'")
+    check("Vampire Survivors uploads just the active remote save", p.tree(p.up) == {"SaveData": "updated"}, p.out)
+
+
 try:
     if not build():
         print("FAIL build")
         sys.exit(1)
-    for part in (ordinary, game_install, between_devices, names, careful, broken, at_once, switches, old_state, remote_storage, client_storage):
+    for part in (ordinary, game_install, between_devices, names, careful, broken, at_once, switches, old_state, remote_storage, client_storage,
+                 mixed_storage):
         part()
 finally:
     shutil.rmtree(W, ignore_errors=True)
