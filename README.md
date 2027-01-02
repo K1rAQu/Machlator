@@ -22,7 +22,8 @@ an emulator. Anything a game asks for that is not implemented is written to the 
 
 **Games built only for Intel Macs are an experiment**, on by default: their code, of 64 or 32 bits, is translated while they
 run, by a changed version of [AArchX](https://github.com/mont127/AArchX), and they use the same runtime as the arm64 games.
-Few have been tried, some will not start, and most run slowly for now. The library and the stores mark each game with the
+More than twenty play on the phone they were tested on (the notes of release 0.7.7 name them), others do not start, and the
+speed differs from game to game. The library and the stores mark each game with the
 code it has: Native (arm64), x64 or x86 (32-bit, which new Macs do not run either). The switches are in
 **Settings → Games for Intel Macs**.
 
