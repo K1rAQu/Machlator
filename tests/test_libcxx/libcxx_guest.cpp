@@ -138,6 +138,58 @@ void test_insert() {
     CHECK(thrown == 2 && s.size() == 34);
 }
 
+// So are these: a program calls them, or has them in itself, as its Xcode decided.
+#define MLR_STRING(k) "_ZN" k "St3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE"
+std::string& replace_fill(std::string*, size_t at, size_t n, size_t count, char c) __asm__(MLR_STRING("") "7replaceEmmmc");
+std::string& replace_part(std::string*, size_t at, size_t n, const std::string& other, size_t from, size_t count) __asm__(
+    MLR_STRING("") "7replaceEmmRKS5_mm");
+std::string& assign_part(std::string*, const std::string& other, size_t from, size_t n) __asm__(MLR_STRING("") "6assignERKS5_mm");
+void shrink(std::string*) __asm__(MLR_STRING("") "13shrink_to_fitEv");
+std::string* copy_made(void*, const std::string&, const std::allocator<char>&) __asm__(MLR_STRING("") "C1ERKS5_RKS4_");
+size_t first_of(const std::string*, const char*, size_t at, size_t n) __asm__(MLR_STRING("K") "13find_first_ofEPKcmm");
+size_t last_of(const std::string*, const char*, size_t at, size_t n) __asm__(MLR_STRING("K") "12find_last_ofEPKcmm");
+size_t first_not_of(const std::string*, const char*, size_t at, size_t n) __asm__(MLR_STRING("K") "17find_first_not_ofEPKcmm");
+size_t last_not_of(const std::string*, const char*, size_t at, size_t n) __asm__(MLR_STRING("K") "16find_last_not_ofEPKcmm");
+
+void test_members() {
+    constexpr size_t npos = std::string::npos;
+    std::string s = "a:b:c";
+    for (size_t at = 0; (at = opaque(s).find(':', at)) != npos;) replace_fill(&s, at, 1, 1, '_');  // Civilization V
+    CHECK(s == "a_b_c");
+    CHECK(&replace_fill(&s, 1, 3, 40, '=') == &s && s == "a" + std::string(40, '=') + "c");  // grows out of the object
+    replace_fill(&s, 1, 40, 0, 'x');
+    CHECK(s == "ac");
+    const std::string from = "0123456789";
+    CHECK(&replace_part(&s, 1, 1, from, 7, 50) == &s && s == "a789");
+    replace_part(&s, 0, 1, s, 1, 2);  // of the string itself
+    CHECK(s == "78789");
+    CHECK(&assign_part(&s, from, 2, 3) == &s && s == "234");
+    assign_part(&s, s, 1, npos);
+    CHECK(s == "34");
+    int thrown = 0;
+    for (int i = 0; i < 4; ++i) {
+        try {
+            if (i == 0) replace_fill(&s, 3, 1, 1, 'x');
+            if (i == 1) replace_part(&s, 3, 1, from, 0, 1);
+            if (i == 2) replace_part(&s, 0, 1, from, 11, 1);
+            if (i == 3) assign_part(&s, from, 11, 1);
+        } catch (const std::out_of_range&) {
+            ++thrown;
+        }
+    }
+    CHECK(thrown == 4 && s == "34");
+    const std::string path = "//one/two//";
+    CHECK(first_of(&path, "ow/", 2, 2) == 2 && last_of(&path, "ew", npos, 2) == 7 && last_of(&path, "ew", 6, 2) == 4);
+    CHECK(first_not_of(&path, "/", 0, 1) == 2 && last_not_of(&path, "/", npos, 1) == 8);
+    CHECK(first_of(&path, "", 0, 0) == npos && last_not_of(&path, "/", 1, 1) == npos);
+    alignas(std::string) char room[sizeof(std::string)];
+    std::string* const t = copy_made(room, path, std::allocator<char>());
+    CHECK(static_cast<void*>(t) == room && *t == path);
+    shrink(t);
+    CHECK(*t == path);
+    t->~basic_string();
+}
+
 void test_regex() {
     const std::wregex w(L"^(\\w+)\\s*=\\s*([[:digit:]]+)$");  // what ended the game: use_facet<collate<wchar_t>>
     std::wsmatch wm;
@@ -336,6 +388,16 @@ void test_files(const char* dir) {
     CHECK(fs::create_directories(base / "one" / "two") && fs::create_directory(base / "empty", base));
     std::ofstream(base / "one" / "save.tmp") << "0123456789";
     std::ofstream(base / "one" / "two" / "deep.txt") << "x";
+    {
+        const std::string name = (base / "one" / "save.tmp").string();
+        std::ifstream in;
+        in.open(name);
+        std::string line;
+        CHECK(in.is_open() && std::getline(in, line) && line == "0123456789");
+        std::ofstream out;
+        out.open(name + "/none");
+        CHECK(!out.is_open() && out.fail());
+    }
     std::error_code ec;
 
     CHECK(!fs::remove(base / "one", ec) && ec.value() == 66 && ec == std::errc::directory_not_empty);
@@ -440,7 +502,7 @@ extern "C" int guest_main(const char* dir) {
     struct {
         const char* name;
         void (*fn)();
-    } const tests[] = {{"wstring", &test_wstring},           {"regex", &test_regex},
+    } const tests[] = {{"members", &test_members},           {"wstring", &test_wstring},           {"regex", &test_regex},
                        {"insert", &test_insert},
                        {"char streams", &test_narrow_streams}, {"wide streams", &test_wide_streams},
                        {"own buffer", &test_custom_buffer},  {"locale", &test_locale},

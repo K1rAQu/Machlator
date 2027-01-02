@@ -421,7 +421,7 @@ void register_all(loader::SymbolResolver& resolver) {
         reg(carbon, name, [](void*) {});
     }
     reg(carbon, "_IsMenuBarVisible", [](void*) -> uint8_t { return 0; });
-    reg(carbon, "_GetMBarHeight", []() -> int16_t { return 0; });
+    reg(carbon, "_GetMBarHeight", []() -> int32_t { return 0; });
     reg(carbon, "_GetCaretTime", []() -> uint32_t { return 32; });  // sixtieths of a second
     // text services: a document for them is made and never used
     reg(carbon, "_NewTSMDocument", [](int16_t, const uint32_t*, void** out, int64_t) -> int32_t {
@@ -450,14 +450,14 @@ void register_all(loader::SymbolResolver& resolver) {
     });
     reg("ApplicationServices", "_DMGetFirstScreenDevice", [](uint8_t) -> void* { return &s_device_handle; });
     reg("ApplicationServices", "_DMGetNextScreenDevice", [](void*, uint8_t) -> void* { return nullptr; });
-    reg("ApplicationServices", "_DMGetGDeviceByDisplayID", [](uint32_t, void** device, uint8_t) -> int16_t {
+    reg("ApplicationServices", "_DMGetGDeviceByDisplayID", [](uint32_t, void** device, uint8_t) -> int32_t {
         if (!device) return kParamErr;
         *device = &s_device_handle;
         return 0;
     });
-    reg("ApplicationServices", "_DMGetDisplayIDByGDevice", [](void*, uint32_t* display, uint8_t) -> int16_t {
+    reg("ApplicationServices", "_DMGetDisplayIDByGDevice", [](void*, uint32_t* display, uint8_t) -> int32_t {
         if (!display) return kParamErr;
-        *display = 1;
+        *display = main_display();
         return 0;
     });
     reg("ApplicationServices", "_ExitToShell", []() {
@@ -522,6 +522,8 @@ void register_all(loader::SymbolResolver& resolver) {
     reg(cg, "_CGDisplaySwitchToMode", [](uint32_t, const void*) -> int32_t { return 0; });
     reg(cg, "_CGEventPost", [](uint32_t, void*) {});
     reg(cg, "_CGContextScaleCTM", [](void*, double, double) {});
+    reg(cg, "_CGContextSetRGBFillColor", [](void*, double, double, double, double) {});
+    for (const char* name : {"_CGContextClearRect", "_CGContextFillRect"}) reg(cg, name, [](void*, NSRectD) {});
     reg(cg, "_CGContextTranslateCTM", [](void*, double, double) {});
     reg(cg, "_CGWindowListCopyWindowInfo", [](uint32_t, uint32_t) -> void* { return msg(objc::lookup_class("NSMutableArray"), "new"); });
     resolver.register_host_library_symbol(cg, "_kCGWindowOwnerName", new void*(cf_make_string("kCGWindowOwnerName")));
@@ -529,8 +531,17 @@ void register_all(loader::SymbolResolver& resolver) {
 
     // what is in the brackets of the text stays as it is written: the arguments behind it are not looked at
     for (const char* name : {"_NSRunAlertPanel", "_NSRunCriticalAlertPanel", "_NSRunInformationalAlertPanel"}) {
-        reg(ak, name, [](const void* title, const void* text, const void*, const void*, const void*) -> long {
-            return alert("NSRunAlertPanel", title, text);
+        reg(ak, name, [](const void* title, const void* text, const void* first, const void* second, const void* third) -> long {
+            if (!second && !third) return alert("NSRunAlertPanel", title, text);
+            void* const a = msg(objc::lookup_class("NSAlert"), "new");  // the player chooses
+            msg<void>(a, "setMessageText:", title), msg<void>(a, "setInformativeText:", text);
+            std::vector<long> answers = {1};  // NSAlertDefaultReturn, NSAlertAlternateReturn, NSAlertOtherReturn
+            msg(a, "addButtonWithTitle:", first ? first : cf_make_string("OK"));
+            if (second) msg(a, "addButtonWithTitle:", second), answers.push_back(0);
+            if (third) msg(a, "addButtonWithTitle:", third), answers.push_back(-1);
+            const long chosen = msg<long>(a, "runModal") - 1000;
+            objc::release_object(static_cast<objc::ObjcObject*>(a));
+            return answers[static_cast<size_t>(chosen)];
         });
     }
     for (const char* name : {"_NSBeginAlertSheet", "_NSBeginCriticalAlertSheet", "_NSBeginInformationalAlertSheet"}) {
@@ -584,6 +595,15 @@ void register_all(loader::SymbolResolver& resolver) {
     reg(sys, "_NSIsSymbolNameDefined", [](const char* name) -> uint32_t { return name && s_resolver->resolve("", name, true) ? 1 : 0; });
     reg(sys, "_NSLookupAndBindSymbol", [](const char* name) -> void* { return name ? s_resolver->resolve("", name, true) : nullptr; });
     reg(sys, "_NSAddressOfSymbol", [](void* symbol) -> void* { return symbol; });
+    // The module a symbol is in: the symbol stands for that too, and the library's path is found by its address.
+    reg(sys, "_NSModuleForSymbol", [](void* symbol) -> void* { return symbol; });
+    for (const char* name : {"_NSLibraryNameForModule", "_NSNameOfModule"}) {
+        reg(sys, name, [](void* module) -> const char* {
+            struct { const char* file; void* base; const char* symbol; void* at; } found{};
+            const auto look = reinterpret_cast<int (*)(const void*, void*)>(s_resolver->find("", "_dladdr"));
+            return look && module && look(module, &found) && found.file ? found.file : "";
+        });
+    }
     // The same for one library: LWJGL 2 opens the OpenAL of its game so. What is handed out for the library is what dlopen
     // answers, which dlsym takes back.
     static void* (*const s_symbol)(void*, const char*) = [](void* image, const char* name) -> void* {

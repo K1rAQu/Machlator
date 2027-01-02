@@ -414,6 +414,14 @@ bool mark_dealloc_class(ObjcClass* cls);
 void set_frame_pools(bool on);
 void autorelease_frame_presented();  // the calling thread presented a frame
 
+// --- Objects whose use ends before their pool does (0.7.3) -------------------------------------------------------
+// autorelease_transient: autorelease_object for an object that mark_spent will be called for when nobody may use it any more (an
+// encoder, whose command buffer the GPU has finished). If the pool it is in has not closed by then and holds many more, the
+// pool's reference goes early; the references a program took stay its own. mark_spent: any thread; the caller holds a reference.
+ObjcObject* autorelease_transient(ObjcObject* obj);
+void mark_spent(ObjcObject* obj);
+void set_spent_leave_pools(bool on);  // on by default; MACHLATOR_SPENT_ENCODERS=0
+
 // --- Autorelease checkpoint (workaround for a game bug, docs/workarounds.md) -------------------------------------
 // The game's frame-generation present thread (vm 0x103a96518) sends -nextDrawable, -commandBuffer and
 // -blitCommandEncoder in a loop without ever opening an autorelease pool, so on a pool-less thread every one of those

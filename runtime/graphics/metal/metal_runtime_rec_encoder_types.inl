@@ -240,6 +240,8 @@ struct MlrMTLRenderCommandEncoder {
     uint32_t resolve_n = 0;
     MlrMTLTexture* cpu_fill[kMaxColorAttachments]{};  // colour targets whose CPU copy the end of the pass fills (cpu_copy::)
     uint32_t cpu_fill_n = 0;
+    StencilPair beside{};  // the stencil attachment is another texture than the depth attachment (stencil_beside)
+    bool beside_stored = false;
     MlrMTLTexture* probe_tex[kMaxColorAttachments + 1]{};
     uint32_t probe_mip[kMaxColorAttachments + 1]{};
     uint32_t probe_layer[kMaxColorAttachments + 1]{};

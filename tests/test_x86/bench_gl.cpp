@@ -7,6 +7,7 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <unistd.h>
 #include <zlib.h>
 
 #include <atomic>
@@ -41,6 +42,10 @@ struct HostContext {
     std::map<GLenum, GLuint> bound;  // buffers by target
     std::map<GLenum, GLint> state;
     GLuint draw = 0, read = 0;  // framebuffer objects: the names are all contexts', as in Mesa, the binding is not
+    std::set<GLuint> arrays;    // vertex arrays: a context's own, and their names begin with 1 in each
+    GLuint array = 0, arrays_made = 0;
+    GLint row[2] = {4, 4};      // unpack and pack alignment
+    GLenum error = 0;
 };
 struct Surface { HostContext* in = nullptr; EGLint w = 0, h = 0; };
 std::unordered_map<GLuint, std::vector<uint8_t>> g_buffers;
@@ -108,6 +113,7 @@ EGLSurface egl_pbuffer(EGLDisplay, EGLConfig, const EGLint* attrs)
     return s;
 }
 // One thread for a context, one context for a surface, as Mesa has it (_eglCheckMakeCurrent).
+int g_slow_answers = 0;  // of queries: glGetIntegerv(0xBE75), the bench's own
 int g_asked = 0;         // questions about bindings and buffers so far: glGetIntegerv(0xBE74), the bench's own
 int g_made_current = 0;  // calls so far: glGetIntegerv(0xBE71), the bench's own
 EGLBoolean egl_make_current(EGLDisplay, EGLSurface s, EGLSurface, EGLContext want)
@@ -171,6 +177,10 @@ void gl_integer(GLenum what, GLint* v)
 {
     if (!inside("glGetIntegerv")) return;
     v[0] = number(what);
+    if (what == 0x85B5) v[0] = static_cast<GLint>(t_context->array);
+    if (what == 0x0CF5) v[0] = t_context->row[0];
+    if (what == 0x0D05) v[0] = t_context->row[1];
+    if (what == 0xBE75) v[0] = g_slow_answers;
     if (what == 0xBE74) v[0] = g_asked;
     else ++g_asked;
     if (what == 0x0D3A) v[1] = 16384;
@@ -342,6 +352,15 @@ void gl_data(GLenum target, intptr_t size, const void* data, GLenum)
     if (data) std::memcpy(b->data(), data, b->size()), look_at(data, b->size());
     else std::memset(b->data(), 0xCD, b->size());  // undefined contents: seen in the program = read from the driver for nothing
 }
+}  // namespace
+// programs32/mapped.c: whether the driver has these bytes in the buffer, whatever is bound
+int bench_gl_same(unsigned buffer, const void* model, unsigned at, unsigned n)
+{
+    std::lock_guard lock(g_mtx);
+    const auto b = g_buffers.find(buffer);
+    return b != g_buffers.end() && at + size_t{n} <= b->second.size() && std::memcmp(b->second.data() + at, model, n) == 0;
+}
+namespace {
 void gl_sub_data(GLenum target, intptr_t at, intptr_t size, const void* data)
 {
     auto* b = bound(target);
@@ -362,6 +381,7 @@ void* gl_map_range(GLenum target, intptr_t at, intptr_t size, GLbitfield how)
 {
     auto* b = bound(target);
     if (!b || static_cast<size_t>(at + size) > b->size()) return nullptr;
+    if ((how & 0x28) == 0x28) return nullptr;  // Mesa would hand out memory the GPU still reads: gl_entry.cpp takes care of it
     if (how & 8) std::memset(b->data(), 0xCD, b->size());  // given up by the program: whatever was there is gone
     else if (how & 4) std::memset(b->data() + at, 0xCD, static_cast<size_t>(size));
     return b->data() + at;
@@ -406,8 +426,54 @@ void gl_flush()
 void* gl_sync(GLenum, GLbitfield) { return reinterpret_cast<void*>(16); }
 GLenum gl_signaled(void*, GLbitfield, uint64_t) { return 0x911A; }
 void gl_sync_value(void*, GLenum, GLsizei, GLsizei* n, GLint* v) { if (n) *n = 1; if (v) *v = 0x9119; }
-void gl_query_value(GLuint, GLenum, GLuint* v) { *v = 1; }
-void gl_query_value64(GLuint, GLenum, uint64_t* v) { *v = 1; }
+// What a query's answer takes: none where its work was submitted before the frame ended, 1.5 ms where the frame's end did it.
+thread_local GLuint t_query = 0;
+std::unordered_map<GLuint, int> g_query_ends;  // query -> the context's flushes when it ended
+void gl_begin_query(GLenum, GLuint id) { t_query = id; }
+void gl_end_query(GLenum)
+{
+    std::lock_guard lock(g_mtx);
+    if (inside("glEndQuery")) g_query_ends[t_query] = t_context->flushes;
+}
+void gl_query_wait(GLuint id, GLenum what)
+{
+    bool slow = false;
+    {
+        std::lock_guard lock(g_mtx);
+        const auto at = g_query_ends.find(id);
+        slow = what == 0x8866 && t_context && at != g_query_ends.end() && t_context->flushes - at->second < 2;
+        if (at != g_query_ends.end()) g_query_ends.erase(at);
+        g_slow_answers += slow;
+    }
+    if (slow) usleep(1500);
+}
+void gl_query_value(GLuint id, GLenum what, GLuint* v) { gl_query_wait(id, what), *v = 1; }
+void gl_query_value64(GLuint id, GLenum what, uint64_t* v) { gl_query_wait(id, what), *v = 1; }
+GLenum gl_error() { return t_context ? std::exchange(t_context->error, 0) : 0; }
+void gl_make_arrays(GLsizei n, GLuint* ids)
+{
+    if (!inside("glGenVertexArrays")) return;
+    for (GLsizei i = 0; i < n; ++i) t_context->arrays.insert(ids[i] = ++t_context->arrays_made);
+}
+void gl_bind_array(GLuint id)
+{
+    if (!inside("glBindVertexArray")) return;
+    if (id && !t_context->arrays.count(id)) t_context->error = 0x0502;
+    else t_context->array = id;
+}
+void gl_delete_arrays(GLsizei n, const GLuint* ids)
+{
+    if (!inside("glDeleteVertexArrays")) return;
+    for (GLsizei i = 0; i < n; ++i) {
+        t_context->arrays.erase(ids[i]);
+        if (t_context->array == ids[i]) t_context->array = 0;
+    }
+}
+GLboolean gl_is_array(GLuint id) { return t_context && t_context->arrays.count(id) != 0; }
+void gl_row(GLenum what, GLint v)
+{
+    if (inside("glPixelStorei") && (what == 0x0CF5 || what == 0x0D05)) t_context->row[what == 0x0D05] = v;
+}
 size_t texel(GLenum format, GLenum type)
 {
     switch (type) {
@@ -497,6 +563,10 @@ void* gl_function(const char* name)
         {"glGetQueryObjectiv", fn(gl_query_value)}, {"glGetQueryObjectui64v", fn(gl_query_value64)}, {"glGetQueryObjecti64v", fn(gl_query_value64)},
         {"glTexImage2D", fn(gl_image)}, {"glTexSubImage2D", fn(gl_sub_image)}, {"glCompressedTexImage2D", fn(gl_packed_image)}, {"glTestFenceAPPLE", fn(gl_true)},
         {"glCompressedTexSubImage2D", fn(gl_packed_sub_image)}, {"glGetTexLevelParameteriv", fn(gl_level)}, {"glGetInternalformativ", fn(gl_formats)},
+        {"glGetError", fn(gl_error)}, {"glGenVertexArrays", fn(gl_make_arrays)}, {"glBindVertexArray", fn(gl_bind_array)},
+        {"glDeleteVertexArrays", fn(gl_delete_arrays)}, {"glIsVertexArray", fn(gl_is_array)}, {"glPixelStorei", fn(gl_row)},
+        {"glBeginQuery", fn(gl_begin_query)}, {"glBeginQueryARB", fn(gl_begin_query)}, {"glEndQuery", fn(gl_end_query)}, {"glEndQueryARB", fn(gl_end_query)},
+        {"glGetQueryObjectuivARB", fn(gl_query_value)}, {"glGetQueryObjectivARB", fn(gl_query_value)},
         {"glGenLists", fn(gl_make_lists)}, {"glNamedStringARB", fn(gl_named)}, {"glBindFramebuffer", fn(gl_bind_framebuffer)},
         {"glBindFramebufferEXT", fn(gl_bind_framebuffer)}, {"glDeleteFramebuffers", fn(gl_delete_framebuffers)},
         {"glDeleteFramebuffersEXT", fn(gl_delete_framebuffers)}};

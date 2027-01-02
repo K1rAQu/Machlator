@@ -168,12 +168,12 @@ uint64_t ticks_to_ns(uint64_t ticks) { return ticks * 1000000000ULL / spin_hz();
 // game never reads (it has its own ___error()), but runtime code around these calls may, so it is preserved.
 long futex_wait(uint32_t* word, uint32_t expected, const timespec* abs_monotonic_deadline) {
     before_sleep();
-    if (abs_monotonic_deadline) {
-        // FUTEX_WAIT_BITSET takes an absolute CLOCK_MONOTONIC deadline: retries after EINTR do not stretch the wait.
-        return syscall(SYS_futex, word, FUTEX_WAIT_BITSET_PRIVATE, expected, abs_monotonic_deadline, nullptr,
-                       FUTEX_BITSET_MATCH_ANY);
-    }
-    return syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, expected, nullptr, nullptr, 0);
+    // FUTEX_WAIT_BITSET takes an absolute CLOCK_MONOTONIC deadline: retries after EINTR do not stretch the wait.
+    const long r = abs_monotonic_deadline ? syscall(SYS_futex, word, FUTEX_WAIT_BITSET_PRIVATE, expected, abs_monotonic_deadline, nullptr,
+                                                    FUTEX_BITSET_MATCH_ANY)
+                                          : syscall(SYS_futex, word, FUTEX_WAIT_PRIVATE, expected, nullptr, nullptr, 0);
+    let_go_if_wanted();  // leaves errno alone
+    return r;
 }
 
 // Returns how many threads were woken.
@@ -758,6 +758,10 @@ void note_cond_wait(uint64_t ns) {
 inline uint32_t number_of(uint64_t s) { return static_cast<uint32_t>(s >> 32); }
 constexpr uint64_t kNumberOne = 1ULL << 32;
 
+std::atomic<int> g_watched_tid{0};
+std::atomic<CondVar*> g_watched_at{nullptr};  // written by the watched thread alone
+std::atomic<uint32_t> g_watched_number{0};
+
 int64_t ns_until(clockid_t clock, const timespec& deadline) {
     timespec now{};
     clock_gettime(clock, &now);
@@ -806,6 +810,12 @@ int CondVar::wait(pthread_mutex_t* m, clockid_t clock, const timespec* deadline)
         note_cond_wait(ticks_to_ns(spin_clock() - t0));
     } else {
         before_sleep();
+        const int watched_tid = deadline ? 0 : g_watched_tid.load(std::memory_order_relaxed);
+        const bool watched = watched_tid != 0 && gettid() == watched_tid;
+        if (watched) {
+            g_watched_number.fetch_add(1, std::memory_order_relaxed);
+            g_watched_at.store(this, std::memory_order_release);
+        }
         state_.fetch_add(1, std::memory_order_seq_cst);  // from here on a signal makes the call
         bool counted = true;                             // ... until a thread that wakes this one has taken it off again
         while (number_of(state_.load(std::memory_order_seq_cst)) == number) {
@@ -824,9 +834,11 @@ int CondVar::wait(pthread_mutex_t* m, clockid_t clock, const timespec* deadline)
             if (errno != EINTR && errno != EAGAIN) break;  // not expected: the caller looks at its condition again
         }
         if (counted) state_.fetch_sub(1, std::memory_order_seq_cst);
+        if (watched) g_watched_at.store(nullptr, std::memory_order_release);
         const uint64_t ns = ticks_to_ns(spin_clock() - t0);
         note_cond_wait(result == 0 ? ns - std::min(ns, kCondWokenNs) : kSemInPlaceNs);
     }
+    let_go_if_wanted();
 
     if (result == 0) note.ended_by(signalled_by_.load(std::memory_order_relaxed));
     int r = pthread_mutex_trylock(m);
@@ -867,7 +879,36 @@ std::vector<CondVar*>& cond_pool() {
     static auto* pool = new std::vector<CondVar*>();  // never destroyed: threads outlive the exit handlers
     return *pool;
 }
+// Every one there is, in use or not: none is ever freed.
+std::vector<CondVar*>& all_conds() {
+    static auto* all = new std::vector<CondVar*>();
+    return *all;
+}
 }  // namespace
+
+void watch_waits_of(int tid) noexcept { g_watched_tid.store(tid, std::memory_order_relaxed); }
+WatchedWait watched_wait() noexcept {
+    const bool waits = g_watched_at.load(std::memory_order_acquire) != nullptr;
+    return {waits, g_watched_number.load(std::memory_order_relaxed)};
+}
+void wake_watched_wait() noexcept {
+    if (CondVar* const c = g_watched_at.load(std::memory_order_acquire)) c->broadcast();
+}
+
+size_t CondVar::wake_everyone() noexcept {
+    std::vector<CondVar*> all;
+    {
+        std::lock_guard lock(g_cond_pool_mtx);
+        all = all_conds();
+    }
+    size_t n = 0;
+    for (CondVar* const c : all) {
+        if (static_cast<uint32_t>(c->state_.load(std::memory_order_seq_cst)) == 0) continue;
+        c->broadcast();
+        ++n;
+    }
+    return n;
+}
 
 CondVar* CondVar::take() {
     {
@@ -879,7 +920,10 @@ CondVar* CondVar::take() {
             return c;
         }
     }
-    return new CondVar();
+    auto* const c = new CondVar();
+    std::lock_guard lock(g_cond_pool_mtx);
+    all_conds().push_back(c);
+    return c;
 }
 
 void CondVar::give_back(CondVar* c) {

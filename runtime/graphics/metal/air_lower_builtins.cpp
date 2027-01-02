@@ -138,6 +138,11 @@ const AirLowering::Builtin AirLowering::kBuiltins[] = {
     {"air.discard_fragment", &AirLowering::call_discard_fragment},
     {"air.interpolate_", &AirLowering::call_interpolate},
     {"air.any., air.all.", &AirLowering::call_any_all},
+    // MLR_MENDS_BEGIN
+    {"air.is_null_texture", &AirLowering::call_is_null_texture},
+    {"air.get_null_texture", &AirLowering::call_get_null_texture},
+    {"air.mad24., air.mul24.", &AirLowering::call_mul24},
+    // MLR_MENDS_END
     {"llvm.memset.", &AirLowering::call_llvm_memset},
     {"llvm.memcpy.", &AirLowering::call_llvm_memcpy},
     {"<fn>.MTL_CONTROL_POINT_FN", &AirLowering::call_patch_control_point},
@@ -899,6 +904,47 @@ bool AirLowering::call_const_query(const AirInst& inst, const std::string& cname
     return true;
 }
 
+// MLR_MENDS_BEGIN
+// air.is_null_texture*: a slot without a texture holds the handle base (slot 0, never given out) where the encoder bound it, and
+// 0 in an argument buffer.
+bool AirLowering::call_is_null_texture(const AirInst& inst, const std::string& cname) {
+    if (cname.rfind("air.is_null_texture", 0) != 0 || inst.args.empty() || inst.val_idx == ~0u) return false;
+    const uint32_t handle = get_val(inst.args[0]), none = spv.alloc_id(), base = spv.alloc_id(), res = spv.alloc_id();
+    spv.emit_op(170 /* OpIEqual */, {t_bool, none, handle, spv.const_u64(0)});
+    spv.emit_op(170 /* OpIEqual */, {t_bool, base, handle, spv.const_u64(kTexGpuIdBase)});
+    spv.emit_op(166 /* OpLogicalOr */, {t_bool, res, none, base});
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = t_bool;
+    return true;
+}
+
+// air.get_null_texture_<kind>(): the texture that is none, as a shader's own branch takes it where nothing is bound (Shadow of the
+// Tomb Raider's light kernels with their shadow maps). Slot 0, whose texels read as zeros and which call_is_null_texture knows.
+bool AirLowering::call_get_null_texture(const AirInst& inst, const std::string& cname) {
+    if (cname.rfind("air.get_null_texture", 0) != 0 || inst.val_idx == ~0u) return false;
+    result_of(inst).spv_id = spv.const_u64(kTexGpuIdBase);
+    result_of(inst).spv_type = t_u64;
+    return true;
+}
+
+// air.mul24.s. / .u. and air.mad24.: a * b [+ c], of factors within 24 bits by contract.
+bool AirLowering::call_mul24(const AirInst& inst, const std::string& cname) {
+    const bool adds = cname.rfind("air.mad24.", 0) == 0;
+    if ((!adds && cname.rfind("air.mul24.", 0) != 0) || inst.args.size() < (adds ? 3u : 2u) || inst.val_idx == ~0u) return false;
+    const uint32_t rt = map_type(inst.explicit_type);
+    uint32_t res = spv.alloc_id();
+    spv.emit_op(132 /* OpIMul */, {rt, res, get_val(inst.args[0]), get_val(inst.args[1])});
+    if (adds) {
+        const uint32_t sum = spv.alloc_id();
+        spv.emit_op(128 /* OpIAdd */, {rt, sum, res, get_val(inst.args[2])});
+        res = sum;
+    }
+    result_of(inst).spv_id = res;
+    result_of(inst).spv_type = rt;
+    return true;
+}
+
+// MLR_MENDS_END
 // air.fwidth (|dFdx| + |dFdy|): 48 Chunk0 SM5.3 fragment shaders (cache v58)
 bool AirLowering::call_fwidth(const AirInst& inst, const std::string& cname) {
     if (!(cname.find("air.fwidth") != std::string::npos && !inst.args.empty())) return false;

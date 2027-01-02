@@ -17,7 +17,9 @@
 #include <vector>
 
 #include "../core/logger.hpp"
+#include "../core/memory_fault_hook.hpp"
 #include "../core/own_memory.hpp"
+#include "../darwin/system_version.hpp"
 #include "../darwin/thread_placement_logic.hpp"
 #include "../loader/dyld_compat.hpp"
 #include "../loader/symbol_resolver.hpp"
@@ -52,7 +54,7 @@ constexpr const char* kTag = "MLR_X86";
     X(ocerz_this_cpu) X(ocerz_notation_of_types) X(ocerz_jit_arena) X(ocerz_guest_frame) X(ocerz_guest_leave)         \
     X(ocerz_guest_in_signal) X(ocerz_guest_alt_stack) X(ocerz_guest_to_alt_stack) X(ocerz_guest_reset) X(ocerz_registers_read) X(ocerz_registers_write)                    \
     X(ocerz_guest_land) X(ocerz_vm_call_sentinel) X(ocerz_host_setjmp) X(ocerz_host_longjmp) X(ocerz_host_nothing)    \
-    X(ocerz_m32_main) X(ocerz_m32_address) X(ocerz_m32_object) X(ocerz_m32_calls) X(ocerz_m32_name) X(ocerz_guest_instruction) X(ocerz_guest_memory) X(ocerz_m32_initializer) X(ocerz_host_code) X(ocerz_host_fenv) X(ocerz_mlr_store) X(ocerz_mlr_image) X(ocerz_mlr_store_flush) X(ocerz_mlr_store_report) X(ocerz_guest_run) \
+    X(ocerz_m32_main) X(ocerz_m32_address) X(ocerz_m32_object) X(ocerz_m32_program_symbol) X(ocerz_m32_blank_text) X(ocerz_m32_keep_order) X(ocerz_m32_kernel_writes) X(ocerz_m32_gl_counts) X(ocerz_processor) X(ocerz_m32_calls) X(ocerz_m32_name) X(ocerz_guest_instruction) X(ocerz_guest_memory) X(ocerz_m32_initializer) X(ocerz_host_code) X(ocerz_host_fenv) X(ocerz_mlr_store) X(ocerz_mlr_image) X(ocerz_mlr_store_flush) X(ocerz_mlr_store_report) X(ocerz_guest_run) \
     X(ocerz_host_msgsend) X(ocerz_host_msgsend_stret) X(ocerz_host_msgsend_fpret) X(ocerz_host_msgsend_super2)        \
     X(ocerz_host_msgsend_super2_stret) X(ocerz_host_msgsend_super) X(ocerz_host_msgsend_super_stret)                  \
     X(ocerz_host_msgsend_fixup) X(ocerz_host_msgsend_stret_fixup) X(ocerz_host_msgsend_super2_fixup)
@@ -536,8 +538,8 @@ bool begin(Guest guest)
     *MLR_X86_VARIABLE(ocerz_format_of_object) = format_of_object;
     *MLR_X86_VARIABLE(ocerz_guest_handles) = +[](int sig) { return g_fault_has && g_fault_has(sig) ? 1 : 0; };
     *MLR_X86_VARIABLE(ocerz_guest_fault) = guest_fault;
-    // 0: loads and stores are ordered from the program's second thread on; 1: not at all, locked instructions stay
-    // atomic; 2: from the start
+    // 0: loads and stores are ordered from the program's second thread on; 1: not at all but for the functions of
+    // keep_order32, locked instructions stay atomic; 2: from the start
     const char* const order = std::getenv("MACHLATOR_X86_ORDER");
     const char* const store = std::getenv("MACHLATOR_X86_STORE");
     const bool small = guest == Guest::kIntel32;  // its addresses are no addresses of the process: nothing is kept
@@ -546,6 +548,11 @@ bool begin(Guest guest)
     // MACHLATOR_X86_32_LOG=1: what a 32-bit program asks for by name and does not get, what it throws, and who ends it
     if (const char* const log = std::getenv("MACHLATOR_X86_32_LOG"); small && log && std::strcmp(log, "0") != 0) {
         setenv("OCERZ_M32LOG", "imports,dlsym,throws,exit,images,steam", 0);
+    }
+    // MACHLATOR_GL_WRITTEN_PAGES=0: a 32-bit program's mapped OpenGL buffers are copied whole (m32_gl.c)
+    if (const char* const pages = std::getenv("MACHLATOR_GL_WRITTEN_PAGES"); small && pages && std::strcmp(pages, "0") == 0) {
+        setenv("OCERZ_M32_WHOLE_COPIES", "1", 0);
+        MLR_LOGW(kTag, "mapped OpenGL buffers are copied whole (MACHLATOR_GL_WRITTEN_PAGES=0)");
     }
     if (const char* const tier = std::getenv("MACHLATOR_X86_TIER"); tier && std::strcmp(tier, "0") == 0) {
         setenv("OCERZ_TIER_SAMPLES", "0", 0);  // mlr_vm.c, tier_start
@@ -565,10 +572,13 @@ bool begin(Guest guest)
     std::vector<Pending>().swap(pending());
 
     if (small) {
+        core::g_copy_kernel_write_hook.store(g_lib.ocerz_m32_kernel_writes, std::memory_order_release);
+        darwin::system_version_for_intel(0, true);
         prepare_guest32({g_lib.ocerz_m32_main, g_lib.ocerz_host_find, g_lib.ocerz_host_code,
                          MLR_X86_VARIABLE(ocerz_m32_symbol), MLR_X86_VARIABLE(ocerz_m32_describe),
                          MLR_X86_VARIABLE(ocerz_m32_method), MLR_X86_VARIABLE(ocerz_m32_object_kind),
-                         g_lib.ocerz_m32_address, g_lib.ocerz_m32_object});
+                         g_lib.ocerz_m32_address, g_lib.ocerz_m32_object, MLR_X86_VARIABLE(ocerz_m32_loaded),
+                         g_lib.ocerz_m32_program_symbol, g_lib.ocerz_m32_blank_text, g_lib.ocerz_m32_keep_order});
         FrameLibrary frames{};
         g_lib.ocerz_jit_arena(&frames.lo, &frames.hi, &frames.frame);
         start_exceptions32(frames, MLR_X86_VARIABLE(ocerz_unwind_host));
@@ -769,6 +779,22 @@ void program_name32(uint32_t at, char* out, size_t n)
     if (intel() && !active()) g_lib.ocerz_m32_name(at, out, n);
     else if (n) *out = 0;
 }
+size_t read_program_memory(void* to, uint64_t from, size_t n)
+{
+    return intel() ? core::read_own_memory(to, g_lib.ocerz_guest_memory(from), n) : 0;
+}
+bool buffer_copies32(uint64_t out[5])
+{
+    if (g_guest.load(std::memory_order_acquire) != Guest::kIntel32) return false;
+    g_lib.ocerz_m32_gl_counts(out);
+    return true;
+}
+bool processor(uint32_t leaf, uint32_t out[4])
+{
+    if (!intel()) return false;
+    g_lib.ocerz_processor(leaf, 0, out);
+    return true;
+}
 bool program_instruction(uint64_t* at) { return intel() && g_lib.ocerz_guest_instruction(at) != 0; }
 bool program_initializer32(char* out, size_t n) { return intel() && !active() && g_lib.ocerz_m32_initializer(out, n) != 0; }
 bool program_code(uint64_t at, unsigned before, unsigned after, char* out, size_t n)
@@ -776,7 +802,7 @@ bool program_code(uint64_t at, unsigned before, unsigned after, char* out, size_
     if (!intel() || at < before || n == 0) return false;
     uint8_t code[256];
     const size_t want = std::min<size_t>(before + after, sizeof(code));
-    const size_t got = core::read_own_memory(code, g_lib.ocerz_guest_memory(at - before), want);
+    const size_t got = read_program_memory(code, at - before, want);
     if (got == 0) return false;
     int used = std::snprintf(out, n, "0x%llx:", static_cast<unsigned long long>(at - before));
     for (size_t i = 0; i < got && used > 0 && static_cast<size_t>(used) + 5 < n; ++i) {

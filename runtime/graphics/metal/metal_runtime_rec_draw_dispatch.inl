@@ -1286,6 +1286,8 @@ void enc_end_encoding(MlrMTLRenderCommandEncoder* enc, objc::SEL) {
                            "render pass: " + (pass_desc.empty() ? std::string("(no draws)") : pass_desc), 0,
                            enc->bc_draws);
             }
+            if (enc->beside_stored) stencil_beside::ended_locked(enc->cmd_buf, enc->beside);
+            enc->beside = {};
         };
         // Frame-probe pass, after end_pass: the probe's shared staging / readback state needs the exclusive lock.
         auto probe_after = [&]() MLR_REQUIRES(g_vk_cmd_mtx) {

@@ -135,7 +135,7 @@ public:
 
     // Builds queued or begun, without those that may not begin now.
     uint32_t unfinished() const {
-        const uint32_t queued = stats.queued.load(std::memory_order_relaxed), held = stats.held.load(std::memory_order_relaxed);
+        const uint32_t queued = stats.queued.load(std::memory_order_acquire), held = stats.held.load(std::memory_order_relaxed);
         return (queued > held ? queued - held : 0) + stats.running.load(std::memory_order_relaxed);
     }
     // May the slot's build not begin now? Nobody should wait long for that one.
@@ -436,7 +436,7 @@ private:
         size_t n = 0;
         for (size_t r = 1; r < kRanks; ++r) n += queues_[r].size();
         stats.aside_now.store(static_cast<uint32_t>(queue(BuildRank::kAside).size()), std::memory_order_relaxed);
-        stats.queued.store(static_cast<uint32_t>(n), std::memory_order_relaxed);
+        stats.queued.store(static_cast<uint32_t>(n), std::memory_order_release);  // after begin()'s running: unfinished()
         stats.wanted.store(static_cast<uint32_t>(n - queue(BuildRank::kCreated).size()), std::memory_order_relaxed);
         if (n > stats.max_queued.load(std::memory_order_relaxed)) {
             stats.max_queued.store(static_cast<uint32_t>(n), std::memory_order_relaxed);
@@ -462,12 +462,12 @@ private:
             job->build.begun(job->slot->rank.load(std::memory_order_relaxed));
         }
         if (!job->spare && job->slot->rank.load(std::memory_order_relaxed) == BuildRank::kAside) from_aside();
+        ++running_;
+        if (job->spare) ++spare_running_;
+        stats.running.store(running_ - spare_running_, std::memory_order_relaxed);  // before it is out of the queue
         take_out(job);
         job->running = true;
         job->begun_at = std::chrono::steady_clock::now();
-        ++running_;
-        if (job->spare) ++spare_running_;
-        stats.running.store(running_ - spare_running_, std::memory_order_relaxed);
     }
 
     void run_here(Job* job, std::unique_lock<std::mutex>& lock) {

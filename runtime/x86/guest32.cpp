@@ -22,6 +22,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <vector>
 #include <unistd.h>
 
 #include "../core/logger.hpp"
@@ -72,6 +73,35 @@ const ByName kGuest[] = {
     {"_dispatch_semaphore_wait", "i(pL)"},
     {"_dispatch_group_wait", "i(pL)"},
     {"_mach_wait_until", "i(L)"},
+    {"_mach_continuous_time", "L()"},
+    {"_mach_approximate_time", "L()"},
+    {"_dispatch_walltime", "L(r{ii}l)", "L(r{ll}l)"},
+    {"_dispatch_source_set_timer", "v(pLLL)"},
+    {"_lldiv", "{ll}(ll)"},
+    {"_OSAtomicIncrement64", "l(p)"},
+    {"_OSAtomicIncrement64Barrier", "l(p)"},
+    {"_OSAtomicDecrement64", "l(p)"},
+    {"_OSAtomicDecrement64Barrier", "l(p)"},
+    {"_proc_pidinfo", "i(iiLpi)"},
+    {"_sendfile", "i(iilppi)"},
+    {"_AudioGetCurrentHostTime", "L()"},
+    {"_AudioConvertHostTimeToNanos", "L(L)"},
+    {"_AudioConvertNanosToHostTime", "L(L)"},
+    {"_CVGetCurrentHostTime", "L()"},
+    {"_CMTimeMake", "{liul}(li)"},
+    {"_CMTimeMakeWithEpoch", "{liul}(lil)"},
+    {"_IOHIDValueGetTimeStamp", "L(p)"},
+    {"_IOHIDValueCreateWithIntegerValue", "p(ppLi)"},
+    {"_IOHIDValueCreateWithBytes", "p(ppLpi)"},
+    {"_IORegistryEntryIDMatching", "p(L)"},
+    {"_CGEventSourceFlagsState", "L(i)"},
+    {"_CVPixelBufferLockBaseAddress", "i(pL)"},
+    {"_CVPixelBufferUnlockBaseAddress", "i(pL)"},
+    // LongDateTime: the date of a file, for which DiRT 3 was handed the word behind it as the place for the answer
+    {"_UCConvertLongDateTimeToCFAbsoluteTime", "i(lp)"},
+    {"_UCConvertCFAbsoluteTimeToLongDateTime", "i(dp)", "i(dp)"},
+    // the two CVTimeStamps have the same layout on both sides, 80 bytes; the flags between the pointers have eight
+    {"_CVDisplayLinkSetOutputCallback", "i(pc{i(pr{LLLLLLLLLL}r{LLLLLLLLLL}LR{L}p)}p)", "i(pc{i(pr{LLLLLLLLLL}r{LLLLLLLLLL}LR{L}p)}p)"},
     // nothing in and nothing out, which host_fn takes for a function of unknown type
     {"_CFRunLoopRun", "v()", "v()"},
     {"_CGDisplayRestoreColorSyncSettings", "v()", "v()"},
@@ -206,7 +236,33 @@ const ByName kGuest[] = {
     {"_NewAUGraph", "i(P)"},
     {"_AUGraphNodeInfo", "i(pipP)"},
     {"_alGetString", "s(i)"},
-    {"_alcGetString", "s(pi)"},};
+    {"_alcGetString", "s(pi)"},
+    // blocks, which a pointer alone does not say: a program's own has four-byte fields, and a function of ours that got one as it
+    // is took its size for an address (DiRT 3, dispatch_group_async)
+    {"_dispatch_async", "v(pk{v()})", "v(pk{v()})"},
+    {"_dispatch_sync", "v(pk{v()})", "v(pk{v()})"},
+    {"_dispatch_barrier_async", "v(pk{v()})", "v(pk{v()})"},
+    {"_dispatch_barrier_sync", "v(pk{v()})", "v(pk{v()})"},
+    {"_dispatch_group_async", "v(ppk{v()})", "v(ppk{v()})"},
+    {"_dispatch_group_notify", "v(ppk{v()})", "v(ppk{v()})"},
+    {"_dispatch_after", "v(Lpk{v()})", "v(Lpk{v()})"},
+    {"_dispatch_apply", "v(upk{v(u)})", "v(Lpk{v(L)})"},
+    {"_dispatch_source_set_event_handler", "v(pk{v()})", "v(pk{v()})"},
+    {"_dispatch_source_set_cancel_handler", "v(pk{v()})", "v(pk{v()})"},
+    {"_dispatch_block_create", "k(uk{v()})", "k(Lk{v()})"},
+    {"_dispatch_block_create_with_qos_class", "k(uuik{v()})", "k(Luik{v()})"},
+    {"_dispatch_block_wait", "i(kL)", "l(kL)"},
+    {"_dispatch_block_notify", "v(kpk{v()})", "v(kpk{v()})"},
+    {"_dispatch_block_cancel", "v(k)", "v(k)"},
+    {"_dispatch_block_testcancel", "i(k)", "l(k)"},
+    {"_dispatch_data_create", "p(pupk{v()})", "p(pLpk{v()})"},
+    {"_dispatch_data_apply", "B(pk{B(pupu)})", "B(pk{B(pLpL)})"},
+    {"_qsort_b", "v(puuk{i(pp)})", "v(pLLk{i(pp)})"},
+    {"_bsearch_b", "p(ppuuk{i(pp)})", "p(ppLLk{i(pp)})"},
+    {"_CFRunLoopPerformBlock", "v(ppk{v()})", "v(ppk{v()})"},
+    {"_CFRunLoopTimerCreateWithHandler", "p(pdduik{v(p)})", "p(pddLlk{v(p)})"},
+    {"_CFRunLoopObserverCreateWithHandler", "p(pubik{v(pu)})", "p(pLBlk{v(pL)})"},
+};
 
 // Data whose address alone is of use to the program, and data that is copied into its window.
 struct Data {
@@ -240,6 +296,9 @@ bool floats_are_cgfloat(std::string_view name)
     return name.starts_with("_CG") || name.starts_with("_NS") || name.starts_with("_CT");
 }
 
+// CMTime: an int64_t, two words, an int64_t, in every program.
+constexpr std::string_view kMediaTime = "{liul}";
+
 // The i386 caller's signature from ours; nullptr, or what stands in the way. `pointers`: what each pointer leads to.
 const char* derive(std::string_view host, std::uint64_t pointers, bool cgfloat, std::string& guest, std::string& ours)
 {
@@ -250,6 +309,13 @@ const char* derive(std::string_view host, std::uint64_t pointers, bool cgfloat, 
     unsigned argument = 0;
     int inside = 0;  // a structure or a callback's signature
     for (size_t i = 0; i < host.size(); ++i) {
+        if (host.substr(i).starts_with(kMediaTime)) {
+            guest += kMediaTime;
+            ours += kMediaTime;
+            i += kMediaTime.size() - 1;
+            if (open != std::string_view::npos && i > open && inside == 0) ++argument;
+            continue;
+        }
         const char c = host[i];
         ours += c;
         switch (c) {
@@ -267,6 +333,12 @@ const char* derive(std::string_view host, std::uint64_t pointers, bool cgfloat, 
         if (c == 'c' || inside != 0) continue;  // a callback's letter is followed by its signature
         const std::uint64_t kind = c == 'p' && argument < 16 ? pointers >> (4 * argument) & 15 : 0;
         ++argument;
+        const auto structure = [&](const char* theirs, const char* mine) {
+            guest.replace(guest.size() - 1, 1, theirs);
+            ours.replace(ours.size() - 1, 1, mine);
+        };
+        // points, sizes and rectangles with a number after them are as many as it says (g_float_arrays, m32_cross.c)
+        const bool several = i + 1 < host.size() && std::string_view("iulL").find(host[i + 1]) != std::string_view::npos;
         switch (kind) {
             case detail::kPointerOut: guest.back() = 'P'; break;
             case detail::kLongOut: guest.back() = 'W'; break;
@@ -278,8 +350,22 @@ const char* derive(std::string_view host, std::uint64_t pointers, bool cgfloat, 
                 break;
             case detail::kDoubleOut:
                 if (!cgfloat) break;
-                guest.replace(guest.size() - 1, 1, "R{f}");
-                ours.replace(ours.size() - 1, 1, "R{d}");
+                structure("R{f}", "R{d}");
+                break;
+            case detail::kTwoLongsOut: structure("R{ii}", "R{ll}"); break;
+            case detail::kTwoUnsignedLongsOut: structure("R{uu}", "R{LL}"); break;
+            case detail::kTwoDoublesOut:
+            case detail::kFourDoublesOut:
+                if (!cgfloat) break;
+                if (several) guest.back() = 'Q';
+                else if (kind == detail::kTwoDoublesOut) structure("R{ff}", "R{dd}");
+                else structure("R{ffff}", "R{dddd}");
+                break;
+            case detail::kSixDoublesOut:
+                if (cgfloat) structure("R{ffffff}", "R{dddddd}");
+                break;
+            case detail::kSixDoublesIn:
+                if (cgfloat) structure("r{ffffff}", "r{dddddd}");
                 break;
             default: break;
         }
@@ -422,7 +508,15 @@ void value(std::string_view host, std::string_view name, bool result, bool with_
         h += ours;
     };
     if (host[0] == '{') {
-        for (const char c : host) g += c == 'd' ? 'f' : c == 'l' ? 'i' : c == 'L' ? 'u' : c;
+        for (size_t i = 0; i < host.size(); ++i) {
+            if (host.substr(i).starts_with(kMediaTime)) {
+                g += kMediaTime;
+                i += kMediaTime.size() - 1;
+                continue;
+            }
+            const char c = host[i];
+            g += c == 'd' ? 'f' : c == 'l' ? 'i' : c == 'L' ? 'u' : c;
+        }
         h += host;
         return;
     }
@@ -542,7 +636,18 @@ int describe_method(const void* imp, const char* selector, OcerzM32Method* out)
 
 }  // namespace
 
+namespace {
+std::vector<void (*)()>& when_loaded()
+{
+    static std::vector<void (*)()> v;  // engine modules ask while the library is loaded
+    return v;
+}
+}  // namespace
 void prepare_guest32(const Library32& library) { g_lib32 = library; }
+void when_loaded32(void (*ready)()) { when_loaded().push_back(ready); }
+void* program_symbol32(const char* name) { return g_lib32.program_symbol ? g_lib32.program_symbol(name) : nullptr; }
+int blank_text32(const char* text) { return g_lib32.blank_text ? g_lib32.blank_text(text) : 0; }
+int keep_order32(const char* prefix) { return g_lib32.keep_order ? g_lib32.keep_order(prefix) : 0; }
 std::uint32_t address32(const void* host) { return g_lib32.address ? g_lib32.address(const_cast<void*>(host)) : 0; }
 void* address64(std::uint32_t guest) { return g_lib32.object ? g_lib32.object(guest) : nullptr; }
 
@@ -554,6 +659,9 @@ int run_program32(loader::SymbolResolver& resolver, const std::string& path, int
     *g_lib32.describe = describe;
     *g_lib32.method = describe_method;
     *g_lib32.object_kind = object_kind;
+    *g_lib32.loaded = +[] {
+        for (void (*const ready)() : when_loaded()) ready();
+    };
     // Such a program counts its references itself, and its classes are all made at run time (m32_objc.c).
     objc::set_arc_program(true);
     objc::set_made_dealloc(true);

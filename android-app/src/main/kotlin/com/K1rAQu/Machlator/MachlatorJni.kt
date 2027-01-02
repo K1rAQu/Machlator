@@ -92,12 +92,12 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeFilePanelAnswer(id: Int, paths: ByteArray, note: String)
 
-    // --- NSAlert with a text field: a dialog of the phone (TextPrompts) ---
+    // --- NSAlert with a text field or several buttons: a dialog of the phone (TextPrompts) ---
 
     /** Called by the runtime on the thread that shows the alert. [texts]: title, message, text, hint, the buttons, each ended by a zero byte. */
     @JvmStatic
-    fun textPrompt(id: Int, secure: Boolean, texts: ByteArray): Boolean =
-        TextPrompts.open(id, secure, String(texts).split('\u0000').dropLast(1))
+    fun textPrompt(id: Int, field: Boolean, secure: Boolean, texts: ByteArray): Boolean =
+        TextPrompts.open(id, field, secure, String(texts).split('\u0000').dropLast(1))
 
     @JvmStatic
     external fun nativeSetTextPromptSink(present: Boolean)

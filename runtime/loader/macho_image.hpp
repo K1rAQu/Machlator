@@ -91,6 +91,7 @@ struct ParsedImage {
     std::vector<ParsedSegment> segments;
     std::vector<ParsedDylib> dylibs;
     std::vector<std::string> rpaths;
+    uint32_t sdk = 0;  // it was linked with, major << 16 | minor << 8 | patch; 0: it does not say
 
     bool has_symtab = false;
     macho::SymtabCommand symtab{};

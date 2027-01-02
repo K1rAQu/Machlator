@@ -578,6 +578,7 @@ static void stops(int n_stops)
     if (kept != n_stops) printf("%d of %d\n", kept, n_stops);
 }
 
+#include "processor.h"
 static void system_(void)
 {
     char t[64] = "";
@@ -606,9 +607,7 @@ static void system_(void)
     uint64_t t1 = mach_absolute_time(), c1 = __builtin_ia32_rdtsc();
     check(tb.numer == tb.denom && t1 - t0 >= 20000000 && t1 - t0 < 400000000, "mach_absolute_time counts nanoseconds");
     check(c1 - c0 >= (t1 - t0) - 1000 && c1 - c0 < (t1 - t0) * 3, "rdtsc");
-    uint32_t a, b, c, d;
-    __asm__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
-    check((d >> 26 & 1) && (c >> 19 & 1), "cpuid: SSE2 and SSE4.1");
+    processor();
 }
 
 static int g_ends;

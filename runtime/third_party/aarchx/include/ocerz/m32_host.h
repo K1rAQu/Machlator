@@ -214,6 +214,25 @@ static inline ssize_t d_readv(int f, const struct iovec *v, int n) { return M32_
 static inline ssize_t d_writev(int f, const struct iovec *v, int n) { return M32_RT(ssize_t, writev, (int, const struct iovec *, int))(f, v, n); }
 static inline ssize_t d_preadv(int f, const struct iovec *v, int n, int64_t at) { return M32_RT(ssize_t, preadv, (int, const struct iovec *, int, int64_t))(f, v, n, at); }
 static inline ssize_t d_pwritev(int f, const struct iovec *v, int n, int64_t at) { return M32_RT(ssize_t, pwritev, (int, const struct iovec *, int, int64_t))(f, v, n, at); }
+/* aio.h, which bionic does not have: Darwin's control block */
+#undef SIGEV_NONE
+#define SIGEV_NONE 0
+struct aiocb {
+    int aio_fildes;
+    int64_t aio_offset;
+    void *aio_buf;
+    size_t aio_nbytes;
+    int aio_reqprio;
+    struct { int sigev_notify, sigev_signo; uint64_t rest[3]; } aio_sigevent;
+    int aio_lio_opcode;
+};
+_Static_assert(sizeof(struct aiocb) == 80, "Darwin's struct aiocb");
+static inline int aio_read(struct aiocb *c) { return M32_RT(int, aio_read, (struct aiocb *))(c); }
+static inline int aio_write(struct aiocb *c) { return M32_RT(int, aio_write, (struct aiocb *))(c); }
+static inline int aio_error(const struct aiocb *c) { return M32_RT(int, aio_error, (const struct aiocb *))(c); }
+static inline ssize_t aio_return(struct aiocb *c) { return M32_RT(ssize_t, aio_return, (struct aiocb *))(c); }
+static inline int aio_cancel(int f, struct aiocb *c) { return M32_RT(int, aio_cancel, (int, struct aiocb *))(f, c); }
+static inline int aio_suspend(const struct aiocb *const *l, int n, const struct timespec *t) { return M32_RT(int, aio_suspend, (const struct aiocb *const *, int, const struct timespec *))(l, n, t); }
 static inline int d_select(int n, void *r, void *w, void *e, struct d_timeval *t) { return M32_RT(int, select, (int, void *, void *, void *, struct d_timeval *))(n, r, w, e, t); }
 #define realpath d_realpath
 #define getcwd d_getcwd

@@ -197,6 +197,7 @@ target_sources(machlator PRIVATE
     "${RUNTIME_DIR}/profiles/bg3/bg3_profile.cpp"
     "${RUNTIME_DIR}/profiles/nba2k/nba2k_profile.cpp"
     "${RUNTIME_DIR}/profiles/sniperelite4/sniperelite4_profile.cpp"
+    "${RUNTIME_DIR}/engines/unreal/unreal3_threads.cpp"
     "${RUNTIME_DIR}/profiles/re2recomp/re2_launch.cpp"
     "${RUNTIME_DIR}/profiles/re2recomp/re2_profile.cpp"
 )

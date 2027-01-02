@@ -453,6 +453,14 @@ int ocerz_map_shared_file(uint64_t gaddr, uint64_t len, int prot, int fd, uint64
     return ok ? OCERZ_OK : OCERZ_ENOMEM;
 }
 
+uint64_t ocerz_window_left(void)
+{
+    uint64_t n = 0;
+    for (uint64_t i = 4; ocerz_guest_base && i < 0xE0000000ull / PIECE; i++)
+        n += g_piece[i] == FREE;
+    return n * PIECE;
+}
+
 /* the first region of the window that ends above *lo: the pages from *lo on that have the same rights. The null pointer's
  * piece is no region, unless the program has mapped something there. 0: there is none */
 int ocerz_window_region(uint64_t *lo, uint64_t *hi, int *prot)

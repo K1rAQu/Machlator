@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -24,7 +25,7 @@ sys.path.insert(0, str(HERE.parents[1] / "tools"))
 import guest32_cxx  # noqa: E402
 NDK = pathlib.Path(os.environ.get("ANDROID_NDK_BIN") or pathlib.Path(os.environ["LOCALAPPDATA"]) / "Android" / "Sdk" / "ndk" /
                    "26.3.11579264" / "toolchains" / "llvm" / "prebuilt" / "windows-x86_64" / "bin")
-FLAGS = ["--target=i386-apple-macosx10.6", "-w", "-O1", "-ffreestanding", "-fno-builtin", "-nostdinc", "-I", str(HERE / "programs32")]
+FLAGS = ["--target=i386-apple-macosx10.6", "-w", "-O1", "-fblocks", "-ffreestanding", "-fno-builtin", "-nostdinc", "-I", str(HERE / "programs32")]
 CXX_FLAGS = ["--target=i386-apple-macosx10.6", "-w", "-O1", "-nostdinc", "-nostdinc++", "-fno-stack-protector"]
 SYSTEM_HEADERS = ("assert ctype errno fenv inttypes locale math nl_types pthread sched signal stdint stdio stdlib string time unistd "
                   "wchar wctype xlocale").split()
@@ -159,6 +160,28 @@ def reports(bench, folder):
     return bad
 
 
+def order_check(bench, folder):
+    """Which loads and stores are emitted as ordered ones, with the rest of the program's in order and without."""
+    names = ("frame_only", "shared_only", "other_base", "kept_one", "after_kept")
+    bad = 0
+    for kind in ("old", "new"):
+        exe = build(HERE / "programs32" / "order.c", folder, kind)
+        # one load more than the program's in each: a return loads where it goes on (jit.c, emit_ind_exit) in order
+        for order, want in (("0", ((1, 0), (3, 2), (2, 1), (3, 2), (2, 1))), ("1", ((1, 0), (1, 0), (1, 0), (3, 2), (1, 0)))):
+            code, lines, said = run(bench, exe, f"OCERZ_ORDER_LOG=1 MACHLATOR_X86_ORDER={order}")
+            at = {l.split()[1]: int(l.split()[2], 16) for l in lines if l.startswith("AT ")}
+            last = {}  # a block is made anew when the second thread comes, and when it is run often
+            for l in said:
+                if m := re.search(r"ORDER (0x[0-9a-f]+): \d+ instructions, (\d+) loads and (\d+) stores", l):
+                    last[int(m[1], 16)] = (int(m[2]), int(m[3]))
+            got = [last.get(at.get(n, 0)) for n in names]
+            good = code == 0 and got == list(want)
+            bad += not good
+            print(f"{'passed' if good else 'FAILED'}  order, {kind} file, MACHLATOR_X86_ORDER={order}: "
+                  + ", ".join(f"{n} {g}" for n, g in zip(names, got)) + ("" if good else f"; wanted {want}, exit code {code}"))
+    return bad
+
+
 def beside(exe):
     """The same program with a C++ library of its own, in a folder beside it, as games bring theirs."""
     own = exe.parent / "beside"
@@ -185,6 +208,9 @@ def main():
         bad += instructions(bench, out / "programs32")
     if not args.programs or "crash32" in args.programs:
         bad += reports(bench, out / "programs32")
+
+    if not args.programs or "order" in args.programs:
+        bad += order_check(bench, out / "programs32")
 
     def check(exe, name):
         wrong = 0

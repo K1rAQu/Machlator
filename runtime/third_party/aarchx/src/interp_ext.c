@@ -502,11 +502,9 @@ static void cpuid_brand(uint32_t leaf, uint32_t *regs)
     regs[3] = words[idx * 4 + 3];
 }
 
-static int ext_cpuid(OcerzCPU *cpu)
+void ocerz_processor(uint32_t leaf, uint32_t sub, uint32_t r[4])
 {
-    uint32_t leaf = (uint32_t)cpu->gpr[OCERZ_RAX];
-    uint32_t r[4] = { 0, 0, 0, 0 };
-
+    r[0] = r[1] = r[2] = r[3] = 0;
     if (leaf == 0) {
         r[0] = 0xd;
         r[1] = 0x756e6547;
@@ -518,7 +516,6 @@ static int ext_cpuid(OcerzCPU *cpu)
         r[2] = 0x00982201;
         r[3] = 0x078bfbff;
     } else if (leaf == 0xd) {
-        uint32_t sub = (uint32_t)cpu->gpr[OCERZ_RCX];
         if (sub == 0) {
             r[0] = 7;
             r[1] = 0x340;
@@ -535,7 +532,12 @@ static int ext_cpuid(OcerzCPU *cpu)
     } else if (leaf >= 0x80000002u && leaf <= 0x80000004u) {
         cpuid_brand(leaf, r);
     }
+}
 
+static int ext_cpuid(OcerzCPU *cpu)
+{
+    uint32_t r[4];
+    ocerz_processor((uint32_t)cpu->gpr[OCERZ_RAX], (uint32_t)cpu->gpr[OCERZ_RCX], r);
     cpu->gpr[OCERZ_RAX] = r[0];
     cpu->gpr[OCERZ_RBX] = r[1];
     cpu->gpr[OCERZ_RCX] = r[2];

@@ -1107,6 +1107,9 @@ private:
     bool call_texture_atomic64_2d(const AirInst& inst, const std::string& cname);
     // MLR_MENDS_BEGIN
     void texel_atomic(const AirInst& inst, const std::string& cname, uint16_t op, uint32_t texel, size_t first_arg);
+    bool call_is_null_texture(const AirInst& inst, const std::string& cname);
+    bool call_get_null_texture(const AirInst& inst, const std::string& cname);
+    bool call_mul24(const AirInst& inst, const std::string& cname);
     // MLR_MENDS_END
     bool call_texture_buffer(const AirInst& inst, const std::string& cname);
     bool call_texture_buffer_width(const AirInst& inst, const std::string& cname);

@@ -8,6 +8,7 @@
 
 #include "../core/logger.hpp"
 #include "../core/boot_phase.hpp"
+#include "../darwin/system_version.hpp"
 
 namespace machlator::loader {
 namespace {
@@ -304,6 +305,11 @@ LoadedImage* DyldRuntime::load_image_locked(const std::string& path, std::string
 
     if (executable_dir_.empty() && parsed.header.filetype == macho::kMhExecute) {
         executable_dir_ = std::filesystem::path(path).parent_path().string();
+        if (parsed.header.cputype == macho::kCpuTypeX86_64) {
+            darwin::system_version_for_intel(parsed.sdk, false);
+            MLR_LOGI(kTag, "%s was linked with the SDK of macOS %u.%u: it is told %s %s", base.c_str(), parsed.sdk >> 16, (parsed.sdk >> 8) & 0xff,
+                     darwin::system_version().name, darwin::system_version().version);
+        }
     }
 
     // The image's expanded LC_RPATH entries stay known to the images it loads (libvorbis -> @rpath/libogg.dylib finds

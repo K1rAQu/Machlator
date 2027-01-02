@@ -1825,6 +1825,28 @@ DarwinString* dstr_insert_fill(DarwinString* self, size_t pos, size_t n, char c)
     const std::string fill(n, c);
     return dstr_insert_n(self, pos, fill.data(), fill.size());
 }
+DarwinString* dstr_assign_sub(DarwinString* self, const DarwinString* other, size_t pos, size_t n) {
+    const size_t osz = other->size();
+    if (pos > osz) std::__throw_out_of_range("basic_string");
+    self->assign_bytes(other->data() + pos, std::min(n, osz - pos));
+    return self;
+}
+DarwinString* dstr_replace_sub(DarwinString* self, size_t at, size_t n1, const DarwinString* other, size_t pos, size_t n) {
+    const size_t osz = other->size();
+    if (pos > osz || at > self->size()) std::__throw_out_of_range("basic_string");
+    return dstr_replace_n(self, at, n1, other->data() + pos, std::min(n, osz - pos));
+}
+// Civilization V puts '_' for the characters a name of a picture cannot have and looks for the next one: without this function
+// it looked forever (log of 2027-01-01).
+DarwinString* dstr_replace_fill(DarwinString* self, size_t at, size_t n1, size_t n2, char c) {
+    if (at > self->size()) std::__throw_out_of_range("basic_string");
+    const std::string fill(n2, c);
+    return dstr_replace_n(self, at, n1, fill.data(), fill.size());
+}
+template <size_t (std::string_view::*Find)(const char*, size_t, size_t) const noexcept>
+size_t dstr_find_of(const DarwinString* self, const char* s, size_t pos, size_t n) {
+    return (std::string_view(self->data(), self->size()).*Find)(s, pos, n);
+}
 char* dstr_insert_iter_char(DarwinString* self, const char* where, char c) {
     const size_t idx = static_cast<size_t>(where - self->data());
     dstr_insert_n(self, idx, &c, 1);
@@ -2184,6 +2206,9 @@ void d_ofstream_open(void* self, const char* path, unsigned mode) {
 void d_ifstream_open(void* self, const char* path, unsigned mode) {
     fstream_open(self, 16, path, mode | std::ios_base::in, "ifstream");
 }
+void* d_filebuf_open_str(void* self, const DarwinString& path, unsigned mode) { return d_filebuf_open(self, path.data(), mode); }
+void d_ofstream_open_str(void* self, const DarwinString& path, unsigned mode) { d_ofstream_open(self, path.data(), mode); }
+void d_ifstream_open_str(void* self, const DarwinString& path, unsigned mode) { d_ifstream_open(self, path.data(), mode); }
 
 // std::string pieces Control's shader compilers use.
 const char* dstr_at_const(const DarwinString* self, size_t i) {
@@ -2878,6 +2903,18 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendERKS5_mm", &dstr_append_sub);
     reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmRKS5_mm", &dstr_insert_sub);
     reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmmc", &dstr_insert_fill);
+    reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignERKS5_mm", &dstr_assign_sub);
+    reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7replaceEmmRKS5_mm", &dstr_replace_sub);
+    reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7replaceEmmmc", &dstr_replace_fill);
+    reg("__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE13find_first_ofEPKcmm", &dstr_find_of<&std::string_view::find_first_of>);
+    reg("__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE12find_last_ofEPKcmm", &dstr_find_of<&std::string_view::find_last_of>);
+    reg("__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE17find_first_not_ofEPKcmm", &dstr_find_of<&std::string_view::find_first_not_of>);
+    reg("__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE16find_last_not_ofEPKcmm", &dstr_find_of<&std::string_view::find_last_not_of>);
+    reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE13shrink_to_fitEv", +[](DarwinString*) {});  // a wish, which the library may leave at that
+    reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1ERKS5_RKS4_", &ThisReturning<&dstr_ctor_copy>::call);
+    reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2ERKS5_RKS4_", &ThisReturning<&dstr_ctor_copy>::call);
+    static const size_t s_npos = static_cast<size_t>(-1);
+    reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE4nposE", const_cast<size_t*>(&s_npos));
     reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertENS_11__wrap_iterIPKcEEc",
         &dstr_insert_iter_char);
     reg("__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1ERKS5_", &ThisReturning<&dstr_ctor_copy>::call);
@@ -2913,6 +2950,9 @@ void register_libcxx_symbols(loader::SymbolResolver& resolver) {
     reg("__ZTTNSt3__114basic_ifstreamIcNS_11char_traitsIcEEEE", g_ifstream_vtt);
     reg("__ZNSt3__114basic_ofstreamIcNS_11char_traitsIcEEE4openEPKcj", &d_ofstream_open);
     reg("__ZNSt3__114basic_ifstreamIcNS_11char_traitsIcEEE4openEPKcj", &d_ifstream_open);
+    reg("__ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE4openERKNS_12basic_stringIcS2_NS_9allocatorIcEEEEj", &d_filebuf_open_str);
+    reg("__ZNSt3__114basic_ofstreamIcNS_11char_traitsIcEEE4openERKNS_12basic_stringIcS2_NS_9allocatorIcEEEEj", &d_ofstream_open_str);
+    reg("__ZNSt3__114basic_ifstreamIcNS_11char_traitsIcEEE4openERKNS_12basic_stringIcS2_NS_9allocatorIcEEEEj", &d_ifstream_open_str);
     reg("__ZTVNSt3__119basic_ostringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE", g_ostringstream_vt);
     reg("__ZTTNSt3__119basic_ostringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE", ndk_ztt_ostringstream);
     reg("__ZTVNSt3__119basic_istringstreamIcNS_11char_traitsIcEENS_9allocatorIcEEEE", g_istringstream_vt);

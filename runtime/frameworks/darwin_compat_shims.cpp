@@ -64,6 +64,7 @@
 #include "../core/uncached_memory.hpp"
 #include "../darwin/cold_memory.hpp"
 #include "../darwin/darwin_abi.hpp"
+#include "../darwin/system_version.hpp"
 #include "../darwin/guest_pthread.hpp"
 #include "../darwin/darwin_commoncrypto.hpp"
 #include "../darwin/darwin_crt.hpp"
@@ -92,6 +93,7 @@
 #include "vsync_pacer.hpp"
 #include "../darwin/thread_placement.hpp"
 #include "../darwin/working_folder.hpp"
+#include "../darwin/xml_reader.hpp"
 #include "av_media.hpp"
 #include "av_objects.hpp"
 #include "../vfs/net_vfs.hpp"
@@ -1601,8 +1603,73 @@ void* zone_memalign(DarwinMallocZone* z, size_t align, size_t n) {
 }
 void zone_free_definite(DarwinMallocZone*, void* p, size_t) { darwin::free_keeping_readable(p); }
 size_t zone_pressure_relief(DarwinMallocZone*, size_t) { return 0; }
+// malloc_introspection_t: what debuggers ask, and the locks around a fork. A program copies this table or calls through it.
+struct DarwinMallocIntrospection {
+    int (*enumerator)(uint32_t, void*, unsigned, uintptr_t, void*, void*);
+    size_t (*good_size)(DarwinMallocZone*, size_t);
+    int (*check)(DarwinMallocZone*);
+    void (*print)(DarwinMallocZone*, int);
+    void (*log)(DarwinMallocZone*, void*);
+    void (*force_lock)(DarwinMallocZone*);
+    void (*force_unlock)(DarwinMallocZone*);
+    void (*statistics)(DarwinMallocZone*, void*);
+    int (*zone_locked)(DarwinMallocZone*);
+    void* discharge[4];  // null: no checks of that kind
+    void (*reinit_lock)(DarwinMallocZone*);
+};
+DarwinMallocIntrospection g_zone_questions = {
+    +[](uint32_t, void*, unsigned, uintptr_t, void*, void*) -> int { return 5; },  // KERN_FAILURE: the blocks are not listed
+    +[](DarwinMallocZone*, size_t n) -> size_t { return (n + 15) & ~size_t{15}; },
+    +[](DarwinMallocZone*) -> int { return 1; },
+    +[](DarwinMallocZone*, int) {},
+    +[](DarwinMallocZone*, void*) {},
+    +[](DarwinMallocZone*) {},
+    +[](DarwinMallocZone*) {},
+    +[](DarwinMallocZone*, void* stats) {
+        if (stats) std::memset(stats, 0, 32);
+    },
+    +[](DarwinMallocZone*) -> int { return 0; },
+    {},
+    +[](DarwinMallocZone*) {},
+};
+// The process's zones as malloc_get_all_zones gives them, the default one first. Registering puts a zone at the end, and
+// the last one takes the place of one that is taken away: by that rule a program makes its own zone the first (Chromium's
+// allocator takes the default one away, registers it again, and ends the process if the first one is not its own then).
+// What malloc itself does stays the same.
+constexpr unsigned kMostZones = 256;
+std::mutex g_zones_mtx;
+void* g_zones[kMostZones];
+unsigned g_zone_count = 0;
+void add_zone_locked(void* z) {
+    if (z && g_zone_count < kMostZones && std::find(g_zones, g_zones + g_zone_count, z) == g_zones + g_zone_count) g_zones[g_zone_count++] = z;
+}
+DarwinMallocZone* compat_malloc_default_zone();
+void compat_malloc_zone_register(void* z) {
+    void* const first = compat_malloc_default_zone();
+    std::lock_guard lock(g_zones_mtx);
+    if (g_zone_count == 0 && z != first) add_zone_locked(first);
+    add_zone_locked(z);
+}
+void compat_malloc_zone_unregister(void* z) {
+    void* const first = compat_malloc_default_zone();
+    std::lock_guard lock(g_zones_mtx);
+    if (g_zone_count == 0) add_zone_locked(first);
+    void** const at = std::find(g_zones, g_zones + g_zone_count, z);
+    if (at == g_zones + g_zone_count) return;
+    *at = g_zones[--g_zone_count];
+    g_zones[g_zone_count] = nullptr;
+}
+int compat_malloc_get_all_zones(uint32_t, void*, void*** zones, unsigned* count) {
+    void* const first = compat_malloc_default_zone();
+    std::lock_guard lock(g_zones_mtx);
+    if (g_zone_count == 0) add_zone_locked(first);
+    if (zones) *zones = g_zones;
+    if (count) *count = g_zone_count;
+    return 0;  // KERN_SUCCESS
+}
 DarwinMallocZone* new_zone(const char* name) {
     auto* z = new DarwinMallocZone{};
+    z->introspect = &g_zone_questions;
     z->size = &zone_size;
     z->malloc = &zone_malloc;
     z->calloc = &zone_calloc;
@@ -1620,6 +1687,7 @@ DarwinMallocZone* new_zone(const char* name) {
 DarwinMallocZone* compat_malloc_create_zone(size_t, unsigned) {
     DarwinMallocZone* const z = new_zone("MachlatorZone");
     z->reserved1 = const_cast<char*>(&kOwnZone);
+    compat_malloc_zone_register(z);
     return z;
 }
 // malloc_default_zone(): one record for the process heap, as on macOS (zone name "DefaultMallocZone"). Control
@@ -1628,7 +1696,7 @@ DarwinMallocZone* compat_malloc_default_zone() {
     static DarwinMallocZone* const zone = new_zone("DefaultMallocZone");
     return zone;
 }
-void compat_malloc_destroy_zone(DarwinMallocZone*) {}  // the record stays: memory from it may still be freed
+void compat_malloc_destroy_zone(DarwinMallocZone* z) { compat_malloc_zone_unregister(z); }  // the record stays: memory from it may still be freed
 size_t compat_malloc_size(const void* p) { return darwin::block_size(p); }
 int compat_malloc_zone_check(DarwinMallocZone*) { return 1; }
 
@@ -3202,6 +3270,11 @@ std::string folder_type_path(uint32_t type) {
         case 0x646c6962: return user_search_dir(5);                  // 'dlib'
         case 0x646f6373: return user_search_dir(9);                  // 'docs'
         case 0x6465736b: return user_search_dir(12);                 // 'desk'
+        case 0x646f776e: return user_search_dir(15);                 // 'down'
+        case 0x6d646f63: return user_search_dir(17);                 // 'mdoc' movies
+        case 0xb5646f63: return user_search_dir(18);                 // 'µdoc' music
+        case 0x70646f63: return user_search_dir(19);                 // 'pdoc' pictures
+        case 0x70756262: return user_search_dir(21);                 // 'pubb'
         case 0x70726566: return home_dir() + "/Library/Preferences";  // 'pref'
         case 0x73646174: return home_dir() + "/Shared";              // 'sdat': what all users of a Mac share (/Users/Shared)
         case 0x6375736c:                                             // 'cusr'
@@ -5179,16 +5252,25 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         }
         return cls;
     });
-    // Gestalt (CoreServices): the version selectors answer the macOS version NSProcessInfo reports (15.5.0); 'sysv'
+    // Gestalt (CoreServices): the version selectors answer the macOS version NSProcessInfo reports (system_version.hpp); 'sysv'
     // stops at 0x1090 as on every macOS since 10.10. Other selectors: gestaltUndefSelectorErr.
-    reg("CoreServices", "_Gestalt", +[](uint32_t selector, int32_t* response) -> int16_t {
+    reg("CoreServices", "_Gestalt", +[](uint32_t selector, int32_t* response) -> int32_t {
         int32_t v = 0;
+        // a number of the system's own list
+        const auto number = [](const char* name, int64_t otherwise) {
+            int64_t n = 0;
+            size_t size = sizeof(n);
+            static const auto s_sysctl = reinterpret_cast<int (*)(const char*, void*, size_t*, void*, size_t)>(g_resolver->find_any("_sysctlbyname"));
+            return s_sysctl && s_sysctl(name, &n, &size, nullptr, 0) == 0 && n > 0 ? n : otherwise;
+        };
+        uint32_t cpuid[4];
         switch (selector) {
-            case 0x73797331: v = 15; break;      // 'sys1' major
-            case 0x73797332: v = 5; break;       // 'sys2' minor
-            case 0x73797333: v = 0; break;       // 'sys3' bug fix
+            case 0x73797331: v = darwin::system_version().major; break;  // 'sys1'
+            case 0x73797332: v = darwin::system_version().minor; break;  // 'sys2'
+            case 0x73797333: v = darwin::system_version().patch; break;  // 'sys3' bug fix
             case 0x73797376: v = 0x1090; break;  // 'sysv'
-            case 0x72616d20:                     // 'ram ' in bytes, as far as the number goes; 'ramm' in megabytes
+            case 0x72616d20:                     // 'ram ' and 'lram' in bytes, as far as the number goes; 'ramm' in megabytes
+            case 0x6c72616d:
             case 0x72616d6d: {
                 const auto bytes = msg<uint64_t>(msg(objc::lookup_class("NSProcessInfo"), "processInfo"), "physicalMemory");
                 v = static_cast<int32_t>(selector == 0x72616d6d ? bytes >> 20 : std::min<uint64_t>(bytes, 0x7fffffff));
@@ -5198,14 +5280,23 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
             case 0x73797361:                         // 'sysa': 10 = Intel, which is all a program asking here knows besides PowerPC
                 v = 10;
                 break;
-            case 0x6d636c6b: {  // 'mclk' the processor's speed in MHz, as sysctl says it
-                int64_t hz = 0;
-                size_t size = sizeof(hz);
-                static const auto s_sysctl = reinterpret_cast<int (*)(const char*, void*, size_t*, void*, size_t)>(g_resolver->find_any("_sysctlbyname"));
-                if (!s_sysctl || s_sysctl("hw.cpufrequency", &hz, &size, nullptr, 0) != 0 || hz <= 0) hz = 2'800'000'000;
-                v = static_cast<int32_t>(hz / 1'000'000);
+            case 0x6d636c6b:  // 'mclk' the processor's speed in MHz, 'pclk' in Hz as far as the number goes
+            case 0x70636c6b: {
+                const int64_t hz = number("hw.cpufrequency", 2'800'000'000);
+                v = static_cast<int32_t>(selector == 0x6d636c6b ? hz / 1'000'000 : std::min<int64_t>(hz, 0x7fffffff));
                 break;
             }
+            case 0x63707573: v = static_cast<int32_t>(number("hw.ncpu", 1)); break;         // 'cpus' how many processors
+            case 0x7067737a: v = static_cast<int32_t>(number("hw.pagesize", 4096)); break;  // 'pgsz'
+            case 0x63707574:  // 'cput', 'cpuf': an Intel Mac names them both 'i5iv'; 'x86f', 'x86a': cpuid's edx and ecx
+            case 0x63707566:
+            case 0x78383666:
+            case 0x78383661:
+                if (x86::processor(1, cpuid)) {
+                    v = selector >> 8 == 0x637075 ? 0x69356976 : static_cast<int32_t>(cpuid[selector == 0x78383666 ? 3 : 2]);
+                    break;
+                }
+                [[fallthrough]];
             default: {
                 const char sel[5] = {static_cast<char>(selector >> 24), static_cast<char>(selector >> 16),
                                      static_cast<char>(selector >> 8), static_cast<char>(selector), 0};
@@ -5271,7 +5362,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
     });
     // UpdateSystemActivity (keeps a Mac from sleeping while the game runs): the Android activity keeps the screen on.
-    reg("CoreServices", "_UpdateSystemActivity", +[](uint8_t) -> int16_t { return 0; });
+    reg("CoreServices", "_UpdateSystemActivity", +[](uint8_t) -> int32_t { return 0; });
     reg_str("CoreFoundation", "_kCFLocaleScriptCode", "kCFLocaleScriptCodeKey");
     reg("CoreFoundation", "_CFLocaleGetIdentifier", +[](void*) -> void* {
         static void* s_id = cf_make_string(darwin::system_locale().identifier);
@@ -5442,6 +5533,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     for (const char* s : {"_CTFontGetSize", "_CTFontGetAscent", "_CTFontGetDescent", "_CTFontGetLeading"}) {
         reg("CoreText", s, +[](void*) -> double { return 0.0; });
     }
+    reg("CoreText", "_CTFontGetGlyphCount", +[](void*) -> long { return 0; });
     reg("CoreText", "_CTFontCreatePathForGlyph", +[](void*, uint16_t, const void*) -> void* {
         UE4_ONCE("CTFontCreatePathForGlyph", "CoreText glyph paths are not available here: NULL");
         return nullptr;
@@ -5701,6 +5793,9 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     // CoreAudio's clock is the host clock, in nanoseconds here (mach_absolute_time with a 1/1 timebase).
     reg("CoreAudio", "_AudioGetCurrentHostTime", +[]() -> uint64_t { return darwin_mach_absolute_time(); });
     reg("CoreAudio", "_AudioConvertHostTimeToNanos", +[](uint64_t host) -> uint64_t { return host; });
+    reg("CoreAudio", "_AudioConvertNanosToHostTime", +[](uint64_t ns) -> uint64_t { return ns; });
+    reg("CoreVideo", "_CVGetCurrentHostTime", +[]() -> uint64_t { return darwin_mach_absolute_time(); });
+    reg("CoreVideo", "_CVGetHostClockFrequency", +[]() -> double { return 1e9; });
     reg("CoreAudio", "_AudioHardwareUnload", +[]() -> int32_t { return 0; });
     reg("CoreAudio", "_AudioObjectIsPropertySettable", +[](uint32_t, const void*, uint8_t* settable) -> int32_t {
         if (settable) *settable = 0;
@@ -6021,7 +6116,17 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(sys, "_mach_host_self", &compat_mach_host_self);
     reg(sys, "_mach_thread_self", &compat_mach_thread_self);
     reg(sys, "_mach_port_allocate", &compat_mach_port_allocate);
+    reg(sys, "_mach_port_construct", +[](uint32_t task, const void*, uint64_t, uint32_t* name) -> int { return compat_mach_port_allocate(task, 1, name); });
     reg(sys, "_mach_port_deallocate", &compat_mach_port_ok2);
+    // System Integrity Protection, all of it on as on a Mac nobody has changed; and the sandbox's own call, without a sandbox.
+    reg(sys, "_csr_get_active_config", +[](uint32_t* config) -> int {
+        if (config) *config = 0;
+        return 0;
+    });
+    reg(sys, "___mac_syscall", +[](const char*, int, void*) -> int {
+        errno = ENOSYS;
+        return -1;
+    });
     // mach_port_type(task, name, &type): libsteam_api asks it of its ipctool ports (Civilization VI 1.4.6, unresolved
     // until 0.2.89: the type was left unset). Every name here is a port this process holds both rights to.
     reg(sys, "_mach_port_type", +[](uint32_t, uint32_t name, uint32_t* type) -> int {
@@ -6091,7 +6196,13 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(sys, "_malloc_create_zone", &compat_malloc_create_zone);
     reg(sys, "_malloc_default_zone", &compat_malloc_default_zone);
     // A program that brings its own zone keeps it and calls it by itself; malloc stays the phone's.
-    for (const char* name : {"_malloc_zone_register", "_malloc_zone_unregister"}) reg(sys, name, +[](void*) {});
+    reg(sys, "_malloc_zone_register", &compat_malloc_zone_register);
+    reg(sys, "_malloc_zone_unregister", &compat_malloc_zone_unregister);
+    reg(sys, "_malloc_get_all_zones", &compat_malloc_get_all_zones);
+    [](const auto&... called) { (::machlator::x86::host_fn(called), ...); }(
+        g_zone_questions.enumerator, g_zone_questions.good_size, g_zone_questions.check, g_zone_questions.print, g_zone_questions.log,
+        g_zone_questions.force_lock, g_zone_questions.force_unlock, g_zone_questions.statistics, g_zone_questions.zone_locked, g_zone_questions.reinit_lock,
+        &zone_size, &zone_destroy, &zone_free_definite, &zone_pressure_relief);
     reg(sys, "_malloc_default_purgeable_zone", &compat_malloc_default_zone);
     reg(sys, "__dyld_present", +[]() -> uint8_t { return 1; });
     // The machine's own number: the same on every start, made from nothing of the phone.

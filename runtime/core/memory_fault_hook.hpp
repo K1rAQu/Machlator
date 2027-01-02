@@ -53,6 +53,10 @@ inline std::atomic<MemoryFaultHook> g_mirror_fault_hook{nullptr};
 using MemoryKernelWriteHook = void (*)(const void* addr, size_t len, bool begins);
 inline std::atomic<MemoryKernelWriteHook> g_mirror_kernel_write_hook{nullptr};
 
+// The copies of OpenGL buffers a 32-bit Mac program writes to (third_party/aarchx/src/m32_gl.c) have read-only pages too: told
+// before the kernel writes there, in the same place.
+inline std::atomic<MemoryPrepareHook> g_copy_kernel_write_hook{nullptr};
+
 inline void prepare_memory(const void* addr, size_t len) {
     if (auto h = g_memory_prepare_hook.load(std::memory_order_acquire); h && addr && len) h(addr, len);
 }

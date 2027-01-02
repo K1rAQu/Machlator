@@ -1140,15 +1140,28 @@ MlrMTLRenderCommandEncoder* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrM
         return a == b || (a && b && a->vk_img.image != VK_NULL_HANDLE && a->vk_img.image == b->vk_img.image &&
                           a->view_base_mip == b->view_base_mip && a->view_base_layer == b->view_base_layer);
     };
+    enc->beside = {};
     if (da && sa && !same_texels(sa->texture, da->texture)) {
+        const bool stands_in = stencil_beside::fits(da, sa, want_layers, enc->beside);
         static std::atomic<uint32_t> s_warn{0};
-        if (s_warn.fetch_add(1, std::memory_order_relaxed) < 5) {
-            MLR_LOGW(kTag, "Render pass with separate depth (id=0x%llx) and stencil (id=0x%llx) textures: Vulkan has one "
-                     "depth/stencil attachment, stencil dropped",
-                     static_cast<unsigned long long>(da->texture->gpu_id), static_cast<unsigned long long>(sa->texture->gpu_id));
+        const uint32_t n = s_warn.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 5 || (n & (n - 1)) == 0) {
+            const MlrMTLTexture *d = da->texture, *s = sa->texture;
+            MLR_LOGW(kTag, "Render pass with separate depth (id=0x%llx, %ux%u, VkFormat %d, load %llu store %llu) and stencil (id=0x%llx, "
+                     "%ux%u, VkFormat %d, load %llu store %llu) textures: %s (x%u, %u colors; copied %llu times in, %llu back)",
+                     static_cast<unsigned long long>(d->gpu_id), d->vk_img.width, d->vk_img.height, static_cast<int>(d->vk_img.format),
+                     static_cast<unsigned long long>(da->load_action), static_cast<unsigned long long>(da->store_action),
+                     static_cast<unsigned long long>(s->gpu_id), s->vk_img.width, s->vk_img.height, static_cast<int>(s->vk_img.format),
+                     static_cast<unsigned long long>(sa->load_action), static_cast<unsigned long long>(sa->store_action),
+                     stands_in ? "the stencil is drawn in the depth texture's image" : "Vulkan has one depth/stencil attachment, stencil dropped", n,
+                     sig.color_count(), static_cast<unsigned long long>(stencil_beside::g_in.load(std::memory_order_relaxed)),
+                     static_cast<unsigned long long>(stencil_beside::g_back.load(std::memory_order_relaxed)));
         }
-        sa = nullptr;
+        if (!stands_in) sa = nullptr;
+    } else if (sa) {
+        stencil_beside::alone(sa->texture);
     }
+    enc->beside_stored = sa && sa->store_action != 0;
     MlrMTLRenderPassColorAttachment* dsa = da ? da : sa;
     MlrMTLTexture* ds_tex = dsa ? dsa->texture : nullptr;
     VkImageView dsv = VK_NULL_HANDLE;
@@ -1420,6 +1433,8 @@ MlrMTLRenderCommandEncoder* cb_render_encoder_impl(MlrMTLCommandBuffer* cb, MlrM
         shadowed[i] = true;
         enc->shadow3d[enc->shadow3d_n++] = s;
     }
+    if (sig.ds == VK_FORMAT_UNDEFINED) enc->beside = {};
+    stencil_beside::begin_locked(cb, enc->beside, sa ? sa->load_action : 0);
     if (loads_n != 0) shadow3d::load(cb->cmd, loads, loads_n);  // taking the handle ends a pass left open (CmdHandle)
 
     // Fixed capacity (R10, 2026-11-30: these were four heap allocations per pass begin): n_color colours + depth/stencil.

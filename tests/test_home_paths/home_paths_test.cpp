@@ -213,6 +213,19 @@ int main(int argc, char** argv) {
     check_path(root + "/workshops/x", root + "/workshops/x", "a name that only begins like it stays");
     check_path(root + "/Games/../other/x", root + "/Games/../other/x", "another path with .. stays as it is");
 
+    // Steam's folder for the player's files, put behind the game's own folder by a game that did not know its beginning.
+    const std::string steam = root + "/files/steam/home/Steam";
+    const std::string save = steam + "/userdata/1/2/local";
+    put(save + "/Saved.bin", "save");
+    check_path(root + "/Games/Data" + save + "/Saved.bin", root + "/Games/Data" + save + "/Saved.bin", "a path in another one, nothing told yet");
+    machlator::darwin::add_told_folder(steam);
+    check_path(root + "/Games/Data" + save + "/Saved.bin", save + "/Saved.bin", "Steam's folder inside a path of the game's");
+    check_path(data + save + "/saved.bin", save + "/Saved.bin", "... inside the bundle, in another letter case");
+    check_path(root + "/Games/Data" + save + "/savegame", save + "/savegame", "... a folder that is not there yet");
+    check_path(root + "/Games/Data" + steam, steam, "... the folder itself");
+    check_path(save + "/Saved.bin", save + "/Saved.bin", "its own path stays as it is");
+    check_path(root + "/Games/Data" + steam + "s/x", root + "/Games/Data" + steam + "s/x", "a name that only begins like it stays");
+
     std::printf("%d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

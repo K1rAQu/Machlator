@@ -64,7 +64,7 @@ def build_bench(out: pathlib.Path) -> pathlib.Path:
         jobs += [(p, out / "bench" / f"{d.name}_{p.stem}.o", [cxx, *FLAGS], heads) for p in sorted(d.glob("*.cpp"))]
     for p in (HERE / "runtime_bench.cpp", HERE / "bench_gl.cpp", HERE / "bench_media.cpp", HERE / "bench_steam.cpp", RUNTIME / "graphics" / "vulkan" / "vk_dispatch.cpp", SWIFT / "pc_parts.cpp",
               RUNTIME / "engines" / "java" / "java_native_foundation.cpp", RUNTIME / "engines" / "feral" / "feral_port.cpp",
-              RUNTIME / "game" / "game_profile.cpp"):
+              RUNTIME / "game" / "game_profile.cpp", RUNTIME / "engines" / "unreal" / "unreal3_threads.cpp"):
         jobs.append((p, out / "bench" / f"test_{p.stem}.o", [cxx, *FLAGS, "-I", str(out / "bench")], heads))
     for p in sorted((CORE / "src").glob("*.c")):
         if p.name not in LEFT_OUT:

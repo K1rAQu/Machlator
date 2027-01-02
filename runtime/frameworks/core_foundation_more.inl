@@ -244,6 +244,7 @@ void* format_date(DateFormatter* f, double at) {
 }
 
 #include "core_foundation_streams.inl"
+#include "core_foundation_xml.inl"
 #include "core_services_more.inl"
 
 // ---- addresses
@@ -307,6 +308,12 @@ void register_strings(auto& reg) {
     reg(cf, "_CFStringReplace", &change);
     reg(cf, "_CFStringReplaceAll", +[](void* s, const void* with) {
         if (s && with) msg<void>(s, "setString:", with);
+    });
+    reg(cf, "_CFStringCreateArrayBySeparatingStrings", +[](void*, const void* s, const void* between) -> void* {
+        return s && between ? KEPT(msg(s, "componentsSeparatedByString:", between)) : nullptr;
+    });
+    reg(cf, "_CFStringCreateByCombiningStrings", +[](void*, const void* parts, const void* between) -> void* {
+        return parts && between ? KEPT(msg(parts, "componentsJoinedByString:", between)) : nullptr;
     });
     reg(cf, "_CFStringCreateMutableCopy", +[](void*, long, const void* s) -> void* { return mutable_copy(s); });
     reg(cf, "_CFStringCreateWithFileSystemRepresentation",
@@ -536,7 +543,7 @@ void register_urls(auto& reg) {
 void register_carbon(auto& reg) {
     const char* const cs = "CoreServices";
     const char* const as = "ApplicationServices";
-    constexpr int32_t kParam = -50, kNotFound = -43, kDenied = -5000;
+    constexpr int32_t kParam = -50, kNotFound = -43, kDenied = -5000, kNoSuchProcess = -600;
     reg(as, "_GetProcessBundleLocation", +[](const uint32_t* number, uint8_t* ref) -> int32_t {
         return number ? files::make_ref(bundle_dir().c_str(), ref, nullptr) : kParam;
     });
@@ -544,6 +551,26 @@ void register_carbon(auto& reg) {
         if (!number) return kParam;
         number[0] = 0;
         number[1] = 2;  // kCurrentProcess, as GetCurrentProcess says
+        return 0;
+    });
+    // The list of processes, from kNoProcess (0) on to the error that ends it. Unanswered it had no end.
+    reg(as, "_GetNextProcess", +[](uint32_t* number) -> int32_t {
+        if (!number) return kParam;
+        const bool first = number[0] == 0 && number[1] == 0;
+        number[0] = 0;
+        number[1] = first ? 2 : 0;
+        return first ? 0 : kNoSuchProcess;
+    });
+    reg(as, "_GetProcessForPID", +[](int32_t pid, uint32_t* number) -> int32_t {
+        if (!number) return kParam;
+        if (pid != getpid()) return kNoSuchProcess;
+        number[0] = 0;
+        number[1] = 2;
+        return 0;
+    });
+    reg(as, "_CopyProcessName", +[](const uint32_t* number, void** name) -> int32_t {
+        if (!number || !name) return kParam;
+        *name = cf_make_string(app_executable_name());
         return 0;
     });
     reg(as, "_SameProcess", +[](const uint32_t* a, const uint32_t* b, uint8_t* same) -> int32_t {
@@ -705,6 +732,8 @@ void register_all(loader::SymbolResolver& resolver) {
     g_date_formatter = objc::register_class("__NSCFDateFormatter", object, sizeof(DateFormatter));
     g_stream = objc::register_class("__NSCFStream", object, sizeof(Stream));
     g_http_message = objc::register_class("__NSCFHTTPMessage", object, sizeof(HttpMessage));
+    g_tree = objc::register_class("__NSCFTree", object, sizeof(Tree));
+    g_xml_node = objc::register_class("__NSCFXMLNode", object, sizeof(XmlNode));
     g_zone_name = reinterpret_cast<decltype(g_zone_name)>(resolver.find("CoreFoundation", "_CFTimeZoneGetName"));
     g_own_zone = reinterpret_cast<decltype(g_own_zone)>(resolver.find("CoreFoundation", "_CFTimeZoneCopySystem"));
 
@@ -716,6 +745,7 @@ void register_all(loader::SymbolResolver& resolver) {
     register_dates(reg);
     register_urls(reg);
     register_streams(reg);
+    register_xml(reg);
     register_carbon(reg);
     register_event_loop(reg);
     register_apple_events(reg);
@@ -737,6 +767,8 @@ void register_all(loader::SymbolResolver& resolver) {
     register_cf_type_id(objc::lookup_class("NSBundle"), kTypeIdBundle);
     register_cf_type_id(objc::lookup_class("NSNull"), kTypeIdNull);
     register_cf_type_id(g_http_message, kTypeIdHttpMessage);
+    register_cf_type_id(g_tree, kTypeIdTree);
+    register_cf_type_id(g_xml_node, kTypeIdXmlNode);
     reg(cf, "_CFDateGetTypeID", +[]() -> uint64_t { return kTypeIdDate; });
     reg(cf, "_CFURLGetTypeID", +[]() -> uint64_t { return kTypeIdUrl; });
     reg(cf, "_CFBundleGetTypeID", +[]() -> uint64_t { return kTypeIdBundle; });

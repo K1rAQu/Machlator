@@ -56,6 +56,17 @@ int ocerz_host_code(uint64_t a);
 size_t ocerz_safe_read(void *to, uint64_t from, size_t n);
 /* the regions of an i386 program's 4 GB, one after the other, in its own addresses (src/mlr_mem.c) */
 int ocerz_window_region(uint64_t *lo, uint64_t *hi, int *prot);
+/* how much of them nothing is mapped in */
+uint64_t ocerz_window_left(void);
+
+/* an i386 program's mapped OpenGL buffers (src/m32_gl.c): a fault at that address of the program was a first write to a page
+ * of one, which has been dealt with; the kernel is about to write there; and the sums for the log */
+int m32_gl_written(uint64_t addr);
+void ocerz_m32_kernel_writes(const void *p, size_t n);
+void ocerz_m32_gl_counts(uint64_t out[5]);
+
+/* what cpuid answers, eax ebx ecx edx (src/interp_ext.c): the system's own words about the processor follow it */
+void ocerz_processor(uint32_t leaf, uint32_t sub, uint32_t out[4]);
 
 /* ---- host functions the guest may call --------------------------------------------------------------------------- */
 

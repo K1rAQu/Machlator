@@ -327,6 +327,10 @@ int main(int argc, char **argv)
     uint32_t frame;
     ocerz_jit_arena(&lo, &hi, &frame);
     for (const uint32_t *w = (const uint32_t *)lo; w < (const uint32_t *)hi; w++) {
+        if (w + 1 < (const uint32_t *)hi && w[1] && !(w[1] >> 16)) {  /* an address among the code: its lower half can look like a load */
+            if (getenv("CORE_TEST_WORDS")) printf("address %08x%08x\n", w[1], w[0]);
+            continue;
+        }
         ldapur += (*w & 0x3f200c00u) == 0x19000000u && ((*w >> 22) & 3);
         ldapr += (*w & 0x3ffffc00u) == 0x38bfc000u;
     }

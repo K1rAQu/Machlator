@@ -4,6 +4,7 @@ typedef struct { long sig; char opaque[56]; } Attr;
 typedef void* Thread;
 int pthread_attr_init(Attr*);
 int pthread_attr_destroy(Attr*);
+int pthread_attr_setstacksize(Attr*, size_t);
 int pthread_attr_setstack(Attr*, void*, size_t);
 int pthread_attr_getstack(const Attr*, void**, size_t*);
 int pthread_create(Thread*, const Attr*, void* (*)(void*), void*);
@@ -47,8 +48,25 @@ static int run_on(size_t size)
     return munmap(g_lo, size) == 0 && good;
 }
 
+// A thread that names only how much it needs. The least macOS takes is 8 KB for an Intel program and 16 KB for an arm64 one;
+// FMOD Ex asks for the former, and without that thread no stream of Tomb Raider's opening ever opened.
+static int run_with(size_t size)
+{
+    Attr a;
+    Thread t = 0;
+    void* value = 0;
+    int good = pthread_attr_init(&a) == 0 && pthread_attr_setstacksize(&a, size) == 0;
+    good &= pthread_create(&t, &a, body, &good) == 0 && pthread_join(t, &value) == 0 && value == &good;
+    return pthread_attr_destroy(&a) == 0 && good;
+}
+
 int main(void)
 {
+#if defined(__x86_64__)
+    const size_t least = 8192;
+#else
+    const size_t least = 16384;
+#endif
     Attr a;
     for (int i = 0; i < 3; i++) {
         check(run_on(4u << 20), "a thread with a stack of the program's own");
@@ -59,7 +77,9 @@ int main(void)
 #if defined(__x86_64__)
     check(g_on_it && g_says_so, "on it: nothing of the system's is there");
 #endif
+    check(run_with(least) && run_with(2 * least) && run_with(1u << 20), "the smallest stack macOS allows is enough for a thread");
     pthread_attr_init(&a);
+    check(pthread_attr_setstacksize(&a, least / 2) == 22 && pthread_attr_setstacksize(&a, 0) == 22, "a smaller one is refused");
     check(pthread_attr_setstack(&a, 0, 1u << 20) == 22 && pthread_attr_setstack(&a, (void*)0x100000001, 1u << 20) == 22 &&
               pthread_attr_setstack(&a, (void*)0x100000000, 100) == 22,
           "what is no stack is refused");

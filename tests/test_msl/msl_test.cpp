@@ -3442,6 +3442,53 @@ fragment float4 f(I in [[stage_in]], uint s [[sample_id]]) { return float4(in.b 
     EXPECT_EQ(found, 2u);
 }
 
+// The samples a primitive covers, as a parameter, in the struct and as a result (Shadow of the Tomb Raider's pixel shaders).
+TEST(MslTranslated, CoveredSamples) {
+    const auto masks = [](const std::vector<uint32_t>& words) {
+        uint32_t found = 0;  // OpDecorate %x BuiltIn SampleMask
+        for (size_t i = 5; i < words.size() && (words[i] >> 16) != 0; i += words[i] >> 16) {
+            if (words[i] == (4u << 16 | 71u) && words[i + 2] == 11u && words[i + 3] == 20u) ++found;
+        }
+        return found;
+    };
+    std::vector<uint32_t> words;
+    EXPECT_EQ(spirv("coverage_parameter", std::string(kPrelude) + R"(
+fragment float4 f(uint covered [[ sample_mask ]], constant float4& c [[buffer(0)]]) { return as_type<int>(covered) != as_type<int>(c.x) ? c : c.yxzw; }
+)", &words), "");
+    EXPECT_EQ(masks(words), 1u);
+    EXPECT_EQ(spirv("coverage_both", std::string(kPrelude) + R"(
+struct I { float4 p [[position]]; uint covered [[sample_mask]]; };
+struct O { float4 c [[color(0)]]; uint mask [[sample_mask]]; };
+fragment O f(I in [[stage_in]]) { O o; o.c = in.p; o.mask = in.covered & 5u; return o; }
+)", &words), "");
+    EXPECT_EQ(masks(words), 2u);
+    EXPECT_NE(spirv("refused", std::string(kPrelude) + "fragment float4 f(float covered [[sample_mask]]) { return covered; }\n"), "");
+    EXPECT_NE(spirv("refused", std::string(kPrelude) + "kernel void k(uint covered [[sample_mask]], device uint* o [[buffer(0)]]) { o[0] = covered; }\n"), "");
+}
+
+// What is_null_texture() answers is run in exec/templates_exec.metal; here, with the texture read behind the question.
+TEST(MslTranslated, TextureThatMayBeMissing) {
+    EXPECT_EQ(spirv("missing_texture", std::string(kPrelude) + R"(
+template <typename T> uint texel(T t, uint at) { return is_null_texture(t) ? at : t.read(at).x; }
+kernel void k(texture_buffer<uint, access::read> index [[ texture(0) ]], texture2d<float> picture [[texture(1)]], depth2d<float> depth [[texture(2)]],
+              device uint* o [[buffer(0)]], uint id [[thread_position_in_grid]]) {
+    const bool indexed = !is_null_texture(index);
+    o[id] = indexed ? index.read(id).x : id;
+    o[id + 64] = texel(index, id);
+    o[id + 128] = uint(is_null_texture(picture)) + uint(is_null_texture(depth));
+}
+)"), "");
+    EXPECT_NE(spirv("refused", std::string(kPrelude) + "kernel void k(device uint* o [[buffer(0)]]) { o[0] = is_null_texture(o[1]); }\n"), "");
+    // one that is none, given to a function and read (Shadow of the Tomb Raider's light kernels have them from Apple's compiler)
+    EXPECT_EQ(spirv("null_texture", std::string(kPrelude) + R"(
+float4 first(texture2d<float> t, uint at) { return is_null_texture(t) ? float4(1.0) : t.read(uint2(at, 0)); }
+kernel void k(texture2d<float> picture [[texture(0)]], device uint* o [[buffer(0)]], device float4* c [[buffer(1)]], uint id [[thread_position_in_grid]]) {
+    o[id] = uint(is_null_texture((texture2d<float>){}));
+    c[id] = first(picture, id) + first((texture2d<float>){}, id);
+}
+)"), "");
+}
+
 TEST(MslTranslated, RayTracingIsRefused) {
     const std::string src = std::string(kPrelude) + R"(
 #include <metal_raytracing>

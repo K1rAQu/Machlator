@@ -20,6 +20,13 @@
  * rest: the driver's memory is uncached on a phone, reading it back is what costs.  Borderlands maps 500 ranges a frame.
  * The copies are found by buffer, eight to a set; the one not used for longest goes.  (Up to 0.6.97 the first slot not
  * mapped was taken over, an empty one or not: with two buffers in turns neither copy was ever there again.)
+ *
+ * Machlator: of a large copy only the pages the guest wrote go to the driver.  An engine made for Direct3D maps a whole
+ * vertex buffer to put one mesh into it, 480 times a frame in BioShock Infinite, and with every one of them copied whole
+ * the thread that draws needed 110 ms.  Such a copy has pages of its own, and they are closed (read-only) until the guest
+ * writes there.  The fault opens the page and notes it (m32_gl_written), the unmap copies what is noted and closes it
+ * again.  A page that is not noted holds nothing the driver does not have.  The page opened last stays open and noted: the
+ * next mesh usually goes on in it.
  */
 #include "ocerz/m32_host.h"   /* Machlator: the runtime's C library in place of macOS's */
 
@@ -38,14 +45,207 @@ typedef struct Shadow {
     uint32_t used;                 /* g_clock when it was last mapped */
     uint8_t flushed, write;        /* whether the guest flushed any part of the range; whether it may write there */
     uint8_t mirror, undefined;     /* the copy is the buffer's mirror; the buffer holds nothing yet, so any copy would be */
+    uint8_t own;                   /* Machlator: the copy has pages of its own, closed but for those noted */
+    uint32_t next, step;           /* where the pages opened last while it is mapped end, and how much that was */
+    uint32_t kept;                 /* the page left open by the last unmap */
 } Shadow;
 #define SHADOW_SETS 128            /* a power of two: set_of */
 #define SHADOW_WAYS 8
 #define COPIES_MOST (64u << 20)    /* of the guest's window, for all copies that are not mapped */
-#define WHOLE_MOST (4u << 20)      /* a larger buffer's range gets a copy of its own size, which mirrors nothing */
+#define COPIES_ROOMY (192u << 20)  /* the same while the window has more than ROOMY left */
+#define ROOMY (1280ull << 20)
+#define OWN_LEAST (64u << 10)      /* a copy of this size has pages of its own: below it, copying costs less than a fault */
+/* a larger buffer's range gets a copy of its own size, which mirrors nothing */
+#define WHOLE_MOST (whole_copies() ? 4u << 20 : 16u << 20)
 static Shadow g_shadows[SHADOW_SETS * SHADOW_WAYS];
 static uint32_t g_clock, g_copies; /* g_copies: bytes of all guest copies */
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;   /* Machlator: ocerz_lock */
+
+/* ---- Machlator: the pages of the large copies ---- */
+
+static uint16_t g_copy_at[M32_WINDOW >> 14];   /* by 16 KB of the window: whose copy is there, its place in g_shadows + 1 */
+static uint64_t g_noted[M32_WINDOW >> 18];     /* a bit for each 4 KB of the window: open, and to be copied out */
+static uint32_t g_own;                         /* how many copies have pages of their own */
+static uint64_t g_counts[5];                   /* mappings written to, their bytes, bytes copied out, pages' faults, ns of copying */
+
+static void count(int which, uint64_t n) { __atomic_fetch_add(&g_counts[which], n, __ATOMIC_RELAXED); }
+/* the sums so far, for the log */
+void ocerz_m32_gl_counts(uint64_t out[5])
+{
+    for (int i = 0; i < 5; i++)
+        out[i] = __atomic_load_n(&g_counts[i], __ATOMIC_RELAXED);
+}
+
+static int whole_copies(void)
+{
+    static int known;
+    int k = __atomic_load_n(&known, __ATOMIC_RELAXED);
+    if (!k) {
+        const char *v = getenv("OCERZ_M32_WHOLE_COPIES");
+        k = v && *v && strcmp(v, "0") ? 1 : 2;
+        __atomic_store_n(&known, k, __ATOMIC_RELAXED);
+    }
+    return k == 1;
+}
+
+static uint32_t host_page(void)
+{
+    static uint32_t size;
+    uint32_t s = __atomic_load_n(&size, __ATOMIC_RELAXED);
+    if (!s) {
+        s = (uint32_t)getpagesize();
+        __atomic_store_n(&size, s, __ATOMIC_RELAXED);
+    }
+    return s;
+}
+static uint32_t page_down(uint32_t g) { return g & ~(host_page() - 1); }
+static uint32_t page_up(uint32_t g) { return (g + host_page() - 1) & ~(host_page() - 1); }
+
+static void note(uint32_t lo, uint32_t hi, int on)
+{
+    for (uint32_t p = lo >> 12, end = hi >> 12; p < end;) {
+        const uint32_t room = 64 - (p & 63), n = room < end - p ? room : end - p;
+        const uint64_t bits = (n == 64 ? ~0ull : (1ull << n) - 1) << (p & 63);
+        if (on)
+            __atomic_fetch_or(&g_noted[p >> 6], bits, __ATOMIC_ACQ_REL);
+        else
+            __atomic_fetch_and(&g_noted[p >> 6], ~bits, __ATOMIC_ACQ_REL);
+        p += n;
+    }
+}
+/* the first address from lo on, below hi, whose page is noted (on) or is not; hi if there is none */
+static uint32_t next_page(uint32_t lo, uint32_t hi, int on)
+{
+    uint32_t p = lo >> 12;
+    const uint32_t end = hi >> 12;
+    while (p < end) {
+        const uint64_t w = __atomic_load_n(&g_noted[p >> 6], __ATOMIC_ACQUIRE), bits = (on ? w : ~w) >> (p & 63);
+        if (bits) {
+            p += (uint32_t)__builtin_ctzll(bits);
+            break;
+        }
+        p = (p | 63) + 1;
+    }
+    return p < end ? p << 12 : hi;
+}
+
+/* Writable first, then noted, and the other way round: whatever comes between the two, a page that can be written is noted
+ * in the end, or the next write to it faults. */
+static int open_pages(uint32_t lo, uint32_t hi)
+{
+    if (mprotect(m32_h(lo), hi - lo, PROT_READ | PROT_WRITE) != 0)
+        return 0;
+    note(lo, hi, 1);
+    return 1;
+}
+static void close_pages(uint32_t lo, uint32_t hi)
+{
+    if (lo >= hi)
+        return;
+    note(lo, hi, 0);
+    if (mprotect(m32_h(lo), hi - lo, PROT_READ) != 0)
+        note(lo, hi, 1);
+}
+
+/* In the handler of a fault at addr of the guest: 1 when a closed page of a copy is open now and the access can be made
+ * again.  One that is written from its beginning to its end is opened in steps that grow. */
+int m32_gl_written(uint64_t addr)
+{
+    if (addr >= M32_WINDOW || !__atomic_load_n(&g_own, __ATOMIC_ACQUIRE))
+        return 0;
+    const uint16_t who = __atomic_load_n(&g_copy_at[addr >> 14], __ATOMIC_ACQUIRE);
+    if (!who)
+        return 0;
+    Shadow *s = &g_shadows[who - 1];
+    const uint32_t lo = page_down((uint32_t)addr), end = page_up(s->guest + s->at + s->size);
+    uint32_t n = host_page();
+    if (s->next == lo && s->step)
+        n = s->step < 128u << 10 ? s->step * 2 : 256u << 10;
+    if (lo >= end || n > end - lo)
+        n = lo < end && s->host ? end - lo : host_page();
+    while (n > host_page() && __atomic_load_n(&g_copy_at[(lo + n - 1) >> 14], __ATOMIC_ACQUIRE) != who)
+        n = page_down(n / 2) ? page_down(n / 2) : host_page();
+    s->next = lo + n;
+    s->step = n;
+    count(3, 1);
+    return open_pages(lo, lo + n);
+}
+
+/* The kernel does not fault on a closed page, the system call fails: the runtime tells before one is made that writes to
+ * n bytes at p. */
+void ocerz_m32_kernel_writes(const void *p, size_t n)
+{
+    if (!__atomic_load_n(&g_own, __ATOMIC_ACQUIRE) || !m32_in_window(p) || !n)
+        return;
+    const uint64_t lo = m32_g(p), hi = n < M32_WINDOW - lo ? lo + n : M32_WINDOW;
+    for (uint64_t a = lo & ~0x3fffull; a < hi; a += 0x4000)
+        if (__atomic_load_n(&g_copy_at[a >> 14], __ATOMIC_ACQUIRE))
+            open_pages(page_down((uint32_t)(a > lo ? a : lo)), page_up((uint32_t)(a + 0x4000 < hi ? a + 0x4000 : hi)));
+}
+
+/* size bytes (a multiple of 16 KB) for the copy s, all closed */
+static uint32_t own_pages(const Shadow *s, uint32_t size)
+{
+    const uint32_t g = m32_map(size);
+    if (!g)
+        return 0;
+    for (uint32_t a = g; a < g + size; a += 0x4000)
+        __atomic_store_n(&g_copy_at[a >> 14], (uint16_t)(s - g_shadows + 1), __ATOMIC_RELEASE);
+    __atomic_fetch_add(&g_own, 1, __ATOMIC_ACQ_REL);
+    close_pages(g, g + size);
+    return g;
+}
+static void own_pages_back(uint32_t g, uint32_t size)
+{
+    for (uint32_t a = g; a < g + size; a += 0x4000)
+        __atomic_store_n(&g_copy_at[a >> 14], 0, __ATOMIC_RELEASE);
+    note(g, g + size, 0);
+    __atomic_fetch_sub(&g_own, 1, __ATOMIC_ACQ_REL);
+    ocerz_unmap(g, size);
+}
+
+/* n bytes the driver has as well, into the copy */
+static void copy_in(Shadow *s, uint32_t at, const void *from, uint32_t n)
+{
+    const uint32_t g = s->guest + at;
+    if (s->own && n) {
+        const uint32_t lo = page_down(g), hi = page_up(g + n);
+        if (next_page(lo, hi, 0) < hi)
+            mprotect(m32_h(lo), hi - lo, PROT_READ | PROT_WRITE);
+        memcpy(m32_h(g), from, n);
+        if (n >= OWN_LEAST)
+            close_pages(lo, hi);
+        else   /* small ones come again and again: it stays open, and is copied out once more with the next mapping */
+            note(lo, hi, 1);
+        return;
+    }
+    memcpy(m32_h(g), from, n);
+}
+
+/* what the guest wrote to the mapped range, to the driver */
+static void copy_out(Shadow *s)
+{
+    const uint32_t lo = s->guest + s->at, hi = lo + s->size;
+    if (!s->own) {
+        memcpy(s->host, m32_h(lo), s->size);
+        count(2, s->size);
+        return;
+    }
+    const uint32_t end = page_up(hi), kept = s->next ? s->next - host_page() : s->kept;
+    for (uint32_t a = next_page(page_down(lo), end, 1), b; a < end; a = next_page(b, end, 1)) {
+        b = next_page(a, end, 0);
+        const uint32_t from = a > lo ? a : lo, to = b < hi ? b : hi;
+        if (kept >= a && kept < b) {
+            close_pages(a, kept);
+            close_pages(kept + host_page(), b);
+        } else {
+            close_pages(a, b);
+        }
+        memcpy(s->host + (from - lo), m32_h(from), to - from);
+        count(2, to - from);
+    }
+    s->kept = kept;
+}
 
 static struct {
     void *(*current)(void);
@@ -272,10 +472,13 @@ static Shadow *find(void *group, uint32_t buffer)
 
 static void give_back(Shadow *s)
 {
-    m32_free(s->guest);
+    if (s->own)
+        own_pages_back(s->guest, s->cap);
+    else
+        m32_free(s->guest);
     g_copies -= s->cap;
     s->guest = s->cap = 0;
-    s->mirror = 0;
+    s->mirror = s->own = 0;
 }
 
 /* the copies not used for longest go until there is room for size more bytes */
@@ -327,14 +530,17 @@ static Shadow *shadow_for(void *group, uint32_t buffer, uint32_t size)
         return NULL;
     if (s->cap < size) {
         give_back(s);
-        size = (size + 255) & ~255u;
-        make_room(size, COPIES_MOST, s);
-        s->guest = m32_malloc(size);
+        const int own = size >= OWN_LEAST && !whole_copies();
+        size = own ? (size + 0x3fff) & ~0x3fffu : (size + 255) & ~255u;
+        const int roomy = own && g_copies + (uint64_t)size > COPIES_MOST && ocerz_window_left() > ROOMY;
+        make_room(size, roomy ? COPIES_ROOMY : COPIES_MOST, s);
+        s->guest = own ? own_pages(s, size) : m32_malloc(size);
         if (!s->guest) {
             make_room(size, 0, s);
-            s->guest = m32_malloc(size);
+            s->guest = own ? own_pages(s, size) : m32_malloc(size);
         }
         s->cap = s->guest ? size : 0;
+        s->own = own && s->guest;
         g_copies += s->cap;
     }
     return s->guest ? s : NULL;
@@ -404,7 +610,7 @@ static int map_common(OcerzCPU *cpu, unsigned target, uint32_t buffer, void *gro
         RET(0);
     }
     if (copy)
-        memcpy(m32_h(s->guest + s->at), host, len);
+        copy_in(s, s->at, host, len);
     RET(s->guest + s->at);
 }
 
@@ -472,7 +678,7 @@ static int sp_glBufferData(struct OcerzVM *vm, OcerzCPU *cpu)
             s->undefined = !data && !room;
             s->mirror = room;   /* undefined contents: whatever the shadow holds will do */
             if (data && room)
-                memcpy(m32_h(s->guest), m32_host(data), (size_t)size);
+                copy_in(s, 0, m32_host(data), (uint32_t)size);
         }
         ocerz_unlock(&g_lock);
     } else if (for_copies(target)) {
@@ -498,7 +704,7 @@ static int sp_glBufferSubData(struct OcerzVM *vm, OcerzCPU *cpu)
             s->undefined = 0;
         if (s && s->mirror) {
             if (data && off >= 0 && size >= 0 && (uint64_t)off + (uint64_t)size <= s->cap)
-                memcpy(m32_h(s->guest + (uint32_t)off), m32_host(data), (size_t)size);
+                copy_in(s, (uint32_t)off, m32_host(data), (uint32_t)size);
             else
                 s->mirror = 0;
         }
@@ -555,9 +761,18 @@ static int sp_glUnmapBuffer(struct OcerzVM *vm, OcerzCPU *cpu)
     unsigned target = m32_arg(cpu, 0);
     Shadow *s = mapped(target);
     if (s) {
-        if (!s->flushed && s->write)
-            memcpy(s->host, m32_h(s->guest + s->at), s->size);
+        if (s->write) {
+            struct timespec from, to;
+            clock_gettime(CLOCK_MONOTONIC, &from);
+            if (!s->flushed)
+                copy_out(s);
+            clock_gettime(CLOCK_MONOTONIC, &to);
+            count(0, 1);
+            count(1, s->size);
+            count(4, (uint64_t)(to.tv_sec - from.tv_sec) * 1000000000u + (uint64_t)to.tv_nsec - (uint64_t)from.tv_nsec);
+        }
         s->host = NULL;
+        s->next = s->step = 0;
     }
     RET(gl.unmap(target));
 }

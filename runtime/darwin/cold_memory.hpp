@@ -88,6 +88,7 @@ public:
     void announce(const void* buf, size_t len) {  // once
         if (!buf || !len) return;
         if (on()) begin(buf, len);
+        if (const auto open = core::g_copy_kernel_write_hook.load(std::memory_order_acquire)) open(buf, len);
         if (const auto told = core::g_mirror_kernel_write_hook.load(std::memory_order_acquire)) {
             told(buf, len, true);
             told_ = told;
@@ -116,7 +117,10 @@ class KernelWrites {
 public:
     template <class Iovec>
     KernelWrites(const Iovec* v, size_t count) {
-        if (!v || (!on() && !core::g_mirror_kernel_write_hook.load(std::memory_order_acquire))) return;
+        if (!v || (!on() && !core::g_mirror_kernel_write_hook.load(std::memory_order_acquire) &&
+                   !core::g_copy_kernel_write_hook.load(std::memory_order_acquire))) {
+            return;
+        }
         for (size_t i = 0; i < count && i < kMost; ++i) parts_[i].announce(v[i].iov_base, v[i].iov_len);
     }
 

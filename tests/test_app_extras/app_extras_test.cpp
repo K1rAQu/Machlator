@@ -850,6 +850,14 @@ static void test_tasks_and_pasteboard() {
     CHECK_TEXT(text(msg(pb, "stringForType:", kind)), "exalted");
     CHECK_TEXT(text(msg(pb, "stringForType:", str("NSStringPboardType"))), "exalted");
     CHECK(msg<uint64_t>(msg(pb, "types"), "count") == 1);
+    void* const pasted = msg(pb, "pasteboardItems");
+    CHECK(msg<uint64_t>(pasted, "count") == 1);
+    CHECK_TEXT(text(msg(msg(pasted, "firstObject"), "stringForType:", kind)), "exalted");
+    void* const notes = msg(cls("NSUserNotificationCenter"), "defaultUserNotificationCenter");
+    CHECK(notes && msg<uint64_t>(msg(notes, "deliveredNotifications"), "count") == 0);
+    void* none = reinterpret_cast<void*>(1);
+    CHECK(!msg(cls("NSURL"), "bookmarkDataWithContentsOfURL:error:", msg(cls("NSURL"), "fileURLWithPath:", str("/tmp/no such alias")), &none) &&
+          none && none != reinterpret_cast<void*>(1));
     CHECK(msg<size_t>(msg(pb, "dataForType:", kind), "length") == 7);
     void* classes = msg(cls("NSArray"), "arrayWithObject:", cls("NSString"));
     CHECK(msg<bool>(pb, "canReadObjectForClasses:options:", classes, static_cast<void*>(nullptr)));
@@ -972,16 +980,16 @@ static void test_open_panel() {
     fw::set_file_panel_sink(nullptr);
 }
 
-// NSAlert: one with a text field asks on the other side, any other answers its first button.
+// NSAlert: one with a text field or a choice asks on the other side, any other answers its one button.
 static fw::TextPromptRequest g_prompt;
 static std::atomic<int> g_prompts{0};
 static void test_text_alert() {
-    const auto make = [](const char* initial) {
+    const auto make = [](const char* initial, bool choice = true) {
         void* a = msg(cls("NSAlert"), "new");
         msg<void>(a, "setMessageText:", str("Input"));
         msg<void>(a, "setInformativeText:", str("First name"));
         msg(a, "addButtonWithTitle:", str("OK"));
-        msg(a, "addButtonWithTitle:", str("Cancel"));
+        if (choice) msg(a, "addButtonWithTitle:", str("Cancel"));
         if (initial) {
             void* f = msg(msg(cls("NSTextField"), "alloc"), "init");
             msg<void>(f, "setStringValue:", str(initial));
@@ -997,7 +1005,7 @@ static void test_text_alert() {
         ++g_prompts;
         return s_shows;
     });
-    CHECK(msg<int64_t>(make(nullptr), "runModal") == 1000 && g_prompts == 0);  // no field in it
+    CHECK(msg<int64_t>(make(nullptr, false), "runModal") == 1000 && g_prompts == 0);  // nothing to choose
     const auto run = [&](void* alert, int button, const char* typed) {
         const int before = g_prompts;
         std::thread player([=] {
@@ -1013,11 +1021,31 @@ static void test_text_alert() {
     void* alert = make("before");
     CHECK(run(alert, 0, "\u041a\u0456\u0440\u0430 \U0001f3ae") == 1000);
     CHECK_TEXT(g_prompt.title + "|" + g_prompt.message + "|" + g_prompt.text + "|" + g_prompt.hint, "Input|First name|before|a name");
-    CHECK(g_prompt.buttons.size() == 2 && g_prompt.buttons[1] == "Cancel" && !g_prompt.secure);
+    CHECK(g_prompt.buttons.size() == 2 && g_prompt.buttons[1] == "Cancel" && !g_prompt.secure && g_prompt.field);
     CHECK_TEXT(text(msg(msg(alert, "accessoryView"), "stringValue")), "\u041a\u0456\u0440\u0430 \U0001f3ae");
     CHECK(run(alert, 1, "") == 1001);  // the same alert again: Cancel
     s_shows = false;
     CHECK(msg<int64_t>(alert, "runModal") == 1000 && g_prompts == 3);
+    s_shows = true;
+    CHECK(run(make(nullptr), 1, "") == 1001 && !g_prompt.field && g_prompt.text.empty() && g_prompt.buttons.size() == 2);  // the buttons alone
+    // the same through CoreFoundation's function: its answers have other numbers
+    const auto note = sym<int32_t (*)(double, uint64_t, void*, void*, void*, void*, void*, void*, void*, void*, uint64_t*)>("CoreFoundation", "_CFUserNotificationDisplayAlert");
+    const auto answered = [&](int button, auto ask) {
+        const int before = g_prompts;
+        std::thread player([=] {
+            while (g_prompts == before) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            fw::text_prompt_answer(g_prompt.id, button, "");
+        });
+        const long said = ask();
+        player.join();
+        return said;
+    };
+    CHECK(answered(1, [&] {
+        uint64_t response = 9;
+        note(0.0, 0, nullptr, nullptr, nullptr, str("Header"), str("Text"), nullptr, nullptr, str("Later"), &response);
+        return static_cast<long>(response);
+    }) == 2);
+    CHECK_TEXT(g_prompt.title + "|" + g_prompt.message + "|" + g_prompt.buttons[0] + "|" + g_prompt.buttons[1], "Header|Text|OK|Later");
     fw::set_text_prompt_sink(nullptr);
 }
 
@@ -1573,6 +1601,42 @@ static void test_input_of_a_controller(void* window, void* vc) {
     fw::push_key(0, true);  // kVK_ANSI_A
     fw::push_key(0, false);
     CHECK_TEXT(pump(), "text=a ");
+}
+// Two windows, the one made last closed without having been on screen (SDL 2 trying OpenGL): the mouse is over the other one.
+static void test_mouse_of_the_window_on_screen() {
+    struct Rect {
+        double x, y, w, h;
+    };
+    static void* s_first = nullptr;
+    ObjcClass* const c = game_class("TwoWindowsView", "NSView");
+    objc::register_method(c, "mouseDown:", reinterpret_cast<IMP>(+[](void* self, SEL, void*) { g_input += self == s_first ? "shown " : "tried "; }));
+    objc::register_method(c, "mouseUp:", reinterpret_cast<IMP>(+[](void*, SEL, void*) {}));
+    void* app = msg(cls("NSApplication"), "sharedApplication");
+    const auto click = [&] {
+        g_input.clear();
+        fw::push_mouse_button(fw::kMouseLeft, true);
+        fw::push_mouse_button(fw::kMouseLeft, false);
+        while (void* e = msg(app, "nextEventMatchingMask:untilDate:inMode:dequeue:", ~uint64_t{0}, static_cast<void*>(nullptr),
+                             static_cast<void*>(nullptr), true)) {
+            msg<void>(app, "sendEvent:", e);
+        }
+        return g_input;
+    };
+    void *windows[2], *views[2];
+    for (int i = 0; i < 2; ++i) {
+        windows[i] = msg(msg(cls("NSWindow"), "alloc"), "initWithContentRect:styleMask:backing:defer:", Rect{0.0, 0.0, 1920.0, 1080.0}, uint64_t{0}, uint64_t{2}, false);
+        views[i] = msg(msg(c, "alloc"), "initWithFrame:", Rect{0.0, 0.0, 1920.0, 1080.0});
+        if (i == 0) s_first = views[i];
+        msg<void>(windows[i], "setContentView:", views[i]);
+        if (i == 0) msg<void>(windows[i], "makeKeyAndOrderFront:", static_cast<void*>(nullptr));
+    }
+    darwin_dispatch_drain_main_queue();
+    msg<void>(windows[1], "close");
+    CHECK_TEXT(click(), "shown ");
+    msg<void>(windows[1], "makeKeyAndOrderFront:", static_cast<void*>(nullptr));
+    msg<void>(windows[1], "setContentView:", views[1]);
+    CHECK_TEXT(click(), "tried ");
+    for (void* w : windows) msg<void>(w, "close");
 }
 // An event loop of the program's own that rests until a date (eON's), and what becomes of those dates.
 static int g_dates_freed = 0;
@@ -3553,6 +3617,7 @@ int main(int argc, char** argv) {
     test_ordered_set();
     test_objects_have_room();
     test_wait_for_events();
+    test_mouse_of_the_window_on_screen();
     test_secure_transport();
     test_native_aot();
     test_own_containers();

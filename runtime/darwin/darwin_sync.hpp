@@ -228,6 +228,10 @@ public:
     static CondVar* take();
     static void give_back(CondVar* c);
 
+    // POSIX lets a wait on a condition variable end without a signal, and a program looks at its condition again then. Ends
+    // every wait that sleeps now, in whatever variable; how many variables had one.
+    static size_t wake_everyone() noexcept;
+
 private:
     void wake(int count) noexcept;
     uint32_t* futex_word() noexcept { return reinterpret_cast<uint32_t*>(&state_) + 1; }  // little endian
@@ -235,6 +239,16 @@ private:
     std::atomic<uint64_t> state_{0};
     std::atomic<int32_t> signalled_by_{0};  // counting_waits
 };
+
+// The condition one thread sleeps for without a deadline, for a program that stands still altogether (StandstillWatch in
+// game_runner.cpp): the game's main thread, by its id; 0: none. Waits that began before are not known.
+struct WatchedWait {
+    bool waits = false;
+    uint32_t number = 0;  // of such waits so far: another one, another number
+};
+void watch_waits_of(int tid) noexcept;
+WatchedWait watched_wait() noexcept;
+void wake_watched_wait() noexcept;  // everyone who sleeps in that variable
 
 // os_unfair_lock. `word` is the game's 32-bit lock (OS_UNFAIR_LOCK_INIT = 0). Flags: OS_UNFAIR_LOCK_ADAPTIVE_SPIN
 // (0x40000) gets the long adaptive spin, no flag a short one; OS_UNFAIR_LOCK_DATA_SYNCHRONIZATION (0x10000) is a

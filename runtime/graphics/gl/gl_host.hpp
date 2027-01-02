@@ -114,6 +114,8 @@ constexpr GLenum GL_PACK_ROW_LENGTH = 0x0D02;
 constexpr GLenum GL_PACK_SKIP_ROWS = 0x0D03;
 constexpr GLenum GL_PACK_SKIP_PIXELS = 0x0D04;
 constexpr GLenum GL_PACK_ALIGNMENT = 0x0D05;
+constexpr GLenum GL_UNPACK_ALIGNMENT = 0x0CF5;
+constexpr GLenum GL_VERTEX_ARRAY_BINDING = 0x85B5;
 constexpr GLenum GL_PACK_INVERT_MESA = 0x8758;             // GL_MESA_pack_invert
 constexpr GLenum GL_TEXTURE_TILING_EXT = 0x9580;           // GL_EXT_memory_object, down to the last line
 constexpr GLenum GL_DEDICATED_MEMORY_OBJECT_EXT = 0x9581;
@@ -191,6 +193,9 @@ struct Egl {
     void (*ScissorIndexed)(GLuint, GLint, GLint, GLsizei, GLsizei) = nullptr;
     void (*ClearBufferfv)(GLenum, GLint, const float*) = nullptr;
     void (*BindBuffer)(GLenum, GLuint) = nullptr;
+    void (*GenVertexArrays)(GLsizei, GLuint*) = nullptr;
+    void (*DeleteVertexArrays)(GLsizei, const GLuint*) = nullptr;
+    void (*BindVertexArray)(GLuint) = nullptr;
     void (*PixelStorei)(GLenum, GLint) = nullptr;
     void (*ReadPixels)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void*) = nullptr;
     // GL_KHR_debug of the host, for the log only (the game is not told of it); nullptr where it has none.
@@ -265,6 +270,18 @@ CurrentProfile current_profile();
 void follow_framebuffer() noexcept;
 void framebuffer_bound(GLenum target, GLuint name) noexcept;
 void framebuffers_deleted(GLsizei n, const GLuint* names) noexcept;
+
+// Vertex arrays are not shared between contexts, and the program's one context is several of them here. So a name of the program
+// stands for one vertex array in each (Arrays in gl_context.cpp), made where it is first bound.
+// arrays_made: the host has made these in this thread's context; they become the program's names. array_bound: the program binds
+// one; what to bind here. array_named: the program's name for what is bound here. arrays_deleted: what to delete here.
+void arrays_made(GLsizei n, GLuint* names) noexcept;
+GLuint array_bound(GLuint name) noexcept;
+GLuint array_named(GLuint host) noexcept;
+GLuint array_deleted(GLuint name) noexcept;
+bool is_array(GLuint name) noexcept;
+// The program has set how the rows of a picture lie in its memory.
+void rows_aligned(GLenum which, GLint bytes) noexcept;
 
 // The program has set the part of the framebuffer it draws into: how much of framebuffer 0 its frames fill (fit_to_picture).
 void viewport_set(GLint x, GLint y, GLsizei width, GLsizei height) noexcept;

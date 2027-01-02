@@ -120,6 +120,10 @@ struct MlrMTLTexture : objc::ObjcObject {
     // Texture size limit (texture_mip_skip): how many of the game's first levels the image does not have. The image's
     // level 0 is the game's level mip_skip; width / height / mipmap_level_count stay the game's. 0 for nearly everything.
     uint32_t mip_skip = 0;
+    // stencil_beside, of a texture that is no view: the pair whose stencil its image holds (0: its own), and whether its stencil is
+    // read in another way than by the passes of that pair. Atomic.
+    uint64_t stencil_place = 0;
+    bool stencil_asked = false;
     uint64_t mip_skip_bytes = 0;  // the texels of those levels: -allocatedSize counts them (tex_allocated_size)
     // Color images of a format with an sRGB twin (both members of the pair) are created MUTABLE_FORMAT, listing the two
     // formats, so Metal's sRGB <-> UNORM texture views work; an sRGB image that is shader-writable also gets
@@ -653,10 +657,23 @@ struct VisQueryPool;  // occlusion queries (metal_runtime_rec_encoder_types.inl)
 // to record anything ends that pass first, so nobody else has to know; comparing and assigning touch nothing. In the same way
 // the barrier behind the dispatches of an ended compute encoder is only owed (metal_runtime_compute_run.hpp).
 void cenc_finish_dispatch(VkCommandBuffer cmd);  // metal_runtime_rec_draw_dispatch.inl
+// The stencil of a pass whose two attachments are different textures, drawn in the depth texture's image (stencil_beside,
+// metal_runtime_rec_stencil_beside.inl), is copied back into the stencil texture in the same way: when something else is recorded.
+struct StencilPair {
+    MlrMTLTexture* depth = nullptr;  // null: no such pass
+    MlrMTLTexture* stencil = nullptr;
+    uint32_t depth_mip = 0, depth_layer = 0, stencil_mip = 0, stencil_layer = 0, layers = 1;  // absolute, inside the images
+};
+void stencil_beside_back(VkCommandBuffer cmd, const StencilPair& p);
+inline MlrMTLTexture* tex_root(MlrMTLTexture* t) {
+    while (t && t->parent) t = t->parent;
+    return t;
+}
 struct CmdHandle {
     VkCommandBuffer raw = VK_NULL_HANDLE;
     bool left_open = false;
     bool owes = false;
+    const StencilPair* beside = nullptr;
     operator VkCommandBuffer() {
         if (__builtin_expect(left_open, 0)) {
             left_open = false;
@@ -666,12 +683,18 @@ struct CmdHandle {
             owes = false;
             cenc_finish_dispatch(raw);
         }
+        if (__builtin_expect(beside != nullptr, 0)) {
+            const StencilPair* const p = beside;
+            beside = nullptr;
+            stencil_beside_back(raw, *p);
+        }
         return raw;
     }
     CmdHandle& operator=(VkCommandBuffer c) {
         raw = c;
         left_open = false;
         owes = false;
+        beside = nullptr;
         return *this;
     }
     bool operator==(VkCommandBuffer c) const { return raw == c; }
@@ -686,6 +709,8 @@ struct Bg3Frame;  // metal_runtime_bg3fx.inl
 struct MlrMTLCommandBuffer : objc::ObjcObject {
     Bg3Frame* bg3 = nullptr;  // the passes of Baldur's Gate 3 followed in this command buffer (bg3fx); null otherwise
     CmdHandle cmd;
+    StencilPair beside{};      // what cmd.beside points to
+    uint64_t beside_held = 0;  // the pair kept alive for it
     // The pass left open in cmd (CmdHandle::left_open): its render area, layers, attachment slots, and with pass_overlap the
     // pass that waits for the fragment work before it, if this one did not.
     VkRect2D open_area{};

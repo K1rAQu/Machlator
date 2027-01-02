@@ -1219,7 +1219,9 @@ constexpr uint32_t kFallbackStub = 1u, kWordsElsewhere = 2u, kFromSource = 4u;  
 // would empty the whole cache, stays): what is on the disk as a stub is then tried again. In the upper half of a stub's flags.
 // 1: 0.6.90, texel reads of texture buffers from Metal 4's compiler, atomics of texels. 2: 0.6.93, attributes of the whole patch.
 // 3: 0.6.95, a threadgroup variable with a constant behind it. 4: 0.6.98, samplers written in a function without constexpr.
-constexpr uint32_t kRefusedForm = 4u;
+// 5: 0.7.0, [[sample_mask]] as an input of shaders from source, is_null_texture(), mad24() and mul24().
+// 6: 0.7.1, air.get_null_texture_*.
+constexpr uint32_t kRefusedForm = 6u;
 
 // MLR_MENDS_END
 struct DiskCacheHeader {

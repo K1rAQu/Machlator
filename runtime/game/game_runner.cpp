@@ -4,6 +4,7 @@
 #include "cpu_profiler.hpp"
 #include "engine_module.hpp"
 #include "game_profile.hpp"
+#include "memory_picture.hpp"
 #include "packages_beside.hpp"
 #include "program_image.hpp"
 #include "swift_program.hpp"
@@ -936,6 +937,7 @@ struct ThreadSample {
     int count = 0;
     uintptr_t frames[kMaxSampleFrames]{};
     int count32 = 0;  // of a 32-bit program's own functions (x86::program_calls32)
+    uint32_t gpr32[8]{};
     uint32_t frames32[kMaxSampleFrames]{};
     int count64 = 0;  // of a 64-bit Intel program's (rbp's chain); the frames above are those of its translation
     uintptr_t frames64[kMaxSampleFrames]{};
@@ -974,8 +976,7 @@ void sample_handler(int, siginfo_t*, void* uctx_raw) {
             fp = rec[0];
         }
         g_sample.count = n;
-        uint32_t gpr[8];
-        g_sample.count32 = x86::program_calls32(uctx_raw, gpr, g_sample.frames32, kMaxSampleFrames);
+        g_sample.count32 = x86::program_calls32(uctx_raw, g_sample.gpr32, g_sample.frames32, kMaxSampleFrames);
         n = 0;
         if (uint64_t rip = 0, regs[16]; x86::program_place(uctx_raw, &rip, regs) != 0) {
             g_sample.frames64[n++] = static_cast<uintptr_t>(rip);
@@ -1157,7 +1158,8 @@ private:
     ThreadTimes before_;
 };
 
-void dump_all_thread_stacks(double stall_s, uint64_t frame, bool compiling) {
+// The threads of this process, by number.
+std::vector<pid_t> all_threads() {
     std::vector<pid_t> tids;
     if (DIR* d = opendir("/proc/self/task")) {
         while (dirent* e = readdir(d)) {
@@ -1165,6 +1167,22 @@ void dump_all_thread_stacks(double stall_s, uint64_t frame, bool compiling) {
         }
         closedir(d);
     }
+    return tids;
+}
+
+// ART's own threads (garbage collector, JIT, finalizers) are left alone: they never run game code, and a signal into the
+// collector mid-mark is not worth the risk (0.1.59, after an ART GC abort in Stray, 151412). mlr-hold blocks signals
+// (thread_placement.cpp).
+bool left_alone(const std::string& name) {
+    for (const char* const n : {"HeapTaskDaemon", "Finalizer", "ReferenceQueueD", "Jit thread pool", "Signal Catcher", "Profile Saver",
+                                "Runtime worker", "ADB-JDWP", "perfetto", "mlr-hold"}) {
+        if (name.rfind(n, 0) == 0) return true;
+    }
+    return false;
+}
+
+void dump_all_thread_stacks(double stall_s, uint64_t frame, bool compiling) {
+    const std::vector<pid_t> tids = all_threads();
     const auto self = static_cast<pid_t>(syscall(SYS_gettid));
     MLR_LOGW(kTag, "Frame stall: no present for %.1f s after frame %llu%s -- sampling %zu threads "
              "(PC, LR, then return addresses)",
@@ -1174,18 +1192,7 @@ void dump_all_thread_stacks(double stall_s, uint64_t frame, bool compiling) {
     uint32_t shown = 0, silent = 0;
     for (pid_t tid : tids) {
         if (tid == self) continue;
-        // ART's own threads (garbage collector, JIT, finalizers) are left alone: they never run game code, and a
-        // signal into the collector mid-mark is not worth the risk (0.1.59, after an ART GC abort in Stray, 151412).
-        {
-            const std::string n = thread_name(tid);
-            if (n.rfind("HeapTaskDaemon", 0) == 0 || n.rfind("Finalizer", 0) == 0 ||
-                n.rfind("ReferenceQueueD", 0) == 0 || n.rfind("Jit thread pool", 0) == 0 ||
-                n.rfind("Signal Catcher", 0) == 0 || n.rfind("Profile Saver", 0) == 0 ||
-                n.rfind("Runtime worker", 0) == 0 || n.rfind("ADB-JDWP", 0) == 0 || n.rfind("perfetto", 0) == 0 ||
-                n.rfind("mlr-hold", 0) == 0) {  // it blocks signals (thread_placement.cpp)
-                continue;
-            }
-        }
+        if (left_alone(thread_name(tid))) continue;
         const bool captured = capture_thread(tid, 100);
         const std::string name = thread_name(tid);
         if (!captured) {
@@ -1211,6 +1218,122 @@ void dump_all_thread_stacks(double stall_s, uint64_t frame, bool compiling) {
     MLR_LOGW(kTag, "Frame stall: %u threads with game/runtime frames shown, %u silent; other threads: %s", shown,
              silent, others.c_str());
 }
+
+// The processor time of all threads but the one that keeps a core's clock up.
+int64_t working_ns() {
+    int64_t sum = 0;
+    for (const pid_t tid : all_threads()) {
+        if (thread_name(tid).rfind("mlr-hold", 0) == 0) continue;
+        char path[64];
+        std::snprintf(path, sizeof(path), "/proc/self/task/%d/schedstat", static_cast<int>(tid));
+        if (FILE* f = std::fopen(path, "re")) {
+            unsigned long long ran = 0;
+            if (std::fscanf(f, "%llu", &ran) == 1) sum += static_cast<int64_t>(ran);
+            std::fclose(f);
+        }
+    }
+    return sum;
+}
+
+// A program for Intel that stands still altogether: no frames, its main thread asleep until a condition variable is signalled,
+// and no thread with any work. Nothing in the process can end that, so somebody's signal has been lost: BioShock Infinite
+// does it in its first movies, all four threads of its physics asleep for work and the main thread for theirs (0.7.1). Its
+// waits are ended once without a signal, which POSIX allows and every program has to bear: first the main thread's, a second
+// later all others, and the log says which of them it was. A file "machlator_memory" in the folder of the logs (deleted when it
+// is taken) asks for a picture of a 32-bit program's memory before that, standstill.bin beside it.
+class StandstillWatch {
+public:
+    void begin() {
+        step_ = Step::kLook;
+        from_ = 0;
+    }
+    void look(int64_t now, int64_t gap) {
+        if (!x86::intel() || left_ == 0 || gap < kAfterNs) return;
+        const darwin::WatchedWait w = darwin::watched_wait();
+        switch (step_) {
+        case Step::kLook: {
+            if (!w.waits) {
+                from_ = 0;
+                return;
+            }
+            if (from_ != 0 && w.number == number_ && now - from_ < kMeasureNs) return;
+            const int64_t worked = working_ns();
+            const bool still = from_ != 0 && w.number == number_ && (worked - worked_) * 100 < (now - from_) * kIdlePercent;
+            if (!still) {
+                from_ = now;
+                worked_ = worked;
+                number_ = w.number;
+                return;
+            }
+            --left_;
+            MLR_LOGW(kTag, "Standstill: no frame for %.1f s, the main thread sleeps for a condition and all threads together worked "
+                     "%.0f ms in the last %.1f s. Its wait is ended now as if it had been signalled",
+                     static_cast<double>(gap) * 1e-9, static_cast<double>(worked - worked_) * 1e-6, static_cast<double>(now - from_) * 1e-9);
+            picture();
+            darwin::wake_watched_wait();
+            step_ = Step::kMainWoken;
+            from_ = now;
+            return;
+        }
+        case Step::kMainWoken:
+            if (now - from_ < kBetweenNs) return;
+            MLR_LOGW(kTag, "Standstill: the main thread %s. The waits of all other threads are ended now, in %zu condition variables",
+                     !w.waits             ? "has left its wait, but there is no frame yet"
+                     : w.number != number_ ? "looked at its condition and sleeps again: nobody had given it what it waits for"
+                                           : "did not wake up",
+                     darwin::CondVar::wake_everyone());
+            step_ = Step::kAllWoken;
+            from_ = now;
+            return;
+        case Step::kAllWoken:
+            if (now - from_ < kMeasureNs) return;
+            MLR_LOGW(kTag, "Standstill: no frame after that either; the main thread %s", w.waits ? "sleeps for a condition" : "does something else");
+            step_ = Step::kDone;
+            return;
+        case Step::kDone: return;
+        }
+    }
+    void ended() {
+        if (step_ == Step::kMainWoken) MLR_LOGW(kTag, "Standstill ended by the main thread's wake-up: the signal to it had been lost");
+        else if (step_ == Step::kAllWoken) MLR_LOGW(kTag, "Standstill ended by the other threads' wake-up: a signal to one of them had been lost");
+        begin();
+    }
+
+private:
+    enum class Step { kLook, kMainWoken, kAllWoken, kDone };
+    static constexpr int64_t kAfterNs = 4'000'000'000, kMeasureNs = 2'000'000'000, kBetweenNs = 1'000'000'000;
+    static constexpr int64_t kIdlePercent = 20;  // of one core: a game's sound goes on
+    static constexpr size_t kMostPages = 16384;
+
+    static void picture() {
+        const std::string asked = std::string(g_crash_dump_dir) + "/machlator_memory";
+        if (!g_crash_dump_dir[0] || access(asked.c_str(), F_OK) != 0 || std::remove(asked.c_str()) != 0) return;
+        std::vector<game::PictureThread> threads;
+        const auto self = static_cast<pid_t>(syscall(SYS_gettid));
+        const auto main_thread = static_cast<pid_t>(darwin::placement::main_tid());
+        for (const pid_t tid : all_threads()) {
+            const std::string name = thread_name(tid);
+            if (tid == self || left_alone(name) || name.rfind("mlr-", 0) == 0 || !capture_thread(tid, 60) || g_sample.count32 == 0) continue;
+            game::PictureThread t;
+            t.tid = static_cast<uint32_t>(tid);
+            std::snprintf(t.name, sizeof(t.name), "%s", name.c_str());
+            std::copy(std::begin(g_sample.gpr32), std::end(g_sample.gpr32), t.gpr);
+            static_assert(game::PictureThread::kCalls == kMaxSampleFrames);
+            t.count = static_cast<uint32_t>(g_sample.count32);
+            std::copy_n(g_sample.frames32, g_sample.count32, t.calls);
+            threads.insert(tid == main_thread ? threads.begin() : threads.end(), t);
+        }
+        const std::string file = std::string(g_crash_dump_dir) + "/standstill.bin";
+        const size_t pages = game::write_memory_picture(
+            file.c_str(), threads, +[](void* to, uint32_t from, size_t n) { return x86::read_program_memory(to, from, n); }, kMostPages);
+        MLR_LOGW(kTag, "Standstill: a picture of the memory of %zu threads, %zu pages, is in %s", threads.size(), pages, file.c_str());
+    }
+
+    Step step_ = Step::kLook;
+    int left_ = 8;
+    int64_t from_ = 0, worked_ = 0;
+    uint32_t number_ = 0;
+};
 
 // Performance diagnostics: a picture that stays black while frames come. Tomb Raider's world was drawn for five minutes behind
 // a fade the game never took back (0.6.97, log 134808), and nothing said what its threads waited for. Also on request, for any
@@ -1305,6 +1428,7 @@ void stall_sampler_main(bool short_pauses) {
     int dumps = 0;
     bool in_stall = false;
     MainThreadWatch main_thread;
+    StandstillWatch standstill;
     int64_t stall_from = 0;  // last_present_ns when the stall was detected
     // A slow stretch is sampled too: frames still come, but at 3 a second or fewer for 30 s (Civilization VI 1.4.6
     // loads a map for many minutes at an even 2 fps while one thread spins in TBB, 0.2.90). Up to 3 such samples.
@@ -1369,20 +1493,26 @@ void stall_sampler_main(bool short_pauses) {
             window_frames = ps.total_frames;
         }
         const int64_t gap = now - ps.last_present_ns;
+        if (x86::intel()) darwin::watch_waits_of(darwin::placement::main_tid());
         if (!in_stall && gap >= kStallNs && !ps.surface_lost) {
             in_stall = true;
             stall_from = ps.last_present_ns;
             ++dumps;
             dump_all_thread_stacks(static_cast<double>(gap) * 1e-9, ps.total_frames, ps.compiling_pipeline);
             main_thread.begin(ps.last_present_ns);
+            standstill.begin();
         } else if (in_stall && ps.last_present_ns == stall_from) {
-            if (!ps.surface_lost) main_thread.look(now);
+            if (!ps.surface_lost) {
+                main_thread.look(now);
+                standstill.look(now, gap);
+            }
         } else if (in_stall && ps.last_present_ns != stall_from) {
             in_stall = false;
             MLR_LOGW(kTag, "Frame stall ended: %.2f s between frames %llu and %llu",
                      static_cast<double>(ps.last_present_ns - stall_from) * 1e-9,
                      static_cast<unsigned long long>(ps.total_frames - 1),
                      static_cast<unsigned long long>(ps.total_frames));
+            standstill.ended();
         }
         if (!in_stall || ps.surface_lost) {
             const int64_t next = ps.surface_lost ? now + kAwayPollNs : ps.last_present_ns + kStallNs;
@@ -2736,6 +2866,10 @@ void register_host_symbols(loader::SymbolResolver& resolver, loader::DyldRuntime
     if (const char* const watch = std::getenv("MACHLATOR_FREED_OBJECTS"); watch && *watch == '1') {
         objc::set_watch_freed(true);
         MLR_LOGI(kTag, "ObjC: uses of freed strings, data and containers are logged (MACHLATOR_FREED_OBJECTS=1)");
+    }
+    if (const char* const spent = std::getenv("MACHLATOR_SPENT_ENCODERS"); spent && *spent == '0') {
+        objc::set_spent_leave_pools(false);
+        MLR_LOGW(kTag, "ObjC: encoders the GPU has finished wait for their pool to close (MACHLATOR_SPENT_ENCODERS=0)");
     }
     objc::register_objc_runtime(resolver);
     frameworks::register_framework_shims(resolver);

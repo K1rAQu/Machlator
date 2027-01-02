@@ -106,6 +106,7 @@ void m32_activate_soon(void)
 int m32_active;
 void mlr_m32_common_page(void);
 void mlr_m32_describe(const M32Image *img);
+void mlr_m32_in_place(const M32Image *img);
 
 /* Start the program from the kernel's frame at sp: its entry state set on the main cpu, then the initializers of
  * every image, dependencies first.  Returns the exit code when an initializer ended the process, else -1. */
@@ -209,6 +210,7 @@ int m32_run(struct OcerzVM *vm, const char *path, int argc, char **argv, char **
     }
     m32_log_missing();   /* Machlator */
     mlr_m32_describe(img);
+    mlr_m32_in_place(img);
     if (!img->entry_main && !img->entry_thread) {
         fprintf(stderr, "ocerz: m32: %s has no entry point\n", path);
         return 65;

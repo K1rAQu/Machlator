@@ -1595,6 +1595,16 @@ void register_app_extras(loader::SymbolResolver& resolver) {
         for (const auto& item : pasteboard().items) a->items.push_back(make_nsstring(item.first));
         return objc::autorelease_object(a);
     });
+    // There is one item at most, and the pasteboard answers for it: types, stringForType:, dataForType:.
+    M(pb, "pasteboardItems", +[](ObjcObject* self, SEL) -> void* {
+        auto* a = static_cast<CFArrayObj*>(make_owning_array(new_array()));
+        std::lock_guard lock(pasteboard().mtx);
+        if (!pasteboard().items.empty()) {
+            objc::retain_object(self);
+            a->items.push_back(self);
+        }
+        return objc::autorelease_object(a);
+    });
     M(pb, "availableTypeFromArray:", MLR_READING_CONTAINERS(+[](ObjcObject*, SEL, CFArrayObj* types) -> void* {
         for (void* t : types ? types->items : std::vector<void*>()) {
             if (paste_get(paste_type(t))) return t;
@@ -1640,6 +1650,16 @@ void register_app_extras(loader::SymbolResolver& resolver) {
             darwin_Block_release(copy);
         });
     };
+    ObjcClass* const alert = objc::lookup_class("NSAlert");
+    // As a sheet of a window (SDL's message boxes with one): answered before the call is over, which its callers bear.
+    M(alert, "beginSheetModalForWindow:completionHandler:", +[](void* self, SEL, void*, void* blk) {
+        const int64_t chosen = run_alert(self);
+        if (blk) invoke_block(blk, chosen);
+    });
+    M(alert, "beginSheetModalForWindow:modalDelegate:didEndSelector:contextInfo:", +[](void* self, SEL, void*, void* delegate, SEL ended, void* context) {
+        const int64_t chosen = run_alert(self);
+        if (delegate && ended) reinterpret_cast<void (*)(void*, SEL, void*, int64_t, void*)>(&objc::mlr_objc_msgSend)(delegate, ended, self, chosen, context);
+    });
     static void (*const s_no_save)(void*) = +[](void* blk) {
         MLR_LOGW(kTag, "NSSavePanel: no panel for saving on the phone: cancelled");
         s_cancel(blk);

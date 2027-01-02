@@ -14,6 +14,7 @@
 #include "../x86/guest.hpp"
 #include "darwin_tsd.hpp"
 #include "swift_ticks.hpp"
+#include "system_version.hpp"
 
 extern "C" {
 void darwin_dispatch_assert_queue(void* queue);
@@ -39,11 +40,12 @@ const void* machexec_header() {
 }
 
 // os_system_version_get_current_version: the version this runtime reports everywhere (kern.osproductversion).
-struct SystemVersion {
+struct OsSystemVersion {
     uint32_t major, minor, patch;
 };
-int system_version(SystemVersion* out) {
-    if (out) *out = {15, 5, 0};
+int os_system_version(OsSystemVersion* out) {
+    const SystemVersion& v = system_version();
+    if (out) *out = {static_cast<uint32_t>(v.major), static_cast<uint32_t>(v.minor), static_cast<uint32_t>(v.patch)};
     return 0;
 }
 
@@ -98,7 +100,7 @@ void register_swift_support(loader::SymbolResolver& resolver, loader::DyldRuntim
     // Whether the pointer is one of the ObjC constants dyld put into its shared cache: there is no such cache here.
     reg("__dyld_is_objc_constant", +[](int, const void*) -> bool { return false; });
     reg("_csops", &csops_none);
-    reg("_os_system_version_get_current_version", &system_version);
+    reg("_os_system_version_get_current_version", &os_system_version);
     reg("_pthread_key_init_np", &tsd_key_init);
     // Signposts are for Instruments: nobody records them.
     reg("_os_signpost_enabled", +[](void*) -> bool { return false; });

@@ -27,7 +27,8 @@ def run(spv: Path, exe: str, icd: str, work: Path, wsl, posix) -> int:
     want = [a * 2, 80, 82, a, b, 90, 91, c, 70, bits(1.5), bits(91.0), 2 * 100 + 10, 12341, 5672, 110,
             d >> 4 & 255, 5000, 0, bits(102.0), bits(2.0), d & 0xFFFF00FF | (b & 255) << 8,
             32, 16, 32, 64, 10, (9 + 20 + 300) * 2, 9, (1 + 4) * 100 + 60 + 1, bits(0.5 + 0.25 * 8.0), a + b * 4,
-            b, d, 777, 3, 42, 1000 + 2000 + 1, 1, (a + 1) * 3 + 7, 3, 9]
+            b, d, 777, 3, 42, 1000 + 2000 + 1, 1, (a + 1) * 3 + 7, 3, 9,
+            a * b + c, a * b, 1, 1]
     want.append(len(want))
     out = want + [UNSET] * (56 - len(want))
     for corner in (0, 1, 2, 0, 2, 3, 4, 5, 6):  # at.xy, then at byte 16 the tag and the weight

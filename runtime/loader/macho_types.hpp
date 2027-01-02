@@ -32,6 +32,7 @@ inline constexpr uint32_t kLcDyldInfoOnly = 0x22u | kLcReqDyld;
 inline constexpr uint32_t kLcLoadUpwardDylib = 0x23u | kLcReqDyld;
 inline constexpr uint32_t kLcFunctionStarts = 0x26u;
 inline constexpr uint32_t kLcMain = 0x28u | kLcReqDyld;
+inline constexpr uint32_t kLcVersionMinMacOs = 0x24u;  // version, sdk
 inline constexpr uint32_t kLcUnixThread = 0x5u;  // the start of a program for macOS 10.7 and older
 inline constexpr uint32_t kLcBuildVersion = 0x32u;
 inline constexpr uint32_t kLcDyldExportsTrie = 0x33u | kLcReqDyld;

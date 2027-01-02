@@ -53,6 +53,10 @@ void* CFArrayCreateMutableCopy(const void*, long, CFTypeRef);
 void CFArrayAppendValue(void*, CFTypeRef);
 void CFArraySetValueAtIndex(void*, long, CFTypeRef);
 CFTypeRef CFArrayGetValueAtIndex(CFTypeRef, long);
+CFTypeRef CFStringCreateArrayBySeparatingStrings(CFTypeRef, CFTypeRef, CFTypeRef);
+CFTypeRef CFStringCreateByCombiningStrings(CFTypeRef, CFTypeRef, CFTypeRef);
+int CFStringGetCString(CFTypeRef, char*, long, uint32_t);
+void CFRelease(CFTypeRef);
 long CFArrayGetCount(CFTypeRef);
 CFTypeRef CFLocaleGetSystem(void);
 void sranddev(void);
@@ -162,6 +166,15 @@ static void lists(void)
     CFArraySetValueAtIndex(second, 1, one);
     CFArraySetValueAtIndex(second, 5, one);
     check(CFArrayGetCount(first) == 1 && CFArrayGetValueAtIndex(first, 0) == one, "a list stays as it is");
+    {
+        CFTypeRef const line = CFStringCreateWithCString(NULL, "en,fr,,de", 0x08000100), comma = CFStringCreateWithCString(NULL, ",", 0x08000100);
+        CFTypeRef const dash = CFStringCreateWithCString(NULL, " - ", 0x08000100);
+        CFTypeRef const parts = CFStringCreateArrayBySeparatingStrings(NULL, line, comma), joined = CFStringCreateByCombiningStrings(NULL, parts, dash);
+        char text[40] = "";
+        check(CFArrayGetCount(parts) == 4 && CFStringGetCString(joined, text, sizeof text, 0x08000100) && strcmp(text, "en - fr -  - de") == 0,
+              "a text is taken apart and put together");
+        CFRelease(joined), CFRelease(parts), CFRelease(dash), CFRelease(comma), CFRelease(line);
+    }
     check(CFArrayGetCount(second) == 2 && CFArrayGetValueAtIndex(second, 0) == two && CFArrayGetValueAtIndex(second, 1) == one, "while its copy is changed");
     check(CFLocaleGetSystem() && CFLocaleGetSystem() == CFLocaleGetSystem(), "the system's language");
     sranddev();
@@ -268,6 +281,59 @@ static void events(void)
     RunApplicationEventLoop();
     check(n == 3 && RemoveEventLoopTimer(timer) == 0, "which ends the program's loop");
     DisposeWindow(window);
+}
+
+// ---- which one is active. BioShock Infinite puts a black one behind its own for the full screen, never to be active
+void ShowWindow(void*);
+void HideWindow(void*);
+void SelectWindow(void*);
+void SendBehind(void*, void*);
+void* FrontWindow(void);
+unsigned char IsWindowActive(void*);
+unsigned char IsWindowVisible(void*);
+int ActivateWindow(void*, unsigned char);
+int SetWindowActivationScope(void*, uint32_t);
+int GetWindowActivationScope(void*, uint32_t*);
+static int g_left;
+static int left_it(void* next, void* event, void* data)
+{
+    g_left++;
+    return kNotHandled;
+}
+static void* one_more(void)
+{
+    const short bounds[4] = {0, 0, 100, 100};
+    void* w = NULL;
+    CreateNewWindow(13, 0, bounds, &w);
+    return w;
+}
+static void active(void)
+{
+    const Kind deactivated[1] = {{0x77696e64, 6}};
+    void *const game = one_more(), *listener = NULL;
+    ShowWindow(game);
+    InstallEventHandler(GetWindowEventTarget(game), left_it, 1, deactivated, NULL, &listener);
+    check(IsWindowActive(game) && FrontWindow() == game, "a window that is shown is the active one");
+    void* const cover = one_more();
+    uint32_t scope = 7;
+    check(GetWindowActivationScope(cover, &scope) == 0 && scope == 2 && SetWindowActivationScope(cover, 0) == 0 && GetWindowActivationScope(cover, &scope) == 0 && scope == 0,
+          "one that never becomes active");
+    SendBehind(cover, NULL);
+    ShowWindow(cover);
+    check(IsWindowVisible(cover) && IsWindowActive(game) && FrontWindow() == game && g_left == 0, "shown behind the game's, which hears nothing of it");
+    SelectWindow(cover);
+    check(FrontWindow() == cover && IsWindowActive(game) && g_left == 0, "nor when it is brought to the front");
+    void* const behind = one_more();
+    SendBehind(behind, NULL);
+    ShowWindow(behind);
+    check(IsWindowActive(game) && g_left == 0, "one that stands behind is not active either");
+    void* const message = one_more();
+    ShowWindow(message);
+    check(IsWindowActive(message) && g_left == 1, "a new one in front is");
+    HideWindow(message);
+    check(IsWindowActive(game), "and gives it back");
+    check(ActivateWindow(cover, 1) == 0 && IsWindowActive(cover), "the program itself may do it");
+    DisposeWindow(cover), DisposeWindow(behind), DisposeWindow(message), DisposeWindow(game);
 }
 
 // ---- its views, and a view class of the program's own
@@ -380,6 +446,7 @@ int main(void)
     memory();
     lists();
     events();
+    active();
     views();
     files();
     return finish();

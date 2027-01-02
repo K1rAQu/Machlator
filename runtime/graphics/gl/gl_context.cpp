@@ -29,12 +29,15 @@
 #include <vector>
 
 #include "../../core/logger.hpp"
+#include "../../darwin/darwin_libsystem_ext.hpp"
 #include "../../darwin/darwin_sync.hpp"
 #include "../../frameworks/frameworks_core.hpp"
 #include "../../objc/objc_runtime.hpp"
+#include "../../x86/guest.hpp"
 #include "../metal/metal_api.hpp"
 #include "../metal/metal_runtime_program.hpp"
 #include "gl_answers.hpp"
+#include "gl_queries.hpp"
 #include "gl_api.hpp"
 #include "gl_frame_shot.hpp"
 #include "gl_frames.hpp"
@@ -143,6 +146,21 @@ struct Group {
     std::atomic<int64_t> changed_ns{0};       // when that was another one than before (turn_ns)
 };
 
+// The program's vertex arrays by its own names, and what each is in the EGL contexts that stand for its one context (gl_host.hpp).
+// As long as one EGL context has made them all, the names are the host's and nothing is looked up.
+struct Arrays {
+    struct Here {
+        EGLContext context;
+        GLuint name;
+    };
+    std::mutex mtx;
+    std::unordered_map<GLuint, std::vector<Here>> made;
+    std::vector<Here> dead;                 // deleted while another EGL context was current
+    std::atomic<EGLContext> only{nullptr};  // that one context; nullptr: no names yet, kGone: the table says
+    std::atomic<GLuint> bound{0};           // what the program has bound last, on any thread
+    GLuint next = 0x4000;                   // for a name that two hosts' have given
+};
+
 struct Context {
     std::atomic<int32_t> refs{1};
     PixelFormat* pf = nullptr;  // retained
@@ -164,7 +182,8 @@ struct Context {
     bool samples = false;                 // framebuffer 0 has several samples a pixel
     uint32_t failed_w = 0, failed_h = 0;  // the size no pbuffer could be made for (not tried again)
     uint32_t drawable_serial = 0;         // bumped by setView:, each new pbuffer and view size: the presenter is made again
-    bool bound = false;
+    std::atomic<bool> bound{false};
+    std::atomic<bool> with_main{false};  // the program has it current on the main thread (set_drawn_apart)
     bool errors_reported = false;  // report_gl_errors was called
     pthread_t bound_thread{};
     std::atomic<EGLSurface> bound_surface{nullptr};  // what is current with it on bound_thread
@@ -189,6 +208,8 @@ struct Context {
     // kGone one that is no more (follow_binding).
     std::atomic<uint64_t> framebuffers{0};
     std::atomic<EGLContext> framebuffers_in{nullptr};
+    Arrays arrays;
+    std::atomic<GLint> unpack_alignment{4}, pack_alignment{4};  // glPixelStorei
     // How far the program's viewports go (width << 32 | height): the last one, and all of this frame's in framebuffer 0.
     std::atomic<uint64_t> viewport{0}, frame_extent{0};
     struct {  // fit_to_picture, on the thread that shows frames
@@ -212,6 +233,7 @@ const EGLContext kGone = reinterpret_cast<EGLContext>(uintptr_t{1});
 thread_local const Context* t_unlocked = nullptr;  // the context this thread has left the game's lock of last (put_down)
 thread_local Context* t_parked = nullptr;          // t_mine is still this one's, although t_current is none (park)
 pthread_key_t g_thread_key;
+bool (*g_drawn_apart)() noexcept = nullptr;  // set_drawn_apart
 
 // Another thread's waits for a parked context (log_turns).
 std::atomic<uint32_t> g_parked_waits{0};
@@ -382,6 +404,52 @@ void follow_binding(const Egl* e, Context* c) {
     }
 }
 
+// What the program's vertex array `name` is in this thread's context. None yet: a new one, without what the program has set in it
+// on another thread.
+GLuint array_here(const Egl* e, Context* c, GLuint name) {
+    Arrays& a = c->arrays;
+    const EGLContext here = t_mine.context;
+    if (!name || !here || a.only.load(std::memory_order_acquire) == here) return name;
+    std::lock_guard lock(a.mtx);
+    const auto it = a.made.find(name);
+    if (it == a.made.end()) return ~GLuint{0};  // the program never had it: the host says so
+    for (const Arrays::Here& h : it->second) {
+        if (h.context == here) return h.name;
+    }
+    if (!e->GenVertexArrays) return name;
+    GLuint made = 0;
+    e->GenVertexArrays(1, &made);
+    it->second.push_back({here, made});
+    a.only.store(kGone, std::memory_order_release);
+    static std::atomic<uint32_t> s_logged{0};
+    if (s_logged.fetch_add(1, std::memory_order_relaxed) < 6) {
+        MLR_LOGI(kTag, "Context %p: vertex array %u of another thread has an empty one of its own on this thread", static_cast<void*>(c), name);
+    }
+    return made;
+}
+
+// This thread has just got a helper of its own: what a program sets once and never again, as its one context has it. BioShock
+// Infinite binds its only vertex array as it starts and draws on another thread, where every draw was refused: a black screen.
+void follow_start(const Egl* e, Context* c) {
+    const GLint unpack = c->unpack_alignment.load(std::memory_order_relaxed), pack = c->pack_alignment.load(std::memory_order_relaxed);
+    if (e->PixelStorei && unpack != 4) e->PixelStorei(GL_UNPACK_ALIGNMENT, unpack);
+    if (e->PixelStorei && pack != 4) e->PixelStorei(GL_PACK_ALIGNMENT, pack);
+    const GLuint bound = c->arrays.bound.load(std::memory_order_acquire);
+    if (!bound || !e->BindVertexArray) return;
+    if (const GLuint here = array_here(e, c, bound); here != ~GLuint{0}) e->BindVertexArray(here);
+}
+
+// The EGL context is about to be no more, and the vertex arrays in it: another one may get its address.
+void forget_arrays(Context* c, EGLContext gone) {
+    Arrays& a = c->arrays;
+    std::lock_guard lock(a.mtx);
+    const auto in_it = [gone](const Arrays::Here& h) { return h.context == gone; };
+    for (auto& [name, all] : a.made) std::erase_if(all, in_it);
+    std::erase_if(a.dead, in_it);
+    EGLContext only = gone;
+    a.only.compare_exchange_strong(only, a.made.empty() ? nullptr : kGone, std::memory_order_acq_rel);
+}
+
 // The EGL context for a pixel format; nullptr when EGL refuses.
 EGLContext new_egl_context(const Egl* e, const PixelFormat* pf, EGLConfig cfg, EGLContext share) {
     std::vector<EGLint> attrs;
@@ -433,7 +501,7 @@ Context* new_context(PixelFormat* pf, Context* share, CGLError& err) {
         const char* const v = std::getenv("MACHLATOR_GL_KEEP");  // Debug, Runtime switches
         return !(v && std::strcmp(v, "0") == 0);
     }();
-    c->may_park = s_keep && e->flush_control;
+    c->may_park = s_keep && e->flush_control && !g_drawn_apart;
     c->group = share ? share->group : std::make_shared<Group>();
     EGLint bits[7] = {};
     constexpr EGLint kSizes[7] = {EGL_RED_SIZE, EGL_GREEN_SIZE, EGL_BLUE_SIZE, EGL_ALPHA_SIZE, EGL_DEPTH_SIZE, EGL_STENCIL_SIZE,
@@ -589,6 +657,16 @@ void wait_for_parked(Context* c, std::unique_lock<std::mutex>& lock) {
     }
 }
 
+// The thread the program draws on has come for the context (set_drawn_apart), which the main thread gives up at its next lock or
+// before it sleeps (follow_drawing).
+void wait_for_main(Context* c, std::unique_lock<std::mutex>& lock) {
+    darwin::WaitNote note(darwin::WaitFor::kPicture);
+    const pthread_t from = c->bound_thread;
+    if (c->left.wait_for(lock, std::chrono::seconds(5), [&] { return !c->bound || !pthread_equal(c->bound_thread, from); })) return;
+    MLR_LOGW(kTag, "Context %p: the main thread did not give it up in 5 s: the thread that draws works through a helper",
+             static_cast<void*>(c));
+}
+
 std::atomic<uint32_t> g_left{0}, g_left_flushed{0};  // hand_over's, for log_turns
 
 // This thread is one of those that take turns with `c` (wait_until_left).
@@ -677,6 +755,7 @@ void put_down(const Egl* e, Context* c, const Mine& had) {
     }
     EGLContext last = had.context;
     c->framebuffers_in.compare_exchange_strong(last, kGone, std::memory_order_acq_rel);
+    forget_arrays(c, had.context);
     e->DestroyContext(e->dpy, had.context);
     if (had.surface) e->DestroySurface(e->dpy, had.surface);
     c->helpers.fetch_sub(1, std::memory_order_relaxed);
@@ -722,6 +801,7 @@ bool take_parked(Context* c) {
     const Egl* e = egl();
     const Mine had = t_mine;
     Mine now;
+    const bool main = g_drawn_apart && darwin::on_game_main_thread();
     for (;;) {
         bool helper = false;
         if (c) {
@@ -729,8 +809,11 @@ bool take_parked(Context* c) {
             const auto others = [c] { return c->bound && !pthread_equal(c->bound_thread, pthread_self()); };
             if (others() && c->parked) wait_for_parked(c, lock);
             if (old != c && others()) wait_until_left(c, lock);
+            if (g_drawn_apart && !main && old != c && others() && c->with_main && g_drawn_apart()) wait_for_main(c, lock);
             helper = others();
-            if (old == c && (had.context != c->egl_context ? helper : c->bound_surface == c->pbuffer)) {
+            // The main thread has none of its own while the program draws elsewhere, and keeps its claim until then.
+            if (g_drawn_apart && !helper) helper = main ? old == c && g_drawn_apart() : c->with_main && had.context != c->egl_context && !g_drawn_apart();
+            if (old == c && (had.context != c->egl_context ? helper : !helper && c->bound_surface == c->pbuffer)) {
                 lock.unlock();
                 follow_binding(e, c);
                 return kCGLNoError;
@@ -805,6 +888,19 @@ bool take_parked(Context* c) {
     pthread_setspecific(g_thread_key, c);
     t_current = c;
     if (c) follow_binding(e, c);
+    if (c && now.context != had.context && now.context != c->egl_context) follow_start(e, c);
+    if (main) {
+        if (old && old != c) old->with_main = false;
+        if (c) c->with_main = true;
+        darwin::set_keeps(c != nullptr);  // follow_drawing is asked from now on
+    } else if (g_drawn_apart && c && c != old && c->with_main && now.context == c->egl_context) {
+        static std::atomic<uint32_t> s_logged{0};
+        char name[16] = {};
+        pthread_getname_np(pthread_self(), name, sizeof(name));
+        if (s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+            MLR_LOGI(kTag, "Context %p: the program draws on the thread '%s' from now on, which has the context itself", static_cast<void*>(c), name);
+        }
+    }
     // The thread holds a reference to its current context, as on macOS.
     if (c != old) {
         if (c) c->refs.fetch_add(1, std::memory_order_relaxed);
@@ -816,6 +912,21 @@ bool take_parked(Context* c) {
 CGLError make_current(Context* c) {
     if (c ? t_parked == c && take_parked(c) : t_current && park(t_current)) return kCGLNoError;
     return change_current(c);
+}
+
+// On the main thread: the context goes to the thread the program draws on, or comes back from it (set_drawn_apart).
+void follow_drawing() noexcept {
+    Context* const c = t_current;
+    if (!g_drawn_apart || !c || !darwin::on_game_main_thread()) return;
+    const bool apart = g_drawn_apart(), itself = t_mine.context == c->egl_context.load(std::memory_order_relaxed);
+    if (apart != itself || (!apart && c->bound)) return;  // as it should be, or the other thread has not left it yet
+    const int saved = errno;  // the callers are functions that leave it alone
+    change_current(c);
+    errno = saved;
+    static std::atomic<uint32_t> s_logged{0};
+    if (!apart && s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+        MLR_LOGI(kTag, "Context %p: the thread that drew has left it, the main thread has it again", static_cast<void*>(c));
+    }
 }
 
 // This thread shows a frame of `c` it drew through its helper: the helper is the context from now on. What was the context
@@ -834,6 +945,7 @@ void take_over(const Egl* e, Context* c) {
     if (!c->bound) {
         EGLContext last = before;
         c->framebuffers_in.compare_exchange_strong(last, kGone, std::memory_order_acq_rel);
+        forget_arrays(c, before);
         e->DestroyContext(e->dpy, before);
         c->helpers.fetch_sub(1, std::memory_order_relaxed);
     }
@@ -1201,6 +1313,27 @@ void log_frame_look(const Egl* e, Context* c, uint32_t n, const LinearImage& sho
 }
 
 // Every 10 s in a game whose threads leave the context often: how often, and how often with a flush.
+// With the line of answers_of_frame: what the buffers a 32-bit game maps have cost since the last one. Their memory lies outside
+// of what such a game can reach, it writes to copies (third_party/aarchx/src/m32_gl.c).
+std::string copies_of_frames(bool now) {
+    static std::atomic<uint32_t> s_frames{0};
+    const uint32_t frames = s_frames.fetch_add(1, std::memory_order_relaxed) + 1;
+    uint64_t sums[5];
+    if (!now || !x86::buffer_copies32(sums)) return {};
+    s_frames.store(0, std::memory_order_relaxed);
+    static uint64_t s_had[5] = {};
+    double a[5];
+    for (int i = 0; i < 5; ++i) {
+        a[i] = static_cast<double>(sums[i] - s_had[i]) / frames;
+        s_had[i] = sums[i];
+    }
+    if (a[0] < 1) return {};
+    char b[256];
+    std::snprintf(b, sizeof(b), "Mapped buffers of the 32-bit game, a frame: %.1f written to, %.2f MiB mapped, %.2f MiB copied to the driver "
+                  "in %.2f ms, %.1f faults at closed pages", a[0], a[1] / 1048576, a[2] / 1048576, a[4] * 1e-6, a[3]);
+    return b;
+}
+
 void log_turns(Context* c) {
     static std::atomic<int64_t> s_from{0};
     static std::atomic<uint32_t> s_frames{0};
@@ -1274,7 +1407,10 @@ void present(Context* c) {
     if (c->bound_surface != pbuffer) make_current(c);
     frame_shot_boundary(width, height);
     fit_to_picture(c, view, width, height);
-    if (const std::string line = answers_of_frame(); !line.empty()) MLR_LOGI(kTag, "%s", line.c_str());
+    const std::string answers = answers_of_frame();
+    if (!answers.empty()) MLR_LOGI(kTag, "%s", answers.c_str());
+    if (const std::string line = copies_of_frames(!answers.empty()); !line.empty()) MLR_LOGI(kTag, "%s", line.c_str());
+    if (const std::string line = t_early.frame(); !line.empty()) MLR_LOGI(kTag, "Context %p: %s", static_cast<void*>(c), line.c_str());
     log_turns(c);
     Presenter& p = c->present;
     if (p.serial != serial) destroy_presenter(c);
@@ -1370,6 +1506,7 @@ void present(Context* c) {
 void flush(Context* c) {
     if (!c) return;
     if (t_parked == c) leave_parked();
+    follow_drawing();
     darwin::WaitNote note(darwin::WaitFor::kPicture);
     const Egl* e = egl();
     if (t_current == c && !c->view && !c->shown.load(std::memory_order_relaxed)) {
@@ -1948,6 +2085,85 @@ void framebuffers_deleted(GLsizei n, const GLuint* names) noexcept {
     }
 }
 
+void arrays_made(GLsizei n, GLuint* names) noexcept {
+    Context* const c = t_current;
+    const EGLContext here = t_mine.context;
+    if (!c || !here || !names) return;
+    Arrays& a = c->arrays;
+    std::lock_guard lock(a.mtx);
+    if (!a.dead.empty()) {
+        if (const Egl* const e = egl(); e->DeleteVertexArrays) {
+            for (const Arrays::Here& h : a.dead) {
+                if (h.context == here) e->DeleteVertexArrays(1, &h.name);
+            }
+        }
+        std::erase_if(a.dead, [here](const Arrays::Here& h) { return h.context == here; });
+    }
+    bool same = a.only.load(std::memory_order_relaxed) == here || a.made.empty();
+    for (GLsizei i = 0; i < n; ++i) {
+        const GLuint host = names[i];
+        if (!host) continue;
+        if (a.made.count(host)) {
+            do ++a.next;
+            while (a.made.count(a.next));
+            names[i] = a.next;
+            same = false;
+        }
+        a.made[names[i]].push_back({here, host});
+    }
+    if (!a.made.empty()) a.only.store(same ? here : kGone, std::memory_order_release);
+}
+
+GLuint array_bound(GLuint name) noexcept {
+    Context* const c = t_current;
+    if (!c) return name;
+    c->arrays.bound.store(name, std::memory_order_release);
+    return array_here(egl(), c, name);
+}
+
+GLuint array_named(GLuint host) noexcept {
+    Context* const c = t_current;
+    if (!c || !host || c->arrays.only.load(std::memory_order_acquire) == t_mine.context) return host;
+    std::lock_guard lock(c->arrays.mtx);
+    for (const auto& [name, all] : c->arrays.made) {
+        for (const Arrays::Here& h : all) {
+            if (h.context == t_mine.context && h.name == host) return name;
+        }
+    }
+    return host;
+}
+
+GLuint array_deleted(GLuint name) noexcept {
+    Context* const c = t_current;
+    if (!c || !name) return name;
+    Arrays& a = c->arrays;
+    std::lock_guard lock(a.mtx);
+    const auto it = a.made.find(name);
+    if (it == a.made.end()) return 0;
+    GLuint here = 0;
+    for (const Arrays::Here& h : it->second) {
+        if (h.context == t_mine.context) here = h.name;
+        else a.dead.push_back(h);
+    }
+    a.made.erase(it);
+    GLuint bound = name;
+    a.bound.compare_exchange_strong(bound, 0, std::memory_order_acq_rel);
+    return here;
+}
+
+bool is_array(GLuint name) noexcept {
+    Context* const c = t_current;
+    if (!c || !name) return false;
+    std::lock_guard lock(c->arrays.mtx);
+    return c->arrays.made.count(name) != 0;
+}
+
+void rows_aligned(GLenum which, GLint bytes) noexcept {
+    Context* const c = t_current;
+    if (!c || (bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8)) return;
+    (which == GL_PACK_ALIGNMENT ? c->pack_alignment : c->unpack_alignment).store(bytes, std::memory_order_relaxed);
+}
+
 void viewport_set(GLint x, GLint y, GLsizei width, GLsizei height) noexcept {
     Context* const c = t_current;
     if (!c || width <= 0 || height <= 0 || x + width <= 0 || y + height <= 0) return;
@@ -1971,8 +2187,11 @@ bool make_context_current(void* context) { return make_current(static_cast<Conte
 int lock_context(void* context) { return cgl_lock_context(static_cast<Context*>(context)); }
 int unlock_context(void* context) { return cgl_unlock_context(static_cast<Context*>(context)); }
 
+void set_drawn_apart(bool (*drawn_apart)() noexcept) { g_drawn_apart = drawn_apart; }
+
 void before_sleep() noexcept {
     leave_parked();
+    follow_drawing();
     const Context* const c = t_current;
     if (c && t_mine.context && (c->helpers.load(std::memory_order_relaxed) > 0 || !c->shown.load(std::memory_order_relaxed))) {
         work_off(egl());
@@ -1980,6 +2199,7 @@ void before_sleep() noexcept {
 }
 
 void if_wanted() noexcept {
+    follow_drawing();
     const Context* const c = t_parked;
     if (!c || c->wanted.load(std::memory_order_relaxed) <= 0) return;
     const int saved = errno;  // the callers are functions that leave it alone

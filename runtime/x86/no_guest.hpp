@@ -44,6 +44,9 @@ inline bool program_state(void*, std::uint64_t*, std::uint64_t[16]) { return fal
 inline int program_place(void*, std::uint64_t*, std::uint64_t[16]) { return 0; }
 inline int program_calls32(void*, std::uint32_t[8], std::uint32_t*, int) { return 0; }
 inline void program_name32(std::uint32_t, char* out, std::size_t n) { if (n) *out = 0; }
+inline std::size_t read_program_memory(void*, std::uint64_t, std::size_t) { return 0; }
+inline bool buffer_copies32(std::uint64_t[5]) { return false; }
+inline bool processor(std::uint32_t, std::uint32_t[4]) { return false; }
 inline bool program_instruction(std::uint64_t*) { return false; }
 inline bool program_initializer32(char*, std::size_t) { return false; }
 inline bool program_code(std::uint64_t, unsigned, unsigned, char*, std::size_t) { return false; }
@@ -54,6 +57,10 @@ inline void keep_for_parent() {}
 inline void back_to_parent() {}
 inline int run_main(std::uintptr_t, bool, int, char**, char**, char**) { std::abort(); }
 inline int run_program32(loader::SymbolResolver&, const std::string&, int, char**, char**) { std::abort(); }
+inline void when_loaded32(void (*)()) {}
+inline void* program_symbol32(const char*) { return nullptr; }
+inline int blank_text32(const char*) { return 0; }
+inline int keep_order32(const char*) { return 0; }
 inline void add_unwind_image(UnwindImage) {}
 
 }  // namespace machlator::x86

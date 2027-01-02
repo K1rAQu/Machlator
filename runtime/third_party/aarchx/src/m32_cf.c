@@ -536,6 +536,44 @@ static int sp_CFDataGetBytePtr(struct OcerzVM *vm, OcerzCPU *cpu)
     void *d = m32_host(m32_arg(cpu, 0));
     MRET(d && ptr && len ? m32_bytes_to_guest(ptr(d), len(d)) : 0);
 }
+/* Machlator: CFXMLNodeCreate(allocator, type, string, info, version) and CFXMLNodeGetInfoPtr(node).  The structure beside a
+ * node is made of pointers, which have four bytes here and eight there: an element's {attributes, order, Boolean isEmpty}, a
+ * document's {URL, encoding}, an instruction's {data}, a document type's and a notation's {URL, public name}, an entity
+ * reference's {kind}.  DiRT 3 looks the attributes up in what the second one answers. */
+typedef struct { void *first; union { void *second; uint32_t encoding; } b; uint8_t is_empty, rest[7]; } XmlInfo;
+static int xml_objects(uint32_t type) { return type == 2 || type == 11 || type == 13 ? 2 : type == 1 || type == 4 ? 1 : 0; }
+static int sp_CFXMLNodeCreate(struct OcerzVM *vm, OcerzCPU *cpu)
+{
+    void *(*f)(void *, long, const void *, const XmlInfo *, long) = cf("CFXMLNodeCreate");
+    uint32_t type = m32_arg(cpu, 1), g = m32_arg(cpu, 3);
+    XmlInfo info = { 0 };
+    if (g && type == 10)
+        info.first = (void *)(uintptr_t)m32_rd(g);
+    else if (g && xml_objects(type) > 0)
+        info.first = m32_host(m32_rd(g));
+    if (g && type == 1)
+        info.b.encoding = m32_rd(g + 4);
+    else if (g && xml_objects(type) > 1)
+        info.b.second = m32_host(m32_rd(g + 4));
+    if (g && type == 2)
+        info.is_empty = *(uint8_t *)m32_h(g + 8);
+    void *r = f ? f(m32_host(m32_arg(cpu, 0)), (long)type, m32_host(m32_arg(cpu, 2)), g ? &info : NULL, (int32_t)m32_arg(cpu, 4)) : NULL;
+    MRET(m32_handle(r));
+}
+static int sp_CFXMLNodeGetInfoPtr(struct OcerzVM *vm, OcerzCPU *cpu)
+{
+    const XmlInfo *(*f)(void *) = cf("CFXMLNodeGetInfoPtr");
+    long (*type_of)(void *) = cf("CFXMLNodeGetTypeCode");
+    void *node = m32_host(m32_arg(cpu, 0));
+    const XmlInfo *info = f ? f(node) : NULL;
+    uint32_t type = info && type_of ? (uint32_t)type_of(node) : 0, g = info ? m32_bytes_to_guest((const uint8_t *)info, 12) : 0;
+    if (g) {
+        m32_wr(g, type == 10 ? (uint32_t)(uintptr_t)info->first : xml_objects(type) > 0 ? m32_handle(info->first) : 0);
+        m32_wr(g + 4, type == 1 ? info->b.encoding : xml_objects(type) > 1 ? m32_handle(info->b.second) : 0);
+        m32_wr(g + 8, info->is_empty);
+    }
+    MRET(g);
+}
 /* Machlator: the keyboard layout calls of before Mac OS X 10.5 (Keyboards.h), which Carbon has for 32-bit programs alone and
  * the host therefore not.  Unity 3 and 4 ask for the layout's data with them as they start; the 0 of a call nobody supplies
  * is noErr, and Dead Bits read its keyboard at an address nobody had written.  The layout is the host's input source of the
@@ -962,6 +1000,7 @@ const M32SpecialEntry m32_cf_specials[] = {
     { "_ActiveNonFloatingWindow", sp_ActiveNonFloatingWindow }, { "_UCKeyTranslate", sp_UCKeyTranslate },
     { "_CFDataGetBytePtr", sp_CFDataGetBytePtr }, { "_CFDataGetMutableBytePtr", sp_CFDataGetBytePtr },
     { "_IOHIDValueGetBytePtr", sp_IOHIDValueGetBytePtr },
+    { "_CFXMLNodeCreate", sp_CFXMLNodeCreate }, { "_CFXMLNodeGetInfoPtr", sp_CFXMLNodeGetInfoPtr },
     { "_KLGetCurrentKeyboardLayout", sp_KLGetCurrentKeyboardLayout }, { "_KLSetCurrentKeyboardLayout", sp_KLSetCurrentKeyboardLayout },
     { "_KLGetKeyboardLayoutCount", sp_KLGetKeyboardLayoutCount }, { "_KLGetKeyboardLayoutAtIndex", sp_KLGetKeyboardLayoutAtIndex },
     { "_KLGetKeyboardLayoutProperty", sp_KLGetKeyboardLayoutProperty },

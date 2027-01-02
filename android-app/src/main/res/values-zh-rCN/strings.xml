@@ -214,12 +214,14 @@
     <string name="switch_limit_at_present">由 nxnative 打包的游戏：帧率上限在画面呈现时执行，让帧间隔更均匀。“0” = 沿用以前的做法，在游戏请求下一帧时执行。</string>
     <string name="switch_pool_objects">所有游戏：为单次调用创建的字符串、数字、列表和数据在使用后即被释放，与 Mac 上一致。“0” = 它们会一直保留到游戏结束，内存不断增长。如果游戏开始崩溃，可取消勾选并对比。</string>
     <string name="switch_frame_first">所有游戏：当写入 GPU 命令的线程需要等待处理器核心时，它们会排在游戏的其他线程之前。“0” = 所有线程同等等待。可取消勾选并比较帧率。</string>
+    <string name="switch_spent_encoders">所有 Metal 游戏：编码器（为每个渲染通道创建的小对象）在 GPU 处理完后即被释放，即使游戏从不关闭它们所在的自动释放池。“0” = 与以前一样，部分游戏的内存会缓慢增长。如果游戏开始崩溃，可取消勾选并对比。</string>
     <string name="switch_freed_objects">用于查找崩溃：在日志中记录游戏仍在使用哪个已释放的字符串、列表或数字。会占用更多内存。</string>
     <string name="switch_factory_objects">由 nxnative 打包的游戏：运行时为游戏读取的文件、文本和着色器描述在使用后即被释放。“0” = 它们会一直留在内存中，直到游戏结束。</string>
     <string name="switch_fetch_readers">默认开启，仅适用于 Turnip：有些游戏的着色器会读取正在绘制的画面（Sniper Elite 4、Paralives、Saleblazers），此时只有读取画面的绘制才会等待之前的绘制完成。不勾选时，该渲染通道中的所有绘制都会等待，与 0.6.51 及更早版本一样，速度较慢。如果光照、天空或物体看起来不对，可取消勾选并进行对比。对其他游戏无影响。</string>
     <string name="switch_gl_wait">默认开启，适用于 OpenGL 游戏：图形芯片还在绘制当前画面时，游戏就开始准备下一帧。不勾选时，每帧结束都会等待芯片完成，与 0.6.62 及更早版本一样，速度较慢。如果画面闪烁或出现上一帧的残留，可取消勾选。</string>
     <string name="switch_gl_keep">多个线程轮流使用同一上下文的 OpenGL 游戏（Feral Interactive 的 Mac 版）：单独工作的线程在两次轮换之间保留上下文，而不是每帧归还数千次。“0” = 每次都归还，与 0.6.75 及更早版本相同。如果此类游戏卡死或画面错误，请取消勾选。</string>
     <string name="switch_feral_turns">Feral Interactive 的 Intel 版 OpenGL 游戏（《热血无赖》、《杀出重围：人类分裂》）：其 Direct3D 的每次调用都要获取 OpenGL 上下文，运行环境一步完成，而游戏自身需要十次调用。“0” = 使用游戏自己的代码。如果此类游戏卡死或画面错误，请取消勾选。</string>
+    <string name="switch_gl_written_pages">使用 OpenGL 的 32 位 Mac 游戏：游戏填充大型缓冲区时，只把改动过的部分复制到显存。“0” = 每次都复制整个缓冲区，与以前一样；在 BioShock Infinite 中会慢很多。如果物体缺失或撕裂，请取消勾选并对比。</string>
     <string name="switch_hold_clock">所有受处理器限制的游戏，适用于不允许应用提高频率的手机（Oppo 等）：当游戏的线程轮流互相等待时，系统会降低核心频率，一切都会变慢。运行时会填满两个核心的空闲时间以保持频率，先用半分钟交替开关比较，只有开启时帧时间更短才保留；手机发热时关闭。耗电会略有增加。“0” = 从不。可取消勾选并比较帧率和发热。</string>
     <string name="switch_mesh_shaders">默认开启：游戏用网格着色器绘制的内容（某些游戏中的草、树叶、地面）会交给图形驱动自带的网格着色器处理，前提是驱动支持 VK_EXT_mesh_shader。“0” = 改用计算着色器实现，与不支持网格着色器的驱动上的做法相同（参见 MACHLATOR_MESH_FALLBACK）。</string>
     <string name="switch_mesh_fallback">默认开启：如果图形驱动没有网格着色器（VK_EXT_mesh_shader），或 MACHLATOR_MESH_SHADERS 为“0”，游戏用网格着色器绘制的内容会在渲染通道之前由计算着色器实现。“0” = 这些绘制会被略去，与 0.6.10 及更早版本相同。</string>
@@ -253,6 +255,8 @@
     <string name="switch_x86_order">游戏翻译代码的内存访问不保持顺序。更快，但游戏可能崩溃或卡死。</string>
     <string name="switch_x86_store">每次启动都重新翻译游戏代码，不保存。用于判断错误是否由已保存的翻译引起。</string>
     <string name="switch_x86_tier">游戏翻译代码中运行最多的部分不会集中放在一起。用于比较速度，或在游戏开始崩溃时使用。</string>
+    <string name="switch_render_thread">适用于 Mac 版在主线程上绘制的虚幻引擎 3 游戏，例如《Borderlands: The Pre-Sequel》。“1” = 恢复游戏的渲染线程，让它同时使用两个核心：帧数更高，但可能崩溃或黑屏。可与 MACHLATOR_X86_ORDER 同时使用。对其他游戏没有影响。</string>
+    <string name="switch_gl_early">默认开启，适用于 OpenGL 游戏：如果游戏长时间等待图形芯片回答哪些物体可见，就提前提交这一部分画面，从而缩短等待。“0” = 关闭。</string>
     <string name="switch_x86_loads">游戏翻译代码按 0.6.77 及更早版本的方式读取内存。用于在带有 Cortex-X3、X4、X925 或 C1 核心的手机上比较速度；其他手机没有区别。</string>
     <string name="translated_code_ask">要删除已翻译的代码吗？</string>
     <string name="translated_code_delete">删除已翻译的代码</string>

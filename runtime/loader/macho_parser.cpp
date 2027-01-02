@@ -527,6 +527,10 @@ bool parse_file_bytes(const std::string& name, FileBytes bytes, ParsedImage& out
             uint32_t flavor = 0;  // then the number of words and the registers: rax first, rip the 17th
             std::memcpy(&flavor, data + pos + 8, 4);
             if (flavor == 4 /* x86_THREAD_STATE64 */) std::memcpy(&out_image.start_vmaddr, data + pos + 16 + 16 * 8, 8);
+        } else if (lc.cmd == macho::kLcVersionMinMacOs && lc.cmdsize >= 16) {
+            std::memcpy(&out_image.sdk, data + pos + 12, 4);
+        } else if (lc.cmd == macho::kLcBuildVersion && lc.cmdsize >= 24) {
+            std::memcpy(&out_image.sdk, data + pos + 16, 4);
         } else if (lc.cmd == macho::kLcSymtab && lc.cmdsize >= sizeof(macho::SymtabCommand)) {
             std::memcpy(&out_image.symtab, data + pos, sizeof(macho::SymtabCommand));
             out_image.has_symtab = true;

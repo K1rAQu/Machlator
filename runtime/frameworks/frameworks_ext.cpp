@@ -1004,7 +1004,7 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     static uint8_t s_cg_color_clear[sizeof(g_cg_color_black)] = {};
     static void* s_cg_color_clear_ptr = s_cg_color_clear;
     reg_cg("_kCGColorClear", &s_cg_color_clear_ptr);
-    reg_cg("_CGDisplayIDToOpenGLDisplayMask", +[](uint32_t display) -> uint32_t { return display == 1 ? 1u : 0u; });
+    reg_cg("_CGDisplayIDToOpenGLDisplayMask", +[](uint32_t display) -> uint32_t { return display == main_display() ? 1u : 0u; });
     // The names CGColorSpaceCreateWithName takes: strings, as on macOS (_kCGColorSpaceITUR_2100_PQ held the colour space
     // itself until 0.3.81). Names registered elsewhere (sRGB, Display P3) keep their text too.
     for (const char* s : {"_kCGColorSpaceITUR_2100_PQ", "_kCGColorSpaceITUR_2100_HLG", "_kCGColorSpaceAdobeRGB1998",
@@ -1025,19 +1025,19 @@ void register_extended_framework_shims(loader::SymbolResolver& resolver) {
     // SDL2's Cocoa_InitModes (Civilization VI 1.4.6): CGGetOnlineDisplayList for the count, then per display
     // CGDisplayIsMain / CGDisplayMirrorsDisplay, and per mode the pixel encoding. Unresolved up to 0.2.72, the count
     // stayed unwritten and the encoding nil: no display was added, SDL_VideoInit failed and the game quit with
-    // Aspyr's "unrecoverable error" box. One display, id 1, as CGGetActiveDisplayList / CGMainDisplayID say.
+    // Aspyr's "unrecoverable error" box. One display, the one CGGetActiveDisplayList / CGMainDisplayID name.
     reg_cg("_CGGetOnlineDisplayList", +[](uint32_t max_displays, uint32_t* displays, uint32_t* count) -> int32_t {
-        if (displays && max_displays >= 1) displays[0] = 1;
+        if (displays && max_displays >= 1) displays[0] = main_display();
         if (count) *count = (displays && max_displays == 0) ? 0 : 1;
         return 0;  // kCGErrorSuccess
     });
-    reg_cg("_CGDisplayIsMain", +[](uint32_t display) -> bool { return display == 1; });
-    reg_cg("_CGDisplayIsOnline", +[](uint32_t display) -> bool { return display == 1; });
-    reg_cg("_CGDisplayIsActive", +[](uint32_t display) -> bool { return display == 1; });
+    reg_cg("_CGDisplayIsMain", +[](uint32_t display) -> bool { return display == main_display(); });
+    reg_cg("_CGDisplayIsOnline", +[](uint32_t display) -> bool { return display == main_display(); });
+    reg_cg("_CGDisplayIsActive", +[](uint32_t display) -> bool { return display == main_display(); });
     reg_cg("_CGDisplayMirrorsDisplay", +[](uint32_t) -> uint32_t { return 0; });  // kCGNullDirectDisplay: mirrors none
     reg_cg("_CGDisplayIsAsleep", +[](uint32_t) -> bool { return false; });
     reg_cg("_CGDisplayUnitNumber", +[](uint32_t) -> uint32_t { return 0; });
-    reg_cg("_CGOpenGLDisplayMaskToDisplayID", +[](uint32_t) -> uint32_t { return 1; });
+    reg_cg("_CGOpenGLDisplayMaskToDisplayID", +[](uint32_t) -> uint32_t { return main_display(); });
     reg_cg("_CGDisplayGammaTableCapacity", +[](uint32_t) -> uint32_t { return 256; });
     reg_cg("_CGGetDisplayTransferByTable", +[](uint32_t, uint32_t capacity, float* r, float* g, float* b, uint32_t* count) -> int32_t {
         const uint32_t n = capacity > 256 ? 256 : capacity;

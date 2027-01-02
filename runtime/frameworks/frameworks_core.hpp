@@ -210,10 +210,11 @@ using FilePanelSink = bool (*)(const FilePanelRequest& request);
 void set_file_panel_sink(FilePanelSink sink);
 // What the player chose, as paths the game can open; none = cancelled. `note` goes to the log. Any thread.
 void file_panel_answer(int id, std::vector<std::string> paths, const std::string& note);
-// An NSAlert with a text field in it, a program's "type a name": the Android side shows a dialog with a field and answers
-// with text_prompt_answer(id, ...), once.
+// An NSAlert with a text field in it, a program's "type a name", or one that lets the player choose between buttons: the
+// Android side shows a dialog and answers with text_prompt_answer(id, ...), once.
 struct TextPromptRequest {
     int id = 0;
+    bool field = true;                 // false: only the buttons
     std::string title, message;        // -messageText, -informativeText
     std::string text, hint;            // what the field holds, and shows while it is empty
     bool secure = false;               // NSSecureTextField
@@ -517,6 +518,8 @@ void cf_log_once_per_class(const char* what, const void* obj, const void* caller
 // runtime posts under it. Games compare notification names with == against the constant (UE5
 // FMacApplication::ProcessEvent, Palworld 0x103ee0308), so a new string with the same text is no notification to them.
 void* framework_string_constant(const char* name);
+// The number of the one display (CGDirectDisplayID).
+uint32_t main_display();
 
 // --- The main thread's run loop, for other shims (engine modules)---------------------------------------------------
 // fn runs on the main thread at every turn of the main run loop (-[NSApplication run], nextEventMatchingMask:, ...),

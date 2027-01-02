@@ -1049,6 +1049,8 @@ int ocerz_vm_fault(int sig, siginfo_t *si, void *ctx)
     const int fetch = ec == 0x20 || ec == 0x21 || pc == at;
     const int write = !fetch && (esr & (1u << 6));
     const int unaligned = sig == SIGBUS && si->si_code == BUS_ADRALN;
+    if (ocerz_guest_base && !fetch && sig == SIGSEGV && m32_gl_written(addr))
+        return 1;
     if (ocerz_jit_decode_recover) {
         go_on_at(mc, (uint64_t)(uintptr_t)decode_gave_up, (uint64_t)(uintptr_t)ocerz_jit_decode_recover, 0,
                  ocerz_uc_sp(mc) - 256);

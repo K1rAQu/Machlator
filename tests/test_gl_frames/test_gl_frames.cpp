@@ -619,6 +619,15 @@ constexpr SourceCase kSources[] = {
      false, true},
     {"a version that has them", kVs, "#version 430\nvoid main() { float a[2][2]; a[1][1] = 1.0; gl_Position = vec4(a[1][1]); }\n",
      false, true},
+    // A block between stages, which GLSL has from 1.50: DiRT 3 writes it into every vertex shader it may use on its own.
+    {"gl_PerVertex again in an old version", kVs,
+     "#version 140\n#extension GL_ARB_separate_shader_objects : enable\n#extension GL_ARB_explicit_attrib_location : enable\n"
+     "in vec4 pos;\nuniform vec4 plane;\nout gl_PerVertex {\n\tvec4 gl_Position;\n\tfloat gl_ClipDistance[];\n};\n"
+     "void main() { gl_Position = pos; gl_ClipDistance[1] = dot(pos, plane); gl_ClipDistance[0] = 1.0; }\n", true, true},
+    {"  in a comment", kVs, "#version 140\n// out gl_PerVertex { vec4 gl_Position; };\nvoid main() { gl_Position = vec4(0.0); }\n", false, true},
+    {"  and in a version that has blocks", kVs,
+     "#version 150\n#extension GL_ARB_separate_shader_objects : enable\nout gl_PerVertex { vec4 gl_Position; };\n"
+     "void main() { gl_Position = vec4(1.0); }\n", false, true},
     {"no #version", kVs, "void main() { mat4 m[2]; m[1][0] = vec4(1.0); gl_Position = m[1][0]; }\n", false, true},
 };
 
@@ -626,7 +635,9 @@ constexpr SourceCase kSources[] = {
 std::string for_mesa(std::string_view source) {
     const std::string set = outputs_set_in_main(source);
     std::string nested = arrays_of_arrays_allowed(set.empty() ? source : std::string_view(set));
-    return nested.empty() ? set : nested;
+    const std::string once = nested.empty() ? set : nested;
+    const std::string bare = per_vertex_left_out(once.empty() ? source : std::string_view(once));
+    return bare.empty() ? once : bare;
 }
 
 // A patch drawn through the two shaders above: the whole surface must have the colour that comes out of the last array.

@@ -153,6 +153,19 @@ static uint64_t bytes_written() {
     return n;
 }
 
+// The functions of a 32-bit program that led to this call, by their places in its files: the host's frames say nothing of them.
+void log_calls32(const char* what) {
+    uint32_t gpr[8] = {}, eip[24] = {};
+    const int n = x86::program_calls32(nullptr, gpr, eip, 24);
+    std::string all;
+    for (int i = 0; i < n; ++i) {
+        char name[120];
+        x86::program_name32(eip[i], name, sizeof(name));
+        all.append(i ? " < " : "").append(name);
+    }
+    if (n > 0) MLR_LOGW("MLR_CRT", "%s, the program's own calls: %s", what, all.c_str());
+}
+
 void guest_exit(int code) {
     // A handler may wait for a thread that never answers: the picture stands still, and the launcher takes the process for
     // a running game for ever. A Mac's player would force it to quit; here the process ends by itself. Not while it still
@@ -2415,6 +2428,7 @@ void register_darwin_symbols(
             }
             chain[at] = '\0';
             MLR_LOGW("MLR_CRT", "exit(%d) call chain:%s", code, chain);
+            log_calls32("exit");
         }
         if (code == 173) {
             // 173 is macOS's "this App Store app has no valid receipt" (on a Mac the system then fetches a new receipt
@@ -2434,6 +2448,7 @@ void register_darwin_symbols(
     reg("__exit", +[](int code) {
         end_fork_child_on_exit("_exit", code);
         MLR_LOGW("MLR_CRT", "Guest called _exit(%d) from %p", code, __builtin_return_address(0));
+        log_calls32("_exit");
         if (code == 173) {
             MLR_LOGI("MLR_CRT", "_exit(173): Mac App Store receipt check bypassed (DRM-free). The game continues");
             return;

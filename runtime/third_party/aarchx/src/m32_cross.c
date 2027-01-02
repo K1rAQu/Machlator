@@ -961,6 +961,8 @@ int m32_cross(struct OcerzVM *vm, OcerzCPU *cpu, M32Export *e)
     int nwb = 0;
     double *floats[4], fbuf[64];   /* float arrays: the small ones in fbuf, the rest malloc'd into floats */
     int nfloats = 0, nheap = 0, fused = 0;
+    void *lent[16];   /* Machlator: the blocks made for this call */
+    int nlent = 0;
     uint32_t ap = (uint32_t)cpu->gpr[OCERZ_RSP] + 4, sret = 0;
     int pop = 0;
     if (g->ret.cls == '{' && !(m32_struct_in_regs(&g->ret))) {
@@ -992,7 +994,8 @@ int m32_cross(struct OcerzVM *vm, OcerzCPU *cpu, M32Export *e)
                 gs = gb;
                 hs = hb;
             }
-            void *hblk = m32_block_to_host((uint32_t)raw, gs, hs);
+            void *hblk = m32_block_lend((uint32_t)raw, gs, hs, &lent[nlent]);
+            nlent += lent[nlent] != NULL;
             if (!hblk && raw) {   /* a guest block that would reach the host as NULL: say why */
                 char why[200];
                 snprintf(why, sizeof why, "%s arg %d: block %#x isa %#x flags %#x guest-block %d (%s / %s)", e->name, i,
@@ -1129,6 +1132,13 @@ int m32_cross(struct OcerzVM *vm, OcerzCPU *cpu, M32Export *e)
                              h->ret.cls == '{' && !m32_is_hfa(&h->ret) && h->ret.size > 16 ? big : NULL, out_x, out_v, &exc);
     ocerz_bridge_lower(&frame);
     m32_refresh_data();
+    if (nlent) {
+        static void (*release)(const void *);
+        if (!release)
+            release = (void (*)(const void *))m32_rt("__Block_release");
+        for (int i = 0; release && i < nlent; i++)
+            release(lent[i]);
+    }
     if (exc) {   /* the host raised: the guest's innermost @try gets it */
         static int log_throws = -1;
         if (log_throws < 0)

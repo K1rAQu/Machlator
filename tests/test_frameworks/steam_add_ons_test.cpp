@@ -43,6 +43,7 @@ void* DyldRuntime::lookup_symbol(LoadedImage*, const std::string&) const { retur
 namespace darwin {
 void set_dlsym_hook(const std::string&, DlsymHookFn) {}
 void add_moved_folder(const std::string&, const std::string&) {}
+void add_told_folder(const std::string&) {}
 }  // namespace darwin
 }  // namespace machlator
 

@@ -1,4 +1,5 @@
 #include "darwin_abi.hpp"
+#include "system_version.hpp"
 #include "sd_reads.hpp"
 
 #include <dirent.h>
@@ -63,6 +64,7 @@ struct PathRoots {
     std::string home_dir;              // user_dir + "/home": the home folder the game is told of
     std::vector<std::string> aliases;  // macOS install paths of the game ("/Applications/<name>/") -> bundle_dir
     std::vector<std::pair<std::string, std::string>> moved;  // add_moved_folder
+    std::vector<std::string> told;     // add_told_folder
 };
 std::mutex g_path_mutex;  // writers of g_roots and g_file_overrides
 std::atomic<const PathRoots*> g_roots{nullptr};
@@ -778,6 +780,14 @@ void add_moved_folder(const std::string& folder, const std::string& host_folder)
     MLR_LOGI(kTag, "Folder '%s' is at '%s'", folder.c_str(), host_folder.c_str());
 }
 
+void add_told_folder(const std::string& host_folder) {
+    if (host_folder.size() < 2 || host_folder[0] != '/' || host_folder.back() == '/') return;
+    std::lock_guard lock(g_path_mutex);
+    const PathRoots* cur = g_roots.load(std::memory_order_relaxed);
+    if (cur && std::find(cur->told.begin(), cur->told.end(), host_folder) != cur->told.end()) return;
+    update_roots_locked([&](PathRoots& r) { r.told.push_back(host_folder); });
+}
+
 void add_virtual_dir_entry(const std::string& dir_suffix, const std::string& name, const std::string& host_path) {
     if (dir_suffix.empty() || name.empty() || host_path.empty()) return;
     std::lock_guard lock(g_path_mutex);
@@ -961,6 +971,17 @@ size_t rebuilt_home_at(const PathRoots& roots, const std::string& p) {
     return std::string::npos;
 }
 
+// Where `folder` begins inside a path that begins with another one, npos when it is not in it. Feral's games know a Mac's
+// absolute path by the home folder it is in, and what Steam names as the folder for the player's files is in there on a
+// Mac. Ours is not: DiRT 3 took it for a path in its data folder, could not make that one, and saved nothing.
+size_t told_folder_at(const std::string& p, const std::string& folder) {
+    if (p.size() <= folder.size() || p[0] != '/') return std::string::npos;
+    for (size_t at = p.find('/', 1); at != std::string::npos && p.size() - at >= folder.size(); at = p.find('/', at + 1)) {
+        if (p.compare(at, folder.size(), folder) == 0 && (p.size() == at + folder.size() || p[at + folder.size()] == '/')) return at;
+    }
+    return std::string::npos;
+}
+
 // A file that went to the rebuilt path up to 0.5.22 (the player's last settings) is taken over, once: it is copied to
 // where it belongs and its old copy is renamed, so that it does not come back when the game removes its file.
 void adopt_rebuilt_home_file(const std::string& old_path, const std::string& target) {
@@ -1027,15 +1048,19 @@ std::string standard_system_version_file(const std::string& user_dir) {
 }  // namespace
 
 const char* system_version_plist() {
-    return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-           "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-           "<plist version=\"1.0\">\n<dict>\n"
-           "  <key>ProductBuildVersion</key><string>24F74</string>\n"
-           "  <key>ProductCopyright</key><string>1983-2025 Apple Inc.</string>\n"
-           "  <key>ProductName</key><string>macOS</string>\n"
-           "  <key>ProductUserVisibleVersion</key><string>15.5</string>\n"
-           "  <key>ProductVersion</key><string>15.5</string>\n"
-           "</dict>\n</plist>\n";
+    static const std::string s_text = [] {
+        const SystemVersion& v = system_version();
+        return std::string("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                           "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                           "<plist version=\"1.0\">\n<dict>\n"
+                           "  <key>ProductBuildVersion</key><string>") + v.build + "</string>\n"
+               "  <key>ProductCopyright</key><string>1983-2025 Apple Inc.</string>\n"
+               "  <key>ProductName</key><string>" + v.name + "</string>\n"
+               "  <key>ProductUserVisibleVersion</key><string>" + v.version + "</string>\n"
+               "  <key>ProductVersion</key><string>" + v.version + "</string>\n"
+               "</dict>\n</plist>\n";
+    }();
+    return s_text.c_str();
 }
 
 // `unlisted`: bundle_lookup.
@@ -1080,6 +1105,14 @@ static std::string remap_path(const char* path, bool* unlisted) {
         }
         adopt_rebuilt_home_file(p, target);
         return vfs::map_path(target);
+    }
+    for (const std::string& folder : roots.told) {
+        const size_t at = told_folder_at(p, folder);
+        if (at == std::string::npos) continue;
+        if (log_first_time("told-folder")) {
+            MLR_LOGI(kTag, "Steam's folder found inside a path of the game's: '%s' -> '%s'", p.c_str(), p.c_str() + at);
+        }
+        return vfs::map_path(resolve_ci_path(p.substr(at), folder.size()));
     }
     // The game's own macOS install path (a profile names it, add_game_path_alias): up to 0.2.59 Cyberpunk 2077's was
     // written here in the core.

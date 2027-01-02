@@ -710,6 +710,9 @@ struct Multi {
     std::shared_ptr<Wake> wake = std::make_shared<Wake>();
     uint64_t seen = 0;  // wake-ups already answered
     long max_connections = 16;
+    // CURLMOPT_TIMERFUNCTION: a program with an event loop of its own is asked for a call in so many milliseconds (-1: for none).
+    int (*timer)(Multi*, long, void*) = nullptr;
+    void* timer_data = nullptr;
 };
 
 void multi_report(Multi* m, Easy* e, int code) {
@@ -733,6 +736,7 @@ int multi_add_handle(Multi* m, void* h) {
     e->reported = false;
     e->transfer.reset();
     m->handles.push_back(e);
+    if (m->timer) m->timer(m, 0, m->timer_data);
     return 0;
 }
 int multi_remove_handle(Multi* m, void* h) {
@@ -869,6 +873,15 @@ int multi_timeout(Multi* m, long* ms) {
         }
     }
     return 0;
+}
+// curl_multi_socket_action(): there is no socket of the program's to watch here either, so CURLMOPT_SOCKETFUNCTION is never
+// called, and the timer alone carries the transfers on.
+int multi_socket_action(Multi* m, int, int, int* running) {
+    int left = 0;
+    const int result = multi_perform(m, &left);
+    if (running) *running = left;
+    if (m && m->timer) m->timer(m, left > 0 ? 10 : -1, m->timer_data);
+    return result;
 }
 int multi_cleanup(Multi* m) {
     if (!m) return 1;
@@ -1171,6 +1184,9 @@ extern "C" int mlr_curl_multi_setopt_arg(void* h, int option, uint64_t arg) {
     switch (option) {
         case 13: m->max_connections = arg ? static_cast<long>(std::min<uint64_t>(arg, 64)) : 16; break;
         case 3: case 6: case 7: case 8: case 16: break;  // pipelining, connection cache and per-host limits
+        case 20004: m->timer = reinterpret_cast<decltype(m->timer)>(arg); break;
+        case 10005: m->timer_data = reinterpret_cast<void*>(arg); break;
+        case 20001: case 10002: break;  // CURLMOPT_SOCKETFUNCTION, SOCKETDATA
         default:
             if (first_time("multi option " + std::to_string(option))) {
                 MLR_LOGW(kTag, "libcurl: multi option %d has no effect here", option);
@@ -1270,6 +1286,9 @@ void register_curl_shims(loader::SymbolResolver& resolver) {
     reg("_curl_multi_add_handle", &multi_add_handle);
     reg("_curl_multi_remove_handle", &multi_remove_handle);
     reg("_curl_multi_perform", &multi_perform);
+    reg("_curl_multi_socket_action", &multi_socket_action);
+    reg("_curl_multi_socket_all", +[](Multi* m, int* running) -> int { return multi_socket_action(m, -1, 0, running); });
+    reg("_curl_multi_assign", +[](Multi* m, int, void*) -> int { return m ? 0 : 1; });
     reg("_curl_multi_info_read", &multi_info_read);
     reg("_curl_multi_fdset", &multi_fdset);
     reg("_curl_multi_timeout", &multi_timeout);

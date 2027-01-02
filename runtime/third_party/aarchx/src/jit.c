@@ -1326,8 +1326,42 @@ static int g_no_addincfuse;
 static int g_no_fault_recipes;
 
 static int g_plain_mem;
+/*
+ * Machlator: the functions through which the program's threads hand work to each other. Their accesses keep their order also
+ * when the rest of the program's do not (ocerz_order_not_kept): a store that says "it is there" comes after all the plain ones
+ * before it, a load that reads it before all the plain ones after it, and no more is needed for what lies between the two.
+ * Told before any code of the program runs (ocerz_order_kept_at); a block with an instruction of theirs is ordered whole.
+ */
+#define ORDER_KEPT_MAX 256
+static struct { uint64_t lo, hi; } g_order_kept[ORDER_KEPT_MAX];
+static int g_order_kept_n;
+static int g_order_blk;
+int ocerz_order_kept_at(uint64_t lo, uint64_t hi)
+{
+    if (lo >= hi || g_order_kept_n == ORDER_KEPT_MAX) return 0;
+    g_order_kept[g_order_kept_n].lo = lo;
+    g_order_kept[g_order_kept_n].hi = hi;
+    __atomic_store_n(&g_order_kept_n, g_order_kept_n + 1, __ATOMIC_RELEASE);
+    return 1;
+}
+static int order_kept(const X86Insn *insns, int n)
+{
+    const int kept = __atomic_load_n(&g_order_kept_n, __ATOMIC_ACQUIRE);
+    if (!kept || n <= 0) return 0;
+    uint64_t lo = UINT64_MAX, hi = 0;
+    for (int i = 0; i < n; i++) {
+        if (insns[i].rip < lo) lo = insns[i].rip;
+        if (insns[i].rip > hi) hi = insns[i].rip;
+    }
+    for (int k = 0; k < kept; k++)
+        if (hi >= g_order_kept[k].lo && lo < g_order_kept[k].hi) return 1;
+    return 0;
+}
 /* the ordered model's loads and stores are ordered by the processor (hardware TSO, see "memory ordering") */
-static inline int hw_tso_ordered(void) { return !g_plain_mem && __atomic_load_n(&ocerz_hwtso_on, __ATOMIC_RELAXED); }
+static inline int hw_tso_ordered(void)
+{
+    return !g_plain_mem && !g_order_blk && __atomic_load_n(&ocerz_hwtso_on, __ATOMIC_RELAXED);
+}
 
 static uint64_t g_chain_target;
 static uint32_t *g_chain_epi;
@@ -5472,6 +5506,62 @@ static int emit_mem_ea32(A64Buf *b, const X86Insn *insn, const X86Operand *op, i
     return 1;
 }
 
+/*
+ * Machlator: the frame of 32-bit code. Its compilers keep ebp at the frame, pass every argument on the stack and have most
+ * locals there, so these are most of such a program's accesses, and they are the thread's own like an rsp-based one of 64-bit
+ * code: plain on the same terms (stack_plain_ok). What ebp is, is looked at: at a block's beginning it is the frame when it lies
+ * above esp now and holds the address of a frame above it, as `push ebp` leaves it; and from a `mov ebp, esp` on, up to the next
+ * instruction that writes it. OCERZ_NO_M32_FRAME_PLAIN=1 orders all of them.
+ */
+#define M32_FRAME_MOST 0x100000u
+#define M32_FRAMES 4
+static struct { uint64_t lo, hi; } g_m32_frame[M32_FRAMES];
+static int g_m32_frames;
+static int insn_may_write_gpr(const X86Insn *in, unsigned reg);
+static int m32_frame_now(void)
+{
+    const OcerzCPU *const c = g_xlat_cpu;
+    uint32_t up = 0;
+    if (!c) return 0;
+    const uint32_t sp = (uint32_t)c->gpr[OCERZ_RSP], bp = (uint32_t)c->gpr[OCERZ_RBP];
+    if (bp - sp >= M32_FRAME_MOST || (bp & 3) || ocerz_safe_read(&up, bp + ocerz_guest_base, 4) != 4) return 0;
+    return !up || (up > bp && up - bp < M32_FRAME_MOST);
+}
+static void m32_frame_mark(const X86Insn *insns, int n)
+{
+    g_m32_frames = 0;
+    if (!g_xlat_mode32 || ocerz_low_base || n <= 0 || ENV_ON("OCERZ_NO_M32_FRAME_PLAIN")) return;
+    int on = m32_frame_now();
+    uint64_t from = insns[0].rip;
+    for (int i = 0; i < n && g_m32_frames < M32_FRAMES; i++) {
+        const X86Insn *const in = &insns[i];
+        if (!insn_may_write_gpr(in, OCERZ_RBP) || in->op == OCERZ_OP_PUSH || in->op == OCERZ_OP_CALL || in->op == OCERZ_OP_RET ||
+            (in->op == OCERZ_OP_POP && in->ops[0].kind == OCERZ_OPK_REG && in->ops[0].reg != OCERZ_RBP))
+            continue;
+        if (on) {
+            g_m32_frame[g_m32_frames].lo = from;
+            g_m32_frame[g_m32_frames++].hi = in->rip;   /* its own operand still has the frame's address */
+        }
+        on = in->op == OCERZ_OP_MOV && in->nops == 2 && in->ops[0].kind == OCERZ_OPK_REG && in->ops[0].size == 4 &&
+             in->ops[1].kind == OCERZ_OPK_REG && in->ops[1].reg == OCERZ_RSP && in->ops[1].size == 4;
+        from = in->rip + in->len;
+    }
+    if (on && g_m32_frames < M32_FRAMES) {
+        g_m32_frame[g_m32_frames].lo = from;
+        g_m32_frame[g_m32_frames++].hi = UINT64_MAX;
+    }
+}
+static int m32_frame_access(const X86Insn *insn, const X86Operand *m)
+{
+    if (!insn->mode32 || ocerz_low_base || !m || insn->seg != OCERZ_SEG_NONE || insn->addrsize != 4 || !stack_plain_ok() ||
+        ENV_ON("OCERZ_NO_M32_FRAME_PLAIN"))
+        return 0;
+    if (m->base == OCERZ_RSP) return 1;
+    for (int i = 0; i < g_m32_frames && m->base == OCERZ_RBP; i++)
+        if (insn->rip >= g_m32_frame[i].lo && insn->rip <= g_m32_frame[i].hi) return 1;
+    return 0;
+}
+
 static int low_guard_fast_ok(void);
 static int insn_stack_implicit(const X86Insn *in);
 static int emit_mem_ea(A64Buf *b, const X86Insn *insn, const X86Operand *op, int addr_reg)
@@ -5486,7 +5576,7 @@ static int emit_mem_ea(A64Buf *b, const X86Insn *insn, const X86Operand *op, int
      */
     g_ea_plain = (ocerz_low_base != 0 && insn->seg == OCERZ_SEG_NONE && mem_plain_access_ok(op) &&
                   (!insn->mode32 || !ENV_ON("OCERZ_NO_M32_STACK_PLAIN"))) ||
-                 (op && (op == g_dep_plain_op || op == g_fill_op));
+                 (op && (op == g_dep_plain_op || op == g_fill_op)) || m32_frame_access(insn, op);
     uint64_t fold = ea_fold();
     int seg = insn->seg;
     if (seg != OCERZ_SEG_NONE) {
@@ -27462,9 +27552,26 @@ static JitBlock *translate(OcerzJit *jit, uint64_t rip, int mode32)
     return blk;
 }
 
+/* Machlator: OCERZ_ORDER_LOG=1, for the tests: how many accesses of a block are ordered ones */
+static void order_log(uint64_t rip, int n, const uint32_t *from, const uint32_t *to)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("OCERZ_ORDER_LOG") ? 1 : 0;
+    if (!on) return;
+    int loads = 0, stores = 0;
+    for (const uint32_t *w = from; w < to; w++) {
+        loads += a64_is_acquire_load(*w);
+        stores += (*w & 0x3fe00c00u) == 0x19000000u /* stlur */ || (*w & 0x3ffffc00u) == 0x089ffc00u /* stlr */;
+    }
+    fprintf(stderr, "ocerz: ORDER %#llx: %d instructions, %d loads and %d stores in order%s\n", (unsigned long long)rip, n, loads,
+            stores, g_order_blk ? ", kept" : "");
+}
+
 static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
 {
     g_xlat_mode32 = mode32;
+    g_order_blk = 0;
+    g_m32_frames = 0;
     g_n_tier_tick = 0;
     g_loop_tick = NULL;
     g_tier_self_slow = g_tier_self_back = NULL;
@@ -27649,6 +27756,9 @@ static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
         pc = vpc;
     }
     g_xlat_n = n;
+    g_order_blk = order_kept(scratch, n);
+    m32_frame_mark(scratch, n);
+    if (g_order_blk) g_tc_learned = 1;   /* not for another run: its key does not say so */
     if (ocerz_jitstat > 0)
         js_decoded_insns += (unsigned)n;
     if (n == 0) {
@@ -29752,6 +29862,7 @@ promo_push_fallthrough:
         blk->hoist_sig = 0;
     blk->ordered_loads = (uint8_t)g_blk_ordered_loads;
     blk->code_words = (uint32_t)(b.p - entry);
+    order_log(rip, n, entry, b.p);
     if (blk->stop_patch || blk->n_stop_extra) {
         blk->stop_next = jit->stop_blocks;
         jit->stop_blocks = blk;

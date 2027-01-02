@@ -72,6 +72,11 @@ int main(void)
     uint32_t count = 77, ids[4] = {0, 0, 0, 0};
     check(CGGetOnlineDisplayList(0, NULL, &count) == 0 && count == 1, "one display is counted");
     check(CGGetOnlineDisplayList(4, ids, &count) == 0 && count == 1 && ids[0] == CGMainDisplayID(), "it is the main one");
+#if defined(__aarch64__)
+    check(ids[0] == 1, "number 1 as on the Macs with such processors");
+#else
+    check(ids[0] > 0xFFFF, "a large number as on the Macs with such processors: a small one may have a meaning to the program");
+#endif
     count = 77;
     check(CGGetActiveDisplayList(4, ids, &count) == 0 && count == 1 && CGDisplayIsMain(ids[0]) && !CGDisplayMirrorsDisplay(ids[0]), "it is active and mirrors none");
     const int wide = (int)CGDisplayPixelsWide(ids[0]), high = (int)CGDisplayPixelsHigh(ids[0]);

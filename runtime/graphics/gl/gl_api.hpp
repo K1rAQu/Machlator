@@ -39,6 +39,13 @@ void before_sleep() noexcept;
 // For darwin::set_if_wanted: the context this thread keeps after the program has left it goes to the thread that waits for it.
 void if_wanted() noexcept;
 
+// A program that makes its context on the main thread, leaves it current there and has all its drawing done by a thread of its own,
+// which makes the same context current (Unreal Engine 3 on a Mac): `drawn_apart` says whether that thread is at work now. While it is,
+// it has the context itself, with the vertex arrays and the state the main thread has made, and the main thread has a helper that shares
+// the objects. When it has ended the main thread takes the context back. Without this the second thread is the one with the helper.
+// To be set before the first context is made; it is asked often and on any thread.
+void set_drawn_apart(bool (*drawn_apart)() noexcept);
+
 // After a shader was compiled or a program linked: in a context that has shown no frame yet the driver has done it when this
 // returns. Another thread may ask for the result through a context of its own next, as games that load on several do.
 void settle() noexcept;

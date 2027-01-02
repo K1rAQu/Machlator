@@ -392,11 +392,35 @@ static void multi() {
     std::this_thread::sleep_for(std::chrono::milliseconds(1200));  // abandoned workers end by themselves
 }
 
+// A program with its own event loop: called when the timer it was given runs out, never with a socket.
+static void multi_by_timer() {
+    static std::vector<long> s_asked;
+    void* m = call<void*>("_curl_multi_init");
+    int (*const timer)(void*, long, void*) = +[](void*, long ms, void* kept) {
+        static_cast<std::vector<long>*>(kept)->push_back(ms);
+        return 0;
+    };
+    CHECK(call<int>("_curl_multi_setopt", m, 20004, reinterpret_cast<uint64_t>(timer)) == 0);
+    CHECK(call<int>("_curl_multi_setopt", m, 10005, reinterpret_cast<uint64_t>(&s_asked)) == 0);
+    Easy e("https://a.test/slow");
+    CHECK(call<int>("_curl_multi_add_handle", m, e.h) == 0 && s_asked == std::vector<long>{0});
+    int running = 1, rounds = 0;
+    while (s_asked.back() >= 0 && ++rounds < 1000) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(s_asked.back()));
+        CHECK(call<int>("_curl_multi_socket_action", m, -1, 0, &running) == 0);
+    }
+    int left = 0;
+    Msg* const msg = call<Msg*>("_curl_multi_info_read", m, &left);
+    CHECK(running == 0 && rounds > 1 && rounds < 1000 && msg && msg->easy == e.h && msg->data.result == 0 && e.body == "slow");
+    CHECK(call<int>("_curl_multi_remove_handle", m, e.h) == 0 && call<int>("_curl_multi_cleanup", m) == 0);
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     machlator::frameworks::register_curl_shims(g_resolver);
     easy();
     multi();
+    multi_by_timer();
     std::printf("%d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

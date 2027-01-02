@@ -180,12 +180,40 @@ static void dates(void)
     check([now yearOfCommonEra] >= 2026 && [same hourOfDay] == [now hourOfDay] && [same secondOfMinute] == [now secondOfMinute], "the time now");
 }
 
+// A structure the runtime writes at an address the program gives has the program's layout: eight bytes for a range, not
+// sixteen. DiRT 3 cuts a path into its folders with these.
+typedef struct { long at, length; } CFRange;
+typedef struct { float x, y, w, h; } CGRect;
+long CFStringGetLength(const void*);
+unsigned char CFStringFindWithOptions(const void*, const void*, CFRange, unsigned long, CFRange*);
+const void* CFStringCreateWithSubstring(const void*, const void*, CFRange);
+long CFStringCompare(const void*, const void*, unsigned long);
+int CGGetDisplaysWithRect(CGRect, uint32_t, uint32_t*, uint32_t*);
+uint32_t CGMainDisplayID(void);
+static void structures(void)
+{
+    const void* const path = CFStringCreateWithCString(NULL, "/Library/Preferences/Data", 0x08000100);
+    const void* const slash = CFStringCreateWithCString(NULL, "/", 0x08000100);
+    struct { long before; CFRange found; long after[4]; } r = {11, {-1, -1}, {21, 22, 23, 24}};
+    const CFRange all = {0, CFStringGetLength(path)};
+    check(CFStringFindWithOptions(path, slash, all, 4 /* from the end */, &r.found) && r.found.at == 20 && r.found.length == 1, "a range comes back");
+    check(r.before == 11 && r.after[0] == 21 && r.after[1] == 22 && r.after[2] == 23 && r.after[3] == 24, "and nothing beside it is written");
+    const CFRange last = {r.found.at + 1, all.length - r.found.at - 1};
+    const void *const part = CFStringCreateWithSubstring(NULL, path, last), *const data = CFStringCreateWithCString(NULL, "Data", 0x08000100);
+    check(part && CFStringCompare(part, data, 0) == 0, "the last part of the path");
+    check(!CFStringFindWithOptions(data, slash, (CFRange){0, 4}, 4, &r.found) && CFStringFindWithOptions(path, slash, all, 0, NULL), "nothing found; no range asked for");
+    CFRelease(part), CFRelease(data), CFRelease(slash), CFRelease(path);
+    uint32_t display[2] = {0, 77}, count = 0;
+    check(CGGetDisplaysWithRect((CGRect){0, 0, 10, 10}, 1, display, &count) == 0 && count == 1 && display[0] == CGMainDisplayID() && display[1] == 77, "a rectangle by value");
+}
+
 int main(int argc, char** argv, char** envp)
 {
     NSAutoreleasePool* const pool = [[NSAutoreleasePool alloc] init];
     frameworks();
     files();
     dates();
+    structures();
     check(a_variable_nobody_has[0] == 0 && a_variable_nobody_has[3] == 0, "a variable nobody has reads as nothing");
     const void* const keyboard = TISCopyCurrentKeyboardLayoutInputSource();
     check(keyboard && kTISPropertyUnicodeKeyLayoutData && TISGetInputSourceProperty(keyboard, kTISPropertyUnicodeKeyLayoutData), "the keyboard's data by its constant");

@@ -42,21 +42,24 @@ def main() -> int:
     if r.returncode != 0:
         print("FAIL build")
         return 1
-    with tempfile.TemporaryDirectory() as d:
-        bundle, user = Path(d) / "Game.app", Path(d) / "data"
-        bundle.mkdir()
-        user.mkdir()
-        p = subprocess.run((["wsl", "-e"] if sys.platform == "win32" else []) + [linux(exe), linux(bundle), linux(user)],
-                           capture_output=True, text=True, encoding="utf-8")
-        print(p.stdout, end="")
-        ok = p.returncode == 0
-        path = next((l[5:] for l in p.stdout.splitlines() if l.startswith("PATH ")), "")
-        if ok and path:
-            with open(here(path), "rb") as f:
-                pl = plistlib.load(f)  # what platform._mac_ver_xml() does
-            v = pl.get("ProductVersion", "")
-            good = v == "15.5"
-            print(("ok  " if good else "FAIL") + f" plistlib reads ProductVersion '{v}' (platform.mac_ver()[0])")
+    ok = True
+    # a program for Apple silicon; Intel ones linked with the SDK of 10.8, of 11.0 and with none named; a 32-bit one
+    for more, want in (([], "15.5"), (["a0800"], "10.16"), (["b0000"], "15.5"), (["0"], "10.16"), (["0", "32"], "10.14.6")):
+        with tempfile.TemporaryDirectory() as d:
+            bundle, user = Path(d) / "Game.app", Path(d) / "data"
+            bundle.mkdir()
+            user.mkdir()
+            p = subprocess.run((["wsl", "-e"] if sys.platform == "win32" else []) + [linux(exe), linux(bundle), linux(user), *more],
+                               capture_output=True, text=True, encoding="utf-8")
+            print(p.stdout, end="")
+            path = next((l[5:] for l in p.stdout.splitlines() if l.startswith("PATH ")), "")
+            good = p.returncode == 0 and bool(path)
+            if good:
+                with open(here(path), "rb") as f:
+                    pl = plistlib.load(f)  # what platform._mac_ver_xml() does
+                v = pl.get("ProductVersion", "")
+                good = v == want
+                print(("ok  " if good else "FAIL") + f" plistlib reads ProductVersion '{v}' (platform.mac_ver()[0]), wanted {want}")
             ok = ok and good
     print("System version test:", "PASS" if ok else "FAIL")
     return 0 if ok else 1

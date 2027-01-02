@@ -311,7 +311,7 @@ bool file_panel_to_launcher(const machlator::frameworks::FilePanelRequest& r) {
     return ok;
 }
 
-// An NSAlert with a text field (frameworks::set_text_prompt_sink) -> MachlatorJni.textPrompt(...): a dialog (TextPrompts).
+// An NSAlert that asks something (frameworks::set_text_prompt_sink) -> MachlatorJni.textPrompt(...): a dialog (TextPrompts).
 // The texts in UTF-8, each ended by a zero byte: title, message, text, hint, then the buttons.
 jmethodID g_text_prompt = nullptr;
 bool text_prompt_to_launcher(const machlator::frameworks::TextPromptRequest& r) {
@@ -325,7 +325,7 @@ bool text_prompt_to_launcher(const machlator::frameworks::TextPromptRequest& r) 
         JNIEnv* env = vm.env();
         if (!env) return;
         if (jbyteArray texts = utf8_bytes(env, all)) {
-            ok = env->CallStaticBooleanMethod(g_jni_class, g_text_prompt, static_cast<jint>(r.id), static_cast<jboolean>(r.secure), texts) == JNI_TRUE;
+            ok = env->CallStaticBooleanMethod(g_jni_class, g_text_prompt, static_cast<jint>(r.id), static_cast<jboolean>(r.field), static_cast<jboolean>(r.secure), texts) == JNI_TRUE;
             if (!env->ExceptionCheck()) env->DeleteLocalRef(texts);
         }
         if (env->ExceptionCheck()) {
@@ -714,7 +714,7 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetTextPromptSink(JNIEnv* env, jcla
     }
     if (!g_vm) env->GetJavaVM(&g_vm);
     if (!g_jni_class) g_jni_class = static_cast<jclass>(env->NewGlobalRef(clazz));
-    if (!g_text_prompt) g_text_prompt = env->GetStaticMethodID(g_jni_class, "textPrompt", "(IZ[B)Z");
+    if (!g_text_prompt) g_text_prompt = env->GetStaticMethodID(g_jni_class, "textPrompt", "(IZZ[B)Z");
     if (env->ExceptionCheck()) env->ExceptionClear();
     machlator::frameworks::set_text_prompt_sink(g_text_prompt ? &text_prompt_to_launcher : nullptr);
 }

@@ -66,8 +66,35 @@ template <typename... A> constexpr int variadic_kind()
 // Where a pointer argument leads to something of eight bytes that has four in a 32-bit program: four bits for each argument.
 // Of use to guest32.cpp alone; a 64-bit program's pointers need no conversion.
 enum PointerKind : std::uint64_t {
-    kPlainPointer = 0, kPointerOut = 1, kPointersIn = 2, kLongOut = 3, kUnsignedLongOut = 4, kLongsIn = 5, kDoubleOut = 6, kDoublesIn = 7
+    kPlainPointer = 0, kPointerOut = 1, kPointersIn = 2, kLongOut = 3, kUnsignedLongOut = 4, kLongsIn = 5, kDoubleOut = 6, kDoublesIn = 7,
+    // a structure: CFRange and NSRange, CGPoint and CGSize, CGRect, CGAffineTransform
+    kTwoLongsOut = 8, kTwoUnsignedLongsOut = 9, kTwoDoublesOut = 10, kFourDoublesOut = 11, kSixDoublesOut = 12, kSixDoublesIn = 13
 };
+// Becomes a T and nothing else: which values a structure is made of, one in an inner structure or an array like any other.
+template <typename T> struct Exactly {
+    template <typename V> requires std::is_same_v<V, T> constexpr operator V() const noexcept;
+};
+template <typename V, typename T, std::size_t... I> constexpr bool is_made_of(std::index_sequence<I...>)
+{
+    return requires { V{(static_cast<void>(I), Exactly<T>{})...}; };
+}
+template <typename V, typename T, std::size_t N>
+constexpr bool made_of = sizeof(V) == N * sizeof(T) && is_made_of<V, T>(std::make_index_sequence<N>{});
+template <typename V> constexpr std::uint64_t structure_kind(bool in)
+{
+    if constexpr (!requires { sizeof(V); }) {
+        return kPlainPointer;  // only declared
+    } else if constexpr (!std::is_aggregate_v<V> || std::is_union_v<V>) {
+        return kPlainPointer;
+    } else {
+        if constexpr (made_of<V, long, 2>) return in ? kLongsIn : kTwoLongsOut;
+        else if constexpr (made_of<V, unsigned long, 2>) return in ? kLongsIn : kTwoUnsignedLongsOut;
+        else if constexpr (made_of<V, double, 2>) return in ? kDoublesIn : kTwoDoublesOut;
+        else if constexpr (made_of<V, double, 4>) return in ? kDoublesIn : kFourDoublesOut;
+        else if constexpr (made_of<V, double, 6>) return in ? kSixDoublesIn : kSixDoublesOut;
+        else return kPlainPointer;
+    }
+}
 template <typename T> constexpr std::uint64_t pointer_kind()
 {
     if constexpr (!std::is_pointer_v<T>) {
@@ -80,6 +107,7 @@ template <typename T> constexpr std::uint64_t pointer_kind()
         else if constexpr (std::is_same_v<V, long>) return in ? kLongsIn : kLongOut;
         else if constexpr (std::is_same_v<V, unsigned long>) return in ? kLongsIn : kUnsignedLongOut;
         else if constexpr (std::is_same_v<V, double>) return in ? kDoublesIn : kDoubleOut;
+        else if constexpr (std::is_class_v<V>) return structure_kind<V>(in);
         else return kPlainPointer;
     }
 }
@@ -270,6 +298,13 @@ int program_place(void* ucontext, std::uint64_t* rip, std::uint64_t gpr[16]);
 // addresses of the program; how many, 0 when this thread runs none of it. The other one says such an address in words.
 int program_calls32(void* ucontext, std::uint32_t gpr[8], std::uint32_t* eip, int max);
 void program_name32(std::uint32_t at, char* out, std::size_t n);
+// How many of the n bytes at `from`, an address of an Intel program of either width, could be copied to `to`.
+std::size_t read_program_memory(void* to, std::uint64_t from, std::size_t n);
+// What the OpenGL buffers a 32-bit program has mapped for writing have cost, in all: how many mappings, their bytes, the bytes
+// that went to the driver, faults at pages written for the first time, ns of copying. False: no 32-bit program.
+bool buffer_copies32(std::uint64_t out[5]);
+// The processor an Intel program runs on, as its own cpuid instruction describes it: eax, ebx, ecx, edx. False: no such program.
+bool processor(std::uint32_t leaf, std::uint32_t out[4]);
 // For reports of either width, safe in a signal handler: the instruction the interpreter was at on this thread; the initializer
 // of a 32-bit program that runs now; and the bytes of the program's code around an address ("0x1000: 554889e5 >8b00"), by which a
 // log says what the program was doing without its file.
@@ -296,6 +331,15 @@ int run_main(std::uintptr_t entry, bool start_routine, int argc, char** argv, ch
 // kNotStarted32: it could not be started, the log says why.
 inline constexpr int kNotStarted32 = -32;  // OCERZ_M32_NOT_STARTED
 int run_program32(loader::SymbolResolver& resolver, const std::string& path, int argc, char** argv, char** envp);
+// For a game's profile or an engine's module: `ready` is called on the thread that runs the 32-bit program when that is in place and none of its code has
+// run. From then on it may ask where the program's own function or variable of a name lies (leading underscore included; null: none,
+// or a stripped program), and there alone make a constant text of the program empty (the answer: how many there were).
+void when_loaded32(void (*ready)());
+void* program_symbol32(const char* name);
+int blank_text32(const char* text);
+// There alone too: the functions of the program whose names begin so are the ones its threads hand work to each other with. They keep
+// the order of their loads and stores when the player has given it up for the rest (MACHLATOR_X86_ORDER=1). How many there were.
+int keep_order32(const char* prefix);
 
 }  // namespace machlator::x86
 

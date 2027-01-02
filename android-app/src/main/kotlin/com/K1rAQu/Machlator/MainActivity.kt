@@ -14,6 +14,9 @@ import android.view.View
 import android.view.WindowInsets
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
+import android.widget.ScrollView
 import android.widget.Toast
 import java.io.File
 import java.text.SimpleDateFormat
@@ -564,19 +567,44 @@ class MainActivity : Activity(), TurnedScreen {
         if (launchOverride != null) return true
         // What the page found when it opened; a start that comes before that answer (the library's "Play") looks
         // itself, with the executable the library already knows (no second read of the whole bundle).
-        val targets = setup.launchTargets ?: whatStarts(File(game.appDir), setup.exe())
-        if (targets.size < 2) return true
+        val all = setup.launchTargets ?: whatStarts(File(game.appDir), setup.exe())
+        if (all.size < 2) return true
         val saved = setup.launchTarget
-        if (saved != null && targets.any { it.file.absolutePath == saved }) { launchOverride = saved; return true }
+        if (saved != null && all.any { it.file.absolutePath == saved }) { launchOverride = saved; return true }
+        // The game's tools are not asked about (Planetary Annihilation: its server, its crash reporter and five parts of its
+        // browser beside the game); "What to start" on the game's page has them.
+        val targets = all.filter { it.main || !it.helper }
+        if (targets.size < 2) return true
         var picked = 0
         val remember = android.widget.CheckBox(this).apply {
             text = str(R.string.remember_the_choice_it_can_be)
             setTextColor(Ui.MUTED)
         }
+        // The names and the tick in one view that scrolls: with a list and a view of ours beside it Android gives both their
+        // full height, and on a phone held sideways the buttons were below the screen's edge.
+        val names = RadioGroup(this).apply {
+            targets.forEachIndexed { i, t ->
+                addView(RadioButton(this@MainActivity).apply {
+                    id = i + 1
+                    text = list.targetLabel(t)
+                    textSize = 16f
+                    minHeight = dp(44)
+                    setTextColor(Ui.TEXT)
+                }, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            }
+            check(1)
+            setOnCheckedChangeListener { _, id -> if (id > 0) picked = id - 1 }
+        }
         AlertDialog.Builder(this)
             .setTitle(str(R.string.what_to_open))
-            .setSingleChoiceItems(targets.map { list.targetLabel(it) }.toTypedArray(), 0) { _, which -> picked = which }
-            .setView(LinearLayout(this).apply { setPadding(dp(20), 0, dp(20), 0); addView(remember) })
+            .setView(ScrollView(this).apply {
+                addView(LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(20), dp(4), dp(20), 0)
+                    addView(names)
+                    addView(remember)
+                })
+            })
             .setNegativeButton(str(R.string.cancel), null)
             .setPositiveButton(str(R.string.start_2)) { _, _ ->
                 val path = targets[picked].file.absolutePath

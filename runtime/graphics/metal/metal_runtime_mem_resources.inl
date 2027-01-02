@@ -2724,6 +2724,7 @@ void* tex_new_view(MlrMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
         // X32_Stencil8 / X24_Stencil8 / Stencil8 views read the stencil plane.
         if (v->mtl_pixel_format == 261 || v->mtl_pixel_format == 262 || vk_fmt == VK_FORMAT_S8_UINT) {
             aspect = VK_IMAGE_ASPECT_STENCIL_BIT;
+            __atomic_store_n(&tex_root(t)->stencil_asked, true, __ATOMIC_RELAXED);
         }
         // Ranges are relative to `t`, which may itself be a view starting at view_base_mip/layer.
         uint32_t base_mip = t->view_base_mip + (levels.length ? static_cast<uint32_t>(levels.location) : 0);

@@ -32,6 +32,19 @@ void glCompileShader(uint32_t);
 void glGetShaderiv(uint32_t, uint32_t, int*);
 void glFlush(void);
 void glClearColor(float, float, float, float);
+void glGenVertexArrays(int, uint32_t*);
+void glBindVertexArray(uint32_t);
+void glDeleteVertexArrays(int, const uint32_t*);
+unsigned char glIsVertexArray(uint32_t);
+void glGenQueries(int, uint32_t*);
+void glBeginQueryARB(uint32_t, uint32_t);
+void glEndQueryARB(uint32_t);
+void glGetQueryObjectuivARB(uint32_t, uint32_t, uint32_t*);
+void glGenFramebuffers(int, uint32_t*);
+void glBindFramebuffer(uint32_t, uint32_t);
+void glVertexAttribPointer(uint32_t, int, uint32_t, unsigned char, int, const void*);
+void glPixelStorei(uint32_t, int);
+uint32_t glGetError(void);
 void glClear(uint32_t);
 void glReadPixels(int, int, int, int, uint32_t, uint32_t, void*);
 uint32_t glCheckFramebufferStatus(uint32_t);
@@ -420,6 +433,92 @@ static void pictures_in_turns(void)
     check(g_wrong == 0, what);
 }
 
+// BioShock Infinite: a vertex array bound once as the program starts, and a thread of its own that draws with it.
+static uint32_t g_array, g_of_thread;
+static int array(void)
+{
+    int id = -1;
+    glGetIntegerv(0x85B5 /* vertex array binding */, &id);
+    return id;
+}
+static void* draws_with_it(void* p)
+{
+    int rows = 0;
+    check(CGLSetCurrentContext(g_context) == 0, "a thread that draws has the context too");
+    while (glGetError()) {}
+    check(array() == (int)g_array && glIsVertexArray(g_array), "the program's vertex array is bound there");
+    glGetIntegerv(0x0CF5 /* unpack alignment */, &rows);
+    check(rows == 1, "and rows lie as they were set");
+    glBindBuffer(kArray, g_buffer);
+    glVertexAttribPointer(0, 4, 0x1406 /* float */, 0, 16, NULL);
+    check(glGetError() == 0, "vertices are set in it");
+    glGenVertexArrays(1, &g_of_thread);
+    check(g_of_thread && g_of_thread != g_array && glIsVertexArray(g_of_thread), "a new one has a name of its own");
+    glBindVertexArray(g_of_thread);
+    check(array() == (int)g_of_thread && glGetError() == 0, "which is bound");
+    glBindVertexArray(g_array);
+    check(array() == (int)g_array && glGetError() == 0, "and the first one again");
+    glBindVertexArray(12345);
+    check(glGetError() == 0x0502, "one nobody has made is an error");
+    CGLSetCurrentContext(NULL);
+    return p;
+}
+static void vertex_arrays(void)
+{
+    void* thread;
+    check(CGLSetCurrentContext(g_context) == 0, "the context is current again");
+    while (glGetError()) {}
+    glGenVertexArrays(1, &g_array);
+    glBindVertexArray(g_array);
+    glPixelStorei(0x0CF5, 1);
+    pthread_create(&thread, NULL, draws_with_it, NULL);
+    pthread_join(thread, NULL);
+    while (glGetError()) {}
+    check(array() == (int)g_array, "the first thread has its own still");
+    glBindVertexArray(g_of_thread);
+    check(array() == (int)g_of_thread && glGetError() == 0, "one the other thread has made is bound here");
+    glDeleteVertexArrays(1, &g_of_thread);
+    check(array() == 0 && !glIsVertexArray(g_of_thread) && glIsVertexArray(g_array), "deleted it is no more");
+    glBindVertexArray(g_array);
+    glDeleteVertexArrays(1, &g_array);
+    check(array() == 0 && glGetError() == 0, "nor the first");
+    glPixelStorei(0x0CF5, 4);
+}
+
+// An engine that reads at the beginning of a frame what the last one's queries have seen. The bench's OpenGL is slow with the answer
+// where the drawing was submitted no earlier than at the frame's end, and says how often that was.
+static int slow_answers(int frames)
+{
+    enum { kSamplesPassed = 0x8914, kResult = 0x8866, kSlow = 0xBE75 };
+    static uint32_t query, target;
+    int before = -1, after = -1;
+    if (!query) glGenQueries(1, &query), glGenFramebuffers(1, &target);
+    glGetIntegerv(kSlow, &before);
+    for (int i = 0; i < frames; i++) {
+        uint32_t seen = 0;
+        glBeginQueryARB(kSamplesPassed, query);
+        glEndQueryARB(kSamplesPassed);
+        glBindFramebuffer(0x8D40, target);
+        glBindFramebuffer(0x8D40, 0);
+        CGLFlushDrawable(g_context);
+        glGetQueryObjectuivARB(query, kResult, &seen);
+    }
+    glGetIntegerv(kSlow, &after);
+    return after - before;
+}
+static void waits_for_queries(void)
+{
+    int known = 0;
+    CGLSetCurrentContext(g_context);
+    glGetIntegerv(0xBE75, &known);
+    if (glGetError()) return;  // a real OpenGL, which has no such number
+    const int first = slow_answers(130), then = slow_answers(260);
+    char what[120];
+    snprintf(what, sizeof what, "answers that are waited for are asked for in time (%d of the first 130 slow, %d of 260 more)", first, then);
+    check(first >= 100 && then < 30, what);
+    check(slow_answers(60) == 0, "and stay so");
+}
+
 // What the card has, by the properties of Mac OS X 10.6 (bytes) and by those of later ones (megabytes).
 static void renderer(void)
 {
@@ -468,10 +567,12 @@ int main(void)
     if (integer) integer(kArrayBinding, &id);
     check(id == (int)g_buffer, "one found by name works");
     turns();
+    vertex_arrays();
     frames_of_another_thread();
     glBindBuffer(kArray, g_buffer);
     surface_size();
     pictures_in_turns();
+    waits_for_queries();
 
     CGLSetCurrentContext(NULL);
     CGLDestroyContext(g_context);

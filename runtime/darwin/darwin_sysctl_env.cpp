@@ -1,4 +1,5 @@
 #include "darwin_abi.hpp"
+#include "system_version.hpp"
 #include "net_interfaces.hpp"
 #include "thread_policy.hpp"
 
@@ -63,6 +64,22 @@ constexpr int kHwAvailcpu = 25;
 // sysctl answers it. CoreCLR's GCToOSInterface::Initialize() on Apple calls sysctlnametomib("kern.memorystatus_level")
 // and refuses to start when it fails ("GC initialization failed", Slay the Spire 2 2026-12-25).
 constexpr int kKernMemorystatusLevel = 73;
+// A key that is known by its name only gets its numbers when a program asks for them, as the kernel's own OID_AUTO keys do:
+// {kCtlByName, place in this list}.
+constexpr int kCtlByName = 0x4d4c;
+std::mutex g_numbered_mtx;
+std::vector<std::string> g_numbered;
+int number_of_name(const char* name) {
+    std::lock_guard lock(g_numbered_mtx);
+    const auto at = std::find(g_numbered.begin(), g_numbered.end(), name);
+    if (at != g_numbered.end()) return static_cast<int>(at - g_numbered.begin());
+    g_numbered.emplace_back(name);
+    return static_cast<int>(g_numbered.size()) - 1;
+}
+std::string name_of_number(int n) {
+    std::lock_guard lock(g_numbered_mtx);
+    return n >= 0 && static_cast<size_t>(n) < g_numbered.size() ? g_numbered[static_cast<size_t>(n)] : std::string();
+}
 
 // The CPU count the game is told (audit D4c, thread_policy.hpp): every key below answers reported_cpu_count(), so an
 // override is the same number wherever the game (or Bink, which reads hw.ncpu) looks. The game's binary names
@@ -181,6 +198,63 @@ int cpu_feature(const std::string& k) {
     return -1;
 }
 
+// An Intel Mac's words about its processor (hw.optional.*, machdep.cpu.*), all read from the translator's own cpuid, so that a
+// program hears the same whichever way it asks. DiRT 3 asks hw.optional.sse2 alone and closes itself with a window when the key
+// is not there (up to 0.7.4).
+enum CpuidWord : uint8_t { kLeaf1c, kLeaf1d, kLeaf7b, kLeaf7c, kExtendedC, kExtendedD };
+uint32_t cpuid_word(CpuidWord w) {
+    uint32_t r[4] = {};
+    const uint32_t leaf = w <= kLeaf1d ? 1 : w <= kLeaf7c ? 7 : 0x80000001u;
+    uint32_t last[4] = {};
+    if (!x86::processor(leaf & 0x80000000u, last) || last[0] < leaf || !x86::processor(leaf, r)) return 0;
+    return w == kLeaf7b ? r[1] : w == kLeaf1c || w == kLeaf7c || w == kExtendedC ? r[2] : r[3];
+}
+struct IntelFeature {
+    const char* key;   // hw.optional.<key>, null where the system has none
+    const char* word;  // as machdep.cpu.features and its like spell it, null where they do not name it
+    CpuidWord in;
+    uint8_t bit;
+};
+constexpr IntelFeature kIntelFeatures[] = {
+    {"floatingpoint", "FPU", kLeaf1d, 0}, {nullptr, "VME", kLeaf1d, 1}, {nullptr, "DE", kLeaf1d, 2}, {nullptr, "PSE", kLeaf1d, 3},
+    {nullptr, "TSC", kLeaf1d, 4}, {nullptr, "MSR", kLeaf1d, 5}, {nullptr, "PAE", kLeaf1d, 6}, {nullptr, "MCE", kLeaf1d, 7},
+    {nullptr, "CX8", kLeaf1d, 8}, {nullptr, "APIC", kLeaf1d, 9}, {nullptr, "SEP", kLeaf1d, 11}, {nullptr, "MTRR", kLeaf1d, 12},
+    {nullptr, "PGE", kLeaf1d, 13}, {nullptr, "MCA", kLeaf1d, 14}, {nullptr, "CMOV", kLeaf1d, 15}, {nullptr, "PAT", kLeaf1d, 16},
+    {nullptr, "PSE36", kLeaf1d, 17}, {nullptr, "CLFSH", kLeaf1d, 19}, {"mmx", "MMX", kLeaf1d, 23}, {nullptr, "FXSR", kLeaf1d, 24},
+    {"sse", "SSE", kLeaf1d, 25}, {"sse2", "SSE2", kLeaf1d, 26}, {nullptr, "HTT", kLeaf1d, 28},
+    {"sse3", "SSE3", kLeaf1c, 0}, {nullptr, "PCLMULQDQ", kLeaf1c, 1}, {"supplementalsse3", "SSSE3", kLeaf1c, 9},
+    {"fma", "FMA", kLeaf1c, 12}, {nullptr, "CX16", kLeaf1c, 13}, {"sse4_1", "SSE4.1", kLeaf1c, 19},
+    {"sse4_2", "SSE4.2", kLeaf1c, 20}, {nullptr, "MOVBE", kLeaf1c, 22}, {nullptr, "POPCNT", kLeaf1c, 23},
+    {"aes", "AES", kLeaf1c, 25}, {nullptr, "XSAVE", kLeaf1c, 26}, {nullptr, "OSXSAVE", kLeaf1c, 27},
+    {"avx1_0", "AVX1.0", kLeaf1c, 28}, {"f16c", "F16C", kLeaf1c, 29}, {"rdrand", "RDRAND", kLeaf1c, 30},
+    {"sgx", "SGX", kLeaf7b, 2}, {"bmi1", "BMI1", kLeaf7b, 3}, {"hle", "HLE", kLeaf7b, 4}, {"avx2_0", "AVX2", kLeaf7b, 5},
+    {"bmi2", "BMI2", kLeaf7b, 8}, {"enfstrg", "ERMS", kLeaf7b, 9}, {"rtm", "RTM", kLeaf7b, 11}, {"mpx", "MPX", kLeaf7b, 14},
+    {"avx512f", "AVX512F", kLeaf7b, 16}, {"avx512dq", "AVX512DQ", kLeaf7b, 17}, {nullptr, "RDSEED", kLeaf7b, 18},
+    {"adx", "ADX", kLeaf7b, 19}, {"avx512ifma", "AVX512IFMA", kLeaf7b, 21}, {"avx512cd", "AVX512CD", kLeaf7b, 28},
+    {"avx512bw", "AVX512BW", kLeaf7b, 30}, {"avx512vl", "AVX512VL", kLeaf7b, 31}, {"avx512vbmi", "AVX512VBMI", kLeaf7c, 1},
+    {nullptr, "LAHF", kExtendedC, 0}, {nullptr, "LZCNT", kExtendedC, 5}, {nullptr, "SYSCALL", kExtendedD, 11},
+    {nullptr, "XD", kExtendedD, 20}, {nullptr, "1GBPAGE", kExtendedD, 26}, {nullptr, "RDTSCP", kExtendedD, 27},
+    {"x86_64", "EM64T", kExtendedD, 29},
+};
+// hw.optional.<name>: 0 or 1, and -1 for a name an Intel Mac does not have.
+int intel_feature(const char* name) {
+    for (const IntelFeature& f : kIntelFeatures) {
+        if (f.key && std::strcmp(f.key, name) == 0) return cpuid_word(f.in) >> f.bit & 1;
+    }
+    return -1;
+}
+// What the processor has of those two words, one after the other in the order of the bits.
+std::string intel_feature_words(CpuidWord first, CpuidWord second) {
+    std::string s;
+    for (const CpuidWord w : {first, second}) {
+        const uint32_t bits = cpuid_word(w);
+        for (const IntelFeature& f : kIntelFeatures) {
+            if (f.in == w && f.word && bits >> f.bit & 1) s += (s.empty() ? "" : " ") + std::string(f.word);
+        }
+    }
+    return s;
+}
+
 int write_sysctl_str(void* oldp, size_t* oldlenp, const char* val) {
     if (!oldlenp) return -1;
     size_t need = std::strlen(val) + 1;
@@ -227,6 +301,36 @@ int write_sysctl_val(void* oldp, size_t* oldlenp, T val) {
     *oldlenp = sizeof(T);
     return 0;
 }
+
+// machdep.cpu.<name> of an Intel Mac; 1: no such name here.
+int intel_machdep(const std::string& name, void* oldp, size_t* oldlenp) {
+    uint32_t r[4] = {};
+    x86::processor(1, r);
+    const uint32_t sign = r[0], family = sign >> 8 & 15, model = sign >> 4 & 15, more_model = sign >> 16 & 15;
+    const auto number = [&](uint32_t v) { return write_sysctl_val<int32_t>(oldp, oldlenp, static_cast<int32_t>(v)); };
+    const auto pair = [&](CpuidWord high, CpuidWord low) {
+        return write_sysctl_val<uint64_t>(oldp, oldlenp, static_cast<uint64_t>(cpuid_word(high)) << 32 | cpuid_word(low));
+    };
+    if (name == "vendor") return write_sysctl_str(oldp, oldlenp, "GenuineIntel");
+    if (name == "family") return number(family);
+    if (name == "model") return number(family == 6 || family == 15 ? more_model << 4 | model : model);
+    if (name == "extmodel") return number(more_model);
+    if (name == "extfamily") return number(sign >> 20 & 255);
+    if (name == "stepping") return number(sign & 15);
+    if (name == "signature") return number(sign);
+    if (name == "brand") return number(r[1] & 255);
+    if (name == "feature_bits") return pair(kLeaf1c, kLeaf1d);
+    if (name == "extfeature_bits") return pair(kExtendedC, kExtendedD);
+    if (name == "leaf7_feature_bits") return pair(kLeaf7c, kLeaf7b);
+    if (name == "features") return write_sysctl_str(oldp, oldlenp, intel_feature_words(kLeaf1d, kLeaf1c).c_str());
+    if (name == "extfeatures") return write_sysctl_str(oldp, oldlenp, intel_feature_words(kExtendedD, kExtendedC).c_str());
+    if (name == "leaf7_features") return write_sysctl_str(oldp, oldlenp, intel_feature_words(kLeaf7b, kLeaf7c).c_str());
+    if (name == "cache.linesize") return number(64);
+    if (name == "cache.size") return number(4096);  // KiB, as hw.l2cachesize
+    return 1;
+}
+
+constexpr const char* kIntelModel = "MacBookPro18,3";
 
 // Launcher setting "memory the game sees" (darwin_set_reported_memory), 0 = the device's real RAM. The engine
 // sizes its pools from the machine's memory (it reads hw.memsize several times at start and carries FakeRAM /
@@ -364,25 +468,27 @@ extern "C" int darwin_sysctlbyname(
     if (x86::intel()) {
         // An Intel Mac, as Rosetta shows one: the processor the translator is (third_party/aarchx, cpuid).
         if (k == "hw.machine") return write_sysctl_str(oldp, oldlenp, "x86_64");
-        if (k == "hw.model") return write_sysctl_str(oldp, oldlenp, "MacBookPro18,3");
+        if (k == "hw.model") return write_sysctl_str(oldp, oldlenp, kIntelModel);
         if (k == "hw.cputype") return write_sysctl_val<int32_t>(oldp, oldlenp, 7);
         if (k == "hw.cpusubtype") return write_sysctl_val<int32_t>(oldp, oldlenp, 4);
         if (k == "hw.cpufamily") return write_sysctl_val<int32_t>(oldp, oldlenp, 0x573b5eec);
         if (k == "sysctl.proc_translated") return write_sysctl_val<int32_t>(oldp, oldlenp, 1);
-        if (k == "hw.cpu64bit_capable" || k == "hw.optional.x86_64") return write_sysctl_val<int32_t>(oldp, oldlenp, 1);
+        if (k == "hw.cpu64bit_capable" || k == "hw.vectorunit") return write_sysctl_val<int32_t>(oldp, oldlenp, 1);
         if (k == "hw.cpufrequency" || k == "hw.cpufrequency_max" || k == "hw.cpufrequency_min") {
             return write_sysctl_val<uint64_t>(oldp, oldlenp, 2400000000ull);
         }
         if (k == "machdep.tsc.frequency") return write_sysctl_val<uint64_t>(oldp, oldlenp, 1000000000ull);  // rdtsc: nanoseconds
-        if (k == "machdep.cpu.vendor") return write_sysctl_str(oldp, oldlenp, "GenuineIntel");
-        if (k == "kern.version") {
-            return write_sysctl_str(oldp, oldlenp, "Darwin Kernel Version 24.5.0: Thu Apr 17 11:00:00 PDT 2025; "
-                                    "root:xnu-11417.121.6~2/RELEASE_X86_64");
+        if (k.rfind("machdep.cpu.", 0) == 0) {
+            const int answered = intel_machdep(k.substr(12), oldp, oldlenp);
+            if (answered <= 0) return answered;
         }
-        const bool arm_only = k == "sysctl.proc_native" || k == "hw.optional.arm64" || k == "hw.optional.neon" ||
-                              k == "hw.optional.AdvSIMD" || k.rfind("hw.optional.arm.", 0) == 0;
-        if (arm_only) {
-            *darwin_errno_ptr() = 2;  // ENOENT
+        if (k == "kern.version") {
+            return write_sysctl_str(oldp, oldlenp, (std::string(system_version().kernel) + "RELEASE_X86_64").c_str());
+        }
+        const int has = k.rfind("hw.optional.", 0) == 0 ? intel_feature(k.c_str() + 12) : -1;
+        if (has >= 0) return write_sysctl_val<int32_t>(oldp, oldlenp, has);
+        if (k == "sysctl.proc_native" || k.rfind("hw.optional.", 0) == 0) {  // an ARM processor's
+            *darwin_errno_ptr() = kDarwinENOENT;
             return -1;
         }
     }
@@ -402,16 +508,16 @@ extern "C" int darwin_sysctlbyname(
         return write_sysctl_str(oldp, oldlenp, "Darwin");
     }
     if (k == "kern.osrelease") {
-        return write_sysctl_str(oldp, oldlenp, "24.5.0");
+        return write_sysctl_str(oldp, oldlenp, system_version().release);
     }
     if (k == "kern.osversion") {
-        return write_sysctl_str(oldp, oldlenp, "24F74");
+        return write_sysctl_str(oldp, oldlenp, system_version().build);
     }
     if (k == "kern.osproductversion") {
-        return write_sysctl_str(oldp, oldlenp, "15.5");
+        return write_sysctl_str(oldp, oldlenp, system_version().version);
     }
     if (k == "kern.version") {
-        return write_sysctl_str(oldp, oldlenp, "Darwin Kernel Version 24.5.0: Thu Apr 17 11:00:00 PDT 2025; root:xnu-11417.121.6~2/RELEASE_ARM64_T8132");
+        return write_sysctl_str(oldp, oldlenp, (std::string(system_version().kernel) + "RELEASE_ARM64_T8132").c_str());
     }
     // CPU type of an Apple silicon Mac (CPU_TYPE_ARM64 = 0x0100000C, CPU_SUBTYPE_ARM64E = 2), and a native (not
     // Rosetta-translated) process. Frostpunk 2 (Unreal 5) asks all three at start.
@@ -462,7 +568,7 @@ extern "C" int darwin_sysctlbyname(
     }
 
     if (k == "kern.memorystatus_level") return write_sysctl_val<uint32_t>(oldp, oldlenp, available_memory_percent());
-    MLR_LOGW(kTag, "Unhandled sysctlbyname key: %s", name);
+    if (log_first_time(("sysctlbyname unknown:" + k).c_str())) MLR_LOGW(kTag, "Unhandled sysctlbyname key: %s", name);
     *darwin_errno_ptr() = kDarwinENOENT;
     return -1;
 }
@@ -558,11 +664,16 @@ extern "C" int darwin_sysctl(
         *darwin_errno_ptr() = kDarwinEINVAL;
         return -1;
     }
+    if (name[0] == kCtlByName && namelen == 2) {
+        if (const std::string key = name_of_number(name[1]); !key.empty()) {
+            return darwin_sysctlbyname(key.c_str(), oldp, oldlenp, nullptr, 0);
+        }
+    }
     char key[48];
     std::snprintf(key, sizeof(key), "sysctl:%d.%d.%u", name[0], name[1], namelen);
     if (log_first_time(key)) MLR_LOGI(kTag, "sysctl([%d, %d], namelen=%u) (logged once per name)", name[0], name[1], namelen);
     if (name[0] == kCtlKern) {
-        if (name[1] == kKernOsrelease) return write_sysctl_str(oldp, oldlenp, "24.5.0");
+        if (name[1] == kKernOsrelease) return write_sysctl_str(oldp, oldlenp, system_version().release);
         if (name[1] == kKernHostname) return write_sysctl_str(oldp, oldlenp, "machlator");
         if (name[1] == kKernMemorystatusLevel && namelen == 2) {
             return write_sysctl_val<uint32_t>(oldp, oldlenp, available_memory_percent());
@@ -611,7 +722,8 @@ extern "C" int darwin_sysctl(
         return 0;
     } else if (name[0] == kCtlHw) {
         if (name[1] == kHwMachine) return write_sysctl_str(oldp, oldlenp, x86::intel() ? "x86_64" : "arm64");
-        if (name[1] == kHwModel) return write_sysctl_str(oldp, oldlenp, "Mac14,2");
+        if (name[1] == kHwModel) return darwin_sysctlbyname("hw.model", oldp, oldlenp, nullptr, 0);
+        if (name[1] == 13 && x86::intel()) return write_sysctl_val<int32_t>(oldp, oldlenp, 1);  // HW_VECTORUNIT
         if (name[1] == kHwNcpu) return write_sysctl_val<int32_t>(oldp, oldlenp, cpu_count_answer("sysctl HW_NCPU"));
         if (name[1] == kHwAvailcpu) {
             return write_sysctl_val<int32_t>(oldp, oldlenp, cpu_count_answer("sysctl HW_AVAILCPU"));
@@ -662,13 +774,20 @@ extern "C" int darwin_sysctlnametomib(const char* name, int* mibp, size_t* sizep
         {"hw.memsize", {kCtlHw, kHwMemsize}, 2},
         {"hw.availcpu", {kCtlHw, kHwAvailcpu}, 2},
         {"vm.swapusage", {2, 5}, 2},
+        {"kern.proc.pid", {kCtlKern, 14, 1}, 3},  // the caller puts the process behind it
     };
     const Entry* found = nullptr;
+    Entry by_name{name, {kCtlByName, 0}, 2};
     for (const Entry& e : kNames) {
         if (std::strcmp(name, e.name) == 0) {
             found = &e;
             break;
         }
+    }
+    size_t size = 0;
+    if (!found && darwin_sysctlbyname(name, nullptr, &size, nullptr, 0) == 0) {
+        by_name.mib[1] = number_of_name(name);
+        found = &by_name;
     }
     if (!found) {
         std::string key = std::string("sysctlnametomib:") + name;
@@ -758,8 +877,8 @@ extern "C" char*** darwin_NSGetEnviron() { return &environ; }
 // back to SystemVersion.plist through CFPropertyListCreateWithData, and when that is missing too every @available
 // answers "no" for the whole run. Resident Evil Village (log 20261209_182007: dlsym('_availability_version_check')
 // -> 0x0) then took the pre-macOS 13 paths, MetalFX included. Answered for the version the rest of the runtime
-// reports, macOS 15.5.0 (kern.osproductversion, -[NSProcessInfo operatingSystemVersion], Gestalt); only the macOS
-// entry decides, as in dyld.
+// reports, macOS 15.5.0 (kern.osproductversion, -[NSProcessInfo operatingSystemVersion], Gestalt), also where an old program is
+// told an older number there (system_version.hpp): this one a Mac answers with the real one. Only the macOS entry decides, as in dyld.
 extern "C" bool darwin_availability_version_check(uint32_t count, const void* versions_raw) {
     struct BuildVersion {
         uint32_t platform;  // PLATFORM_MACOS = 1

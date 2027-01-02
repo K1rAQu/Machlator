@@ -81,6 +81,11 @@ inline const AnswerEntry kAnswers[] = {
     answer<16, GLenum()>("glGetError"),
     answer<17, void()>("glFlush"),
     answer<18, void()>("glFinish"),
+    answer<19, void(GLuint, GLenum, GLint*)>("glGetQueryObjectivARB"),
+    answer<20, void(GLuint, GLenum, GLuint*)>("glGetQueryObjectuivARB"),
+    answer<21, void*(GLenum, GLenum)>("glMapBufferARB"),
+    answer<22, void(GLenum, intptr_t, const void*, GLenum)>("glBufferDataARB"),
+    answer<23, void(GLenum, intptr_t, intptr_t, const void*)>("glBufferSubDataARB"),
 };
 
 // What a program is to call for `host`: `host` itself for every function that is not one of these.

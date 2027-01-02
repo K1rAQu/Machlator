@@ -555,13 +555,13 @@ extern "C" int darwin_pthread_attr_destroy(DarwinPthreadAttr* attr) {
 }
 
 constexpr size_t kDarwinStackMin = 16384;  // PTHREAD_STACK_MIN on macOS arm64
+constexpr size_t kIntelStackMin = 8192;    // and on an Intel Mac: FMOD Ex gives the thread that opens streams just that
 
 extern "C" int darwin_pthread_attr_setstacksize(DarwinPthreadAttr* attr, size_t sz) {
-    if (sz < kDarwinStackMin) return kDarwinEINVAL;
-#ifndef __ANDROID__
-    // glibc on aarch64 refuses stacks under 128 KiB; macOS takes 16 KiB (FMOD asks for 32-112 KiB).
+    if (sz < (x86::active() ? kIntelStackMin : kDarwinStackMin)) return kDarwinEINVAL;
+    // What the C library here refuses though macOS takes it: Bionic under 16 KiB, glibc on aarch64 under 128 KiB (FMOD asks for
+    // 32-112 KiB). The thread gets more than either way (pthread_create_host).
     sz = std::max(sz, static_cast<size_t>(PTHREAD_STACK_MIN));
-#endif
     return linux_errno_to_darwin(pthread_attr_setstacksize(native_attr(attr), sz));
 }
 
@@ -1399,7 +1399,9 @@ extern "C" int darwin_pthread_join_handle(pthread_t th, void** ret) {
     const pthread_t host = h ? h->host.load(std::memory_order_acquire) : th;
     if (!host) return kDarwinESRCH;
     if (pthread_equal(host, pthread_self())) return kDarwinEDEADLK;
+    machlator::darwin::let_go();
     const int r = pthread_join(host, ret);
+    machlator::darwin::let_go_if_wanted();
     if (r == 0 && h) {
         std::lock_guard lock(g_handle_mtx);
         release_locked(h);

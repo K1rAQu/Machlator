@@ -82,6 +82,8 @@ int ReceiveNextEvent(size_t count, const void* kinds, double timeout, Boolean ta
 int SendEventToEventTarget(void* event, void* target);
 void* GetEventDispatcherTarget(void);
 void* GetMainEventLoop(void);
+void* GetCurrentEventLoop(void);
+void* GetCFRunLoopFromEventLoop(void*);
 int InstallEventLoopTimer(void* loop, double first, double between, void (*)(void*, void*), void* data, void** out);
 int RemoveEventLoopTimer(void*);
 int SetEventLoopTimerNextFireTime(void*, double);
@@ -222,7 +224,9 @@ static void download(void)
     start_again(&c);
     check(r != NULL && CFReadStreamSetProperty(r, kCFStreamPropertyHTTPShouldAutoredirect, kCFBooleanTrue), "a stream for a request");
     CFReadStreamSetClient(r, 0x1b, hear, &c);
-    CFReadStreamScheduleWithRunLoop(r, CFRunLoopGetCurrent(), kCFRunLoopCommonModes);
+    void* const loop = GetCFRunLoopFromEventLoop(GetMainEventLoop());
+    check(loop == CFRunLoopGetCurrent() && GetCFRunLoopFromEventLoop(GetCurrentEventLoop()) == loop, "the run loop under Carbon's");
+    CFReadStreamScheduleWithRunLoop(r, loop, kCFRunLoopCommonModes);
     check(CFReadStreamOpen(r), "the request goes out");
     double until = CFAbsoluteTimeGetCurrent() + 20;
     void* event = NULL;

@@ -49,6 +49,16 @@ extern int (*ocerz_m32_object_kind)(const void *at);
  * end the process; the answer is main's otherwise. A program that could not be started has said why in the log. */
 #define OCERZ_M32_NOT_STARTED (-32)
 int ocerz_m32_main(const char *path, int argc, char **argv, char **envp);
+/* called when the program and its libraries are in place and none of their code has run; NULL: nobody asks */
+extern void (*ocerz_m32_loaded)(void);
+/* From then on: where the program's own function or variable of this name lies (leading underscore included), or NULL. Its own
+ * table is read, so a stripped program has none. */
+void *ocerz_m32_program_symbol(const char *symbol);
+/* From ocerz_m32_loaded alone: each constant text of the program that is this one becomes empty. How many there were. */
+int ocerz_m32_blank_text(const char *text);
+/* From ocerz_m32_loaded alone: every function of the program whose name in its table begins so keeps the order of its loads and
+ * stores when the rest of the program's are not kept in order (ocerz_mlr_start). How many they are. */
+int ocerz_m32_keep_order(const char *prefix);
 /* whether a fault's address lies in the 32-bit window; *guest becomes the address the program knows */
 int ocerz_m32_guest_address(uint64_t host, uint32_t *guest);
 

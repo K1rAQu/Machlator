@@ -403,6 +403,7 @@ static int walks(char* kept)
     return good;
 }
 
+#include "../programs/processor.h"
 int main(int argc, char** argv, char** envp)
 {
     char text[256];
@@ -523,6 +524,7 @@ int main(int argc, char** argv, char** envp)
     char machine[32] = "";
     size_t machine_size = sizeof(machine);
     check(sysctlbyname("hw.machine", machine, &machine_size, NULL, 0) == 0 && !strcmp(machine, "x86_64") && machine_size == 7, "an Intel Mac");
+    processor();
 
     const int jumped = setjmp(g_buf);
     if (jumped == 0) deep(20);

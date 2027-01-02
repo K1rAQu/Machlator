@@ -1,7 +1,10 @@
 // Objects owed to a pool (objc::autorelease_owed / vouch_unkept / keep_owed, 0.3.65), on the ObjC runtime alone.
 // Builds for the PC as well (tests/test_objc/run_objc_owed_test.py): the runtime's message stubs are arm64 only, so
 // this test sends no messages.
+#include <atomic>
 #include <cstdio>
+#include <deque>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -10,7 +13,7 @@
 
 namespace objc = machlator::objc;
 
-static int g_dtors = 0;
+static std::atomic<int> g_dtors{0};
 static int g_failed = 0;
 static int g_checks = 0;
 
@@ -26,6 +29,18 @@ static objc::ObjcObject* make(objc::ObjcClass* cls, bool owed = true) {
     objc::ObjcObject* o = objc::alloc_object(cls, cls->instance_size);
     objc::set_object_dtor(o, +[](objc::ObjcObject*) { ++g_dtors; });
     return owed ? objc::autorelease_owed(o) : o;
+}
+
+// An encoder as the runtime hands it out: the command buffer's reference, and the pool's.
+static objc::ObjcObject* make_encoder(objc::ObjcClass* cls) {
+    objc::ObjcObject* const o = make(cls, false);
+    objc::retain_object(o);
+    return objc::autorelease_transient(o);
+}
+// The GPU has finished its command buffer.
+static void finish(objc::ObjcObject* o) {
+    objc::mark_spent(o);
+    objc::release_object(o);
 }
 
 int main() {
@@ -298,6 +313,166 @@ int main() {
     check(g_dtors == 1, "watch: a use after the last release does not free it again");
     objc::set_watch_freed(false);
     objc::set_pool_rules(false);
+
+    // 16. Encoders leave a pool that does not close once the GPU has finished them (0.7.3, MACHLATOR_SPENT_ENCODERS).
+    // Twenty a frame, three frames in flight, in an outermost pool that stays open, or on a thread that has none.
+    for (const bool with_pool : {true, false}) {
+        g_dtors = 0;
+        std::thread([&] {
+            void* const whole = with_pool ? objc::autorelease_pool_push() : nullptr;
+            objc::ObjcObject* const first = objc::autorelease_object(make(managed, false));  // something else, below
+            std::deque<objc::ObjcObject*> in_flight;
+            int most = 0;
+            for (int i = 0; i < 20000; ++i) {
+                in_flight.push_back(make_encoder(managed));
+                if (i % 100 == 0) objc::autorelease_object(make(managed, false));  // and between: waits for the pool
+                if (in_flight.size() > 60) {
+                    finish(in_flight.front());
+                    in_flight.pop_front();
+                }
+                most = std::max(most, i + 1 - g_dtors.load());
+            }
+            check(most < 1400, "spent: a pool that stays open does not gather encoders");
+            check(objc::retain_count(first) == 1, "spent: an object that is no encoder stays");
+            for (objc::ObjcObject* o : in_flight) check(objc::retain_count(o) == 2, "spent: one the GPU works on stays");
+            check(g_dtors <= 20000 - 60, "spent: nothing else was released");
+            for (objc::ObjcObject* o : in_flight) finish(o);
+            if (whole) {
+                objc::autorelease_pool_pop(whole);
+                check(g_dtors == 20201, "spent: the pool releases the rest, each once");
+            }
+        }).join();
+        check(g_dtors == 20201, "spent: and so does the end of a thread without a pool");
+    }
+
+    // Pools inside each other: only the innermost is looked at, and the tokens of all stay good.
+    g_dtors = 0;
+    pool = objc::autorelease_pool_push();
+    std::vector<objc::ObjcObject*> below;
+    for (int i = 0; i < 900; ++i) below.push_back(make_encoder(managed));
+    for (objc::ObjcObject* o : below) finish(o);
+    void* const middle = objc::autorelease_pool_push();
+    objc::ObjcObject* const in_middle = objc::autorelease_object(make(managed, false));
+    void* const innermost = objc::autorelease_pool_push();
+    objc::ObjcObject* const in_innermost = objc::autorelease_object(make(managed, false));
+    for (int i = 0; i < 5000; ++i) finish(make_encoder(managed));
+    check(g_dtors >= 3900 && g_dtors <= 5000, "spent: the innermost pool lets its encoders go");
+    bool all_there = true;
+    for (objc::ObjcObject* o : below) all_there = all_there && objc::retain_count(o) == 1;
+    check(all_there, "spent: an outer pool keeps its own");
+    check(objc::retain_count(in_middle) == 1 && objc::retain_count(in_innermost) == 1, "spent: other objects stay in both");
+    objc::autorelease_pool_pop(innermost);
+    check(g_dtors == 5001 && objc::retain_count(in_middle) == 1, "spent: the innermost pool closes, and nothing below it");
+    objc::autorelease_pool_pop(middle);
+    check(g_dtors == 5002 && objc::retain_count(below[0]) == 1, "spent: then the middle one");
+    for (int i = 0; i < 1000; ++i) finish(make_encoder(managed));
+    check(g_dtors > 5900, "spent: the outer pool is the innermost again");
+    objc::autorelease_pool_pop(pool);
+    check(g_dtors == 6902, "spent: then the outer one");
+
+    // What the program retained is the program's; what the GPU has not finished stays; an outer pool closed first.
+    g_dtors = 0;
+    pool = objc::autorelease_pool_push();
+    objc::ObjcObject* const theirs = make_encoder(managed);
+    objc::retain_object(theirs);
+    finish(theirs);
+    for (int i = 0; i < 3000; ++i) finish(make_encoder(managed));
+    check(objc::retain_count(theirs) == 1, "spent: an encoder the program retained keeps the program's reference");
+    objc::release_object(theirs);
+    std::vector<objc::ObjcObject*> busy;
+    const int before = g_dtors;
+    for (int i = 0; i < 5000; ++i) busy.push_back(make_encoder(managed));
+    check(g_dtors - before <= 1400, "spent: none of those the GPU works on was released");
+    all_there = true;
+    for (objc::ObjcObject* o : busy) all_there = all_there && objc::retain_count(o) == 2;
+    check(all_there, "spent: and they have both references");
+    (void)objc::autorelease_pool_push();  // never closed by itself
+    for (int i = 0; i < 50; ++i) make_encoder(managed);
+    objc::autorelease_pool_pop(pool);
+    for (objc::ObjcObject* o : busy) finish(o);
+    check(g_dtors == 3001 + 5000, "spent: an outer pool closes the one inside it");
+    pool = objc::autorelease_pool_push();
+    for (int i = 0; i < 3000; ++i) finish(make_encoder(managed));
+    check(g_dtors > 8001 + 1900, "spent: and the next pool works as before");
+    objc::autorelease_pool_pop(pool);
+    check(g_dtors == 8001 + 3000, "spent: to its end");
+
+    // Encoders made in the outer pool between inner ones that open and close.
+    g_dtors = 0;
+    pool = objc::autorelease_pool_push();
+    for (int i = 0; i < 10000; ++i) {
+        finish(make_encoder(managed));
+        void* const inside = objc::autorelease_pool_push();
+        objc::autorelease_pool_pop(inside);
+    }
+    check(g_dtors > 8900, "spent: inner pools do not put it off");
+    objc::autorelease_pool_pop(pool);
+    check(g_dtors == 10000, "spent: and the outer one releases the rest");
+
+    // The runtime's own frame pool inside an outermost pool.
+    g_dtors = 0;
+    objc::set_frame_pools(true);
+    std::thread([&] {
+        void* const whole = objc::autorelease_pool_push();
+        for (int i = 0; i < 500; ++i) finish(make_encoder(managed));
+        objc::autorelease_frame_presented();
+        objc::autorelease_pool_pop(objc::autorelease_pool_push());  // opens it
+        for (int i = 0; i < 3000; ++i) finish(make_encoder(managed));
+        check(g_dtors >= 1900 && g_dtors <= 3000, "spent: the frame pool lets encoders go, what lies below it stays");
+        objc::autorelease_frame_presented();
+        objc::autorelease_pool_pop(objc::autorelease_pool_push());
+        check(g_dtors == 3000, "spent: the frame pool is renewed");
+        objc::autorelease_pool_pop(whole);
+        check(g_dtors == 3500, "spent: the thread's pool closes");
+    }).join();
+    objc::set_frame_pools(false);
+
+    // Finished on another thread while the first one goes on.
+    g_dtors = 0;
+    {
+        std::mutex mtx;
+        std::deque<objc::ObjcObject*> submitted;
+        std::atomic<bool> done{false};
+        std::thread gpu([&] {
+            for (;;) {
+                objc::ObjcObject* o = nullptr;
+                const bool last = done.load();
+                {
+                    std::lock_guard lock(mtx);
+                    if (!submitted.empty()) {
+                        o = submitted.front();
+                        submitted.pop_front();
+                    }
+                }
+                if (o) finish(o);
+                else if (last) return;
+                else std::this_thread::yield();
+            }
+        });
+        std::thread([&] {
+            void* const whole = objc::autorelease_pool_push();
+            for (int i = 0; i < 50000; ++i) {
+                objc::ObjcObject* const o = make_encoder(managed);
+                std::lock_guard lock(mtx);
+                submitted.push_back(o);
+            }
+            objc::autorelease_pool_pop(whole);
+        }).join();
+        done.store(true);
+        gpu.join();
+        check(g_dtors == 50000, "spent: each goes once, whoever is last");
+    }
+
+    // Switched off: they wait for the pool.
+    g_dtors = 0;
+    objc::set_spent_leave_pools(false);
+    pool = objc::autorelease_pool_push();
+    for (int i = 0; i < 5000; ++i) finish(make_encoder(managed));
+    check(g_dtors == 0, "spent: switched off, nothing leaves the pool");
+    objc::autorelease_pool_pop(pool);
+    check(g_dtors == 5000, "spent: until it closes");
+    objc::set_spent_leave_pools(true);
+    objc::log_object_stats(10.0, 600);
 
     std::printf("owed objects: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;

@@ -12,6 +12,7 @@
 #include "ocerz/m32_db.h"
 #include "ocerz/m32_image.h"
 #include "ocerz/m32_sig.h"
+#include "ocerz/jit.h"
 #include "ocerz/mlr.h"
 #include "ocerz/syscall.h"
 
@@ -492,6 +493,107 @@ void mlr_m32_describe(const M32Image *img)
     ocerz_mlr_logf("m32: the program:%s", segments);
     ocerz_mlr_logf("m32: it begins at 0x%x; other load commands (hex):%s; initializers, in their order:%s", img->entry_main ? img->entry_main : img->entry_thread,
                    commands, *order_text ? order_text : " none");
+}
+
+/* ---- the program in place, before any of its code runs ------------------------------------------------------------------ */
+
+void (*ocerz_m32_loaded)(void);
+static const M32Image *the_program;
+
+void mlr_m32_in_place(const M32Image *img)
+{
+    the_program = img;
+    if (ocerz_m32_loaded)
+        ocerz_m32_loaded();
+}
+
+void *ocerz_m32_program_symbol(const char *symbol)
+{
+    const M32Image *const img = the_program;
+    const size_t entry = 12, n = strlen(symbol) + 1;
+    if (!img || img->symoff > img->flen || (img->flen - img->symoff) / entry < img->nsyms || img->stroff > img->flen ||
+        img->flen - img->stroff < img->strsize)
+        return NULL;
+    const char *const names = (const char *)img->file + img->stroff;
+    for (uint32_t i = 0; i < img->nsyms; i++) {
+        const uint8_t *const at = img->file + img->symoff + entry * i;
+        uint32_t name, value;
+        memcpy(&name, at, 4);
+        memcpy(&value, at + 8, 4);
+        if ((at[4] & 0xe0) /* N_STAB */ || (at[4] & 0x0e) != 0x0e /* N_SECT */)
+            continue;
+        if (name < img->strsize && img->strsize - name >= n && !memcmp(names + name, symbol, n))
+            return m32_h(value + (uint32_t)img->slide);
+    }
+    return NULL;
+}
+
+int ocerz_m32_keep_order(const char *prefix)
+{
+    enum { MOST = 128 };
+    const M32Image *const img = the_program;
+    const size_t entry = 12, n = strlen(prefix);
+    uint32_t from[MOST], to[MOST];
+    uint8_t section[MOST];
+    int found = 0, kept = 0;
+    if (!img || !n || img->symoff > img->flen || (img->flen - img->symoff) / entry < img->nsyms || img->stroff > img->flen ||
+        img->flen - img->stroff < img->strsize)
+        return 0;
+    const char *const names = (const char *)img->file + img->stroff;
+    for (int pass = 0; pass < 2; pass++) {
+        for (uint32_t i = 0; i < img->nsyms; i++) {
+            const uint8_t *const at = img->file + img->symoff + entry * i;
+            uint32_t name, value;
+            memcpy(&name, at, 4);
+            memcpy(&value, at + 8, 4);
+            if ((at[4] & 0xe0) /* N_STAB */ || (at[4] & 0x0e) != 0x0e /* N_SECT */)
+                continue;
+            if (pass) {   /* a function ends where the next one of its section begins */
+                for (int k = 0; k < found; k++)
+                    if (at[5] == section[k] && value > from[k] && value < to[k])
+                        to[k] = value;
+            } else if (found < MOST && name < img->strsize && img->strsize - name > n && !memcmp(names + name, prefix, n)) {
+                from[found] = value;
+                to[found] = value + 0x4000;
+                section[found++] = at[5];
+            }
+        }
+    }
+    for (int k = 0; k < found; k++)
+        kept += ocerz_order_kept_at((uint64_t)from[k] + (uint32_t)img->slide, (uint64_t)to[k] + (uint32_t)img->slide);
+    return kept;
+}
+
+int ocerz_m32_blank_text(const char *text)
+{
+    const M32Image *const img = the_program;
+    const size_t n = strlen(text);
+    int found = 0;
+    if (!img || !n)
+        return 0;
+    for (int k = 0; k < img->nsect; k++) {
+        const M32Sect *const t = &img->sect[k];
+        if ((t->flags & 0xff) != 2 /* S_CSTRING_LITERALS */)
+            continue;
+        const uint32_t from = t->addr + (uint32_t)img->slide;
+        for (uint32_t at = 0; at < t->size;) {
+            char *const here = m32_h(from + at);
+            const size_t length = strnlen(here, t->size - at);
+            if (length == n && !memcmp(here, text, n)) {
+                const uint32_t page = (from + at) & ~0xfffu;
+                int rights = PROT_READ;
+                for (int i = 0; i < img->nseg; i++)
+                    if (t->addr - img->seg[i].vmaddr < img->seg[i].vmsize)
+                        rights = (int)(img->seg[i].initprot & 7);
+                ocerz_protect(page, 0x1000, PROT_READ | PROT_WRITE);
+                *here = 0;
+                ocerz_protect(page, 0x1000, rights);
+                found++;
+            }
+            at += (uint32_t)length + 1;
+        }
+    }
+    return found;
 }
 
 int ocerz_m32_guest_address(uint64_t host, uint32_t *guest)

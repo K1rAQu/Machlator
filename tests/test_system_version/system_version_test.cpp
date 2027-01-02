@@ -9,6 +9,7 @@
 
 #include "core/logger.hpp"
 #include "darwin/darwin_abi.hpp"
+#include "darwin/system_version.hpp"
 
 namespace machlator {
 void log_msg(LogLevel, const char*, const char*, ...) {}
@@ -20,6 +21,7 @@ void flush_log() {}
 int main(int argc, char** argv) {
     if (argc < 3) return 2;
     namespace d = machlator::darwin;
+    if (argc > 3) d::system_version_for_intel(static_cast<uint32_t>(std::stoul(argv[3], nullptr, 16)), argc > 4);
     d::set_path_mappings(argv[1], argv[2]);
     const std::string host = d::remap_darwin_path("/System/Library/CoreServices/SystemVersion.plist");
     struct stat st{};

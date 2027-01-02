@@ -171,6 +171,58 @@ static void burst() {
     CondVar::give_back(c);
 }
 
+// The waits a standstill's watch knows of and ends (StandstillWatch in game_runner.cpp).
+static void standstill() {
+    CondVar* c[3] = {CondVar::take(), CondVar::take(), CondVar::take()};
+    pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    bool given = false;
+    std::atomic<int> looked{0}, tid{0};
+    std::atomic<bool> begin{false};
+    CHECK(!watched_wait().waits);
+    std::thread main_one([&] {
+        tid = gettid();
+        while (!begin) usleep(100);
+        pthread_mutex_lock(&m);
+        const timespec soon = in_ns(3000000);
+        c[0]->wait(&m, CLOCK_MONOTONIC, &soon);  // one with a deadline ends by itself and is not noted
+        CHECK(watched_wait().number == 0);
+        while (!given) {
+            ++looked;
+            c[0]->wait(&m, CLOCK_MONOTONIC, nullptr);
+        }
+        pthread_mutex_unlock(&m);
+    });
+    std::atomic<int> others{0};
+    std::vector<std::thread> v;
+    for (int k = 1; k < 3; ++k) v.emplace_back([&, k] {
+        pthread_mutex_lock(&m);
+        c[k]->wait(&m, CLOCK_MONOTONIC, nullptr);
+        ++others;
+        pthread_mutex_unlock(&m);
+    });
+    while (tid == 0) usleep(100);
+    watch_waits_of(tid);
+    begin = true;
+    while (!watched_wait().waits || sleepers(c[0]) != 1 || sleepers(c[1]) != 1 || sleepers(c[2]) != 1) usleep(100);
+    usleep(2000);
+    CHECK(watched_wait().number == 1 && looked == 1);
+    wake_watched_wait();  // nothing was given: it looks and sleeps again
+    while (looked != 2 || !watched_wait().waits || sleepers(c[0]) != 1) usleep(100);
+    CHECK(watched_wait().number == 2 && others == 0);
+    pthread_mutex_lock(&m);
+    given = true;  // ... and the signal is lost
+    pthread_mutex_unlock(&m);
+    CHECK(CondVar::wake_everyone() == 3);
+    main_one.join();
+    for (auto& t : v) t.join();
+    CHECK(others == 2 && !watched_wait().waits && CondVar::wake_everyone() == 0);
+    watch_waits_of(0);
+    for (CondVar* x : c) {
+        CHECK(sleepers(x) == 0);
+        CondVar::give_back(x);
+    }
+}
+
 static double each_ns(int threads, bool one_variable) {
     std::vector<CondVar*> c;
     for (int i = 0; i < threads; ++i) c.push_back(CondVar::take());
@@ -201,6 +253,7 @@ int main(int argc, char** argv) {
     ping_pong(40000);
     reuse(1500);
     burst();
+    standstill();
     std::printf("%d checks, %d failed\n", g_checks.load(), g_failed.load());
     _Exit(g_failed ? 1 : 0);
 }

@@ -42,6 +42,7 @@ int m32_objc_last_variadic(void);   /* whether the last m32_objc_guest_encoding 
 
 /* blocks (src/m32_blocks.c) */
 void *m32_block_to_host(uint32_t guest_block, const char *guest_sig, const char *host_sig);
+void *m32_block_lend(uint32_t guest_block, const char *guest_sig, const char *host_sig, void **give_back);   /* Machlator */
 uint32_t m32_block_to_guest(void *host_block);
 int m32_is_guest_block(uint32_t g);
 extern const M32SpecialEntry m32_block_specials[];

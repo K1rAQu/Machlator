@@ -8,10 +8,11 @@
 // and three or more colour targets), depth-only (shadows, depth prepass) and the rest. Counted per encoder and added
 // once per pass; one log line every 10 s with per-frame averages. It tells whether skinning the characters once per
 // frame and reusing the result in the later passes could pay: only the vertices of the second and later passes of a
-// mesh would be saved.
+// mesh would be saved. Only with performance diagnostics since 0.7.3, as lrz_stats below: nothing but these lines reads it.
 namespace skin_stats {
 std::atomic<uint64_t> g_skin_v[3], g_static_v[3], g_skin_d[3];
 inline void count_draw(MlrMTLRenderCommandEncoder* enc, uint64_t verts) {
+    if (!g_perf_diag) return;
     const MlrMTLFunction* vs = enc->active_pso ? enc->active_pso->vertex_fn : nullptr;
     if (vs && vs->skinned) {
         enc->skin_verts += verts;
@@ -21,6 +22,7 @@ inline void count_draw(MlrMTLRenderCommandEncoder* enc, uint64_t verts) {
     }
 }
 inline void add_pass(const MlrMTLRenderCommandEncoder* enc) {
+    if (!g_perf_diag) return;
     const int k = enc->pass_kind < 3 ? enc->pass_kind : 0;
     if (enc->skin_verts) g_skin_v[k].fetch_add(enc->skin_verts, std::memory_order_relaxed);
     if (enc->static_verts) g_static_v[k].fetch_add(enc->static_verts, std::memory_order_relaxed);
@@ -28,6 +30,7 @@ inline void add_pass(const MlrMTLRenderCommandEncoder* enc) {
 }
 // Called from the present path under its statistics lock, once per game frame (generated frames are not counted).
 void maybe_log(int64_t now_ns, uint64_t present_count) {
+    if (!g_perf_diag) return;
     static int64_t s_last_ns = 0;
     static uint64_t s_last_frames = 0;
     if (s_last_ns == 0) {
@@ -595,7 +598,7 @@ inline bool face_tag(const StencilFace& f) {
     return f.cmp == 7 && f.pass == 2 /* REPLACE */ && f.depth_fail == 0 && (f.write_mask & 0xFFu) != 0;
 }
 inline void count_draw(MlrMTLRenderCommandEncoder* enc) {
-    if (!vk_format_has_stencil(enc->active_sig.ds)) return;
+    if (!g_perf_diag || !vk_format_has_stencil(enc->active_sig.ds)) return;
     const EncoderRasterState& r = enc->raster;
     const DepthStencilValues& ds = r.ds;
     const bool depth_write = vk_format_has_depth(enc->active_sig.ds) && ds.depth_write && ds.depth_cmp != 0;
@@ -660,7 +663,7 @@ inline void merge(MlrMTLRenderCommandEncoder* root, const MlrMTLRenderCommandEnc
     }
 }
 inline void add_pass(const MlrMTLRenderCommandEncoder* enc) {
-    if (enc->pass_kind != 1) return;
+    if (!g_perf_diag || enc->pass_kind != 1) return;
     for (int k = 0; k < 5; ++k) {
         if (enc->lrz_cls[k]) g_cls[k].fetch_add(enc->lrz_cls[k], std::memory_order_relaxed);
     }

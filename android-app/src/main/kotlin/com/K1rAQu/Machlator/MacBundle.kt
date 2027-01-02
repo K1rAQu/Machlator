@@ -680,7 +680,7 @@ object MacBundles {
      */
     class LaunchTarget(val file: File, val name: String, val main: Boolean, val helper: Boolean, val app: String = "")
 
-    private val HELPER_WORDS = listOf("crash", "report", "updat", "helper", "uninstall", "install", "setup", "diagnos", "bootstrap")
+    private val HELPER_WORDS = Regex("crash|report|updat|helper|install|setup|diagnos|bootstrap|(?<!ob)server")
 
     /**
      * What of [app] can be started here: the arm64 executables in Contents/MacOS, and the executables of bundles
@@ -705,7 +705,7 @@ object MacBundles {
                 if (runCatching { MachO.probe(f).runs }.getOrNull() == null) return
             } else if (runCatching { MachO.fileType(f) }.getOrNull() != MachO.MH_EXECUTE) return
             val lower = name.lowercase()
-            out[f.absolutePath] = LaunchTarget(f.absoluteFile, name, f.absoluteFile == mainExe, HELPER_WORDS.any { lower.contains(it) })
+            out[f.absolutePath] = LaunchTarget(f.absoluteFile, name, f.absoluteFile == mainExe, HELPER_WORDS.containsMatchIn(lower))
         }
         // The game's executable may lie in a folder the search below does not know (Valheim: Contents/Game/valheim.app).
         mainExe?.let { add(it, it.name) }
@@ -771,7 +771,7 @@ object MacBundles {
             val inner = nested.firstOrNull { appName.equals(it.name, ignoreCase = true) } ?: continue
             val exe = if ('%' in exeName) inspect(inner)?.executable
                 else child(child(child(inner, "Contents"), "MacOS"), exeName)?.takeIf { it.isFile }
-            if (exe != null && HELPER_WORDS.none { exe.name.lowercase().contains(it) }) return exe
+            if (exe != null && !HELPER_WORDS.containsMatchIn(exe.name.lowercase())) return exe
         }
         return null
     }

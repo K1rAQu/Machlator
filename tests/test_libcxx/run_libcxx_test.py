@@ -43,7 +43,7 @@ NOT_NEEDED = """darwin_backtrace_symbols darwin_pthread_cond_broadcast darwin_pt
 darwin_pthread_cond_timedwait darwin_pthread_cond_wait darwin_pthread_detach_handle darwin_pthread_join_handle
 darwin_pthread_mutex_destroy darwin_pthread_mutex_init darwin_pthread_mutex_lock darwin_pthread_mutex_trylock
 darwin_pthread_mutex_unlock darwin_pthread_mutexattr_destroy darwin_pthread_mutexattr_init
-darwin_pthread_mutexattr_settype darwin_sysconf""".split()
+darwin_pthread_mutexattr_settype darwin_sysconf _ZN9machlator6darwin18guest_pthread_selfEv""".split()
 
 
 def run(cmd: list) -> None:
@@ -95,6 +95,8 @@ def main() -> int:
              "void mlr_test_not_needed();"]
     lines += [f"extern const char sym_{i}[] __asm__(\"{n}\");" for i, n in enumerate(libc)]
     lines += [f"void {n}() {{ mlr_test_not_needed(); }}" for n in NOT_NEEDED]
+    # the types of a long double, which the library of this processor has under another name
+    lines += [f"extern const void* const type_{n}[2] __asm__(\"_ZTI{n}\"); const void* const type_{n}[2] = {{}};" for n in ("e", "Pe", "PKe")]
     lines += ["}", "extern const LibcName kLibcNames[] = {"]
     lines += [f'    {{"{n}", sym_{i}}},' for i, n in enumerate(libc)]
     lines += ["};", "extern const size_t kLibcNameCount = sizeof(kLibcNames) / sizeof(kLibcNames[0]);"]

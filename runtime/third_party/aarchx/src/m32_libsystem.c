@@ -529,13 +529,13 @@ static int sp_nanosleep(struct OcerzVM *vm, OcerzCPU *cpu)
         ts_out(b, left);
     RETV(r);
 }
-#ifdef __APPLE__   /* Machlator: the runtime has no aio */
 /* POSIX aio on the guest's i386 struct aiocb (48 bytes: fildes 0, off_t offset 4, buf 12, nbytes 16, reqprio 20,
  * sigevent 24, lio_opcode 44) through a host aiocb kept per guest one until aio_return: the host layout (80 bytes)
  * differs, and handing the guest's to the kernel had it read file data into whatever its buf/nbytes offsets held.
  * ponytail: completion notification is SIGEV_NONE (games poll with aio_error/aio_suspend); add signal or thread
- * delivery when one waits for it. */
-#include <aio.h>
+ * delivery when one waits for it.
+ * Machlator: the runtime's own (m32_host.h); the kind of notification goes along, which it says in the log it does not
+ * send.  DiRT 3 reads its archives this way. */
 typedef struct AioSlot { uint32_t g; struct aiocb *h; } AioSlot;
 static AioSlot g_aio[1024];
 static pthread_mutex_t g_aio_lock = PTHREAD_MUTEX_INITIALIZER;   /* Machlator: ocerz_lock */
@@ -562,7 +562,7 @@ static struct aiocb *aio_host(uint32_t g, int create)
         h->aio_buf = m32_h(m32_rd(g + 12));
         h->aio_nbytes = m32_rd(g + 16);
         h->aio_reqprio = (int)m32_rd(g + 20);
-        h->aio_sigevent.sigev_notify = SIGEV_NONE;
+        h->aio_sigevent.sigev_notify = (int)m32_rd(g + 24);
         h->aio_lio_opcode = (int)m32_rd(g + 44);
     }
     ocerz_unlock(&g_aio_lock);
@@ -606,6 +606,10 @@ static int sp_aio_return(struct OcerzVM *vm, OcerzCPU *cpu)
         errno = EINVAL;
         RETV(-1);
     }
+    if (aio_error(h) == 36 /* EINPROGRESS */) {   /* Machlator: the copy is still being read for */
+        errno = EINVAL;
+        RETV(-1);
+    }
     ssize_t r = aio_return(h);
     aio_forget(g);
     RETV((uint32_t)r);
@@ -635,7 +639,6 @@ static int sp_aio_suspend(struct OcerzVM *vm, OcerzCPU *cpu)
     RETV(aio_suspend(hl, n, t ? &ts : NULL));
 }
 
-#endif
 static int sp_select(struct OcerzVM *vm, OcerzCPU *cpu)
 {
     uint32_t t = m32_arg(cpu, 4);
@@ -2218,10 +2221,10 @@ static const M32SpecialEntry g_specials[] = {
     { "___isinfd", sp_isinfd }, { "___isnand", sp_isnand }, { "___isfinited", sp_isfinited },
     { "_finite", sp_isfinited },   /* the old BSD name, which the SDK no longer declares (Left 4 Dead 2's vphysics) */
     { "___isnormald", sp_isnormald }, { "___signbitd", sp_signbitd },
-#ifdef __APPLE__
     { "_aio_read", sp_aio_read }, { "_aio_write", sp_aio_write }, { "_aio_error", sp_aio_error },
     { "_aio_return", sp_aio_return }, { "_aio_cancel", sp_aio_cancel }, { "_aio_suspend", sp_aio_suspend },
     { "_aio_suspend$UNIX2003", sp_aio_suspend },
+#ifdef __APPLE__
     { "_vm_region", sp_vm_region }, { "_vm_region_64", sp_vm_region }, { "_mach_vm_region", sp_mach_vm_region }, { "_vm_region_recurse_64", sp_vm_region_recurse_64 },
     { "_vm_read_overwrite", sp_vm_read_overwrite },
 #else   /* Machlator: see above */

@@ -57,6 +57,7 @@
 #include "cold_memory.hpp"
 #include "clone_tree.hpp"
 #include "darwin_abi.hpp"
+#include "system_version.hpp"
 #include "darwin_fts.hpp"
 #include "darwin_sync.hpp"
 #include "fork_in_place.hpp"
@@ -2150,10 +2151,8 @@ int uname_impl(char* out) {
     ::uname(&h);
     std::snprintf(out, 256, "Darwin");
     std::snprintf(out + 256, 256, "%s", h.nodename[0] ? h.nodename : "localhost");
-    std::snprintf(out + 512, 256, "24.5.0");
-    std::snprintf(out + 768, 256,
-                  "Darwin Kernel Version 24.5.0: Thu Apr 17 11:00:00 PDT 2025; root:xnu-11417.121.6~2/%s",
-                  x86::intel() ? "RELEASE_X86_64" : "RELEASE_ARM64_T8132");
+    std::snprintf(out + 512, 256, "%s", system_version().release);
+    std::snprintf(out + 768, 256, "%s%s", system_version().kernel, x86::intel() ? "RELEASE_X86_64" : "RELEASE_ARM64_T8132");
     std::snprintf(out + 1024, 256, "%s", x86::intel() ? "x86_64" : "arm64");
     return 0;
 }
@@ -3142,10 +3141,12 @@ std::optional<std::string> mac_tool_output(const std::string& path, const std::v
     if (tool == "sw_vers") {
         std::string option = options.empty() ? "" : options[0];
         if (option.rfind("--", 0) == 0) option.erase(0, 1);
-        if (option.empty()) return "ProductName:\t\tmacOS\nProductVersion:\t\t15.5\nBuildVersion:\t\t24F74\n";
-        if (option == "-productName") return "macOS\n";
-        if (option == "-productVersion") return "15.5\n";
-        if (option == "-buildVersion") return "24F74\n";
+        const SystemVersion& v = system_version();
+        const std::string name = std::string(v.name) + "\n", version = std::string(v.version) + "\n", build = std::string(v.build) + "\n";
+        if (option.empty()) return "ProductName:\t\t" + name + "ProductVersion:\t\t" + version + "BuildVersion:\t\t" + build;
+        if (option == "-productName") return name;
+        if (option == "-productVersion") return version;
+        if (option == "-buildVersion") return build;
         return std::nullopt;
     }
     if (tool == "arch" && options.empty()) return x86::active() ? "i386\n" : "arm64\n";
@@ -4100,34 +4101,30 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     });
     // The size malloc would really give: a multiple of 16, as bionic's allocator and Apple's small sizes have it.
     reg(sys, "_malloc_good_size", +[](size_t n) -> size_t { return n == 0 ? 16 : (n + 15) & ~size_t{15}; });
+    // The elements stay where they are until their order is known: the program's own comparison is asked about the program's own
+    // memory. A 32-bit one cannot read any other, and up to 0.7.1 it was shown a copy of the runtime's.
+    static constexpr auto sort_in_program = [](void* base, size_t count, size_t width, const auto& compare) {
+        auto* const bytes = static_cast<uint8_t*>(base);
+        std::vector<size_t> at(count);
+        for (size_t i = 0; i < count; ++i) at[i] = i;
+        std::stable_sort(at.begin(), at.end(), [&](size_t a, size_t b) { return compare(bytes + a * width, bytes + b * width) < 0; });
+        const std::vector<uint8_t> from(bytes, bytes + count * width);
+        for (size_t i = 0; i < count; ++i) std::memcpy(bytes + i * width, from.data() + at[i] * width, width);
+    };
     // mergesort(base, count, size, compare): the stable one of BSD's sorts.
     reg(sys, "_mergesort", +[](void* base, size_t count, size_t width, int (*compare)(const void*, const void*)) -> int {
         if (!base || width == 0 || !compare) {
             set_err(22);  // EINVAL
             return -1;
         }
-        auto* const bytes = static_cast<uint8_t*>(base);
-        const std::vector<uint8_t> from(bytes, bytes + count * width);
-        std::vector<size_t> at(count);
-        for (size_t i = 0; i < count; ++i) at[i] = i;
-        std::stable_sort(at.begin(), at.end(), [&](size_t a, size_t b) {
-            return compare(from.data() + a * width, from.data() + b * width) < 0;
-        });
-        for (size_t i = 0; i < count; ++i) std::memcpy(bytes + i * width, from.data() + at[i] * width, width);
+        sort_in_program(base, count, width, [&](const void* a, const void* b) { return compare(a, b); });
         return 0;
     });
     // qsort_b / bsearch_b: the comparison is a block (its function at +16 takes the block first).
     reg(sys, "_qsort_b", +[](void* base, size_t count, size_t width, void* block) {
         if (!base || width == 0 || !block || count < 2) return;
         const auto compare = x86::callable(*reinterpret_cast<int (**)(void*, const void*, const void*)>(static_cast<uint8_t*>(block) + 16));
-        auto* const bytes = static_cast<uint8_t*>(base);
-        const std::vector<uint8_t> from(bytes, bytes + count * width);
-        std::vector<size_t> at(count);
-        for (size_t i = 0; i < count; ++i) at[i] = i;
-        std::stable_sort(at.begin(), at.end(), [&](size_t a, size_t b) {
-            return compare(block, from.data() + a * width, from.data() + b * width) < 0;
-        });
-        for (size_t i = 0; i < count; ++i) std::memcpy(bytes + i * width, from.data() + at[i] * width, width);
+        sort_in_program(base, count, width, [&](const void* a, const void* b) { return compare(block, a, b); });
     });
     reg(sys, "_bsearch_b", +[](const void* key, const void* base, size_t count, size_t width, void* block) -> const void* {
         if (!base || !block) return nullptr;

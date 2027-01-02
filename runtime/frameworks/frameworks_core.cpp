@@ -52,6 +52,7 @@
 #include "../core/thread_annotations.hpp"
 #include "../darwin/cold_memory.hpp"
 #include "../darwin/darwin_abi.hpp"
+#include "../darwin/system_version.hpp"
 #include "../darwin/darwin_libsystem_ext.hpp"
 #include "../darwin/darwin_sync.hpp"
 #include "../darwin/freed_memory.hpp"
@@ -567,6 +568,8 @@ struct TrackingAreaObj : objc::ObjcObject {
 // lies under the mouse. After ui_tracks_reset() the next event tells anew where the mouse is.
 void ui_track_mouse(const std::vector<void*>& views, const NSEventObj* e);
 void ui_tracks_reset();
+void* ui_window_of(const void* v);
+void* ui_content_of(const void* window);
 
 // Key code of a keyDown / keyUp that carries text from the Android keyboard which no key of a US keyboard types (no key of
 // a Mac keyboard: kVK 0x34 is unassigned): -characters is the text, the engine sees a printable character of an unknown key.
@@ -1117,6 +1120,27 @@ void* view_for_mouse(void* content, const char* sel, const std::vector<void*>& u
     return nullptr;
 }
 
+void* event_window(void* fallback);
+bool window_is_shown(void* w);
+
+// The view the mouse is over: the content view a window was given last (g_event_view), unless that window is not on screen and
+// the key window is. SDL 2 makes a second window with a view of its own to try OpenGL in, and closes it: Civilization V showed
+// its menu in the first one and got no click, the closed one's view had them all.
+void* mouse_content_view() {
+    void* const last = g_event_view.load(std::memory_order_acquire);
+    void* const key = event_window(nullptr);
+    if (!key || !window_is_shown(key)) return last;
+    void* const of = last ? ui_window_of(last) : nullptr;
+    if (last && (!of || of == key || window_is_shown(of))) return last;
+    void* const content = ui_content_of(key);
+    if (!content) return last;
+    void* before = last;
+    if (g_event_view.compare_exchange_strong(before, content, std::memory_order_acq_rel)) {
+        MLR_LOGI(kInputTag, "Mouse events go to the view %p of the key window %p: the window %p of the view %p is not on screen", content, key, of, last);
+    }
+    return content;
+}
+
 // -[NSApplication sendEvent:]: what AppKit's window would do with it. Mouse events go to the view under the pointer (as a
 // rule the content view, which fills the window), key events and flagsChanged: to the first responder; each then along the
 // responder chain to the first object that implements the event's method.
@@ -1144,7 +1168,7 @@ void nsapp_sendEvent(objc::ObjcObject*, objc::SEL, void* ev) {
     void* target = nullptr;
     if (key && sel) target = responder_for(g_first_responder.load(std::memory_order_acquire), sel);
     if (!key && sel) {
-        void* content = g_event_view.load(std::memory_order_acquire);
+        void* content = mouse_content_view();
         const std::vector<void*> under = ui_views_at(content, e->x, e->y);
         ui_track_mouse(under, e);
         target = view_for_mouse(content, sel, under);
@@ -2410,11 +2434,12 @@ struct NSOperatingSystemVersion {
     int64_t patchVersion;
 };
 NSOperatingSystemVersion nspi_operatingSystemVersion(objc::ObjcObject*, objc::SEL) {
-    return {15, 5, 0};
+    const darwin::SystemVersion& v = darwin::system_version();
+    return {v.major, v.minor, v.patch};
 }
 void* nspi_operatingSystemVersionString(objc::ObjcObject*, objc::SEL) {
     // The macOS version the game is told, with the phone's real Android release after it.
-    static const std::string s_text = "Version 15.5 (Machlator Android " +
+    static const std::string s_text = "Version " + std::string(darwin::system_version().version) + " (Machlator Android " +
                                       (device::info().android_release.empty() ? std::string("?")
                                                                               : device::info().android_release) + ")";
     return stored_text(s_text);
@@ -3026,11 +3051,8 @@ void* nsbundle_bundlePath(objc::ObjcObject*, objc::SEL) {
 }
 
 // --- CoreGraphics Display Shims ---
-uint32_t cg_main_display_id() {
-    return 1;
-}
 uint32_t cg_get_active_display_list(uint32_t max_displays, uint32_t* displays, uint32_t* count) {
-    if (displays && max_displays >= 1) displays[0] = 1;
+    if (displays && max_displays >= 1) displays[0] = main_display();
     if (count) *count = 1;
     return 0;
 }
@@ -3110,13 +3132,13 @@ void cg_get_last_mouse_delta(int32_t* dx, int32_t* dy) {
 // which display holds its window's corner (0x10831b96c, maxDisplays 8) before sizing the window.
 int cg_get_displays_with_point(NSPoint p, uint32_t max_displays, uint32_t* displays, uint32_t* count) {
     const bool in = p.x >= 0.0 && p.y >= 0.0 && p.x < view_w() && p.y < view_h();
-    if (displays && in && max_displays >= 1) displays[0] = 1;
+    if (displays && in && max_displays >= 1) displays[0] = main_display();
     if (count) *count = in ? 1u : 0u;
     return 0;
 }
 int cg_get_displays_with_rect(NSRect r, uint32_t max_displays, uint32_t* displays, uint32_t* count) {
     const bool in = r.w > 0.0 && r.h > 0.0 && r.x < view_w() && r.y < view_h() && r.x + r.w > 0.0 && r.y + r.h > 0.0;
-    if (displays && in && max_displays >= 1) displays[0] = 1;
+    if (displays && in && max_displays >= 1) displays[0] = main_display();
     if (count) *count = in ? 1u : 0u;
     return 0;
 }
@@ -4417,6 +4439,13 @@ void append_utf8(std::string& out, uint32_t cp) {
 
 }  // namespace
 
+// 1 is the built-in display of a Mac with an arm64 processor. On the Macs of Intel programs it was a large number, and
+// those programs may use small ones for themselves: BioShock Infinite takes 1 for "no display before this one".
+uint32_t main_display() {
+    constexpr uint32_t kOfIntelMacs = 0x4280BC0;
+    return x86::intel() ? kOfIntelMacs : 1;
+}
+
 // --- CoreFoundation object helpers (frameworks_core.hpp) ---------------------------------------------------------
 std::u16string utf8_to_utf16(std::string_view s) {
     static constexpr uint32_t kMinOfLength[5] = {0, 0, 0x80, 0x800, 0x10000};  // overlong forms are invalid
@@ -5714,8 +5743,8 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
             static void* const s_desc = [] {
                 auto* d = static_cast<CFDictObj*>(nsdict_cls_dict(g_cls_nsdict, nullptr));
                 auto* num = static_cast<CFNumberObj*>(objc::alloc_object(g_cls_nsnumber, sizeof(CFNumberObj)));
-                num->i64 = 1;
-                num->f64 = 1.0;
+                num->i64 = main_display();
+                num->f64 = main_display();
                 d->kv["NSScreenNumber"] = num;
                 return d;
             }();
@@ -8486,7 +8515,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     auto reg_cg = [&](const char* name, auto ptr) {
         resolver.register_host_library_symbol("CoreGraphics", name, ::machlator::x86::host_fn(ptr));
     };
-    reg_cg("_CGMainDisplayID", &cg_main_display_id);
+    reg_cg("_CGMainDisplayID", &main_display);
     reg_cg("_CGGetActiveDisplayList", &cg_get_active_display_list);
     reg_cg("_CGDisplayBounds", &cg_display_bounds);
     reg_cg("_CGDisplayPixelsWide", &cg_display_pixels_wide);

@@ -321,8 +321,8 @@ std::string remap_darwin_path(const char* path);
 // to. Android's and some Linux hosts' "/" is a small read-only image with 0 bytes free; then the answer is the volume
 // of the user's folder. 0, or -1 with errno. Every free space question of a game goes through it.
 int host_volume_stat(const std::string& host_path, struct ::statvfs* out);
-// The standard /System/Library/CoreServices/SystemVersion.plist (macOS 15.5, the version the rest of the runtime
-// reports). The runtime has no /System: remap_darwin_path serves this text as a file under the user data dir.
+// The standard /System/Library/CoreServices/SystemVersion.plist of the version the rest of the runtime reports
+// (system_version.hpp). The runtime has no /System: remap_darwin_path serves this text as a file under the user data dir.
 const char* system_version_plist();
 // A shim is about to write or make this host path past the darwin_* file calls: the table of the game's folder
 // (darwin_errno_fs.cpp) must not answer for it from before. `names`: the path itself goes away or moves.
@@ -339,6 +339,9 @@ void add_game_path_alias(const std::string& macos_dir);
 // A folder the game works out from another one and that is somewhere else here: `folder` and all in it are at `host_folder`,
 // for paths with ".." in them too. Told at start; logged once.
 void add_moved_folder(const std::string& folder, const std::string& host_folder);
+// A folder outside the home folder that the game is told of and that is inside it on a Mac (Steam's): a path the game has
+// put behind a folder of its own, because it did not know its beginning, leads there. Told at start; logged once.
+void add_told_folder(const std::string& host_folder);
 // Serves host_path (a file the runtime wrote into its own data folder) for every game path that ends with suffix
 // (ASCII case-insensitive), so a game file can be changed without touching the read-only game folder. Logged once per
 // suffix when first served.

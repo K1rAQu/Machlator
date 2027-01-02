@@ -333,6 +333,7 @@ vk::VkContext* g_vk = nullptr;
 #include "metal_runtime_counters.inl"
 
 // Render passes and the render command encoder: metal_runtime_rec_render_encoder.inl
+#include "metal_runtime_rec_stencil_beside.inl"
 #include "metal_runtime_rec_render_encoder.inl"
 
 // Occlusion results the draws write themselves (a switch): metal_runtime_rec_vis_mark.inl

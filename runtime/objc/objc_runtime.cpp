@@ -90,6 +90,8 @@ constexpr uint32_t kHdrOwed = 2;     // autorelease_owed: its creating pool hold
 constexpr uint32_t kHdrVouched = 4;  // vouch_unkept: that pool may release it
 constexpr uint32_t kHdrFactory = 8;  // mark_factory_ref: one of its references belongs to nobody
 constexpr uint32_t kHdrWeak = 16;    // a __weak variable pointed at it once: g_weak_table may have an entry
+constexpr uint32_t kHdrTransient = 32;  // autorelease_transient: its entries in a pool may go before the pool closes ...
+constexpr uint32_t kHdrSpent = 64;      // ... from here on (mark_spent)
 
 std::mutex g_objc_mtx;  // classes, selectors, method tables, associated objects
 std::unordered_map<std::string, ObjcClass*, SelNameHash, std::equal_to<>> g_classes;
@@ -1693,6 +1695,18 @@ std::atomic<uint64_t> g_ar_added{0}, g_ar_released{0}, g_ar_no_pool{0}, g_ar_pus
 // would release it; everything else behaves as before.
 constexpr uintptr_t kOwedEntry = 1;  // low bit of a PoolTls::objs entry (objects are 16-byte aligned)
 
+// --- Objects whose use ends before their pool does (autorelease_transient, mark_spent; 0.7.3) ---
+// An encoder is handed out at +0, and a thread whose outermost pool lives as long as the thread, or that has none, keeps every
+// one it ever made: on a Mac as here. Unreal's RHI threads, Path of Exile's upload threads. But nobody may use an encoder after
+// its command buffer was committed, so the pool's reference is good for nothing once the GPU has finished that one.
+// An entry for such an object is marked. When more than kSweepFrom entries wait in the innermost pool of a thread that makes
+// one more, the marked ones whose object is spent are released and taken out. A pool that closes now and then never gets
+// there. What a program retained it keeps; what belongs to any other pool, or is of any other kind, is not looked at.
+constexpr uintptr_t kTransientEntry = 2;
+constexpr size_t kSweepFrom = 1024;
+std::atomic<bool> g_spent_leave{true};
+std::atomic<uint64_t> g_spent_released{0}, g_spent_sweeps{0};
+
 // Who autoreleases objects of classes that are not pool-managed (a counted no-op that leaves the reference for good):
 // the return addresses the calls came from, for the "ObjC objects" log line. The Long Dark showed 140-170 such calls a
 // frame on NSString (log 0.3.60 153211) and nothing said from where. One slot per return address, found by a short
@@ -1754,8 +1768,10 @@ struct PoolTls {
     static constexpr size_t kNoMark = ~size_t{0};
     static constexpr uint32_t kFreePoolObjs = 16;  // deeper than the game's pool nesting on any one thread
     std::vector<ObjcObject*> objs;  // autoreleased objects, oldest first
+    std::vector<size_t> marks;      // objs.size() where each open pool of the program begins, outermost first
     uint32_t depth = 0;             // pools open on this thread
-    bool warned = false;
+    size_t sweep_at = kSweepFrom;   // entries of the innermost pool at which sweep_spent looks through them
+    size_t tell_at = 4096;          // objs.size() at which the log says what waits here (tell_growth), four times that the next time
     bool owns_stats = false;  // this thread attached a ThreadStats block: hand it back at thread exit
     size_t checkpoint_mark = kNoMark;  // objs.size() at the previous autorelease checkpoint hit (kNoMark = none yet)
     // The runtime's own frame pool on this thread (set_frame_pools): its mark (kNoMark = none open), the pool depth
@@ -1772,6 +1788,40 @@ struct PoolTls {
     uint32_t n_free_pool_objs = 0;
     ObjcObject* free_pool_objs[kFreePoolObjs] = {};
 
+    void put(ObjcObject* entry) {
+        objs.push_back(entry);
+        if (objs.size() >= tell_at) [[unlikely]] tell_growth();
+    }
+    // A host object at +0; `hdr` is its header.
+    void put_host(ObjcObject* obj, const HostObjHeader* hdr) {
+        const bool transient = hdr->flags.load(std::memory_order_relaxed) & kHdrTransient;
+        put(transient ? reinterpret_cast<ObjcObject*>(reinterpret_cast<uintptr_t>(obj) | kTransientEntry) : obj);
+    }
+    void tell_growth();
+    void sweep_spent();
+
+    // Before the program is given the token of a pool, and when it gives one back.
+    void pool_opened() {
+        while (!marks.empty() && marks.back() > objs.size()) marks.pop_back();  // never closed, but one around it was
+        marks.push_back(objs.size());
+    }
+    void pool_closed(size_t mark) {
+        while (!marks.empty() && marks.back() > mark) marks.pop_back();  // inner ones, closed with it
+        if (!marks.empty() && marks.back() == mark) marks.pop_back();
+    }
+    // After a pool was emptied: what made sweep_spent wait for longer may be gone. Never up, or pools that open and close
+    // inside one that gathers would put its turn off for ever.
+    void pool_emptied() {
+        if (sweep_at > kSweepFrom) sweep_at = std::min(sweep_at, std::max(kSweepFrom, 2 * (objs.size() - innermost())));
+    }
+    // First entry of the innermost pool, the runtime's own marks included: what lies below belongs to somebody else.
+    size_t innermost() const {
+        size_t from = marks.empty() ? 0 : marks.back();
+        if (frame_mark != kNoMark) from = std::max(from, frame_mark);
+        if (checkpoint_mark != kNoMark) from = std::max(from, checkpoint_mark);
+        return std::min(from, objs.size());
+    }
+
     void drain_to(size_t mark) {
         // Releasing may autorelease more objects or open and close pools: always take the newest entry.
         const bool shared_counter = legacy();
@@ -1783,6 +1833,7 @@ struct PoolTls {
                 owed_pool_closed(reinterpret_cast<ObjcObject*>(reinterpret_cast<uintptr_t>(o) & ~kOwedEntry));
                 continue;
             }
+            o = reinterpret_cast<ObjcObject*>(reinterpret_cast<uintptr_t>(o) & ~kTransientEntry);
             if (shared_counter) {
                 g_ar_released.fetch_add(1, std::memory_order_relaxed);
             } else {
@@ -1811,6 +1862,63 @@ struct PoolTls {
         if (owns_stats) detach_thread_stats();
     }
 };
+
+void PoolTls::sweep_spent() {
+    const size_t from = innermost();
+    std::vector<ObjcObject*> go;
+    size_t to = from;
+    for (size_t i = from; i < objs.size(); ++i) {
+        ObjcObject* const entry = objs[i];
+        if (const auto u = reinterpret_cast<uintptr_t>(entry); u & kTransientEntry) {
+            auto* const o = reinterpret_cast<ObjcObject*>(u & ~kTransientEntry);
+            const HostObjHeader* const hdr = header_of(o);
+            if (hdr->magic == kHostObjMagic && (hdr->flags.load(std::memory_order_acquire) & kHdrSpent)) {
+                go.push_back(o);
+                continue;
+            }
+        }
+        objs[to++] = entry;
+    }
+    objs.resize(to);
+    sweep_at = std::max(kSweepFrom, 2 * (to - from));
+    g_spent_sweeps.fetch_add(1, std::memory_order_relaxed);
+    g_spent_released.fetch_add(go.size(), std::memory_order_relaxed);
+    if (legacy()) g_ar_released.fetch_add(go.size(), std::memory_order_relaxed);
+    else stat_add(kStArReleased, go.size());
+    for (ObjcObject* o : go) release_object(o);  // last: what goes with it may use the pool
+}
+
+// This thread's pools hold more and more: who and what, for the log. The latest entries only, which are most likely alive.
+void PoolTls::tell_growth() {
+    tell_at = std::max(tell_at, objs.size()) * 4;
+    constexpr size_t kLatest = 512;
+    const size_t from = objs.size() > kLatest ? objs.size() - kLatest : 0;
+    std::vector<std::pair<const char*, size_t>> by;
+    for (size_t i = from; i < objs.size(); ++i) {
+        ObjcObject* const o = reinterpret_cast<ObjcObject*>(reinterpret_cast<uintptr_t>(objs[i]) & ~(kOwedEntry | kTransientEntry));
+        const char* name = "the program's own";
+        if (!game_obj(o) && !counts_itself(o) && header_of(o)->magic == kHostObjMagic && header_of(o)->cls && header_of(o)->cls->name) {
+            name = header_of(o)->cls->name;
+        }
+        const auto it = std::find_if(by.begin(), by.end(), [&](const auto& b) { return std::strcmp(b.first, name) == 0; });
+        if (it != by.end()) ++it->second;
+        else by.emplace_back(name, 1);
+    }
+    std::sort(by.begin(), by.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    std::string classes;
+    for (size_t i = 0; i < by.size() && i < 4; ++i) {
+        classes += (i ? ", " : "") + std::string(by[i].first) + " " + std::to_string(by[i].second);
+    }
+    const ThreadLabel thread;
+    if (depth == 0) {
+        MLR_LOGW(kTag, "Autorelease: %zu objects wait on thread %s, which has no pool: they stay until it ends (of the latest %zu: %s)",
+                 objs.size(), thread.text, objs.size() - from, classes.c_str());
+    } else {
+        MLR_LOGW(kTag, "Autorelease: %zu objects wait on thread %s in %u pool(s), %zu of them in the innermost (of the latest %zu: %s)",
+                 objs.size(), thread.text, depth, objs.size() - innermost(), objs.size() - from, classes.c_str());
+    }
+}
+
 // The end of the thread's PoolTls. The game's pthread-key destructors run after the destructors of thread_local objects
 // and may autorelease too: while the PoolTls was such an object itself, they wrote into its freed vector. They get a new
 // one, which ends with a key of our own (its destructor is called again as long as somebody makes one, up to the
@@ -1918,6 +2026,7 @@ void* autorelease_pool_push() {
     PoolTls& t = pool_tls();
     if (t.rv_handoff) t.flush_handoff();  // it belongs to the pool around this one
     ++t.depth;
+    t.pool_opened();
     count_event(kStArPushes, g_ar_pushes);
     // Token = number of objects below this pool + 1 (never null). Popping an outer pool also pops the inner ones.
     return reinterpret_cast<void*>(static_cast<uintptr_t>(t.objs.size()) + 1);
@@ -1969,6 +2078,7 @@ void autorelease_pool_pop(void* token) {
     if (t.rv_handoff) t.flush_handoff();  // never on a correct handshake; the pool then still releases the object
     const size_t mark = static_cast<size_t>(reinterpret_cast<uintptr_t>(token) - 1);
     if (t.depth) --t.depth;
+    t.pool_closed(mark);
     // A pool of the game below the frame pool was closed (pools close in order: with the frame pool innermost, the
     // depth falls under it): the frame pool's objects go with it.
     if (t.frame_mark != PoolTls::kNoMark && t.depth < t.frame_depth) {
@@ -1978,6 +2088,7 @@ void autorelease_pool_pop(void* token) {
     }
     if (mark <= t.objs.size()) t.drain_to(mark);
     if (t.frame_pending) frame_pool_renew(t);
+    t.pool_emptied();
 }
 
 std::atomic<uintptr_t> g_autorelease_checkpoint_ra{0};
@@ -2044,7 +2155,7 @@ void note_no_pool(ObjcObject* obj) {
 // An object that counts for itself: the pool sends it -release (release_object).
 ObjcObject* autorelease_own_count(ObjcObject* obj) {
     PoolTls& t = pool_tls();
-    t.objs.push_back(obj);
+    t.put(obj);
     count_event(kStArAdded, g_ar_added);
     if (t.depth == 0) note_no_pool(obj);
     return obj;
@@ -2056,7 +2167,7 @@ ObjcObject* autorelease_from(ObjcObject* obj, const void* ra) {
     if (game_obj(obj)) {
         if (!autorelease_enabled()) return obj;
         PoolTls& t = pool_tls();
-        t.objs.push_back(obj);
+        t.put(obj);
         count_event(kStArAdded, g_ar_added);
         if (t.depth == 0) note_no_pool(obj);
         return obj;
@@ -2064,7 +2175,7 @@ ObjcObject* autorelease_from(ObjcObject* obj, const void* ra) {
     auto* hdr = reinterpret_cast<HostObjHeader*>(reinterpret_cast<uint8_t*>(obj) - sizeof(HostObjHeader));
     if (hdr->magic != kHostObjMagic) {
         if (hdr->magic == kFreedObjMagic) [[unlikely]] log_freed_use(hdr, obj, "autoreleased", ra);
-        else if (is_malloc_block(obj) && autorelease_enabled()) pool_tls().objs.push_back(obj);
+        else if (is_malloc_block(obj) && autorelease_enabled()) pool_tls().put(obj);
         return obj;  // else a constant / static object: nothing to release
     }
     ObjcClass* cls = hdr->cls;
@@ -2084,21 +2195,33 @@ ObjcObject* autorelease_from(ObjcObject* obj, const void* ra) {
         return obj;
     }
     PoolTls& t = pool_tls();
-    t.objs.push_back(obj);
+    t.put_host(obj, hdr);
     count_event(kStArAdded, g_ar_added);
-    if (t.depth == 0) {
-        // No pool on this thread: the object lives until the thread exits, as with objc4 (which logs "autoreleased
-        // with no pool in place - just leaking"). Named once per thread so that a busy pool-less thread shows up.
-        note_no_pool(obj);
-        if (!t.warned && t.objs.size() >= 4096) {
-            t.warned = true;
-            MLR_LOGW(kTag, "Autorelease: this thread has released no pool for %zu autoreleased objects (latest "
-                     "class %s): they stay alive until the thread exits", t.objs.size(), cls->name ? cls->name : "?");
-        }
-    }
+    // No pool on this thread: the object lives until the thread exits, as with objc4 (which logs "autoreleased with no pool in
+    // place - just leaking").
+    if (t.depth == 0) note_no_pool(obj);
     return obj;
 }
 }  // namespace
+
+ObjcObject* autorelease_transient(ObjcObject* obj) {
+    if (!is_valid_heap_objc_ptr(obj)) return obj;
+    HostObjHeader* const hdr = header_of(obj);
+    if (!g_spent_leave.load(std::memory_order_relaxed) || hdr->magic != kHostObjMagic) return autorelease_object(obj);
+    hdr->flags.fetch_or(kHdrTransient, std::memory_order_relaxed);
+    autorelease_object(obj);
+    PoolTls& t = pool_tls();
+    if (t.objs.size() >= t.sweep_at && t.objs.size() - t.innermost() >= t.sweep_at) t.sweep_spent();
+    return obj;
+}
+void mark_spent(ObjcObject* obj) {
+    if (!is_valid_heap_objc_ptr(obj)) return;
+    HostObjHeader* const hdr = header_of(obj);
+    // Nobody else has it: it goes with the caller's reference.
+    if (hdr->magic != kHostObjMagic || hdr->refcount.load(std::memory_order_relaxed) < 2) return;
+    hdr->flags.fetch_or(kHdrSpent, std::memory_order_release);
+}
+void set_spent_leave_pools(bool on) { g_spent_leave.store(on, std::memory_order_relaxed); }
 
 namespace {
 // true: the thread's innermost pool took an entry for the (host) object. false: nothing changed (no pool open, the
@@ -2111,7 +2234,7 @@ bool owe_to_pool(ObjcObject* obj, HostObjHeader* hdr) {
         return false;
     }
     if (hdr->flags.fetch_or(kHdrOwed, std::memory_order_acq_rel) & kHdrOwed) return false;
-    t.objs.push_back(reinterpret_cast<ObjcObject*>(reinterpret_cast<uintptr_t>(obj) | kOwedEntry));
+    t.put(reinterpret_cast<ObjcObject*>(reinterpret_cast<uintptr_t>(obj) | kOwedEntry));
     stat_add(kStOwedMade);
     return true;
 }
@@ -2124,7 +2247,7 @@ ObjcObject* autorelease_made(ObjcObject* obj) {
         return autorelease_object(obj);
     }
     PoolTls& t = pool_tls();
-    t.objs.push_back(obj);
+    t.put_host(obj, header_of(obj));
     count_event(kStArAdded, g_ar_added);
     if (t.depth == 0) note_no_pool(obj);
     return obj;
@@ -2146,7 +2269,7 @@ ObjcObject* retain_autorelease(ObjcObject* obj, const void* ra) {
         !legacy() && autorelease_enabled()) {
         PoolTls& t = pool_tls();
         if (t.depth != 0) {
-            t.objs.push_back(obj);
+            t.put(obj);
             count_event(kStArAdded, g_ar_added);
             return obj;
         }
@@ -2444,6 +2567,10 @@ void log_object_stats(double secs, uint64_t frames) {
                  static_cast<unsigned long long>(g_fp_released.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_fp_waits.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_fp_lost.load(std::memory_order_relaxed)));
+    }
+    if (const uint64_t spent = g_spent_released.load(std::memory_order_relaxed)) {
+        MLR_LOGI(kTag, "Encoders the GPU had finished, taken out of pools that do not close (whole run): %llu, in %llu looks",
+                 static_cast<unsigned long long>(spent), static_cast<unsigned long long>(g_spent_sweeps.load(std::memory_order_relaxed)));
     }
     s_added = added;
     s_released = released;

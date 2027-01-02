@@ -37,6 +37,9 @@ void register_event_loop(auto& reg) {
     });
     reg(carbon, "_GetMainEventLoop", +[]() -> void* { return g_main_rl; });
     reg(carbon, "_GetCurrentEventLoop", +[]() -> void* { return current_run_loop(); });
+    // An event loop is its run loop here. Borderlands 2 puts the stream of its update check on the one of the main event loop;
+    // without an answer it was on none and "downloading updates" never ended (up to 0.7.4).
+    reg(carbon, "_GetCFRunLoopFromEventLoop", +[](void* loop) -> void* { return loop; });
     reg(carbon, "_InstallEventLoopTimer", &install_loop_timer);
     reg(carbon, "_RemoveEventLoopTimer", +[](void* timer) -> int32_t {
         if (!timer) return -50;
@@ -69,19 +72,19 @@ int16_t make_desc(uint32_t type, const void* data, long size, Desc* out) {
 void register_apple_events(auto& reg) {
     const char* const cs = "CoreServices";
     reg(cs, "_AECreateDesc", &make_desc);
-    reg(cs, "_AEDisposeDesc", +[](Desc* d) -> int16_t {
+    reg(cs, "_AEDisposeDesc", +[](Desc* d) -> int32_t {
         if (!d) return -50;
         delete d->bytes;
         *d = {kNullDesc, nullptr};
         return 0;
     });
     reg(cs, "_AEGetDescDataSize", +[](const Desc* d) -> long { return d && d->bytes ? static_cast<long>(d->bytes->size()) : 0; });
-    reg(cs, "_AEGetDescData", +[](const Desc* d, void* to, long room) -> int16_t {
+    reg(cs, "_AEGetDescData", +[](const Desc* d, void* to, long room) -> int32_t {
         if (!d || room < 0 || (room && !to)) return -50;
         if (d->bytes) std::memcpy(to, d->bytes->data(), std::min(d->bytes->size(), static_cast<size_t>(room)));
         return 0;
     });
-    reg(cs, "_AECoerceDesc", +[](const Desc* d, uint32_t type, Desc* out) -> int16_t {
+    reg(cs, "_AECoerceDesc", +[](const Desc* d, uint32_t type, Desc* out) -> int32_t {
         if (!d || !out) return -50;
         if (d->type != type) {
             *out = {kNullDesc, nullptr};
@@ -89,11 +92,11 @@ void register_apple_events(auto& reg) {
         }
         return make_desc(type, d->bytes ? d->bytes->data() : nullptr, d->bytes ? static_cast<long>(d->bytes->size()) : 0, out);
     });
-    reg(cs, "_AECreateAppleEvent", +[](uint32_t, uint32_t, const Desc*, int16_t, int32_t, Desc* out) -> int16_t {
+    reg(cs, "_AECreateAppleEvent", +[](uint32_t, uint32_t, const Desc*, int16_t, int32_t, Desc* out) -> int32_t {
         if (out) *out = {kNullDesc, nullptr};
         return kNoSuchProcess;
     });
-    reg(cs, "_AEPutParamPtr", +[](Desc*, uint32_t, uint32_t, const void*, long) -> int16_t { return kDescNotFound; });
+    reg(cs, "_AEPutParamPtr", +[](Desc*, uint32_t, uint32_t, const void*, long) -> int32_t { return kDescNotFound; });
 }
 
 // ---- encodings by their other names

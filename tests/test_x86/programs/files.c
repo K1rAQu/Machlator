@@ -59,6 +59,8 @@ short FSGetForkPosition(Number, int64_t*);
 short FSSetForkPosition(Number, unsigned short, int64_t);
 short FSFindFolder(short, uint32_t, uint8_t, FSRef*);
 short Gestalt(uint32_t, int32_t*);
+int GetNextProcess(uint32_t*);
+char* strstr(const char*, const char*);
 int getpid(void);
 char* getcwd(char*, size_t);
 
@@ -171,5 +173,16 @@ int main(void)
               FSFindFolder(-32763, '????', 1, &other) == -43, "the settings' folder");
     int32_t megabytes = 0;
     check(Gestalt('ramm', &megabytes) == 0 && megabytes > 256, "how much memory there is");
+    check(FSFindFolder(-32763, 'down', 1, &other) == 0 && FSRefMakePath(&other, text, sizeof text) == 0 && strstr(text, "/Downloads"),
+          "the downloads' folder");
+    int32_t processors = 0, kind = 0, features = 0;
+    check(Gestalt('cpus', &processors) == 0 && processors >= 1, "how many processors");
+#if defined(__x86_64__) || defined(__i386__)
+    check(Gestalt('cput', &kind) == 0 && kind == 'i5iv' && Gestalt('x86f', &features) == 0 && (features >> 26 & 1), "and which");
+#else
+    check(Gestalt('cput', &kind) == -5551 && Gestalt('x86f', &features) == -5551, "which is no Intel one");
+#endif
+    uint32_t one[2] = {0, 0};
+    check(GetNextProcess(one) == 0 && one[1] == 2 && GetNextProcess(one) == -600, "the list of processes has an end");
     return finish();
 }

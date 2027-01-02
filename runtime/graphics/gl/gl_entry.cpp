@@ -32,6 +32,7 @@
 #include "gl_answers.hpp"
 #include "gl_api.hpp"
 #include "gl_frame_shot.hpp"
+#include "gl_queries.hpp"
 #include "gl_surface_texture.hpp"
 #include "gl_host.hpp"
 #include "gl_shader_source.hpp"
@@ -263,6 +264,9 @@ void init_egl() {
     load_gl(e.ScissorIndexed, "glScissorIndexed");
     load_gl(e.ClearBufferfv, "glClearBufferfv");
     load_gl(e.BindBuffer, "glBindBuffer");
+    load_gl(e.GenVertexArrays, "glGenVertexArrays");
+    load_gl(e.DeleteVertexArrays, "glDeleteVertexArrays");
+    load_gl(e.BindVertexArray, "glBindVertexArray");
     load_gl(e.PixelStorei, "glPixelStorei");
     load_gl(e.ReadPixels, "glReadPixels");
     load_gl(e.DrawBuffer, "glDrawBuffer");
@@ -421,7 +425,14 @@ std::string mac_source(GLsizei count, const char* const* strings, const GLint* l
         MLR_LOGI(kTag, "The game's GLSL has arrays of arrays, which Apple's compiler takes without being asked: "
                  "GL_ARB_arrays_of_arrays is enabled for such sources (logged once)");
     }
-    return nested.empty() ? changed : nested;
+    if (!nested.empty()) changed = std::move(nested);
+    std::string bare = per_vertex_left_out(changed.empty() ? std::string_view(whole) : std::string_view(changed));
+    static std::atomic<bool> s_bare_told{false};
+    if (!bare.empty() && !s_bare_told.exchange(true)) {
+        MLR_LOGI(kTag, "The game's GLSL declares gl_PerVertex again below version 150, which only Apple's compiler takes: "
+                 "the block is left out of such sources (logged once)");
+    }
+    return bare.empty() ? changed : bare;
 }
 
 // Also as glShaderSourceARB: its GLhandleARB is a pointer on macOS, the same register with the number in its low half.
@@ -491,6 +502,57 @@ void mac_glGetIntegerv(GLenum name, GLint* data) {
     }
     if (name == GL_DRAW_FRAMEBUFFER_BINDING || name == GL_READ_FRAMEBUFFER_BINDING) follow_framebuffer();
     if (const Egl* e = egl()) e->GetIntegerv(name, data);
+    if (name == GL_VERTEX_ARRAY_BINDING && data && *data) *data = static_cast<GLint>(array_named(static_cast<GLuint>(*data)));
+}
+
+// Vertex arrays of a context that two threads use (arrays_made).
+void mac_glGenVertexArrays(GLsizei n, GLuint* names) {
+    static const auto host = reinterpret_cast<void (*)(GLsizei, GLuint*)>(gl_proc("glGenVertexArrays"));
+    if (n > 0 && names) std::fill_n(names, n, 0u);  // the host makes none without a context
+    host(n, names);
+    arrays_made(n, names);
+}
+void mac_glBindVertexArray(GLuint name) {
+    static const auto host = reinterpret_cast<void (*)(GLuint)>(gl_proc("glBindVertexArray"));
+    host(array_bound(name));
+}
+void mac_glDeleteVertexArrays(GLsizei n, const GLuint* names) {
+    static const auto host = reinterpret_cast<void (*)(GLsizei, const GLuint*)>(gl_proc("glDeleteVertexArrays"));
+    if (n <= 0 || !names) return host(n, names);
+    for (GLsizei i = 0; i < n; ++i) {
+        if (const GLuint here = array_deleted(names[i])) host(1, &here);
+    }
+}
+unsigned char mac_glIsVertexArray(GLuint name) { return is_array(name) ? 1 : 0; }
+// Where textures lie is only a hint on macOS (GL_APPLE_client_storage, GL_APPLE_texture_range); here each one was an error of the
+// driver's, with a message: BioShock Infinite gives them with every texture.
+constexpr GLenum kClientStorageApple = 0x85B2, kStorageHintApple = 0x85BC;
+void mac_glTexParameteri(GLenum target, GLenum name, GLint value) {
+    static const auto host = reinterpret_cast<void (*)(GLenum, GLenum, GLint)>(gl_proc("glTexParameteri"));
+    if (name != kStorageHintApple) host(target, name, value);
+}
+void mac_glPixelStorei(GLenum name, GLint value) {
+    static const auto host = reinterpret_cast<void (*)(GLenum, GLint)>(gl_proc("glPixelStorei"));
+    if (name == kClientStorageApple) return;
+    host(name, value);
+    if (name == GL_UNPACK_ALIGNMENT || name == GL_PACK_ALIGNMENT) rows_aligned(name, value);
+}
+// A program that gives up a buffer's contents and asks for no waiting means Direct3D's "discard": new memory, while the GPU reads on
+// in the old. Mesa takes "no waiting" alone for an answer then and hands out the memory in use (tc_improve_map_buffer_flags), so the
+// next frame's vertices would come into this one. Without it the buffer gets new memory when it is in use, and nothing waits either.
+using MapRange = void* (*)(GLenum, intptr_t, intptr_t, GLbitfield);
+MapRange g_host_map_range = nullptr;
+void* mac_glMapBufferRange(GLenum target, intptr_t at, intptr_t size, GLbitfield access) {
+    constexpr GLbitfield kGivenUp = 0x0008, kNoWaiting = 0x0020;  // GL_MAP_INVALIDATE_BUFFER_BIT, GL_MAP_UNSYNCHRONIZED_BIT
+    return g_host_map_range(target, at, size, access & kGivenUp ? access & ~kNoWaiting : access);
+}
+// What a program is to call for the host's function of this name; null: not one of these.
+void* array_entry(std::string_view name) {
+    if (name == "glBindVertexArray") return reinterpret_cast<void*>(&mac_glBindVertexArray);
+    if (name == "glGenVertexArrays") return reinterpret_cast<void*>(&mac_glGenVertexArrays);
+    if (name == "glDeleteVertexArrays") return reinterpret_cast<void*>(&mac_glDeleteVertexArrays);
+    if (name == "glIsVertexArray") return reinterpret_cast<void*>(&mac_glIsVertexArray);
+    return nullptr;
 }
 
 // Framebuffer objects of a context that two threads use (follow_framebuffer). `kExt`: the function of the same name with EXT.
@@ -498,6 +560,7 @@ template <bool kExt>
 void mac_glBindFramebuffer(GLenum target, GLuint name) {
     static const auto host = reinterpret_cast<void (*)(GLenum, GLuint)>(gl_proc(kExt ? "glBindFramebufferEXT" : "glBindFramebuffer"));
     if (target != GL_FRAMEBUFFER) follow_framebuffer();
+    if (target != GL_READ_FRAMEBUFFER) target_changes();
     host(target, name);
     framebuffer_bound(target, name);
 }
@@ -534,6 +597,7 @@ void* binding_entry(std::string_view name, void* host) {
     if (name == "glClear") return Following<0, void(GLbitfield)>::take(host);
     if (name == "glCheckFramebufferStatus") return Following<1, GLenum(GLenum)>::take(host);
     if (name == "glCheckFramebufferStatusEXT") return Following<2, GLenum(GLenum)>::take(host);
+    if (void* const arrays = array_entry(name)) return arrays;
     return host;
 }
 
@@ -693,6 +757,7 @@ void* apple_function(std::string_view name) {
         const GlEntry* e = find_entry(s.host);
         void* fn = gl_proc(s.host);
         if (!e || !fn) return nullptr;
+        if (void* const arrays = array_entry(s.host)) fn = arrays;
         return x86::intel() ? x86::host_fn_noted(fn, kGlSignatures[e - kGlEntries].notation) : fn;
     }
     const auto as = [](auto* fn) { return reinterpret_cast<void*>(x86::host_fn(fn)); };
@@ -746,12 +811,19 @@ void* resolve_for_arm64(const GlEntry* entry, const std::string& lib_base) {
     if (name == "glGetObjectParameterivARB") return reinterpret_cast<void*>(&mac_glGetStatus<Asked::kEither>);
     if (name == "glDeleteTextures") return surface_texture_delete_entry(host);
     if (name == "glViewport") return reinterpret_cast<void*>(&mac_glViewport);
+    if (name == "glPixelStorei") return reinterpret_cast<void*>(&mac_glPixelStorei);
+    if (name == "glTexParameteri") return reinterpret_cast<void*>(&mac_glTexParameteri);
     if (name == "glBindFramebuffer") return reinterpret_cast<void*>(&mac_glBindFramebuffer<false>);
     if (name == "glBindFramebufferEXT") return reinterpret_cast<void*>(&mac_glBindFramebuffer<true>);
     if (name == "glDeleteFramebuffers") return reinterpret_cast<void*>(&mac_glDeleteFramebuffers<false>);
     if (name == "glDeleteFramebuffersEXT") return reinterpret_cast<void*>(&mac_glDeleteFramebuffers<true>);
+    if (name == "glMapBufferRange") {
+        g_host_map_range = reinterpret_cast<MapRange>(host);
+        host = reinterpret_cast<void*>(&mac_glMapBufferRange);
+    }
     host = frame_shot_entry(name, host);  // draws, clears and copies: one function more on their way
     host = answer_entry(name, host);      // and those a program waits at
+    host = query_entry(name, host);
     host = binding_entry(name, host);
     if (entry->bind == GlBind::kDirect) return host;
     std::lock_guard lock(g_resolve_mtx);

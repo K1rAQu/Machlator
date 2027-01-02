@@ -658,6 +658,12 @@ void ui_add_subview(void* parent, void* child, int64_t place, void* relative) {
     }
     ui_dirty();
 }
+// The view the program has given to `window`.
+void* ui_content_of(const void* window) {
+    std::lock_guard lock(g_ui_mtx);
+    const auto w = g_ui_windows.find(window);
+    return w != g_ui_windows.end() && w->second.content != w->second.default_view ? w->second.content : nullptr;
+}
 // The window a view is in: the one whose content view is it or above it.
 void* ui_window_of(const void* v) {
     std::lock_guard lock(g_ui_mtx);
@@ -4041,6 +4047,34 @@ void register_controls(loader::SymbolResolver& resolver) {
         M(un, "addNotificationRequest:withCompletionHandler:", +[](ObjcObject*, SEL, void*, void* done) {
             if (done) call_block<void>(done, static_cast<void*>(nullptr));
         });
+        // Their predecessor, in the same way: delivered to nobody.
+        ObjcClass* const old = cls_or_new("NSUserNotificationCenter", nsobj);
+        CM(old, "defaultUserNotificationCenter", +[](ObjcClass* c, SEL) -> void* {
+            static ObjcObject* const s_center = [c] {
+                ObjcObject* const o = objc::alloc_object(c, sizeof(ObjcObject));
+                objc::make_immortal(o);
+                return o;
+            }();
+            return s_center;
+        });
+        M(old, "delegate", +[](ObjcObject*, SEL) -> void* { return nullptr; });
+        for (const char* s : {"deliveredNotifications", "scheduledNotifications"}) {
+            M(old, s, +[](ObjcObject*, SEL) -> void* { return fw_msg(objc::lookup_class("NSArray"), "array"); });
+        }
+        M(old, "removeAllDeliveredNotifications", +[](ObjcObject*, SEL) {});
+        for (const char* s : {"setDelegate:", "deliverNotification:", "scheduleNotification:", "removeScheduledNotification:",
+                              "removeDeliveredNotification:", "setScheduledNotifications:"}) {
+            M(old, s, +[](ObjcObject*, SEL, void*) {});
+        }
+        ObjcClass* const note = cls_or_new("NSUserNotification", nsobj);
+        for (const char* s : {"title", "subtitle", "informativeText", "identifier", "userInfo", "soundName", "deliveryDate", "contentImage"}) {
+            M(note, s, +[](ObjcObject*, SEL) -> void* { return nullptr; });
+        }
+        for (const char* s : {"setTitle:", "setSubtitle:", "setInformativeText:", "setIdentifier:", "setUserInfo:", "setSoundName:", "setDeliveryDate:",
+                              "setContentImage:", "setActionButtonTitle:", "setOtherButtonTitle:"}) {
+            M(note, s, +[](ObjcObject*, SEL, void*) {});
+        }
+        M(note, "setHasActionButton:", +[](ObjcObject*, SEL, bool) {});
         for (const auto& [sym, text] : std::initializer_list<std::pair<const char*, const char*>>{
                  {"_UNNotificationDefaultActionIdentifier", "com.apple.UNNotificationDefaultActionIdentifier"},
                  {"_UNNotificationDismissActionIdentifier", "com.apple.UNNotificationDismissActionIdentifier"}}) {

@@ -81,10 +81,21 @@ void* cf_dict_create_mutable_copy(void*, long, const void* source) {
     d->kv = s->kv;
     return s->owns_values ? make_owning_dict(d) : d;  // takes a reference to each value
 }
-// A message box of the system (no window of the game needed): like NSAlert, its text goes to the log and the answer is
-// the default button. The last two arguments come on the stack in both ABIs.
+// A message box of the system (no window of the game needed): like NSAlert, shown when there is a choice; otherwise its text
+// goes to the log and the answer is the default button. The last two arguments come on the stack in both ABIs.
+int ask_alert_buttons(const std::string& title, const std::string& text, std::vector<std::string> buttons);
 int32_t cf_user_notification_display_alert(double, uint64_t flags, void*, void*, void*, void* header, void* message,
                                            void* button, void* alternate, void* other, uint64_t* response) {
+    if (alternate || other) {
+        std::vector<std::string> names = {button ? cf_string_utf8(button) : "OK"};
+        std::vector<uint64_t> answers = {0};  // kCFUserNotificationDefaultResponse, ...AlternateResponse, ...OtherResponse
+        if (alternate) names.push_back(cf_string_utf8(alternate)), answers.push_back(1);
+        if (other) names.push_back(cf_string_utf8(other)), answers.push_back(2);
+        if (const int chosen = ask_alert_buttons(cf_string_utf8(header), cf_string_utf8(message), names); chosen >= 0) {
+            if (response) *response = answers[static_cast<size_t>(chosen)];
+            return 0;
+        }
+    }
     MLR_LOGW(kTag, "CFUserNotificationDisplayAlert (flags 0x%llx, not shown on the phone): '%s' | '%s' | buttons: '%s' '%s' "
              "'%s' -> the first one", static_cast<unsigned long long>(flags), cf_string_utf8(header).c_str(),
              cf_string_utf8(message).c_str(), cf_string_utf8(button).c_str(), cf_string_utf8(alternate).c_str(),
@@ -2741,8 +2752,10 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         // for "not installed" and downloaded the 60 MB client again at every start.
         struct DiskBundleObj : ObjcObject {
             std::string path;      // the folder, no '/' at the end
-            std::string contents;  // path + "/Contents" (a Mac bundle), or path itself (a flat one, no Contents)
-            void* info;            // Info.plist (cf_info_dictionary), kept
+            std::string contents;   // path + "/Contents" (a Mac bundle), or where the program lies (a framework, a flat one)
+            std::string resources;  // contents + "/Resources", or contents itself (a flat one)
+            bool mac;               // the program is in contents + "/MacOS"
+            void* info;             // Info.plist (cf_info_dictionary), kept
         };
         static ObjcClass* s_disk_bundle = objc::register_class("MLRDiskBundle", b, sizeof(DiskBundleObj));
         static void* (*const disk_bundle)(std::string) = +[](std::string t) -> void* {
@@ -2756,9 +2769,23 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
             if (auto it = s_bundles.find(t); it != s_bundles.end()) return it->second;
             auto* o = static_cast<DiskBundleObj*>(objc::alloc_object(s_disk_bundle, sizeof(DiskBundleObj)));
             new (&o->path) std::string(t);
-            const bool mac = darwin_stat((t + "/Contents").c_str(), &st) == 0 && (st.st_mode & 0170000) == 0040000;
-            new (&o->contents) std::string(mac ? t + "/Contents" : t);
-            o->info = cf_info_dictionary(read_file_bytes(darwin::remap_darwin_path((o->contents + "/Info.plist").c_str())));
+            const auto folder = [&st](const std::string& p) { return darwin_stat(p.c_str(), &st) == 0 && (st.st_mode & 0170000) == 0040000; };
+            o->mac = folder(t + "/Contents");
+            // A framework: its program, and Resources with Info.plist beside it, at its top or in Versions/<one> (a copy without
+            // links has only the latter). Planetary Annihilation's Chromium looks for icudtl.dat there and ended without it.
+            std::string contents = o->mac ? t + "/Contents" : t;
+            for (const char* version : {"", "/Versions/Current", "/Versions/A"}) {
+                if (o->mac || !folder(t + version + "/Resources")) continue;
+                contents = t + version;
+                break;
+            }
+            const bool flat = !o->mac && !folder(contents + "/Resources");
+            new (&o->contents) std::string(contents);
+            new (&o->resources) std::string(flat ? contents : contents + "/Resources");
+            const auto info_at = [](const std::string& dir) { return read_file_bytes(darwin::remap_darwin_path((dir + "/Info.plist").c_str())); };
+            auto info = info_at(o->mac ? contents : o->resources);
+            if (info.empty() && !o->mac && !flat) info = info_at(contents);
+            o->info = cf_info_dictionary(info);
             const auto value = [o](const char* k) { return cf_info_string(o->info, k); };
             MLR_LOGI(kTag, "+[NSBundle bundleWithPath:'%s']: a bundle on the disk, Info.plist %zu keys "
                      "(CFBundleIdentifier '%s', CFBundleVersion '%s', CFBundleShortVersionString '%s'); its code is not loaded",
@@ -2803,14 +2830,12 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
         {
             ObjcClass* db = s_disk_bundle;
             M(db, "bundlePath", +[](DiskBundleObj* self, SEL) -> void* { return stored_text(self->path); });
-            M(db, "resourcePath", +[](DiskBundleObj* self, SEL) -> void* {
-                return stored_text(self->contents == self->path ? self->path : self->contents + "/Resources");
-            });
+            M(db, "resourcePath", +[](DiskBundleObj* self, SEL) -> void* { return stored_text(self->resources); });
             M(db, "builtInPlugInsPath", +[](DiskBundleObj* self, SEL) -> void* { return stored_text(self->contents + "/PlugIns"); });
             M(db, "executablePath", +[](DiskBundleObj* self, SEL) -> void* {
                 const std::string name = cf_info_string(self->info, "CFBundleExecutable");
                 if (name.empty()) return nullptr;
-                return stored_text(self->contents == self->path ? self->path + "/" + name : self->contents + "/MacOS/" + name);
+                return stored_text(self->contents + (self->mac ? "/MacOS/" : "/") + name);
             });
             M(db, "bundleIdentifier", +[](DiskBundleObj* self, SEL) -> void* {
                 const std::string id = cf_info_string(self->info, "CFBundleIdentifier");
@@ -2828,7 +2853,7 @@ void register_foundation_extras_impl(loader::SymbolResolver& resolver) {
                     std::string file = name ? cf_string_utf8(name) : std::string();
                     const std::string ext = type ? cf_string_utf8(type) : std::string();
                     if (!ext.empty()) file += (ext[0] == '.' ? "" : ".") + ext;
-                    std::string dir = self->contents == self->path ? self->path : self->contents + "/Resources";
+                    std::string dir = self->resources;
                     if (sub && !cf_string_utf8(sub).empty()) dir += "/" + cf_string_utf8(sub);
                     const std::string path = dir + "/" + file;
                     darwin::DarwinStat st{};

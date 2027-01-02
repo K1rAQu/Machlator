@@ -2294,6 +2294,9 @@ void register_foundation_more(loader::SymbolResolver& resolver) {
                 return true;
             });
         }
+        ACM(g_cls_nsurl, "bookmarkDataWithContentsOfURL:error:", +[](ObjcClass*, SEL, void* url, void** error) -> void* {  // an alias file's
+            return fw_msg(static_cast<void*>(g_cls_nsdata), "dataWithContentsOfURL:options:error:", url, uint64_t{0}, error);
+        });
         ACM(g_cls_nsurl, "URLByResolvingBookmarkData:options:relativeToURL:bookmarkDataIsStale:error:", MLR_READING_CONTAINERS(
             +[](ObjcClass*, SEL, CFDataObj* data, uint64_t, void*, bool* stale, void** error) -> void* {
                 if (stale) *stale = false;

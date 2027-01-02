@@ -67,8 +67,8 @@ bool g_on = false;        // start() went well
 uint32_t g_max = 0;       // the driver's maximum
 uint32_t g_first = 0;     // first of the game's sets that is folded: g_max - 1
 // Set with the first shader or layout that has more than g_max sets, and never cleared. Until then every call goes straight
-// through.
-std::atomic<bool> g_active{false};
+// through. Every recording thread reads it at every call: on a cache line of its own.
+alignas(64) std::atomic<bool> g_active{false};
 
 [[gnu::format(printf, 2, 3)]] void say(bool warning, const char* fmt, ...) {
     if (!g_log) return;
@@ -134,19 +134,26 @@ struct KeyHash {
 
 struct Copy {
     VkDescriptorSet set = VK_NULL_HANDLE;
+    Key key;                        // what it holds; stays while a recording has it
     std::atomic<uint32_t> refs{0};  // recordings of command buffers it is bound in: only reused at 0
-    uint64_t used = 0;              // g_tick of the last bind, under Merged::mtx
+    uint64_t used = 0;              // g_tick of the last recording that took it, under Shelf::mtx
 };
+
+// Copies by the hash of their key, so that threads that record at the same time seldom meet at one lock.
+struct alignas(64) Shelf {
+    std::mutex mtx;
+    std::unordered_map<Key, Copy*, KeyHash> live;  // under mtx
+    std::vector<Copy*> free;                       // under mtx
+    uint32_t next_pool = 8;                        // under mtx
+};
+constexpr uint32_t kShelves = 8;
 
 // One per content: pipeline layouts with the same upper sets share it, and with it the copies.
 struct Merged {
     VkDescriptorSetLayout layout = VK_NULL_HANDLE;
     std::vector<VkDescriptorPoolSize> sizes;  // for one set
     uint32_t inline_blocks = 0;
-    std::mutex mtx;
-    std::unordered_map<Key, Copy*, KeyHash> live;  // under mtx
-    std::vector<Copy*> free;                       // under mtx
-    uint32_t next_pool = 16;                       // under mtx
+    std::array<Shelf, kShelves> shelves;
 };
 
 // Of the layouts with at least g_max sets. One with exactly that many stays as the game made it: the driver takes it. It is
@@ -165,7 +172,9 @@ struct PipelineLayout {
     // Dynamic offsets go by binding number: (folded set, which of its offsets), in the order of the merged set.
     std::vector<std::pair<uint32_t, uint32_t>> offsets;
 };
-using LayoutPtr = std::shared_ptr<const PipelineLayout>;
+// Kept for the rest of the run (g_kept_layouts), as the driver's own is: a recording or a thread may still know one the game has
+// destroyed. A counted pointer here was one number all recording threads wrote to at every pipeline they bound.
+using LayoutPtr = const PipelineLayout*;
 
 // --- a command buffer being recorded ---
 
@@ -175,7 +184,7 @@ struct Bound {
 };
 
 struct Point {
-    LayoutPtr layout;  // of the bound pipeline, when it uses the driver's last set
+    LayoutPtr layout = nullptr;  // of the bound pipeline, when it uses the driver's last set
     std::array<Bound, kMaxFolded> bound;
     Merged* merged = nullptr;  // `copy` is one of its
     Copy* copy = nullptr;
@@ -188,6 +197,13 @@ struct Commands {
     std::atomic<uint64_t> pool{0};  // read for the buffers of all pools when one is reset
     std::array<Point, 2> point;  // graphics, compute
     std::vector<Copy*> used;
+    // Of those, by the hash of their key: found again without a lock, for the recording holds them until it is gone.
+    struct Recent {
+        const Merged* merged = nullptr;
+        Copy* copy = nullptr;
+    };
+    std::array<Recent, 64> recent;
+    uint64_t binds = 0;  // for the log, added to g_binds when the recording is gone
 };
 
 // --- tables ---
@@ -195,29 +211,123 @@ struct Commands {
 std::shared_mutex g_mtx;  // the five below
 std::unordered_map<uint64_t, std::shared_ptr<const SetLayout>> g_set_layouts;
 std::unordered_map<uint64_t, LayoutPtr> g_layouts;    // only those with g_max sets or more
+std::vector<std::unique_ptr<const PipelineLayout>> g_kept_layouts;  // all there have been
 std::unordered_map<uint64_t, LayoutPtr> g_pipelines;  // only those of such a layout
 std::unordered_map<uint64_t, VkShaderModule> g_folded_shaders;  // a module the driver takes as it is -> the same, folded
 std::unordered_map<std::string, std::unique_ptr<Merged>> g_merged;
 
+// Goes up, under g_mtx (exclusive), with every change of g_layouts and g_pipelines: what a thread has read there (Mine) is good as
+// long as it stands. Pipelines are made now and then, bound thousands of times a frame by several threads at once: the lock
+// alone, although shared, cost four threads over a microsecond a draw (run_set_fold_cost.py).
+alignas(64) std::atomic<uint64_t> g_tables{1};
+void tables_changed() { g_tables.fetch_add(1, std::memory_order_release); }
+
 // Every write to a descriptor set and every allocation gives the handle a new number: a copy of what it held is not used
 // again, nor is one of a freed set whose handle came back.
-std::shared_mutex g_gen_mtx;
-std::unordered_map<uint64_t, uint64_t> g_generations;
-uint64_t g_generation = 0;
+// Read at every bind and written at every update, by all recording threads: without a lock. A handle keeps its slot for good (the
+// driver gives freed ones out again, so there are as many as the game has had at once). When a table is half full the next,
+// four times as large, is put behind it; nothing moves, so a slot found once stays the handle's.
+class Generations {
+public:
+    // 0: a set that was never seen.
+    uint64_t of(uint64_t set) const {
+        const Slot* const s = find(set);
+        return s ? s->number.load(std::memory_order_acquire) : 0;
+    }
+    void renew(uint64_t set) {
+        Slot* s = find(set);
+        if (!s) s = add(set);
+        s->number.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+private:
+    struct Slot {
+        std::atomic<uint64_t> set{0}, number{0};
+    };
+    struct Table {
+        explicit Table(size_t n) : size(n), slots(new Slot[n]) {}
+        const size_t size;  // a power of two
+        const std::unique_ptr<Slot[]> slots;
+        size_t taken = 0;  // under mtx_
+        std::atomic<Table*> next{nullptr};
+    };
+    static size_t start(uint64_t set, size_t size) {
+        uint64_t h = set * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 32;
+        return static_cast<size_t>(h) & (size - 1);
+    }
+    Slot* find(uint64_t set) const {
+        for (Table* t = first_.load(std::memory_order_acquire); t; t = t->next.load(std::memory_order_acquire)) {
+            for (size_t i = start(set, t->size);; i = (i + 1) & (t->size - 1)) {
+                const uint64_t have = t->slots[i].set.load(std::memory_order_acquire);
+                if (have == set) return &t->slots[i];
+                if (have == 0) break;  // never more than half full: there is always one
+            }
+        }
+        return nullptr;
+    }
+    Slot* add(uint64_t set) {
+        std::lock_guard lock(mtx_);
+        if (Slot* s = find(set)) return s;
+        std::atomic<Table*>* link = &first_;
+        Table* t = nullptr;
+        while (Table* n = link->load(std::memory_order_relaxed)) {
+            t = n;
+            link = &n->next;
+        }
+        if (!t || t->taken * 2 >= t->size) {
+            t = new Table(t ? t->size * 4 : 4096);
+            link->store(t, std::memory_order_release);
+        }
+        size_t i = start(set, t->size);
+        while (t->slots[i].set.load(std::memory_order_relaxed) != 0) i = (i + 1) & (t->size - 1);
+        ++t->taken;
+        t->slots[i].set.store(set, std::memory_order_release);
+        return &t->slots[i];
+    }
+
+    std::atomic<Table*> first_{nullptr};
+    std::mutex mtx_;
+};
+Generations g_generations;
 
 // Entries stay for good (a driver gives freed handles out again), so a pointer found once stays valid.
 std::shared_mutex g_cmd_mtx;
 std::unordered_map<uint64_t, std::unique_ptr<Commands>> g_commands;
 
-std::atomic<uint64_t> g_tick{0};  // command buffers begun
+alignas(64) std::atomic<uint64_t> g_tick{0};  // command buffers begun
 std::atomic<uint64_t> g_made{0}, g_copied{0}, g_binds{0};
 std::atomic<uint32_t> g_highest{0};
 
-Commands* commands(VkCommandBuffer cb, bool create) {
-    thread_local uint64_t t_cb = 0;
-    thread_local Commands* t_c = nullptr;
+// What this thread looked up last. One block: on Android each thread_local variable is a call of its own.
+struct Known {
+    uint64_t handle = 0, tables = 0;  // g_tables then
+    LayoutPtr layout = nullptr;       // null: not in the table
+};
+struct Mine {
+    uint64_t cb = 0;
+    Commands* commands = nullptr;
+    std::array<Known, 256> pipelines;
+    std::array<Known, 16> layouts;
+};
+Mine& mine() {
+    thread_local Mine t_mine;
+    return t_mine;
+}
+
+template <size_t N>
+LayoutPtr look_up(const std::unordered_map<uint64_t, LayoutPtr>& table, std::array<Known, N>& known, uint64_t handle) {
+    Known& k = known[(handle * 0x9E3779B97F4A7C15ull >> 40) % N];
+    if (k.handle == handle && k.tables == g_tables.load(std::memory_order_acquire)) return k.layout;
+    std::shared_lock lock(g_mtx);
+    const auto it = table.find(handle);
+    k = {handle, g_tables.load(std::memory_order_relaxed), it != table.end() ? it->second : nullptr};
+    return k.layout;
+}
+
+Commands* commands(Mine& me, VkCommandBuffer cb, bool create) {
     const uint64_t h = bits(cb);
-    if (t_cb == h && t_c) return t_c;
+    if (me.cb == h && me.commands) return me.commands;
     Commands* c = nullptr;
     {
         std::shared_lock lock(g_cmd_mtx);
@@ -230,17 +340,20 @@ Commands* commands(VkCommandBuffer cb, bool create) {
         if (!slot) slot = std::make_unique<Commands>();
         c = slot.get();
     }
-    t_cb = h;
-    t_c = c;
+    me.cb = h;
+    me.commands = c;
     return c;
 }
+Commands* commands(VkCommandBuffer cb, bool create) { return commands(mine(), cb, create); }
 
 // The recording is gone: the copies bound in it are free for others, once no other recording has them.
 void forget(Commands& c) {
+    if (!c.used.empty()) c.recent.fill({});  // before the references go
     for (Copy* p : c.used) p->refs.fetch_sub(1, std::memory_order_release);
     c.used.clear();
+    if (c.binds) g_binds.fetch_add(std::exchange(c.binds, 0), std::memory_order_relaxed);
     for (Point& p : c.point) {
-        p.layout.reset();
+        p.layout = nullptr;
         for (Bound& b : p.bound) {
             b.set = b.generation = 0;
             b.offsets.clear();
@@ -261,9 +374,9 @@ void forget_pool(VkCommandPool pool) {
 
 // --- copies of the game's sets ---
 
-// Under m.mtx.
-bool grow(Merged& m) {
-    const uint32_t n = m.next_pool;
+// Under shelf.mtx.
+bool grow(const Merged& m, Shelf& shelf) {
+    const uint32_t n = shelf.next_pool;
     std::vector<VkDescriptorPoolSize> sizes = m.sizes;
     for (auto& s : sizes) s.descriptorCount *= n;
     VkDescriptorPoolInlineUniformBlockCreateInfo blocks{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_INLINE_UNIFORM_BLOCK_CREATE_INFO};
@@ -292,47 +405,47 @@ bool grow(Merged& m) {
     for (VkDescriptorSet s : sets) {
         Copy* c = new Copy;  // with its pool, for the rest of the run
         c->set = s;
-        m.free.push_back(c);
+        shelf.free.push_back(c);
     }
     g_made.fetch_add(n, std::memory_order_relaxed);
-    m.next_pool = std::min<uint32_t>(n * 2, 512);
+    shelf.next_pool = std::min<uint32_t>(n * 2, 512);
     return true;
 }
 
-// Copies no recording has: of sets that were written again since, or not bound for a while. Under m.mtx.
-void reclaim(Merged& m) {
+// Copies no recording has: of sets that were written again since, or not bound for a while. Under shelf.mtx.
+void reclaim(Shelf& shelf) {
     constexpr uint64_t kIdle = 256;
     const uint64_t now = g_tick.load(std::memory_order_relaxed);
-    std::shared_lock lock(g_gen_mtx);
     auto stale = [](const Key& k) {
         for (uint32_t i = 0; i < k.n; i += 2) {
-            const auto it = g_generations.find(k.v[i]);
-            if (it != g_generations.end() && it->second != k.v[i + 1]) return true;
+            if (k.v[i] != 0 && g_generations.of(k.v[i]) != k.v[i + 1]) return true;
         }
         return false;
     };
-    for (auto it = m.live.begin(); it != m.live.end();) {
+    for (auto it = shelf.live.begin(); it != shelf.live.end();) {
         Copy* c = it->second;
         if (c->refs.load(std::memory_order_acquire) == 0 && (now - c->used > kIdle || stale(it->first))) {
-            m.free.push_back(c);
-            it = m.live.erase(it);
+            shelf.free.push_back(c);
+            it = shelf.live.erase(it);
         } else {
             ++it;
         }
     }
 }
 
-Copy* acquire(const PipelineLayout& l, const Key& key, const std::array<Bound, kMaxFolded>& bound) {
-    Merged& m = *l.merged;
-    std::lock_guard lock(m.mtx);
+// With a reference for the recording that asks.
+Copy* acquire(const PipelineLayout& l, const Key& key, size_t hash, const std::array<Bound, kMaxFolded>& bound) {
+    Shelf& shelf = l.merged->shelves[hash / std::tuple_size_v<decltype(Commands::recent)> % kShelves];
+    std::lock_guard lock(shelf.mtx);
     Copy* c = nullptr;
-    if (auto it = m.live.find(key); it != m.live.end()) {
+    if (auto it = shelf.live.find(key); it != shelf.live.end()) {
         c = it->second;
     } else {
-        if (m.free.empty()) reclaim(m);
-        if (m.free.empty() && !grow(m)) return nullptr;
-        c = m.free.back();
-        m.free.pop_back();
+        if (shelf.free.empty()) reclaim(shelf);
+        if (shelf.free.empty() && !grow(*l.merged, shelf)) return nullptr;
+        c = shelf.free.back();
+        shelf.free.pop_back();
+        c->key = key;
         std::vector<VkCopyDescriptorSet> copies;
         copies.reserve(l.copies.size());
         for (const auto& f : l.copies) {
@@ -346,7 +459,7 @@ Copy* acquire(const PipelineLayout& l, const Key& key, const std::array<Bound, k
             copies.push_back(d);
         }
         g_drv.UpdateDescriptorSets(g_device, 0, nullptr, static_cast<uint32_t>(copies.size()), copies.data());
-        m.live.emplace(key, c);
+        shelf.live.emplace(key, c);
         g_copied.fetch_add(1, std::memory_order_relaxed);
     }
     c->refs.fetch_add(1, std::memory_order_relaxed);
@@ -374,10 +487,15 @@ void bind_last(VkCommandBuffer cb, Commands& c, VkPipelineBindPoint at, Point& p
             any |= p.bound[part].set != 0;
         }
         if (!any) return;  // the game has bound none of them: nothing to copy yet
-        Copy* copy = acquire(l, key, p.bound);
-        if (!copy) return;
-        c.used.push_back(copy);
-        p.copy = copy;
+        const size_t hash = KeyHash{}(key);
+        Commands::Recent& recent = c.recent[hash % c.recent.size()];
+        if (recent.merged != l.merged || !(recent.copy->key == key)) {
+            Copy* copy = acquire(l, key, hash, p.bound);
+            if (!copy) return;
+            c.used.push_back(copy);
+            recent = {l.merged, copy};
+        }
+        p.copy = recent.copy;
         p.merged = l.merged;
         p.sets_changed = false;
     }
@@ -395,7 +513,7 @@ void bind_last(VkCommandBuffer cb, Commands& c, VkPipelineBindPoint at, Point& p
     }
     g_drv.CmdBindDescriptorSets(cb, at, l.handle, g_first, 1, &p.copy->set, n, offsets);
     p.own = false;
-    g_binds.fetch_add(1, std::memory_order_relaxed);
+    ++c.binds;
 }
 
 void before(VkCommandBuffer cb, VkPipelineBindPoint at) {
@@ -515,7 +633,7 @@ VKAPI_ATTR VkResult VKAPI_CALL create_pipeline_layout(VkDevice d, const VkPipeli
     while (ci->setLayoutCount > seen && !g_highest.compare_exchange_weak(seen, ci->setLayoutCount)) {}
     const bool most = ci->setLayoutCount > seen;
     if (ci->setLayoutCount <= g_first) return g_drv.CreatePipelineLayout(d, ci, a, out);
-    auto l = std::make_shared<PipelineLayout>();
+    auto l = std::make_unique<PipelineLayout>();
     l->folded = ci->setLayoutCount > g_max;
     if (l->folded) g_active.store(true, std::memory_order_release);
     std::vector<Binding> upper;
@@ -571,9 +689,12 @@ VKAPI_ATTR VkResult VKAPI_CALL create_pipeline_layout(VkDevice d, const VkPipeli
     const VkResult r = g_drv.CreatePipelineLayout(d, &use, a, out);
     if (r != VK_SUCCESS) return r;
     l->handle = *out;
-    g_layouts[bits(*out)] = l;
+    const bool folded = l->folded;
+    g_layouts[bits(*out)] = l.get();
+    g_kept_layouts.push_back(std::move(l));
+    tables_changed();
     lock.unlock();
-    if (!l->folded) return r;
+    if (!folded) return r;
 
     if (most) {
         say(false, "The game uses %u descriptor sets in a pipeline layout, the driver has %u: sets %u and up go into one "
@@ -594,10 +715,13 @@ VKAPI_ATTR void VKAPI_CALL destroy_pipeline_layout(VkDevice d, VkPipelineLayout 
         // A game may destroy it while its pipelines live on, and the sets here are bound with it: never given back to the
         // driver (they are small).
         std::unique_lock lock(g_mtx);
-        if (g_layouts.erase(bits(l)) != 0) return;
+        if (g_layouts.erase(bits(l)) != 0) {
+            tables_changed();
+            return;
+        }
     } else if (l != VK_NULL_HANDLE) {
         std::unique_lock lock(g_mtx);
-        g_layouts.erase(bits(l));
+        if (g_layouts.erase(bits(l)) != 0) tables_changed();
     }
     g_drv.DestroyPipelineLayout(d, l, a);
 }
@@ -660,8 +784,12 @@ void use_folded(VkPipelineShaderStageCreateInfo& s) {  // under g_mtx
 
 void pipeline_made(VkPipeline pipeline, VkPipelineLayout layout) {  // under g_mtx (exclusive)
     if (pipeline == VK_NULL_HANDLE) return;
-    if (auto it = g_layouts.find(bits(layout)); it != g_layouts.end()) g_pipelines[bits(pipeline)] = it->second;
-    else g_pipelines.erase(bits(pipeline));  // the handle of a destroyed one may have come back
+    if (auto it = g_layouts.find(bits(layout)); it != g_layouts.end()) {
+        LayoutPtr& now = g_pipelines[bits(pipeline)];
+        if (std::exchange(now, it->second) != it->second) tables_changed();
+    } else if (g_pipelines.erase(bits(pipeline)) != 0) {  // the handle of a destroyed one may have come back
+        tables_changed();
+    }
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL create_graphics(VkDevice d, VkPipelineCache c, uint32_t n,
@@ -702,13 +830,10 @@ VKAPI_ATTR VkResult VKAPI_CALL create_compute(VkDevice d, VkPipelineCache c, uin
 
 // --- descriptor sets ---
 
-void renew(uint64_t set) { g_generations[set] = ++g_generation; }  // under g_gen_mtx
-
 VKAPI_ATTR VkResult VKAPI_CALL allocate_sets(VkDevice d, const VkDescriptorSetAllocateInfo* ai, VkDescriptorSet* out) {
     const VkResult r = g_drv.AllocateDescriptorSets(d, ai, out);
     if (r == VK_SUCCESS && g_active.load(std::memory_order_acquire)) {
-        std::unique_lock lock(g_gen_mtx);
-        for (uint32_t i = 0; i < ai->descriptorSetCount; ++i) renew(bits(out[i]));
+        for (uint32_t i = 0; i < ai->descriptorSetCount; ++i) g_generations.renew(bits(out[i]));
     }
     return r;
 }
@@ -717,16 +842,18 @@ VKAPI_ATTR void VKAPI_CALL update_sets(VkDevice d, uint32_t nw, const VkWriteDes
                                        const VkCopyDescriptorSet* c) {
     g_drv.UpdateDescriptorSets(d, nw, w, nc, c);
     if (!g_active.load(std::memory_order_acquire)) return;
-    std::unique_lock lock(g_gen_mtx);
-    for (uint32_t i = 0; i < nw; ++i) renew(bits(w[i].dstSet));
-    for (uint32_t i = 0; i < nc; ++i) renew(bits(c[i].dstSet));
+    // Several writes of one set in a row are one change of it.
+    for (uint32_t i = 0; i < nw; ++i) {
+        if (i == 0 || w[i].dstSet != w[i - 1].dstSet) g_generations.renew(bits(w[i].dstSet));
+    }
+    for (uint32_t i = 0; i < nc; ++i) {
+        if (i == 0 || c[i].dstSet != c[i - 1].dstSet) g_generations.renew(bits(c[i].dstSet));
+    }
 }
 
 VKAPI_ATTR void VKAPI_CALL update_set_with_template(VkDevice d, VkDescriptorSet s, VkDescriptorUpdateTemplate t, const void* p) {
     g_drv.UpdateDescriptorSetWithTemplate(d, s, t, p);
-    if (!g_active.load(std::memory_order_acquire)) return;
-    std::unique_lock lock(g_gen_mtx);
-    renew(bits(s));
+    if (g_active.load(std::memory_order_acquire)) g_generations.renew(bits(s));
 }
 
 // --- command buffers ---
@@ -780,25 +907,21 @@ VKAPI_ATTR VkResult VKAPI_CALL reset_commands(VkCommandBuffer cb, VkCommandBuffe
 VKAPI_ATTR void VKAPI_CALL bind_pipeline(VkCommandBuffer cb, VkPipelineBindPoint at, VkPipeline p) {
     g_drv.CmdBindPipeline(cb, at, p);
     if (!g_active.load(std::memory_order_relaxed) || at > VK_PIPELINE_BIND_POINT_COMPUTE) return;
-    LayoutPtr l;
-    {
-        std::shared_lock lock(g_mtx);
-        if (auto it = g_pipelines.find(bits(p)); it != g_pipelines.end()) l = it->second;
-    }
-    Commands* c = commands(cb, l != nullptr);
+    Mine& me = mine();
+    const LayoutPtr l = look_up(g_pipelines, me.pipelines, bits(p));
+    Commands* c = commands(me, cb, l != nullptr);
     if (!c) return;
     Point& pt = c->point[at];
     if (pt.layout == l) return;
-    pt.layout = std::move(l);
+    pt.layout = l;
     pt.dirty = pt.layout != nullptr;
 }
 
 VKAPI_ATTR void VKAPI_CALL bind_sets(VkCommandBuffer cb, VkPipelineBindPoint at, VkPipelineLayout layout, uint32_t first,
                                      uint32_t n, const VkDescriptorSet* sets, uint32_t no, const uint32_t* offsets) {
-    LayoutPtr l;
+    LayoutPtr l = nullptr;
     if (first + n > g_first && g_active.load(std::memory_order_relaxed) && at <= VK_PIPELINE_BIND_POINT_COMPUTE) {
-        std::shared_lock lock(g_mtx);
-        if (auto it = g_layouts.find(bits(layout)); it != g_layouts.end()) l = it->second;
+        l = look_up(g_layouts, mine().layouts, bits(layout));
     }
     if (!l) {
         g_drv.CmdBindDescriptorSets(cb, at, layout, first, n, sets, no, offsets);
@@ -812,15 +935,13 @@ VKAPI_ATTR void VKAPI_CALL bind_sets(VkCommandBuffer cb, VkPipelineBindPoint at,
     else if (below) g_drv.CmdBindDescriptorSets(cb, at, layout, first, below, sets, used, offsets);
 
     Point& p = commands(cb, true)->point[at];
-    std::shared_lock lock(g_gen_mtx);
     for (uint32_t i = below; i < n; ++i) {
         const uint32_t s = first + i;
         if (s - g_first >= kMaxFolded || s >= l->dynamics.size()) break;
         const uint32_t dyn = std::min(l->dynamics[s], no - used);
         Bound& b = p.bound[s - g_first];
         const uint64_t h = bits(sets[i]);
-        const auto it = g_generations.find(h);
-        const uint64_t g = it != g_generations.end() ? it->second : 0;
+        const uint64_t g = h ? g_generations.of(h) : 0;
         if (b.set != h || b.generation != g) {
             b.set = h;
             b.generation = g;

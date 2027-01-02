@@ -38,6 +38,7 @@ struct Window : Target {
     uint32_t cls = 6, attributes = 0;  // kDocumentWindowClass
     std::string title;
     bool visible = false, modified = false;
+    bool gets_active = true;  // false after SetWindowActivationScope(kWindowActivationScopeNone): only ActivateWindow does it then
     View* root = nullptr;
     View* content = nullptr;
     std::map<std::pair<uint32_t, uint32_t>, std::vector<uint8_t>> properties;
@@ -71,6 +72,13 @@ NSRectD screen() {
 Window* front_window() {
     for (Window* w : g_windows) {
         if (w->visible) return w;
+    }
+    return nullptr;
+}
+// The one that becomes active by itself.
+Window* next_active() {
+    for (Window* w : g_windows) {
+        if (w->visible && w->gets_active) return w;
     }
     return nullptr;
 }
@@ -268,10 +276,12 @@ void to_front(Window* w) {
     g_windows.erase(std::remove(g_windows.begin(), g_windows.end(), w), g_windows.end());
     g_windows.insert(g_windows.begin(), w);
 }
+// Where the window stands does not change, and only the front one becomes active. BioShock Infinite puts a black window behind
+// its own (SendBehind, kWindowActivationScopeNone) as it goes to the full screen; made active by this, it took the place of the
+// game's, which was told it had been left, went back from the full screen and made itself 0x0: a picture of one pixel (0.6.99).
 void show(Window* w) {
     if (!is_window(w)) return;
     Own<Window> held(static_cast<Window*>(cf_more::kept(w)));
-    to_front(w);
     if (!w->visible) {
         tell_window(w, 22);  // kEventWindowShowing
         w->visible = true;
@@ -281,7 +291,7 @@ void show(Window* w) {
         MLR_LOGI(kTag, "Carbon window %p '%s' is shown, %.0fx%.0f at (%d, %d)%s", static_cast<void*>(w), w->title.c_str(), w->width(), w->height(),
                  w->left, w->top, w->own_bounds ? "" : " (it has the whole screen)");
     }
-    activate(w);
+    if (next_active() == w) activate(w);
     tell_window(w, 1);  // kEventWindowUpdate
 }
 void hide(Window* w) {
@@ -291,7 +301,7 @@ void hide(Window* w) {
     w->visible = false;
     hide_form(w);
     tell_window(w, 25);  // kEventWindowHidden
-    if (g_active == w) activate(front_window());
+    if (g_active == w) activate(next_active());
 }
 void dispose(Window* w) {
     if (!is_window(w)) return;
@@ -329,7 +339,7 @@ Window* make_window(const int16_t* r, uint32_t cls, uint32_t attributes, bool ow
     }
     w->root->window = w;
     put_into(w->root, w->content);
-    g_windows.push_back(w);
+    g_windows.insert(g_windows.begin(), w);  // in front of the others, where it is seen once it is shown
     return w;
 }
 // The program is asked before (kEventWindowBoundsChanging, whose kEventParamCurrentBounds it may change) and told after.
@@ -821,7 +831,7 @@ void register_windows(auto& reg) {
         return set_bounds(w, top, left, top + w->bottom - w->top, left + w->right - w->left);
     });
     reg(lib, "_HIWindowGetGreatestAreaDisplay", +[](void*, uint16_t, uint32_t, uint32_t* display, NSRectD* bounds) -> int32_t {
-        if (display) *display = 1;
+        if (display) *display = main_display();
         if (bounds) *bounds = screen();
         return 0;
     });
@@ -838,7 +848,7 @@ void register_windows(auto& reg) {
         reg(lib, name, +[](Window* w) {
             if (!is_window(w)) return;
             to_front(w);
-            if (w->visible) activate(w);
+            if (w->visible && w->gets_active) activate(w);
         });
     }
     reg(lib, "_SendBehind", +[](Window* w, Window* behind) {
@@ -846,7 +856,7 @@ void register_windows(auto& reg) {
         g_windows.erase(std::remove(g_windows.begin(), g_windows.end(), w), g_windows.end());
         const auto at = std::find(g_windows.begin(), g_windows.end(), behind);
         g_windows.insert(at == g_windows.end() ? at : at + 1, w);
-        if (Window* const front = front_window(); front && g_active == w) activate(front);
+        if (Window* const front = next_active(); front && g_active == w) activate(front);
     });
     reg(lib, "_ActivateWindow", +[](Window* w, uint8_t on) -> int32_t {
         if (!is_window(w)) return kParamErr;
@@ -916,7 +926,17 @@ void register_windows(auto& reg) {
         if (is_window(w)) w->modified = v != 0;
         return 0;
     });
-    for (const char* name : {"_SetWindowActivationScope", "_SetWindowContentColor", "_SetWindowProxyCreatorAndType", "_InvalWindowRect", "_ValidWindowRect",
+    reg(lib, "_SetWindowActivationScope", +[](Window* w, uint32_t scope) -> int32_t {
+        if (!is_window(w)) return kParamErr;
+        w->gets_active = scope != 0;  // kWindowActivationScopeNone
+        return 0;
+    });
+    reg(lib, "_GetWindowActivationScope", +[](Window* w, uint32_t* scope) -> int32_t {
+        if (!is_window(w) || !scope) return kParamErr;
+        *scope = w->gets_active ? 2 : 0;  // kWindowActivationScopeAll
+        return 0;
+    });
+    for (const char* name : {"_SetWindowContentColor", "_SetWindowProxyCreatorAndType", "_InvalWindowRect", "_ValidWindowRect",
                              "_SetThemeWindowBackground", "_SetWindowGroup", "_SetWindowLevel", "_CollapseWindow"}) {
         reg(lib, name, +[](void*, uint32_t) -> int32_t { return 0; });
     }
@@ -1157,7 +1177,7 @@ void register_alerts(auto& reg) {
     // A message box has no window of its own here: null, which every function of windows takes.
     reg(lib, "_GetDialogWindow", +[](void*) -> void* { return nullptr; });
     reg(lib, "_AutoSizeDialog", +[](void*) -> int32_t { return 0; });
-    reg(lib, "_StandardAlert", +[](int16_t, const uint8_t* title, const uint8_t* text, const void*, int16_t* hit) -> int16_t {
+    reg(lib, "_StandardAlert", +[](int16_t, const uint8_t* title, const uint8_t* text, const void*, int16_t* hit) -> int32_t {
         const auto said = [](const uint8_t* s) { return s ? std::string(reinterpret_cast<const char*>(s) + 1, s[0]) : std::string(); };
         MLR_LOGW(kTag, "StandardAlert: '%s' | '%s' -> the default button", said(title).c_str(), said(text).c_str());
         if (hit) *hit = 1;
@@ -1228,7 +1248,7 @@ void register_neighbours(auto& reg) {
         reg(lib, name, name[8] == 'K' && name[11] == 'T' ? +[]() -> int16_t { return 24; } : +[]() -> int16_t { return 5; });
     }
     reg("ApplicationServices", "_SetRect", +[](int16_t* r, int16_t left, int16_t top, int16_t right, int16_t bottom) { store_rect(r, top, left, bottom, right); });
-    reg("ApplicationServices", "_NewGWorld", +[](void** out, int16_t, const void*, void*, void*, uint32_t) -> int16_t {
+    reg("ApplicationServices", "_NewGWorld", +[](void** out, int16_t, const void*, void*, void*, uint32_t) -> int32_t {
         if (out) *out = nullptr;
         return -108;  // memFullErr: QuickDraw draws nothing here
     });
@@ -1236,9 +1256,9 @@ void register_neighbours(auto& reg) {
     // QuickTime is there, as on every Mac of its time, and opens no file.
     const char* const qt = "QuickTime";
     for (const char* name : {"_EnterMovies", "_ExitMovies"}) reg(qt, name, +[]() -> int16_t { return 0; });
-    reg(qt, "_GetMoviesError", +[]() -> int16_t { return 0; });
+    reg(qt, "_GetMoviesError", +[]() -> int32_t { return 0; });
     constexpr int16_t kNoMovie = -2048;  // noMovieFound
-    reg(qt, "_OpenMovieFile", +[](const void*, int16_t* file, int8_t) -> int16_t {
+    reg(qt, "_OpenMovieFile", +[](const void*, int16_t* file, int8_t) -> int32_t {
         if (file) *file = 0;
         return kNoMovie;
     });
@@ -1252,7 +1272,7 @@ void register_neighbours(auto& reg) {
             return kNoMovie;
         });
     }
-    reg(qt, "_QTNewDataReferenceFromFSRef", +[](const void*, uint32_t, void** data, uint32_t* kind) -> int16_t {
+    reg(qt, "_QTNewDataReferenceFromFSRef", +[](const void*, uint32_t, void** data, uint32_t* kind) -> int32_t {
         if (data) *data = nullptr;
         if (kind) *kind = 0;
         return kNoMovie;
@@ -1272,7 +1292,7 @@ void register_neighbours(auto& reg) {
     reg(cg, "_CGAffineTransformScale", +[](Transform t, double sx, double sy) -> Transform { return {t.a * sx, t.b * sx, t.c * sy, t.d * sy, t.x, t.y}; });
     reg(cg, "_CGGetDisplaysWithOpenGLDisplayMask", +[](uint32_t mask, uint32_t most, uint32_t* displays, uint32_t* count) -> int32_t {
         const bool ours = (mask & 1) != 0;
-        if (displays && most && ours) displays[0] = 1;
+        if (displays && most && ours) displays[0] = main_display();
         if (count) *count = ours;
         return 0;
     });

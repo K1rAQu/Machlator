@@ -8,6 +8,7 @@
 #include <ucontext.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -29,6 +30,7 @@
 #include "frameworks/frameworks_ext.hpp"
 #include "frameworks/host_net.hpp"
 #include "game/engine_module.hpp"
+#include "game/game_profile.hpp"
 #include "game/game_runner.hpp"
 #include "graphics/gl/gl_api.hpp"
 #include "graphics/gl/gl_frame_shot.hpp"
@@ -44,6 +46,7 @@
 #include "x86/speed_test.hpp"
 
 void register_bench_steam(machlator::loader::SymbolResolver&, machlator::loader::DyldRuntime&);  // bench_steam.cpp
+int bench_gl_same(unsigned buffer, const void* model, unsigned at, unsigned n);                   // bench_gl.cpp
 using namespace machlator;
 
 double bench_heard(long index);  // bench_media.cpp
@@ -499,6 +502,16 @@ int bench(int argc, char** argv) {
     x86::register_intel_symbols(resolver);
     register_bench_steam(resolver, dyld);
     resolver.register_host_symbol("_bench_take_the_game", x86::host_fn(&take_the_game));
+    resolver.register_host_symbol("_bench_drawn_apart", x86::host_fn(+[](int on) {  // programs/apart.c
+        static std::atomic<int> s_on;
+        s_on = on;
+        gfx::gl::set_drawn_apart(+[]() noexcept { return s_on.load() != 0; });
+    }));
+    resolver.register_host_symbol("_bench_gl_same", x86::host_fn(&bench_gl_same));
+    resolver.register_host_symbol("_bench_gl_copied", x86::host_fn(+[](int which) -> unsigned {
+        uint64_t sums[5] = {};
+        return x86::buffer_copies32(sums) ? static_cast<unsigned>(sums[which]) : 0;
+    }));
     resolver.register_host_symbol("_bench_big", x86::host_fn(&bench_big));
     resolver.register_host_symbol("_bench_mixed", x86::host_fn(&bench_mixed));
     resolver.register_host_symbol("_bench_position", x86::host_fn(&bench_position));
@@ -576,6 +589,11 @@ int bench(int argc, char** argv) {
     s_argv.push_back(nullptr);
     if (small) {
         darwin_set_program_args(static_cast<int>(s_argv.size()) - 1, s_argv.data());
+        x86::when_loaded32(+[] {  // programs32/ready.c
+            if (auto* const word = static_cast<unsigned*>(x86::program_symbol32("_g_bench_word"))) *word = 0x600d0000u + x86::blank_text32(" -BENCHTEXT");
+        });
+        const char* const id = std::getenv("BENCH_PROFILE");  // the game's, by its id
+        if (game::GameProfile* const profile = id ? game::find_profile(id) : nullptr) profile->prepare(game::RunnerConfig{});
         const int ret = x86::run_program32(resolver, program, static_cast<int>(s_argv.size()) - 1, s_argv.data(), environ);
         reinterpret_cast<void (*)(int)>(resolver.find("", "_exit"))(ret);
     }

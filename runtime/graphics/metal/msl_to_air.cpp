@@ -3731,6 +3731,29 @@ RVal Compiler::call_builtin(const std::string& name, const Expr& call, SrcLoc l,
         }
         return hi.size() == 1 ? hi[0] : construct(t, hi, l);
     }
+    // MLR_MENDS_BEGIN
+    // The low 24 bits of both factors count; what comes of more is the GPU's affair.
+    if (name == "mad24" || name == "mul24") {
+        const bool adds = name == "mad24";
+        need(adds ? 3 : 2);
+        RVal a = arg(0), b = arg(1);
+        int t = common_type(a.t, b.t, l, false);
+        const RVal c = adds ? arg(2) : RVal{};
+        if (adds) t = common_type(t, c.t, l, false);
+        if (!is_num(t) || (sk(t) != SK::Int && sk(t) != SK::UInt)) fail(l, name + " of " + type_str(t));
+        const RVal p = arith("*", convert(a, t, l), convert(b, t, l), l);
+        return adds ? arith("+", p, convert(c, t, l), l) : p;
+    }
+    // is_null_texture(t): nothing is bound there (call_is_null_texture). Shadow of the Tomb Raider's vertex kernels ask it of the
+    // index buffer, to tell indexed draws from the others.
+    if (name == "is_null_texture") {
+        need(1);
+        const LV x = eval(*call.kids[1]);
+        if (x.k != LV::Tex) fail(l, name + " takes a texture");
+        const int rt = t_scalar(SK::Bool);
+        return {i_call("air.is_null_texture", air_t(rt), {x.v}), rt};
+    }
+    // MLR_MENDS_END
     if (name == "simd_active_threads_mask") {
         need(0);
         const int rt = t_scalar(SK::ULong);
@@ -5880,6 +5903,15 @@ LV Compiler::eval_place(const Expr& e) {
                 fail(e.loc, "cast of " + type_str(v.t) + " to " + type_str(rt) + "& is not supported");
             }
             const int t = resolve_type(e.cast_type());
+            // MLR_MENDS_BEGIN
+            if (e.kids[0]->kind == Expr::InitList && e.kids[0]->kids.empty() && ty(t).k == MType::Texture) {
+                LV none;  // `texture2d<float>{}`: the texture that is none (call_get_null_texture)
+                none.k = LV::Tex;
+                none.t = t;
+                none.v = i_call("air.get_null_texture_2d", air_t(t), {});
+                return none;
+            }
+            // MLR_MENDS_END
             if (e.kids[0]->kind == Expr::InitList) {
                 // Compound literal `(T){ ... }`: a temporary initialized like `T tmp = { ... };`.
                 if (!is_num(t) && ty(t).k != MType::Struct && ty(t).k != MType::Array) {
@@ -6486,6 +6518,10 @@ void Compiler::compile(const FunctionDecl& f, ShaderStage stage) {
                        a.name == "thread_index_in_simdgroup" || a.name == "threads_per_simdgroup" ||
                        a.name == "simdgroup_index_in_threadgroup" || a.name == "payload" || a.name == "barycentric_coord") {
                 role = a.name;
+            // MLR_MENDS_BEGIN
+            } else if (a.name == "sample_mask") {  // the samples the primitive covers, SV_Coverage
+                role = a.name;
+            // MLR_MENDS_END
             } else if ((a.name == "center_perspective" || a.name == "center_no_perspective") && stage == ShaderStage::Fragment) {
                 continue;  // of a [[barycentric_coord]]
             } else {
@@ -6660,6 +6696,10 @@ void Compiler::compile(const FunctionDecl& f, ShaderStage stage) {
                                 a.name == "barycentric_coord")) {
                         // The same built-ins as parameters of their own (`bool face [[front_facing]]` in the struct).
                         mq.meta.semantic = "air." + a.name;
+                    // MLR_MENDS_BEGIN
+                    } else if (a.name == "sample_mask" && stage == ShaderStage::Fragment && is_int_sk(sk(mtid)) && width(mtid) == 1) {
+                        mq.meta.semantic = "air.sample_mask_in";
+                    // MLR_MENDS_END
                     } else if (a.name == "flat") {
                         mq.meta.interp_flat = true;
                     } else if (a.name == "center_no_perspective") {
@@ -6706,6 +6746,12 @@ void Compiler::compile(const FunctionDecl& f, ShaderStage stage) {
             for (const auto& [a, s] : kSem) {
                 if (role == a) q.meta.semantic = s;
             }
+            // MLR_MENDS_BEGIN
+            if (role == "sample_mask") {
+                if (!is_int_sk(sk(t)) || width(t) != 1) fail(p.loc, "[[sample_mask]] must be a uint");
+                q.meta.semantic = "air.sample_mask_in";  // as an output it is air.sample_mask
+            }
+            // MLR_MENDS_END
             if (role == "barycentric_coord") {
                 q.meta.interp_no_perspective = std::any_of(p.attrs.begin(), p.attrs.end(), [](const Attr& a) { return a.name == "center_no_perspective"; });
             }

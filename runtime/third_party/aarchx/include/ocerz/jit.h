@@ -63,6 +63,9 @@ int ocerz_jit_signal_stop(struct OcerzVM *vm, OcerzCPU *cpu, const void *host_pc
 void ocerz_jit_signal_unstop(struct OcerzVM *vm, OcerzCPU *cpu);
 
 void ocerz_jit_require_ordered(struct OcerzVM *vm);
+/* Machlator: the code from lo up to hi keeps the order of its accesses whatever ocerz_order_not_kept says. Before any of the
+ * program's code runs. 0: no room for more. */
+int ocerz_order_kept_at(uint64_t lo, uint64_t hi);
 /* The memory-ordering policy: OCERZ_TSO_ADAPTIVE (0, default), OCERZ_TSO_RELAXED (1,
    plain for the whole run) or OCERZ_TSO_ORDERED (2, ordered from the start).
    Set it before the first guest instruction runs; a process already ordered

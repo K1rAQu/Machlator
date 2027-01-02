@@ -112,7 +112,8 @@ constant uint2 kSteps[3] = {{1, 2}, {3, 4}, uint2(5, 6)};
 constant float2 kHalf = {0.5, 0.25};
 
 kernel void templates(constant uint* in [[buffer(0)]], device uint* o [[buffer(3)]], device Corner* corners [[buffer(2)]],
-                      device atomic_uint* used [[buffer(1)]]) {
+                      device atomic_uint* used [[buffer(1)]], texture2d<float> no_picture [[texture(0)]],
+                      texture_buffer<uint, access::read> no_words [[texture(1)]]) {
     uint n = 0;
     const uint4 one = filled(in[0]), two = filled(uint2(in[0], in[1])), three = filled(uint3(in[0], in[1], in[2]));
     const float4 real = filled(float2(1.5, 2.5));
@@ -163,6 +164,8 @@ kernel void templates(constant uint* in [[buffer(0)]], device uint* o [[buffer(3
     }
     o[n++] = fan.total(); o[n++] = fan.pending();
     o[n++] = atomic_load_explicit(used, memory_order_relaxed);
+    o[n++] = mad24(in[0], in[1], in[2]); o[n++] = mul24(in[0], in[1]);
+    o[n++] = is_null_texture(no_picture); o[n++] = is_null_texture(no_words);
     const uint done = n;
     o[n++] = done;
     const device uint* words = reinterpret_cast<const device uint*>(corners);  // where Corner's members lie

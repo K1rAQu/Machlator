@@ -34,7 +34,9 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             if (setup.game.intel32) RuntimeSwitch("MACHLATOR_X86_32_LOG", "1", str(R.string.switch_x86_32_log))
             else RuntimeSwitch("MACHLATOR_X86_STORE", "0", str(R.string.switch_x86_store)),
             RuntimeSwitch("MACHLATOR_X86_TIER", "0", str(R.string.switch_x86_tier)),
-            RuntimeSwitch("MACHLATOR_X86_LOADS", "0", str(R.string.switch_x86_loads))),
+            RuntimeSwitch("MACHLATOR_X86_LOADS", "0", str(R.string.switch_x86_loads)))
+            .plus(if (!setup.game.intel32) emptyList() else listOf(
+                RuntimeSwitch("MACHLATOR_RENDER_THREAD", "1", str(R.string.switch_render_thread)))),
     )) + listOf(
         str(R.string.shaders) to listOf(
             RuntimeSwitch("MACHLATOR_SHADER_AUDIT", "1", str(R.string.the_shader_translator_s_warnings_in)),
@@ -56,6 +58,7 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             RuntimeSwitch("MACHLATOR_ROW_LOADS", "1", str(R.string.switch_row_loads)),
             RuntimeSwitch("MACHLATOR_JOINED_READS", "1", str(R.string.switch_joined_reads)),
             RuntimeSwitch("MACHLATOR_SUBMIT_THREAD", "1", str(R.string.switch_submit_thread)),
+            RuntimeSwitch("MACHLATOR_GL_EARLY", "0", str(R.string.switch_gl_early), onByDefault = true),
             RuntimeSwitch("MACHLATOR_GRID_CONSTANT", "1", str(R.string.switch_grid_constant)),
             RuntimeSwitch("MACHLATOR_HELPER_END_SWAP", "1", str(R.string.switch_helper_end_swap)),
             GameProfiles.isNintendo(java.io.File(setup.game.appDir)).let { itself ->
@@ -115,6 +118,7 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             RuntimeSwitch("MACHLATOR_ENGINE_OBJECTS", "0", str(R.string.on_by_default_unreal_engine_4), onByDefault = true),
             RuntimeSwitch("MACHLATOR_POOL_OBJECTS", "0", str(R.string.switch_pool_objects), onByDefault = true),
             RuntimeSwitch("MACHLATOR_FREED_OBJECTS", "1", str(R.string.switch_freed_objects)),
+            RuntimeSwitch("MACHLATOR_SPENT_ENCODERS", "0", str(R.string.switch_spent_encoders), onByDefault = true),
             RuntimeSwitch("MACHLATOR_FACTORY_OBJECTS", "0", str(R.string.switch_factory_objects), onByDefault = true),
             RuntimeSwitch("MACHLATOR_PACK_MAPS", "0", str(R.string.switch_pack_maps), onByDefault = true),
             RuntimeSwitch("MACHLATOR_LAZY_CODE", "1", str(R.string.switch_lazy_code)),
@@ -146,6 +150,7 @@ class DebugWindows(private val activity: Activity, private val ui: UiKit, privat
             RuntimeSwitch("MACHLATOR_GL_WAIT", "1", str(R.string.switch_gl_wait), onByDefault = true),
             RuntimeSwitch("MACHLATOR_GL_KEEP", "0", str(R.string.switch_gl_keep), onByDefault = true),
             RuntimeSwitch("MACHLATOR_FERAL_TURNS", "0", str(R.string.switch_feral_turns), onByDefault = true),
+            RuntimeSwitch("MACHLATOR_GL_WRITTEN_PAGES", "0", str(R.string.switch_gl_written_pages), onByDefault = true),
             RuntimeSwitch("MACHLATOR_GL_ERRORS", "0", str(R.string.on_by_default_opengl_errors_go), onByDefault = true),
             RuntimeSwitch("ZINK_DEBUG", "noshobj,nobgc", str(R.string.opengl_games_the_driver_builds_a)),
             RuntimeSwitch("MACHLATOR_GL_PROBE", "1", str(R.string.a_few_seconds_after_the_start))),

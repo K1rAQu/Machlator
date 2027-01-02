@@ -1102,6 +1102,7 @@ bool register_steam_bridge(loader::SymbolResolver& resolver, loader::DyldRuntime
             if (*end && *end != ',') break;
         }
     }
+    if (const char* home = std::getenv("MACHLATOR_STEAM_HOME"); home && *home) darwin::add_told_folder(std::string(home) + "/Steam");
     if (const char* apps = std::getenv("MACHLATOR_STEAM_APPS")) {
         const std::string all = apps;
         for (size_t at = 0; at < all.size();) {

@@ -11,12 +11,13 @@ import android.widget.EditText
 import android.widget.FrameLayout
 
 /**
- * An NSAlert with a text field, a Mac program's "type a name" (nxnative shows one for a console game's keyboard): a dialog
- * with a field over the game's screen, typed into with the phone's keyboard (runtime/frameworks/frameworks_appkit_extra.inl,
- * set_text_prompt_sink). The program waits for the answer; what was typed outlives a screen that Android makes again.
+ * An NSAlert that asks something: a Mac program's "type a name" (nxnative shows one for a console game's keyboard), a dialog
+ * with a field over the game's screen, typed into with the phone's keyboard; or a choice between buttons, such as "start
+ * all the same" (runtime/frameworks/frameworks_appkit_extra.inl, set_text_prompt_sink). The program waits for the answer;
+ * what was typed outlives a screen that Android makes again.
  */
 object TextPrompts {
-    private class Ask(val id: Int, val secure: Boolean, val title: String, val message: String, var text: String, val hint: String, val buttons: List<String>)
+    private class Ask(val id: Int, val field: Boolean, val secure: Boolean, val title: String, val message: String, var text: String, val hint: String, val buttons: List<String>)
 
     private val main = Handler(Looper.getMainLooper())
     // All of these on the main thread.
@@ -25,14 +26,14 @@ object TextPrompts {
     private var dialog: AlertDialog? = null
     private var owner: Activity? = null
 
-    /** Before nativeRunGame: the runtime's alerts with a field come here. */
+    /** Before nativeRunGame: the runtime's alerts come here. */
     fun attach() = MachlatorJni.nativeSetTextPromptSink(true)
 
     /** Called by the runtime; [texts]: title, message, text, hint, then the buttons. One at a time: the runtime sees to it. */
-    fun open(id: Int, secure: Boolean, texts: List<String>): Boolean {
+    fun open(id: Int, field: Boolean, secure: Boolean, texts: List<String>): Boolean {
         if (texts.size < 5) return false
         main.post {
-            ask = Ask(id, secure, texts[0].trim(), texts[1].trim(), texts[2], texts[3], texts.drop(4))
+            ask = Ask(id, field, secure, texts[0].trim(), texts[1].trim(), texts[2], texts[3], texts.drop(4))
             front?.let { show(it) }  // a screen in the background asks when it is back (resumed)
         }
         return true
@@ -59,6 +60,7 @@ object TextPrompts {
     private fun show(activity: Activity) {
         val a = ask ?: return
         if (dialog != null) return
+        if (!a.field) return showChoice(activity, a)
         val field = EditText(activity).apply {
             isSingleLine = true
             inputType = if (a.secure) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
@@ -97,6 +99,23 @@ object TextPrompts {
                 show()
             }
         field.requestFocus()
+    }
+
+    /** Only buttons: the player has to take one of them, the Back key is none. */
+    private fun showChoice(activity: Activity, a: Ask) {
+        owner = activity
+        dialog = AlertDialog.Builder(activity).setCancelable(false).apply {
+            if (a.buttons.size > 3) {  // more than an AlertDialog has: a list, which leaves no room for a message of its own
+                setTitle(listOf(a.title, a.message).filter { it.isNotEmpty() }.joinToString("\n").ifEmpty { str(R.string.the_game_asks) })
+                setItems(a.buttons.toTypedArray()) { _, which -> finish(a, which) }
+            } else {
+                setTitle(a.title.ifEmpty { str(R.string.the_game_asks) })
+                setMessage(a.message.ifEmpty { null })
+                setPositiveButton(a.buttons[0]) { _, _ -> finish(a, 0) }
+                if (a.buttons.size > 1) setNegativeButton(a.buttons[1]) { _, _ -> finish(a, 1) }
+                if (a.buttons.size > 2) setNeutralButton(a.buttons[2]) { _, _ -> finish(a, 2) }
+            }
+        }.show()
     }
 
     private fun finish(a: Ask, button: Int) {
